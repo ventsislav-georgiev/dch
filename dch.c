@@ -10909,7 +10909,12 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 #define VA_ROWS 64
 
 static const char *va_reason;	/* the refusal's code */
-static char va_detail[512];
+/* a whole row's text: 4 bytes a column; shortcut: rows past 256 CJK or
+** 1023 ASCII columns are cut (and so never match), raise it for wider panes */
+#define VA_LAB 1024
+
+/* room for a whole quoted row plus the fixed text and every va_close suffix */
+static char va_detail[VA_LAB + 512];
 
 static void
 va_say(const char *code, const char *fmt, ...)
@@ -10927,10 +10932,6 @@ va_say(const char *code, const char *fmt, ...)
 
 #ifdef HAVE_LIBGHOSTTY_VT
 #define VA_PTR "\xe2\x9d\xaf "		/* "❯ ", the focused row's glyph */
-
-/* a whole row's text: 4 bytes a column; shortcut: rows past 256 CJK or
-** 1023 ASCII columns are cut (and so never match), raise it for wider panes */
-#define VA_LAB 1024
 
 /* ag[i]: row i sits under "Local agents" (the only rows matched, #724);
 ** top: the screen line of the last rule + "Background" title, -1 none */
