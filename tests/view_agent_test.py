@@ -524,6 +524,20 @@ def main():
               'another agent too', o)
         safe("XI16", ev, escs=1)
 
+        # XI27 (#752): a 124-emoji no-facts row quoted whole, on an
+        # unverified Claude the dialog_open suffix survives, valid UTF-8
+        big = "Fix   the bug " + "\U0001F600" * 124
+        n = sess("x27", {"version": "2.1.999", "agents": [
+            ag("w1", "Fix"), ag("w2", big)],
+            "rows": [dict(row(big, "w2"), meta=[]), SHELL]}, size="300x30")
+        rc, o, ev = view(n, "w1")
+        dt = o.get("detail", "") if isinstance(o, dict) else ""
+        check("XI27: long row quote whole, dialog_open suffix kept",
+              rc == 1 and big in dt and
+              "reads as another agent too" in dt and
+              "dialog_open (Esc not verified on 2.1.999)" in dt,
+              (rc, dt[-120:]))
+
         # XI2: a reply heading "Background" above a busy line
         n = sess("x2", {"version": V, "agents": [ag("x21", "Explore"),
                                                  ag("x22", "Write it")],

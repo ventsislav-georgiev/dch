@@ -1213,6 +1213,47 @@ def main():
         st = [g.get("aS%02d" % i, {}).get("state") for i in range(11)]
         check("11 scattered agents before the 4 MB window: all done (%s)"
               % st, st == ["done"] * 11)
+        for fn in os.listdir(sad):
+            os.unlink(os.path.join(sad, fn))
+        # #753 (XI29): its end line at mt + 15 s after 400 KB stamped
+        # mt + 10..14, then 4.7 MB: done (base: the look ended 256 KB past
+        # the line before mt + 10 s)
+        t10 = int(time.time()) - 60
+        agent("aLATE", "Explore", "l", t10 - 30, t10)
+        with open(satp, "w") as f:
+            f.write(pad8(t10))
+            for k in range(400):
+                f.write(pad8(t10 + 10 + k // 100))
+            f.write(tres("toolu_aLATE", t10 + 15))
+            f.write(pad8(t10 + 30) * 4700)
+        g, _ = panel()
+        st = (g.get("aLATE", {}).get("state"), g.get("aLATE", {}).get("ended"))
+        check("an end line at mt + 15 s, 400 KB past mt + 10 s: done (%s)"
+              % (st,), st == ("done", t10 + 15))
+        # #753 (XI28): 10 agents 4 s apart, 1.5 MB in the 10 s before the
+        # first, each end at mt + 1 then 600 KB, with and without 4.2 MB
+        # written 6-9 s after the newest's last write, then 4.7 MB: all
+        # done (base: each look read to the 4 MB cap, 4-6 done)
+        for burst in (0, 4200):
+            for fn in os.listdir(sad):
+                os.unlink(os.path.join(sad, fn))
+            tb = int(time.time()) - 200
+            for i in range(10):
+                agent("aD%d" % i, "Plan", "d", tb - 60 + i, tb + 4 * i)
+            with open(satp, "w") as f:
+                for k in range(1500):
+                    f.write(pad8(tb - 9 + k * 9 // 1500))
+                for i in range(10):
+                    f.write(tres("toolu_aD%d" % i, tb + 4 * i + 1))
+                    for k in range(600):
+                        f.write(pad8(tb + 4 * i + 2 + k // 300))
+                for k in range(burst):
+                    f.write(pad8(tb + 42 + k * 3 // burst))
+                f.write(pad8(tb + 80) * 4700)
+            g, _ = panel()
+            st = [g.get("aD%d" % i, {}).get("state") for i in range(10)]
+            check("10 agents 4 s apart, %d KB 6-9 s after the newest: all "
+                  "done (%s)" % (burst, st), st == ["done"] * 10)
         check("a non-Claude row: no subagents key",
               field(b, "subagents") == MISSING)
         os.unlink(os.path.join(sessdir, "%d.json" % sap))

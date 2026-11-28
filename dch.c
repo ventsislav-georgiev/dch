@@ -8095,7 +8095,7 @@ sub_rows(struct sag *a, const int *ord, int no)
 ** agent-<id>.meta.json (agentType, description, toolUseId; an agent with
 ** no readable meta or toolUseId is left out) and agent-<id>.jsonl (its
 ** first line's timestamp starts it), its end from one window of the main
-** transcript (sub_state), else from BACK2 bytes at its last write when
+** transcript (sub_state), else from a second look at its last write when
 ** that is before the window, or its meta's "finished":true. Every agent
 ** file is stat'ed (700+ per session), the meta read only of those written
 ** in the last SUB_MAX_RUN s. shortcut: a running agent silent that long is
@@ -8108,7 +8108,8 @@ static int
 sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord)
 {
 	enum { SUB_WIN = 600, SUB_MAX_RUN = 86400, CAND = SUB_CAND,
-	       FWD = 4 << 20, BACK2 = 1 << 20, BUDGET = 16 << 20 };
+	       FWD = 4 << 20, BACK2 = 1 << 20, BUDGET = 16 << 20,
+	       CAP = FWD + BACK2 / 2 };
 	char dir[PATH_MAX], f[PATH_MAX + 100], *b = NULL, *b2 = NULL;
 	struct dirent *e;
 	struct stat st;
@@ -8200,35 +8201,62 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord)
 		                           &a[i].end) : 0;
 		/* no end in the window, which starts after its last write: its
 		** end line lands within seconds of that write, so look there too
-		** (#748: a 10 h old agent stayed "running" for a day): from the
-		** line before mt - 10 s to 256 KB past the one before mt + 10 s
-		** (a busy 10 s can outgrow a fixed 1 MB, #750), FWD at most. Read
-		** is twice that span ending there, BACK2 to FWD, kept in b2[w0,
-		** w0 + n2) for the next, older, agents: a busy stretch holds
-		** several, a quiet one costs BACK2. */
+		** (#748: a 10 h old agent stayed "running" for a day). b2 keeps
+		** [w0, w0 + n2) of the file for the next, older, agents: it starts
+		** BACK2 / 2 before the line before mt - 10 s (at2), grown back to
+		** there when that costs at most BACK2 (a busy stretch holds
+		** several agents), else read anew; then forward in BACK2 steps
+		** until the end line, or to e2: 256 KB past the line before
+		** mt + 10 s, at least BACK2 past at2 (an end at mt + 15 s, XI29),
+		** at most FWD. So a look costs about the bytes from at2 to the
+		** end line, not the traffic after it (#753); a read starts under
+		** BUDGET, so it ends at most BACK2 past it. */
 		if (!a[i].state && !a[i].fin && b && tx_read - r0 < BUDGET &&
-		    (at2 = ts_seek(fd, st.st_size, a[i].mt)) < at)
+		    (at2 = ts_seek(fd, st.st_size, a[i].mt)) < at &&
+		    (b2 || (b2 = malloc(CAP + 1))))
 		{
+			off_t lo = at2 > BACK2 / 2 ? at2 - BACK2 / 2 : 0, sh = w0 - lo;
+			ssize_t k, keep;
+
 			e2 = ts_seek(fd, st.st_size, a[i].mt + 20) + BACK2 / 4;
+			if (e2 < at2 + BACK2)
+				e2 = at2 + BACK2;
+			if (e2 > at2 + FWD)
+				e2 = at2 + FWD;
 			if (e2 > st.st_size)
 				e2 = st.st_size;
-			if (e2 - at2 > FWD)
-				e2 = at2 + FWD;
-			if ((at2 < w0 || e2 > w0 + n2) && tx_read - r0 < BUDGET &&
-			    (b2 || (b2 = malloc(FWD + 1))))
+			if (n2 > 0 && at2 < w0 && sh <= BACK2)
 			{
-				w0 = 2 * (e2 - at2);
-				w0 = e2 - (w0 < BACK2 ? BACK2 : w0 > FWD ? FWD : w0);
-				if (w0 < 0)
-					w0 = 0;
-				if ((n2 = pread(fd, b2, (size_t)(e2 - w0), w0)) < 0)
-					n2 = 0;
-				tx_read += (size_t)n2;
+				keep = n2 < CAP - sh ? n2 : CAP - (ssize_t)sh;
+				memmove(b2 + sh, b2, (size_t)keep);
+				k = pread(fd, b2, (size_t)sh, lo);
+				tx_read += k > 0 ? (size_t)k : 0;
+				n2 = k == sh ? sh + keep : 0;
+				w0 = lo;
 				b2[n2] = '\0';
 			}
-			if (n2 > 0 && at2 >= w0)
+			else if (at2 < w0 || at2 >= w0 + n2)
+				w0 = lo, n2 = 0;
+			if (n2 > 0)
 				a[i].state = sub_state(b2, n2, w0, a[i].id, a[i].tu,
 				                       a[i].mt, &a[i].end);
+			while (!a[i].state && w0 + n2 < e2 && n2 < CAP &&
+			       tx_read - r0 < BUDGET)
+			{
+				k = e2 - w0 - n2;
+				if (k > BACK2)
+					k = BACK2;
+				if (k > CAP - n2)
+					k = CAP - n2;
+				if ((k = pread(fd, b2 + n2, (size_t)k, w0 + n2)) <= 0)
+					break;
+				n2 += k;
+				tx_read += (size_t)k;
+				b2[n2] = '\0';
+				if (w0 + n2 > at2)
+					a[i].state = sub_state(b2, n2, w0, a[i].id, a[i].tu,
+					                       a[i].mt, &a[i].end);
+			}
 		}
 		if (!a[i].state && a[i].fin)	/* finished, no end line seen */
 			a[i].state = a[i].stop ? 2 : 1, a[i].end = (long)a[i].fin;
@@ -10909,7 +10937,12 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 #define VA_ROWS 64
 
 static const char *va_reason;	/* the refusal's code */
-static char va_detail[512];
+/* a whole row's text: 4 bytes a column; shortcut: rows past 256 CJK or
+** 1023 ASCII columns are cut (and so never match), raise it for wider panes */
+#define VA_LAB 1024
+
+/* room for a whole quoted row plus the fixed text and every va_close suffix */
+static char va_detail[VA_LAB + 512];
 
 static void
 va_say(const char *code, const char *fmt, ...)
@@ -10927,10 +10960,6 @@ va_say(const char *code, const char *fmt, ...)
 
 #ifdef HAVE_LIBGHOSTTY_VT
 #define VA_PTR "\xe2\x9d\xaf "		/* "❯ ", the focused row's glyph */
-
-/* a whole row's text: 4 bytes a column; shortcut: rows past 256 CJK or
-** 1023 ASCII columns are cut (and so never match), raise it for wider panes */
-#define VA_LAB 1024
 
 /* ag[i]: row i sits under "Local agents" (the only rows matched, #724);
 ** top: the screen line of the last rule + "Background" title, -1 none */
