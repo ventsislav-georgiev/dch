@@ -1934,6 +1934,51 @@ def main():
                   os.path.getsize(victim) == 0)
             ws[0].close()
             stop(p7)
+            # #769: a young cache that does not parse leads to a fresh run
+            cf = os.path.join(sd7[0], ".serve-ls.json")
+            for f in (cf, os.path.join(sd7[0], ".serve-ls.lock")):
+                os.unlink(f)
+            p7, port7, _ = serve(argv0="dch", e=e7)
+            with open(cf, "w") as f:
+                f.write("garbage, not JSON")
+            n0 = len(text(lsl).split())
+            ws = watchers(port7, 1)
+            pl = got_list(ws[0], 3)
+            try:
+                ok = isinstance(json.loads(pl or b""), list)
+                with open(cf) as f:
+                    ok = ok and isinstance(json.load(f), list)
+            except ValueError:
+                ok = False
+            check("#769: a fresh garbage cache is replaced by a fresh run: "
+                  "the watch gets a valid snapshot", ok and
+                  len(text(lsl).split()) > n0, pl)
+            ws[0].close()
+            # #769: a 0x03 list does not wait behind a stuck lock holder
+            hk = subprocess.Popen(
+                [sys.executable, "-c", "import fcntl, sys, time\n"
+                 "f = open(sys.argv[1], 'a')\n"
+                 "fcntl.flock(f, fcntl.LOCK_EX)\n"
+                 "print('held', flush=True)\ntime.sleep(60)\n",
+                 os.path.join(sd7[0], ".serve-ls.lock")],
+                stdout=subprocess.PIPE)
+            try:
+                hk.stdout.readline()
+                c = conn(port7)
+                t0 = time.time()
+                send(c, 0x03)
+                try:
+                    t, pl = frame(c)
+                except (socket.timeout, EOFError):
+                    t = None
+                dt = time.time() - t0
+                c.close()
+                check("#769: a 0x03 list behind a held lock answers in "
+                      "well under 1 s", t == 0x11 and dt < 0.8, dt)
+            finally:
+                hk.kill()
+                hk.wait()
+            stop(p7)
         hold = socket.socket()
         hold.bind(("127.0.0.1", 0))
         hold.listen(1)

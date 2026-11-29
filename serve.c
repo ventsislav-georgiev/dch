@@ -1012,7 +1012,8 @@ ls_open(const char *name, int flags)
 ** .serve-ls.lock the first caller runs `dch --ls-json` and writes it to
 ** .serve-ls.json (temp + rename); one younger than max_age ms is read
 ** instead, so streams due together cost one run per poll. A busy lock is
-** retried for 10 s, then the run is unshared. Output, or NULL. */
+** retried for 10 s (once for max_age 0, which never reads the cache), then
+** the run is unshared. Output, or NULL. */
 static char *
 ls_shared(long max_age)
 {
@@ -1026,7 +1027,7 @@ ls_shared(long max_age)
 
 	lk = ls_open(".serve-ls.lock", O_RDWR | O_CREAT);
 	for (i = 0; lk >= 0 && flock(lk, LOCK_EX | LOCK_NB) != 0; i++)
-		if (errno != EWOULDBLOCK || i >= 200)
+		if (errno != EWOULDBLOCK || i >= 200 || max_age <= 0)
 		{
 			close(lk);
 			lk = -1;
@@ -1091,6 +1092,9 @@ list_payload(struct sb *b, long max_age)
 	{
 		rc = rows_wire(ls, b);
 		free(ls);
+		/* a young cache that does not parse: run fresh once, replacing it */
+		if (rc < 0 && max_age > 0)
+			rc = list_payload(b, 0);
 	}
 	return rc;
 }
