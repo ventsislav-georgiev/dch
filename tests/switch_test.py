@@ -145,6 +145,17 @@ def fail(msg, *extra):
 
 
 def main():
+    try:
+        return _main()
+    finally:   # sessions are spawned before _main's own try: early returns leaked them
+        for s in (A, B, C, D, E, NOSUCH, NEWN):
+            try:
+                dch("-k", s)
+            except Exception:
+                pass
+
+
+def _main():
     if not os.access(DCH, os.X_OK):
         return fail("dch not executable at " + DCH)
 

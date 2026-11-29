@@ -28,7 +28,7 @@ The fake approximates Claude Code's rendering; it is not Claude Code.
 
 Run:  python3 tests/view_agent_test.py        (uses ./dch)
 """
-import json, os, re, shutil, stat, subprocess, sys, tempfile, threading, time
+import json, os, re, shutil, signal, stat, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
@@ -708,7 +708,12 @@ def main():
               "usage" in r.stderr, r.stderr)
     finally:
         for n in names:
-            run("-k", n)
+            try:
+                run("-k", n, timeout=30)
+            except Exception:
+                pass
+        # whatever -k missed: XDG_RUNTIME_DIR is this run's tmp
+        run("-kl", timeout=60)
         shutil.rmtree(tmp, ignore_errors=True)
     print("PASS" if not fails else "%d FAIL" % fails)
     return fails
@@ -716,4 +721,5 @@ def main():
 
 lite = False
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     sys.exit(1 if main() else 0)

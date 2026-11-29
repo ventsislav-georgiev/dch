@@ -5262,6 +5262,7 @@ def main():
         test_terms_628()
         test_recall()
     finally:
+        kill_all()
         shutil.rmtree(T, ignore_errors=True)
     if fails[0]:
         print("%d failed" % fails[0])

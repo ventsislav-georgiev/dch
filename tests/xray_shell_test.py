@@ -799,6 +799,7 @@ def main():
         test_ref_shell_caps()
         test_ref_shell_tick()
     finally:
+        kill_all()
         shutil.rmtree(T, ignore_errors=True)
     if fails[0]:
         print("%d failed" % fails[0])
