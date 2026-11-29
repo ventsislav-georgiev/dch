@@ -57,6 +57,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <strings.h>
+#include <sys/file.h>	/* flock (#757): glibc declares it only here */
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
