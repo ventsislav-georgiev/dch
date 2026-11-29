@@ -19,10 +19,28 @@ echo 'int x;' | ${CC:-cc} -ftrivial-auto-var-init=pattern -x c -c -o /dev/null -
 	SAN="$SAN -ftrivial-auto-var-init=pattern"
 ./configure --disable-hardening "$@" CFLAGS="$SAN -g -O1" LDFLAGS="$SAN" >/dev/null
 make clean >/dev/null
-make
 
-logs=$(mktemp -d)
-trap 'rm -rf "$logs"' EXIT
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+logs=$tmp/logs
+mkdir "$logs"
+# libghostty-vt.a carries Zig's own UBSan handlers (__ubsan_handle_*, #776).
+# Linked in, they beat the sanitizer runtime's, and UB in dch prints a Zig
+# "panic" line on stderr instead of a report in log_path. Link a copy with
+# them made local, so dch's checks call the real runtime.
+vt=$(sed -n 's/^VT_LIBS = //p' Makefile)
+if [ -n "$vt" ]; then
+	cp "$vt" "$tmp/libghostty-vt.a"
+	if [ "$(uname)" = Darwin ]; then
+		nm -g "$vt" | awk '$3 ~ /^___ubsan_/ { print $3 }' | sort -u >"$tmp/syms"
+		nmedit -R "$tmp/syms" "$tmp/libghostty-vt.a"
+	else
+		objcopy --wildcard --localize-symbol='__ubsan_*' "$tmp/libghostty-vt.a"
+	fi
+	vt=$tmp/libghostty-vt.a
+fi
+make ${vt:+VT_LIBS="$vt"}
+
 export ASAN_OPTIONS="halt_on_error=1:detect_leaks=0:log_path=$logs/asan"
 # Linux (gcc links libasan dynamically): a test LD_PRELOADs a link() shim,
 # and ASan refuses to start unless its runtime comes first in the library
