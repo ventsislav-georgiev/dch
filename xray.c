@@ -17541,11 +17541,13 @@ sch_put(FILE *f, const struct xr_scheds *s, const struct sch_row *r,
 }
 
 /* #695: the follow's block: xr_scheds_durable on a copy of the rows' four
-** moving fields, restored after, so the follow's own state stays the transcript's */
+** moving fields, restored after, so the follow's own state stays the
+** transcript's; *until as xr_scheds_pending's for what it printed (#782) */
 int
 xr_scheds_print_durable(FILE *f, struct xr_scheds *s, const char *cwd,
                         const char *session, const char *session_id,
-                        int partial, int live, long long now)
+                        int partial, int live, long long now,
+                        long long *until)
 {
 	struct sch_save { int status, perm; long long next, last; } *sv = NULL;
 	char dw[128] = "";
@@ -17560,6 +17562,7 @@ xr_scheds_print_durable(FILE *f, struct xr_scheds *s, const char *cwd,
 		xr_scheds_durable(s, cwd, dw, sizeof dw);
 	}
 	rc = xr_scheds_print(f, s, session, session_id, partial, dw, live, now);
+	(void)xr_scheds_pending(s, live, now, until);
 	for (k = 0; sv && k < s->n; k++)
 	{
 		s->v[k].status = sv[k].status;

@@ -18824,6 +18824,7 @@ struct xf
 	struct xr_scheds *sc_gone;
 	char sid_gone[64];
 	int capped_gone, dead;	/* dead: the session ended, its last block */
+	long long sc_at;	/* xr_now_ms when a pending row expires, 0 none */
 	long long at[2];	/* the command's next run; [1] the listing's */
 	long tms;		/* the tasks command's cadence: doubled per same
 				** answer up to 6x xf_tasks_ms (#532), 0 unset */
@@ -19537,11 +19538,17 @@ xf_blk_text(struct xf *f, int b)
 	/* live: the Claude followed now; one that left, or the session's end,
 	** prints its pending rows ended (#686) */
 	if (b == 2)
+	{
+		long long now = (long long)time(NULL), until;
+
 		(void)xr_scheds_print_durable(m, f->cl ? f->cl->sc : f->sc_gone,
 		                      f->cwd, f->t->name, f->cl || !f->sc_gone
 		                      ? f->sid : f->sid_gone, f->cl ? capped
-		                      : f->capped_gone, f->cl && !f->dead,
-		                      (long long)time(NULL));
+		                      : f->capped_gone, f->cl && !f->dead, now,
+		                      &until);
+		/* #782: an expiry with nothing written moves the block too */
+		f->sc_at = until < 0 ? 0 : xr_now_ms() + (until - now) * 1000;
+	}
 	else if (b)
 	{
 		(void)xm_live_print(m, f->cl ? f->cl->xm : NULL, capped,
@@ -19780,6 +19787,8 @@ xf_side_ms(const struct xf *f)
 		if (m >= 0)
 			at = at < 0 || m < at ? m : at;
 	}
+	if (f->schedules && f->sc_at && (at < 0 || f->sc_at < at))
+		at = f->sc_at;
 	return at < 0 ? -1 : at > now ? (long)(at - now) : 0;
 }
 
@@ -19803,6 +19812,8 @@ xf_side(struct xf *f)
 			return 1;
 	if (f->tasks && f->cmd[0] && !f->job[0] && now >= f->at[0] &&
 	    xf_job(f, 0) && xf_blk(f, 0, 0))
+		return 1;
+	if (f->schedules && f->sc_at && now >= f->sc_at && xf_blk(f, 2, 0))
 		return 1;
 	if (f->mretry && now >= f->mretry)
 		f->mretry = 0, f->mdirty = 1;
