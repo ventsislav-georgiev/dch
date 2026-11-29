@@ -829,7 +829,8 @@ ctl_xray(int argc, char *const argv[], unsigned char *kind, char *why,
 		return ctl_no(why, cap, "--since takes --json only");
 	if (one & (one - 1))
 		return ctl_no(why, cap, "--ref, --search, --tasks, --memory, "
-		              "--questions, --follow, --chapter and --clear "
+		              "--questions, --follow, --chapter, --clear, "
+		              "--prompts, --refs, --schedules and --since "
 		              "exclude each other");
 	if (seen & X_LIMIT && !(seen & (X_PROMPTS | X_REFS)))
 		return ctl_no(why, cap, "--limit comes with --prompts or --refs");

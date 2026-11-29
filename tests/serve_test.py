@@ -103,12 +103,12 @@ def main():
               (["--json", "--ref"], "--ref needs a value"),
               (["--follow", "--ref", "#1", "--json"],
                "--ref, --search, --tasks, --memory, --questions, --follow, "
-               "--chapter and "
-               "--clear exclude each other"),
+               "--chapter, --clear, --prompts, --refs, --schedules and "
+               "--since exclude each other"),
               (["--clear", "--chapter", "a", "--json"],
                "--ref, --search, --tasks, --memory, --questions, --follow, "
-               "--chapter and "
-               "--clear exclude each other"),
+               "--chapter, --clear, --prompts, --refs, --schedules and "
+               "--since exclude each other"),
               (["--clear", "--full", "--json"],
                "--scope, --full and --budget-ms come with --ref"),
               (["--scope", "session", "--json"],
@@ -136,30 +136,30 @@ def main():
               (["--ref", "#1", "--scope", "none", "--json"], "bad scope"),
               (["--search", "a", "--ref", "#1", "--json"],
                "--ref, --search, --tasks, --memory, --questions, --follow, "
-               "--chapter and "
-               "--clear exclude each other"),
+               "--chapter, --clear, --prompts, --refs, --schedules and "
+               "--since exclude each other"),
               (["--search", "ab", "--search", "cd", "--json"],
                "--search twice"),
               (["--json", "--search"], "--search needs a value"),
               (["--memory", "--memory", "--json"], "--memory twice"),
               (["--tasks", "--memory", "--json"],
                "--ref, --search, --tasks, --memory, --questions, --follow, "
-               "--chapter and "
-               "--clear exclude each other"),
+               "--chapter, --clear, --prompts, --refs, --schedules and "
+               "--since exclude each other"),
               (["--memory"], "--xray needs --json (the view is "
                "client-side only)"),
               (["--tasks", "--memory", "--clear", "--follow", "--json"],
                "--ref, --search, --tasks, --memory, --questions, --follow, "
-               "--chapter and "
-               "--clear exclude each other"),
+               "--chapter, --clear, --prompts, --refs, --schedules and "
+               "--since exclude each other"),
               (["--memory", "--search", "ab", "--json"],
                "--ref, --search, --tasks, --memory, --questions, --follow, "
-               "--chapter and "
-               "--clear exclude each other"),
+               "--chapter, --clear, --prompts, --refs, --schedules and "
+               "--since exclude each other"),
               (["--prompts", "--refs", "--json"],
                "--ref, --search, --tasks, --memory, --questions, --follow, "
-               "--chapter and "
-               "--clear exclude each other"),
+               "--chapter, --clear, --prompts, --refs, --schedules and "
+               "--since exclude each other"),
               (["--limit", "5", "--json"],
                "--limit comes with --prompts or --refs"),
               (["--prompts", "--json", "--limit"], "--limit needs a value"),

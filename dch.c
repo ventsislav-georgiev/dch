@@ -21089,8 +21089,8 @@ xray_main(int argc, char **argv)
 
 		errno = 0;
 		lv = strtol(limit, &end, 10);
-		if (errno || end == limit || *end || limit[0] == '-' ||
-		    limit[0] == '+' || lv < 1 || lv > XR_LIGHT_MAX)
+		if (errno || end == limit || *end ||
+		    !isdigit((unsigned char)limit[0]) || lv < 1 || lv > XR_LIGHT_MAX)
 		{
 			fprintf(stderr, "dch: bad usage: --limit takes 1 to %d\n",
 			        XR_LIGHT_MAX);

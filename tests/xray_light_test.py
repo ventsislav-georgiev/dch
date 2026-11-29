@@ -166,6 +166,8 @@ def test_usage():
             (["--prompts", "--limit", "1001"], "--limit takes 1 to 1000"),
             (["--prompts", "--limit", "-3"], "--limit takes 1 to 1000"),
             (["--prompts", "--limit", "5x"], "--limit takes 1 to 1000"),
+            (["--prompts", "--limit", " 5"], "--limit takes 1 to 1000"),
+            (["--prompts", "--limit", "\t5"], "--limit takes 1 to 1000"),
             (["--prompts", "--prompts"], "--prompts twice")]:
         r = dch("--xray", "xl-hist", *a, "--json")
         check("usage %s: exit 2, %s" % (" ".join(a), msg),
