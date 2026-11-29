@@ -2682,16 +2682,19 @@ questions_command = ~/bin/my-questions
   `--tasks` gives it), exit 0.
 - **The count in `--ls-json`** (#755). Each live session's master runs
   this same read (`--questions` on itself, the same environment and 5 s
-  clock) a few seconds (3 s) after it starts and then every 60 s, while
-  `questions_command` is set (the config is read again each time), one run
-  at a time and never in the master's own loop. A clean run (exit 0, not
+  clock) a few seconds (3 s plus a random 0-10 s) after it starts and then
+  every 60 s plus a random 0-5 s, while `questions_command` is set (the
+  config is read again each time), never in the master's own loop. Runs are
+  queued machine-wide: one at a time across all your sessions (a lock file,
+  `.questions.lock` in the socket directory, held for the run; a master
+  that finds it busy tries again 0.5-1.5 s later), each at nice 10. A clean run (exit 0, not
   stopped by the clock or a cap) leaves its `pending` rows' count in
   `<sock>.questions`, which `--ls-json` shows as `"questions"`; a failed
   or timed-out run keeps the last count. A `--questions` read of a live
   session that runs the command cleanly stores its count the same way, so
   the list follows an answer at once. With no `questions_command` the
   file goes and the key with it. `DCH_QUESTIONS_TICK_MS` (test-only)
-  replaces both delays.
+  replaces both delays and turns their jitter off.
 
 `--questions` goes with no other flag but `--json` (`dch: bad usage:
 --questions and --tasks`, also with `--memory`, `--ref`, `--search`,

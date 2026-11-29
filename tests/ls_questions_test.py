@@ -6,7 +6,9 @@ pending rows' count in <sock>.questions; --ls-json reads it, never spawns.
 Covered: 2 pending + 1 done -> "questions":2; 0 pending -> 0 after the next
 tick; a failing run keeps the last count; --ls-json stays fast while a slow
 command runs; no questions_command -> no key; a --questions read updates the
-count at once (a session with a long tick, before its first run: no key).
+count at once (a session with a long tick, before its first run: no key);
+3 sessions with short ticks run their questions_command one at a time
+(machine-wide lock), each still getting its count.
 DCH_QUESTIONS_TICK_MS (test-only) shortens the tick. Temp HOME, DCH_CONFIG,
 runtime dir.
 
@@ -90,6 +92,50 @@ def until(name, pred, secs=8.0):
         time.sleep(0.1)
 
 
+def serial():
+    """3 masters contend: their runs must never overlap."""
+    log = os.path.join(T, "runs.log")
+    sq = os.path.join(T, "sq.sh")
+    with open(sq, "w") as f:
+        f.write('#!/bin/sh\nperl -MTime::HiRes=time -e \'printf "start %%.4f\\n", time\' >> %s\n'
+                'sleep 0.5\necho \'{"id":"Q","title":"t","status":"pending"}\'\n'
+                'perl -MTime::HiRes=time -e \'printf "end %%.4f\\n", time\' >> %s\n'
+                % (log, log))
+    os.chmod(sq, 0o755)
+    with open(CONFIG, "w") as f:
+        f.write("questions_command = %s\n" % sq)
+    fast = dict(ENV, DCH_QUESTIONS_TICK_MS="1500")  # all due at once; a run is 0.5 s
+    names = ["sq1", "sq2", "sq3"]
+    try:
+        for n in names:
+            dch("--spawn", n, "sh", "-c", "sleep 120", env=fast)
+        end = time.time() + 15
+        while time.time() < end:
+            rows = [row(n) for n in names]
+            if all(x.get("questions") == 1 for x in rows):
+                break
+            time.sleep(0.2)
+        check("3 contending sessions each get their count",
+              all(x.get("questions") == 1 for x in rows), rows)
+        time.sleep(1.5)
+    finally:
+        for n in names:
+            dch("-k", n)
+    time.sleep(1)		# a run still in flight finishes its end line
+    ev = [l.split() for l in open(log).read().split("\n") if l]
+    iv, cur, ok = [], None, True
+    for k, t in ev:
+        if k == "start":
+            ok = ok and cur is None
+            cur = float(t)
+        else:
+            ok = ok and cur is not None
+            iv.append((cur, float(t)))
+            cur = None
+    check("questions runs never overlap (%d runs)" % len(iv),
+          ok and len(iv) >= 3, ev[-12:])
+
+
 def main():
     mode("2")
     config(True)
@@ -149,6 +195,7 @@ def main():
     finally:
         dch("-k", "lq")
         dch("-k", "lq2")
+    serial()
     print("%s: %d failure(s)" % (os.path.basename(__file__), fails[0]))
     return 1 if fails[0] else 0
 
