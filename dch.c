@@ -1398,6 +1398,37 @@ session_version(const char *name)
 	return ver;
 }
 
+/* The open-questions count the master's tick left in <sock>.questions
+** (#755): -1 when missing or not a plain non-negative integer (the runtime
+** dir is shared: same care as session_version). */
+static long
+session_questions(const char *name)
+{
+	char p[1300], cb[256], b[32];
+	struct stat st;
+	int fd, r, n;
+
+	n = snprintf(p, sizeof(p), "%s/%s.sock.questions", sock_dir,
+	             canon_name(name, cb, sizeof(cb)));
+	if (n < 0 || (size_t)n >= sizeof(p) ||
+	    (fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) < 0)
+		return -1;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+	    st.st_uid != getuid())
+		r = -1;
+	else
+		r = (int)read(fd, b, sizeof(b) - 1);
+	close(fd);
+	if (r <= 0)
+		return -1;
+	b[r] = '\0';
+	r = (int)strcspn(b, "\r\n");
+	b[r] = '\0';
+	if (r == 0 || r > 9 || (size_t)r != strspn(b, "0123456789"))
+		return -1;
+	return atol(b);
+}
+
 static const char *
 version_or_empty(const char *name)
 {
@@ -2813,6 +2844,9 @@ end_session(const char *name, const char *mark)
 	if (state_file_path(name, side, sizeof(side)) == 0)
 		unlink(side);
 	if (meta_file_path(name, side, sizeof(side)) == 0)
+		unlink(side);
+	if (snprintf(side, sizeof side, "%s/%s.sock.questions", sock_dir,
+	             name) > 0)
 		unlink(side);
 	return 0;
 }
@@ -17668,6 +17702,7 @@ struct xr_tkc
 	const struct xcmd_result *res;
 	unsigned long n;
 	FILE *o;
+	unsigned long pending;	/* XCMD_QUESTION: rows with status pending */
 };
 
 static int
@@ -17703,6 +17738,9 @@ xr_tkc_row(const char *line, void *arg)
 		}
 		fputs("}\n", k->o);
 	}
+	/* a row is canonical JSON: an unescaped quote is structure */
+	if (k->kind == XCMD_QUESTION && strstr(line, "\"status\":\"pending\""))
+		k->pending++;
 	fputs(line, k->o);
 	fputc('\n', k->o);
 	return fflush(k->o) != 0 || ferror(k->o);
@@ -17829,6 +17867,34 @@ xr_answer(struct xcmd_ctx *c, char *cmd, size_t cap)
 	return fflush(stdout) == 0 && !ferror(stdout) ? rc : xr_out_exit(0);
 }
 
+/* --questions on a live session (#755): its socket, so a clean run of
+** questions_command leaves the pending count in <sock>.questions for
+** --ls-json (the master's tick runs exactly this read); NULL otherwise */
+static const char *xr_qs_sock;
+
+static void
+xr_qs_store(unsigned long n)
+{
+	char p[1100], tmp[1200], b[32];
+	struct stat st;
+	int fd, len;
+
+	if (!xr_qs_sock ||
+	    snprintf(p, sizeof p, "%s.questions", xr_qs_sock) >= (int)sizeof p ||
+	    snprintf(tmp, sizeof tmp, "%s.%ld", p, (long)getpid()) >=
+	    (int)sizeof tmp)
+		return;
+	len = snprintf(b, sizeof b, "%lu\n", n);
+	unlink(tmp);
+	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) < 0)
+		return;
+	if (write(fd, b, (size_t)len) != len || close(fd) != 0 ||
+	    /* gone meanwhile: no sidecar outlives its session */
+	    stat(xr_qs_sock, &st) != 0 || !S_ISSOCK(st.st_mode) ||
+	    rename(tmp, p) != 0)
+		unlink(tmp);
+}
+
 /* The user's tasks_command or memory_command (their own dch config only),
 ** before any built-in source. 1: it gave a row and answered, *rc its exit;
 ** its stop or failure after rows is the done line's warn. 0: the built-in
@@ -17840,7 +17906,7 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
        size_t cap, int *rc)
 {
 	struct xcmd_result res;
-	struct xr_tkc k = { kind, session, sid, &res, 0, o };
+	struct xr_tkc k = { kind, session, sid, &res, 0, o, 0 };
 	char cmd[1024];
 	const char *what = kind == XCMD_TASK ? "tasks_command" : kind ==
 	                   XCMD_QUESTION ? "questions_command" : "memory_command";
@@ -17864,7 +17930,10 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 	if (set <= 0 || !cmd[0])
 		return 0;
 	xr_names(session, hn, an, sizeof hn);
-	if (xcmd_rows(kind, &c, xr_tkc_row, &k, &res) == 0)
+	set = xcmd_rows(kind, &c, xr_tkc_row, &k, &res) != 0;
+	if (kind == XCMD_QUESTION && res.ran && res.code == 0 && !res.stopped)
+		xr_qs_store(k.pending);
+	if (!set)
 	{
 		snprintf(warn, cap, "%s", res.warn);
 		return 0;
@@ -17953,6 +18022,8 @@ xr_list_q(const struct xr_target *t, enum xcmd_kind kind, int sch)
 	}
 	if ((qc = cmd_query(t->sock, &ci)) == -4)
 		return xr_no_session();
+	if (kind == XCMD_QUESTION)
+		xr_qs_sock = t->sock;
 	if (qc == 0 && ci.pid > 0)
 		(void)proc_cwd(ci.pid, cwd, sizeof cwd);
 	claude = qc == 0 && xr_live_claude(&ci, &c);
@@ -22017,6 +22088,10 @@ main_run(int argc, char **argv)
 			       version_or_empty(sl.v[k]),
 			       detect_agents(sl.v[k]),
 			       meta ? meta : "null", mep);
+			long qn = session_questions(sl.v[k]);
+
+			if (qn >= 0)	/* left out: no questions_command (#755) */
+				printf(",\"questions\":%ld", qn);
 			const char *aa = session_allowed(sl.v[k], &mep);
 			fputs(",\"auto_allowed\":", stdout);
 			if (aa)

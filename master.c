@@ -340,7 +340,7 @@ unlink_socket(void)
 {
 	static const char *suffix[] = { ".act", ".state", ".ver", ".resume",
 	                                ".meta", ".killed", ".stopped",
-	                                ".allowed" };
+	                                ".allowed", ".questions" };
 	struct stat st;
 	char side[1100];
 	size_t i;
@@ -422,6 +422,84 @@ touch_activity(void)
 		return;
 	futimens(fd, NULL);		/* NULL => set atime+mtime to now */
 	close(fd);
+}
+
+/* ---- the open-questions count (#755) ---------------------------------
+**
+** While questions_command is set (the config read fresh each tick), a
+** child runs `dch --xray <name> --questions --json` against this session,
+** QS_FIRST_MS after start and every QS_MS after: that read writes the
+** pending rows' count to <sock>.questions on a clean run (dch.c xr_cmd),
+** so the run, its environment and its 5 s limit are --questions' own; a
+** failed run leaves the last count. --ls-json reads the sidecar, so a list
+** never spawns. One run in flight; reaped by pid, never blocking. With no
+** command the sidecar goes, and its key with it. DCH_QUESTIONS_TICK_MS
+** (test-only) replaces both delays. */
+#define QS_MS 60000L
+#define QS_FIRST_MS 3000L
+static pid_t qs_pid;
+static struct timespec qs_at;	/* the last run's start, or the master's */
+static long qs_ms = QS_MS, qs_wait = QS_FIRST_MS;
+
+static void
+qs_spawn(void)
+{
+	char cmd[1024], path[1100], dir[1100];
+	const char *name;
+	sigset_t none;
+	pid_t pid;
+	int set = dch_config_get("questions_command", cmd, sizeof cmd), fd;
+
+	if (set <= 0 || !cmd[0])
+	{
+		if (sidecar_path(".questions", path, sizeof path) == 0)
+			unlink(path);
+		return;
+	}
+	if (!dch_exe || snprintf(dir, sizeof dir, "%s", sockname) >=
+	    (int)sizeof dir || !strchr(dir, '/'))
+		return;
+	*strrchr(dir, '/') = '\0';
+	name = strrchr(sockname, '/') + 1;
+	if ((pid = fork()) != 0)
+	{
+		qs_pid = pid > 0 ? pid : 0;
+		return;
+	}
+	/* the master's descriptors (pty, clients) stay with the master */
+	for (fd = 3; fd < 1024; fd++)
+		close(fd);
+	sigemptyset(&none);
+	sigprocmask(SIG_SETMASK, &none, NULL);
+	{
+		char nm[600];
+		size_t n = strlen(name);
+
+		if (n < 6 || n - 5 >= sizeof nm ||
+		    strcmp(name + n - 5, ".sock") != 0 ||
+		    setenv("DCH_SOCKET_DIR", dir, 1) != 0)
+			_exit(1);
+		memcpy(nm, name, n - 5);
+		nm[n - 5] = '\0';
+		execl(dch_exe, "dch", "--xray", nm, "--questions", "--json",
+		      (char *)NULL);
+	}
+	_exit(127);
+}
+
+/* ms until the next run (an in-flight one: until its reap check) */
+static long
+qs_tick(void)
+{
+	if (qs_pid > 0 && waitpid(qs_pid, NULL, WNOHANG) != 0)
+		qs_pid = 0;		/* reaped, or not ours to reap (-1) */
+	if (!qs_pid && ms_since(&qs_at) >= qs_wait)
+	{
+		qs_spawn();
+		clock_gettime(CLOCK_MONOTONIC, &qs_at);
+		qs_wait = qs_ms;
+	}
+	return qs_pid > 0 ? 250 : qs_wait - ms_since(&qs_at);
 }
 
 /* ---- auto-allow (#074) -----------------------------------------------
@@ -1691,7 +1769,7 @@ static void
 touch_sidecars(void)
 {
 	static const char *suffix[] = { ".act", ".state", ".alias", ".meta",
-	                                ".allowed" };
+	                                ".allowed", ".questions" };
 	struct timespec times[2];
 	char path[1100];
 	size_t i;
@@ -5032,6 +5110,10 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 
 		if (v > 0)
 			heal_ms = v;
+		e = getenv("DCH_QUESTIONS_TICK_MS");	/* test-only */
+		v = e ? atol(e) : 0;
+		if (v > 0)
+			qs_ms = qs_wait = v;
 		e = getenv("DCH_HOLD_MS");
 		v = e ? atol(e) : 0;
 		if (v > 0)
@@ -5157,6 +5239,14 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 	** that reads the sidecar is asking "what is running", not "what was
 	** launched". Rewritten on every start, including a resume. */
 	write_version_sidecar();
+	if (!resume.valid)	/* a count from an earlier master of this name */
+	{
+		char qp[1100];
+
+		if (sidecar_path(".questions", qp, sizeof qp) == 0)
+			unlink(qp);
+	}
+	clock_gettime(CLOCK_MONOTONIC, &qs_at);
 
 	/* Set up some signals. */
 	signal(SIGPIPE, SIG_IGN);
@@ -5218,6 +5308,12 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 			xray_probe(XRAY_AGENT_MS, 0);
 		if (n_xsubs && XRAY_AGENT_MS - ms_since(&xagent_at) < wait_ms)
 			wait_ms = XRAY_AGENT_MS - ms_since(&xagent_at);
+		{
+			long q = qs_tick();	/* #755 */
+
+			if (q < wait_ms)
+				wait_ms = q < 0 ? 0 : q;
+		}
 		/* The auto-allow check (#074), due after quiet output. */
 		if (aa_due() <= 0)
 			auto_allow();
