@@ -57,7 +57,9 @@ order; an ambiguous one with id null; --stop-shell by a monitor's id.
 makes that ended agent "background"; a main one unchanged. #762: a
 subagent monitor's and a shell owner's file last in readdir order after
 12 / 17 1.2 MB files of later subagents (or of ones with one line before
-it): still found, the agent background.
+it): still found, the agent background. #768: "agents" counts the
+running and background subagents (running only, both, background only
+off the panel, none with an ended one on it), not the panel's rows.
 
 Run:  python3 tests/transcript_test.py        (uses ./dch)
 """
@@ -1199,13 +1201,25 @@ def main():
 
         lite = run("--read", sa).returncode == 3
 
+        def onscreen(types):
+            o = run("--read", sa).stdout
+            return "⏺ main" in o and [
+                ln.split("◯ ", 1)[1].split("  ")[0] for ln in o.splitlines()
+                if ln.lstrip().startswith("◯ ")] == list(types)
+
+        lastag = [None]	# the "agents" read with panel()'s "subagents"
+
         def panel(*types, act="Waiting …"):
             with open(sapf + ".tmp", "w") as f:
                 f.write("⏺ main\n" + "".join(
                     "◯ %s  %s\n" % (t, act) for t in types))
             os.rename(sapf + ".tmp", sapf)
-            until(lambda: lite or field(sa, "agents") == len(types))
-            got = field(sa, "subagents")
+            # "agents" counts the transcript's live subagents (#768), so
+            # the screen is waited on by its text
+            until(lambda: lite or onscreen(types))
+            r = rows().get(sa, {})
+            got = r.get("subagents", MISSING)
+            lastag[0] = r.get("agents", MISSING)
             return {s["id"]: s for s in got} if isinstance(got, list) \
                 else {}, got
 
@@ -1250,6 +1264,11 @@ def main():
               "meta left out (%s)" % ids,
               ids == ["aERR", "aRUN", "aFERR", "aFIN", "aDONE", "aBG",
                       "aKILL", "aSLOW"])
+        nlive = sum(s.get("state") in ("running", "background")
+                    for s in got) if isinstance(got, list) else -1
+        check("#768: agents counts the running subagents, not the 7 panel "
+              "rows (%s, %d live)" % (lastag[0], nlive),
+              lastag[0] == 2 and nlive == 2)
 
         def want(aid, typ, desc, start, state, row, ended=None):
             w = {"id": aid, "type": typ, "description": desc,
@@ -1339,11 +1358,24 @@ def main():
               "(%s, %s)" % (g.get("aB758", {}).get("state"), r),
               g.get("aB758", {}).get("state") == "background" and
               r == nul(0, 1))
+        check("#768: agents counts running and background (%s)" % lastag[0],
+              lastag[0] == 2)
+        for fn in ("agent-aR758.jsonl", "agent-aR758.meta.json"):
+            os.unlink(os.path.join(sad, fn))
+        g, _ = panel()
+        check("#768: agents counts a background one off the panel (%s, %s)"
+              % (lastag[0], g.get("aB758", {}).get("state")),
+              lastag[0] == 1 and
+              g.get("aB758", {}).get("state") == "background")
         for q in sbp:
             try:
                 os.kill(q, signal.SIGKILL)
             except OSError:
                 pass
+        g, _ = panel("Explore")	# the ended one lingering on the panel
+        z = until(lambda: field(sa, "agents") == 0)
+        check("#768: none live, one ended on the panel: agents 0 (%s)"
+              % field(sa, "agents"), z)
         for fn in os.listdir(sad):
             os.unlink(os.path.join(sad, fn))
         open(satp, "w").close()

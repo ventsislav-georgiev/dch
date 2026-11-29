@@ -8442,11 +8442,12 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 	return no;
 }
 
-static void
+/* returns how many it listed are running or "background" (#768) */
+static int
 put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag)
 {
 	static struct sag a[SUB_CAND];
-	int ord[SUB_CAND], no, i, j;
+	int ord[SUB_CAND], no, i, j, live = 0;
 
 	fputs(",\"subagents\":[", stdout);
 	no = sub_collect(tp, cstart, a, ord, ag, nag);
@@ -8460,6 +8461,7 @@ put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag)
 	{
 		struct sag *s = &a[ord[i]];
 
+		live += SAG_LIVE(s);
 		printf("%s{\"id\":", i < no - 1 ? "," : "");
 		put_json_str(s->id);
 		fputs(",\"type\":", stdout);
@@ -8478,6 +8480,18 @@ put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag)
 			fputs("null}", stdout);
 	}
 	putchar(']');
+	return live;
+}
+
+/* --ls-json's "shells" and "subagents" of Claude c: the live subagents */
+static int
+ls_subs(const struct crec *c, const char *tp)
+{
+	char ag[64][64];
+	int nag = 0;
+
+	(void)put_shells(c->pid, c->sid, tp, 1, ag, &nag);
+	return put_subagents(tp, proc_started(c->pid), ag, nag);
 }
 
 /* --json (--stop, --restart, --revive): {"name","phase"} as a session
@@ -22373,14 +22387,44 @@ main_run(int argc, char **argv)
 			** a caller deciding whether to --restart needs. */
 			long mep;
 			const char *meta = session_meta(sl.v[k], &mep);
+			/* Exactly one Claude (others below it count as it,
+			** #253), or no answer: a wrong transcript is worse
+			** than none. */
+			const struct crec *c = cr.v && cr.v[k].n == 1 &&
+			                       uuid_shaped(cr.v[k].best.sid)
+			                       ? &cr.v[k].best : NULL;
+			char tp[2000];
+			int tp_ok = c && claude_transcript(c, tp, sizeof tp) == 0;
+			/* the screen pass first: subagents' "row" reads it */
+			int nagt = detect_agents(sl.v[k]), live;
+			/* "agents" (#768): the live subagents below it, so
+			** "shells" and "subagents" go to a buffer first; the
+			** screen count without a transcript */
+			char *sj = NULL;
+			size_t sjl = 0;
+			FILE *so = stdout, *mf = c ? open_memstream(&sj, &sjl)
+			                           : NULL;
+
+			/* shortcut: stdout assigned (glibc, macOS; not musl,
+			** whose stdout is const), upgrade by passing a FILE *
+			** through put_shells/put_subagents for such a target */
+			if (mf)
+			{
+				stdout = mf;
+				live = ls_subs(c, tp_ok ? tp : NULL);
+				stdout = so;
+				if (fclose(mf) != 0)
+					free(sj), sj = NULL;	/* printed below */
+				else if (tp_ok)
+					nagt = live;
+			}
 			printf(",\"activity_epoch\":%ld,\"state\":\"%s\""
 			       ",\"version\":\"%s\",\"agents\":%d"
 			       ",\"meta\":%s,\"meta_epoch\":%ld",
 			       activity_epoch(sl.v[k]),
 			       session_state(sl.v[k]),
 			       version_or_empty(sl.v[k]),
-			       detect_agents(sl.v[k]),
-			       meta ? meta : "null", mep);
+			       nagt, meta ? meta : "null", mep);
 			long qn = session_count(sl.v[k], ".questions");
 
 			if (qn >= 0)	/* left out: no questions_command (#755) */
@@ -22397,20 +22441,11 @@ main_run(int argc, char **argv)
 			}
 			else
 				fputs("null", stdout);
-			/* Exactly one Claude (others below it count as it,
-			** #253), or no answer: a wrong transcript is worse
-			** than none. */
-			const struct crec *c = cr.v && cr.v[k].n == 1 &&
-			                       uuid_shaped(cr.v[k].best.sid)
-			                       ? &cr.v[k].best : NULL;
-			char tp[2000];
 			fputs(",\"claude_session_id\":", stdout);
 			if (c)
 				put_json_str(c->sid);
 			else
 				fputs("null", stdout);
-			int tp_ok = c && claude_transcript(c, tp, sizeof tp) == 0;
-
 			fputs(",\"transcript_path\":", stdout);
 			if (tp_ok)
 				put_json_str(tp);
@@ -22422,16 +22457,11 @@ main_run(int argc, char **argv)
 			if (fg >= 0)
 				printf(",\"claude_foreground\":%s",
 				       fg ? "true" : "false");
-			if (c)
-			{
-				char ag[64][64];
-				int nag = 0;
-
-				(void)put_shells(c->pid, c->sid, tp_ok ? tp : NULL, 1,
-				                 ag, &nag);
-				put_subagents(tp_ok ? tp : NULL,
-				              proc_started(c->pid), ag, nag);
-			}
+			if (sj)
+				fputs(sj, stdout);
+			else if (c)	/* no buffer: printed in place */
+				(void)ls_subs(c, tp_ok ? tp : NULL);
+			free(sj);
 			/* omitted, not 0, when the master can't answer */
 			if (sz && sz[k][0] >= 0)
 				printf(",\"cols\":%ld,\"rows\":%ld,\"clients\":%ld,"
