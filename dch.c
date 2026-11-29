@@ -7453,16 +7453,17 @@ sub_list(const char *dir, struct sub *sv, time_t tmin)
 	struct dirent *e;
 	struct stat st;
 	size_t el;
-	int n = 0;
+	int n = 0, dfd;
 	DIR *d;
 
 	if (!(d = opendir(dir)))
 		return 0;
-	while (dirfd(d) >= 0 && n < 256 && (e = readdir(d)))
+	dfd = dirfd(d);
+	while (dfd >= 0 && n < 256 && (e = readdir(d)))
 		if ((el = strlen(e->d_name)) > 12 && el - 12 < sizeof sv->id &&
 		    !strncmp(e->d_name, "agent-", 6) &&
 		    !strcmp(e->d_name + el - 6, ".jsonl") &&
-		    !fstatat(dirfd(d), e->d_name, &st, 0) && st.st_mtime >= tmin)
+		    !fstatat(dfd, e->d_name, &st, 0) && st.st_mtime >= tmin)
 		{
 			snprintf(sv[n].id, sizeof sv->id, "%.*s", (int)(el - 12),
 			         e->d_name + 6);
