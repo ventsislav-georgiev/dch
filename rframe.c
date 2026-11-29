@@ -730,6 +730,7 @@ xray_since(const char *s, long long now)
 ** client's own, as --requests is); one of --follow, --ref <text>,
 ** --search <text> (#297), --chapter <anchor>, --tasks (#319), --memory
 ** (#322), --questions (#652), --schedules (#685), --since <time> (#516),
+** --prompts and --refs with --limit <n> (#767),
 ** --answer <qid> <text> (#692: the client's "-" read and put in its place;
 ** qid CK_VALUE, the text CK_TEXT, both checked here; with it --notify
 ** <session>, CK_VALUE, #693) and --clear, but
@@ -751,12 +752,14 @@ ctl_xray(int argc, char *const argv[], unsigned char *kind, char *why,
 	                                   "--scope", "--budget-ms", "--search",
 	                                   "--tasks", "--memory", "--since",
 	                                   "--no-github", "--questions",
-	                                   "--schedules", "--answer", "--notify" };
+	                                   "--schedules", "--answer", "--notify",
+	                                   "--prompts", "--refs", "--limit" };
 	enum { X_JSON = 1, X_FOLLOW = 2, X_CLEAR = 4, X_FULL = 8, X_REF = 16,
 	       X_CHAPTER = 32, X_SCOPE = 64, X_BUDGET = 128, X_SEARCH = 256,
 	       X_TASKS = 512, X_MEMORY = 1024, X_SINCE = 2048,
 	       X_NOGH = 4096, X_QUESTIONS = 8192, X_SCHEDULES = 16384,
-	       X_ANSWER = 32768, X_NOTIFY = 65536 };
+	       X_ANSWER = 32768, X_NOTIFY = 65536, X_PROMPTS = 1u << 17,
+	       X_REFS = 1u << 18, X_LIMIT = 1u << 19 };
 	const char *val[12] = { NULL }, *qid = NULL, *text = NULL, *tell = NULL;
 	unsigned seen = 0, k, one;
 	int i;
@@ -769,9 +772,9 @@ ctl_xray(int argc, char *const argv[], unsigned char *kind, char *why,
 	{
 		const char *a = argv[i];
 
-		for (k = 0; k < 17 && strcmp(a, opt[k]); k++)
+		for (k = 0; k < 20 && strcmp(a, opt[k]); k++)
 			;
-		if (k == 17)
+		if (k == 20)
 			return ctl_never(a) || !strcmp(a, "--all")
 			       ? ctl_no(why, cap, "%.60s is not allowed", a)
 			       : a[0] == '-'
@@ -799,17 +802,22 @@ ctl_xray(int argc, char *const argv[], unsigned char *kind, char *why,
 			text = argv[++i];
 			kind[i] = CK_TEXT;
 		}
-		else if (k == 16)
+		else if (k == 16 || k == 19)
 		{
 			if (++i >= argc)
-				return ctl_no(why, cap, "--notify needs a value");
+				return ctl_no(why, cap, "%s needs a value", opt[k]);
+			if (k == 19)
+			{
+				kind[i] = CK_VALUE;	/* the host's dch checks it */
+				continue;
+			}
 			tell = argv[i];
 			kind[i] = CK_VALUE;
 		}
 	}
 	one = seen & (X_FOLLOW | X_CLEAR | X_REF | X_CHAPTER | X_SEARCH |
 	              X_TASKS | X_MEMORY | X_SINCE | X_QUESTIONS | X_SCHEDULES |
-	              X_ANSWER);
+	              X_ANSWER | X_PROMPTS | X_REFS);
 	if (seen & X_FOLLOW)	/* the stream carries them (#446, #686) */
 		one &= ~(unsigned)(X_TASKS | X_MEMORY | X_SCHEDULES);
 	if (!(seen & X_JSON))
@@ -823,6 +831,8 @@ ctl_xray(int argc, char *const argv[], unsigned char *kind, char *why,
 		return ctl_no(why, cap, "--ref, --search, --tasks, --memory, "
 		              "--questions, --follow, --chapter and --clear "
 		              "exclude each other");
+	if (seen & X_LIMIT && !(seen & (X_PROMPTS | X_REFS)))
+		return ctl_no(why, cap, "--limit comes with --prompts or --refs");
 	/* --scope goes with --search too (#498, #501) */
 	if (seen & (X_FULL | X_BUDGET) && !(seen & X_REF))
 		return ctl_no(why, cap, "--scope, --full and --budget-ms come "

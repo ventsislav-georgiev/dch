@@ -15724,6 +15724,101 @@ out:
 	return rc;
 }
 
+/* --prompts and --refs (#767): the light reads of the corpus xr_print would
+** write, newest first, limit rows at most. A prompt's text is its chapter's
+** title, the corpus's only copy of it: the first line, XR_TITLE_MAX scalars.
+** shortcut: "cut" is a title at the cap (a longer first line); a prompt cut
+** to its first line is not flagged; upgrade with a flag from xr_title. */
+int
+xr_light_print(FILE *f, const struct xr_answer *a, int refs, size_t limit)
+{
+	const struct xr_chapters *ch = a->ch;
+	const struct xr_index *x = a->refs;
+	const struct xr_ent **v = NULL;
+	size_t i, n = 0, count = 0, all = 0;
+	uint64_t dropped = 0;
+
+	if (refs && x && x->n && !(v = malloc(x->n * sizeof *v)))
+		return -1;
+	fprintf(f, "{\"schema\":1,\"block\":\"%s\",\"session\":",
+	        refs ? "refs" : "prompts");
+	xr_put_str(f, a->session);
+	fputs(",\"session_id\":", f);
+	xr_put_str(f, a->session_id);
+	fprintf(f, ",\"source\":\"%s\",\"live\":%s,\"partial\":%s}\n", a->corpus,
+	        a->live ? "true" : "false", a->complete ? "false" : "true");
+	if (!refs && ch)
+	{
+		uint64_t first = ch->total - ch->n;
+
+		dropped = first;
+		for (i = ch->n; i-- > 0 && !ferror(f);)
+		{
+			const struct xr_chapter *c = xr_chapter_at(ch, i);
+			const unsigned char *u;
+			size_t sc = 0;
+
+			if (!c)
+				continue;
+			if (count == limit)
+			{
+				dropped += i + 1;
+				break;
+			}
+			for (u = (const unsigned char *)c->title; *u; u++)
+				sc += (*u & 0xc0) != 0x80;
+			fputs("{\"prompt\":{\"anchor\":", f);
+			xr_put_str(f, c->anchor);
+			fprintf(f, ",\"i\":%llu,\"offset\":%llu,\"at\":",
+			        (unsigned long long)(first + i + 1),
+			        (unsigned long long)c->offset);
+			if (c->at >= 0)
+				fprintf(f, "%lld", c->at);
+			else
+				fputs("null", f);
+			fprintf(f, ",\"kind\":\"%s\",\"text\":", c->kind);
+			xr_put_str(f, c->title);
+			if (sc >= XR_TITLE_MAX)
+				fputs(",\"cut\":true", f);
+			put_auto(f, c);
+			fputs("}}\n", f);
+			count++;
+		}
+	}
+	if (refs && x)
+	{
+		dropped = x->dropped;
+		for (i = 0; i < x->n; i++)
+			if (ix_shown(x, &x->v[i]))
+				v[n++] = &x->v[i];
+		if (n)
+			qsort(v, n, sizeof *v, xs_newest);
+		for (i = 0; i < n && count < limit && !ferror(f); i++, count++)
+		{
+			fputs("{\"ref\":{\"key\":", f);
+			xr_put_str(f, v[i]->key);
+			fprintf(f, ",\"shape\":\"%s\",\"text\":",
+			        xr_shape_name[v[i]->shape]);
+			xr_put_str(f, v[i]->shape == XR_TERM && v[i]->full[0]
+			              ? v[i]->full : strchr(v[i]->key, ':') + 1);
+			fprintf(f, ",\"count\":%llu,\"last_offset\":%llu,\"last_at\":",
+			        (unsigned long long)ix_count(x, v[i]),
+			        (unsigned long long)v[i]->last);
+			if (v[i]->lastat >= 0)
+				fprintf(f, "%lld", v[i]->lastat);
+			else
+				fputs("null", f);
+			fputs("}}\n", f);
+		}
+		all = n;
+	}
+	free(v);
+	if (!ferror(f))
+		fprintf(f, "{\"done\":true,\"count\":%zu,\"dropped\":%llu}\n", count,
+		        (unsigned long long)(dropped + all - (refs ? count : 0)));
+	return fflush(f) == 0 && !ferror(f) ? 0 : -1;
+}
+
 size_t
 xr_search_hits(const struct xr_search *s)
 {

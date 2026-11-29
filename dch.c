@@ -17398,6 +17398,10 @@ xr_shell_ref(const struct xr_target *t, const struct xr_refq *q,
 	return xr_ref_exit(f.sc, rc);
 }
 
+/* --prompts 1, --refs 2 (#767): xr_json's answer as xr_light_print's rows */
+static int xr_light;
+static size_t xr_light_lim = XR_LIGHT_DEF;
+
 /* snap: --follow's History form, the answer as its one snapshot line */
 static int
 xr_json(const struct xr_target *t, const struct xr_refq *q, int snap)
@@ -17569,7 +17573,9 @@ xr_json(const struct xr_target *t, const struct xr_refq *q, int snap)
 		a.refs = refs;
 	dch_trace("xray json: chapters=%zu seam opened=%lu refused=%lu",
 	          ch.n, xr_seam_opened, xr_seam_refused);
-	rc = xr_out_exit(xr_print(stdout, &a) == 0);
+	rc = xr_out_exit((xr_light ? xr_light_print(stdout, &a, xr_light == 2,
+	                                            xr_light_lim)
+	                  : xr_print(stdout, &a)) == 0);
 	xr_chapters_free(&ch);
 	{
 		size_t keys = refs ? xr_index_keys(refs) : 0;
@@ -20624,10 +20630,10 @@ xray_main(int argc, char **argv)
 {
 	const char *n = NULL, *ref = NULL, *scope = NULL, *budget = NULL, *e;
 	const char *chapter = NULL, *search = NULL, *since = NULL, *qid = NULL;
-	const char *notify = NULL;
+	const char *notify = NULL, *limit = NULL;
 	int json = 0, clear = 0, full = 0, follow = 0, k, rc, nr, ni = 0, qi = 0;
 	int requests = 0, tasks = 0, memory = 0, nogh = 0, questions = 0, live;
-	int schedules = 0;
+	int schedules = 0, prompts = 0, refs = 0;
 	struct hrec *r = NULL;
 	struct xr_target t;
 	struct xr_refq q;
@@ -20672,7 +20678,8 @@ xray_main(int argc, char **argv)
 		                 : !strcmp(argv[k], "--chapter") ? &chapter
 		                 : !strcmp(argv[k], "--search") ? &search
 		                 : !strcmp(argv[k], "--since") ? &since
-		                 : !strcmp(argv[k], "--notify") ? &notify : NULL;
+		                 : !strcmp(argv[k], "--notify") ? &notify
+		                 : !strcmp(argv[k], "--limit") ? &limit : NULL;
 
 		if (v && !*v && k + 1 < argc)
 			*v = argv[++k];	/* the next element, even "-x" (3.1) */
@@ -20696,6 +20703,10 @@ xray_main(int argc, char **argv)
 			questions = 1;
 		else if (!strcmp(argv[k], "--schedules") && !schedules)
 			schedules = 1;
+		else if (!strcmp(argv[k], "--prompts") && !prompts)
+			prompts = 1;
+		else if (!strcmp(argv[k], "--refs") && !refs)
+			refs = 1;
 		else if (!strcmp(argv[k], "--answer") && !qid)
 		{
 			/* the qid, then "-": the text only ever on stdin, never in
@@ -20723,6 +20734,8 @@ xray_main(int argc, char **argv)
 			           !strcmp(argv[k], "--memory") ||
 			           !strcmp(argv[k], "--questions") ||
 			           !strcmp(argv[k], "--schedules") ||
+			           !strcmp(argv[k], "--prompts") ||
+			           !strcmp(argv[k], "--refs") ||
 			           !strcmp(argv[k], "--answer")) ? " twice"
 			        : " is not an --xray flag of this dch");
 			return 2;
@@ -20807,6 +20820,46 @@ xray_main(int argc, char **argv)
 		          "only)");
 		return 2;
 	}
+	/* --prompts and --refs (#767): one-shot light reads, one at a time;
+	** --limit theirs */
+	if ((prompts || refs) && (prompts + refs > 1 || ref || search ||
+	                          chapter || clear || follow || tasks || memory ||
+	                          questions || schedules || since || qid))
+	{
+		fprintf(stderr, "dch: bad usage: %s and %s\n",
+		        prompts ? "--prompts" : "--refs",
+		        prompts && refs ? "--refs" : ref ? "--ref"
+		        : search ? "--search"
+		        : chapter ? "--chapter" : clear ? "--clear"
+		        : follow ? "--follow" : tasks ? "--tasks"
+		        : memory ? "--memory" : questions ? "--questions"
+		        : schedules ? "--schedules" : since ? "--since"
+		        : "--answer");
+		return 2;
+	}
+	if (limit && !prompts && !refs)
+	{
+		fputs("dch: bad usage: --limit comes with --prompts or --refs\n",
+		      stderr);
+		return 2;
+	}
+	if (limit)
+	{
+		char *end;
+		long lv;
+
+		errno = 0;
+		lv = strtol(limit, &end, 10);
+		if (errno || end == limit || *end || limit[0] == '-' ||
+		    limit[0] == '+' || lv < 1 || lv > XR_LIGHT_MAX)
+		{
+			fprintf(stderr, "dch: bad usage: --limit takes 1 to %d\n",
+			        XR_LIGHT_MAX);
+			return 2;
+		}
+		xr_light_lim = (size_t)lv;
+	}
+	xr_light = prompts ? 1 : refs ? 2 : 0;
 	/* --notify (#693): --answer's, a plain session name */
 	if (notify && !qid)
 	{
@@ -20855,7 +20908,8 @@ xray_main(int argc, char **argv)
 		** session takes one dch --xray per request (K4.1) */
 		if (!json || ref || chapter || clear || follow || scope || full ||
 		    budget || search || tasks || memory || since ||
-		    nogh || questions || schedules || qid)
+		    nogh || questions || schedules || qid || prompts || refs ||
+		    limit)
 		{
 			fputs("dch: bad usage: --requests takes host:name and --json, "
 			      "nothing else\n", stderr);
@@ -21008,7 +21062,8 @@ xray_main(int argc, char **argv)
 	q.txt = search && !json && !name_routes_remote(n);
 	/* the view (#175): `--xray <n>` alone */
 	if (!json && (ref || chapter || clear || follow || (search && !q.txt) ||
-	              tasks || memory || questions || schedules || since))
+	              tasks || memory || questions || schedules || since ||
+	              prompts || refs))
 	{
 		fputs("dch: bad usage: --json is required (the --xray view takes "
 		      "no flag)\n", stderr);

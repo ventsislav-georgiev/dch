@@ -87,7 +87,9 @@ def main():
               # #446: --follow carries --tasks and --memory
               ["--follow", "--tasks", "--json"],
               ["--memory", "--follow", "--json"],
-              ["--json", "--memory", "--follow", "--tasks"]]
+              ["--json", "--memory", "--follow", "--tasks"],
+              # #767: the light reads, --limit theirs
+              ["--prompts", "--json"], ["--refs", "--limit", "50", "--json"]]
         names = ["9f9f9f9f-0000-4000-8000-000000000000", "rec.json",
                  "m0123456789abcdef"]
         no = [([], "--xray needs --json (the view is client-side only)"),
@@ -154,6 +156,13 @@ def main():
                "--ref, --search, --tasks, --memory, --questions, --follow, "
                "--chapter and "
                "--clear exclude each other"),
+              (["--prompts", "--refs", "--json"],
+               "--ref, --search, --tasks, --memory, --questions, --follow, "
+               "--chapter and "
+               "--clear exclude each other"),
+              (["--limit", "5", "--json"],
+               "--limit comes with --prompts or --refs"),
+              (["--prompts", "--json", "--limit"], "--limit needs a value"),
               (["--memory", "--scope", "session", "--json"],
                "--scope, --full and --budget-ms come with --ref"),
               (["--search", "ab", "--full", "--json"],

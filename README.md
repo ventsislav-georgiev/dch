@@ -448,6 +448,8 @@ dch --xray <n> --memory --json                  # its memories and instruction f
 dch --xray <n> --chapter <anchor> --json        # one chapter's entries (prompt, replies, tool calls, output)
 dch --xray <n> --tasks --json                   # the session's task list (TaskCreate, TodoWrite, update_plan), JSON lines
 dch --xray <n> --schedules --json               # its crons, /loop wake-up and Codex heartbeats, JSON lines
+dch --xray <n> --prompts [--limit N] --json     # its prompts, newest first, JSON lines (a light read of the corpus)
+dch --xray <n> --refs [--limit N] --json        # its refs, latest mention first, with count and last time, JSON lines
 dch --xray <n> --questions --json               # open questions from your questions_command, JSON lines
 dch --xray <n> --answer <qid> - --json          # answer one, the text on stdin, through your answer_command
 dch --xray <n> --answer <qid> - --notify <s> --json  # ...then tell session <s> the ruling
@@ -536,7 +538,7 @@ someone is watching is invisible to them.
 | Verb | Does | Exit codes |
 | --- | --- | --- |
 | `--spawn <n> [--size CxR] [--env K=V]... [--group <g>] [cmd...]` | Start headless session (default: `$SHELL`, 80x24 or `$COLUMNS`/`$LINES`). `--group <g>` sets the new session's manual group, as `--group-set <n> <g>` does (#714); a `<g>` no config `group` line names exits 1 with `dch: --group: no group <g> in the config (no_group)` on stderr before anything is spawned. On `host:<n>` (or with `--host`) it goes over ctl and the host's config decides (#723, needs `create_group` in the host's ops: dch serve 1.202.0+ with `--allow-create`, else exit 6). `--env` (max 32, first `=` splits) adds variables to the child; reserved keys (`DCH_SESSION`, `TERM` fixup) always win. Like `--revive` (and a plain `dch <new>`), it drops the calling Claude Code session's identity (`CLAUDECODE`, `CLAUDE_CODE_*` session vars), plus `GIT_EDITOR` and the other harness vars when `CLAUDECODE` is set, and sets `LC_TERMINAL=ghostty` unless the caller has it (dch keeps OSC 8 links, but under `TERM=xterm-256color` with no `TERM_PROGRAM` Claude Code would strip its statusline's, and `LC_TERMINAL` is the one signal its check reads that supports-hyperlinks and other Node CLIs ignore; ssh sends it on, by macOS's default `SendEnv LC_*`). Like any session variable it reaches every program in the session, not only Claude Code; a tool that keys on `ghostty` may assume Ghostty-only features (kitty graphics, for one) that the terminal you attach from may lack. dch sets no `FORCE_HYPERLINK`: those CLIs honour it before they check for a terminal, so it put OSC 8 into pipes and files (`stylelint t.css > out`, an agent's Bash tool); a caller's own value still reaches the session. An explicit `--env` (`--env LC_TERMINAL=` included) still wins. Prints the name. A program that cannot be executed is an error (`dch: <n>: <cmd>: <reason>`); one that runs and exits at once is not. | 0 ok, 1 exists/failed/not executable/bad --env |
-| `--xray <n> --json` | One JSON object: the session's corpus, chapters and refs (see [X-ray queries](#x-ray-queries---xray)). Without `--json` or any other flag: the full-screen [X-ray view](#x-ray-view-dch---xray-n) (`host:name` too; a non-terminal stdout exits 2). `--clear` empties a shell's ring instead; `--ref` streams one ref's lines; `--search` finds a word or phrase; `--tasks` lists the session's task list; `--schedules` its crons, `/loop` wake-up and Codex heartbeats; `--questions` lists your `questions_command`'s open questions; `--answer <qid> -` answers one through your `answer_command`, its text on standard input; `--memory` lists its memories and instruction files; `--follow` streams the object and then its changes; `--chapter` prints one chapter's entries; `--search -` and `--ref -` read their text from standard input (see [X-ray queries](#x-ray-queries---xray)). `<n>` as `host:name` runs it on that host (dch serve 1.55.0+); `host:name --requests --json` holds one connection there for many requests read off standard input. Must be the first argument. | 0 ok, 1 no such session/ambiguous/no corpus, 2 usage, 3 read failure (`--answer`: not answered), 5 `--answer`: the question is not open (answered or dropped elsewhere) or gone; remote: 4 gate, 6 host lacks `xray`, 7 unreachable |
+| `--xray <n> --json` | One JSON object: the session's corpus, chapters and refs (see [X-ray queries](#x-ray-queries---xray)). Without `--json` or any other flag: the full-screen [X-ray view](#x-ray-view-dch---xray-n) (`host:name` too; a non-terminal stdout exits 2). `--clear` empties a shell's ring instead; `--ref` streams one ref's lines; `--search` finds a word or phrase; `--tasks` lists the session's task list; `--schedules` its crons, `/loop` wake-up and Codex heartbeats; `--prompts` and `--refs [--limit N]` list the corpus's prompts or refs alone, newest first; `--questions` lists your `questions_command`'s open questions; `--answer <qid> -` answers one through your `answer_command`, its text on standard input; `--memory` lists its memories and instruction files; `--follow` streams the object and then its changes; `--chapter` prints one chapter's entries; `--search -` and `--ref -` read their text from standard input (see [X-ray queries](#x-ray-queries---xray)). `<n>` as `host:name` runs it on that host (dch serve 1.55.0+); `host:name --requests --json` holds one connection there for many requests read off standard input. Must be the first argument. | 0 ok, 1 no such session/ambiguous/no corpus, 2 usage, 3 read failure (`--answer`: not answered), 5 `--answer`: the question is not open (answered or dropped elsewhere) or gone; remote: 4 gate, 6 host lacks `xray`, 7 unreachable |
 | `--send <n> <text...>` | Type text (joined with spaces), no enter. Input the program is not reading waits in the session, up to 4 MB (see [Honest caveats](#honest-caveats)); text past that is dropped to its end (all of it when none had gone in yet) and `--send` says `dch: <n>: input dropped: the program is not reading (4 MB held); the text's start may still be in its input`. | 0 ok, 1 input dropped |
 | `--run <n> <text...>` | `--send` + enter. Into a session whose Claude Code runs — as its command or typed into its shell — the text goes through `--say`'s composer gate instead: typed only over an empty composer, Enter pressed once it shows and again while it stays (Claude Code folds an Enter sent with the text into the paste). A `/command` is typed raw, a message pasted. A shell or any other program (also one in front of a Claude suspended with Ctrl-Z, when that one is in front as `claude_foreground` defines it), a master without a mirror (`DCH_NO_VT`), dch-lite and your own session (`$DCH_SESSION`) keep the plain burst. A Claude that is not in front with nothing in front of it that is — under a wrapper that does not read the keyboard (plain `unbuffer`), or a shell in front of it inside one — fails `not_foreground` and nothing is typed (dch-lite too): the text would wait there and the shell around it would run it once the wrapper exits. A gate failure prints `dch: <n>: <reason> — <why>` on stderr: `prompt` and `draft` (nothing typed), `not_typed` (the text never showed in the composer, no Enter), `not_submitted` (it stayed there through every Enter); `no_screen` when the composer is not on screen; `not_foreground` (see above); `interrupted`, `withdrawn` or `draft_left` on a SIGINT, SIGTERM or SIGHUP, as for `--say`. | 0 ok, 1 gate failure / input dropped (plain burst, as `--send`) |
 | `--keys <n> <key...>` | Encode+send keys mode-aware: `ctrl+c`, `alt+x`, `shift+tab`, `up`, `f5`, `enter`, `esc`, single chars. | 0 ok, 1 unknown key |
@@ -1447,7 +1449,8 @@ standard input is a request, as NDJSON:
   `--search` (with `--scope`; `["--search","push retry","--scope","project",
   "--json"]`, one answer per request, the bytes `dch --xray <n> --search
   ... --json` writes on the host), `--since` (#516), `--chapter`,
-  `--clear`, `--tasks`, `--memory`, `--schedules` and `--questions`. A request
+  `--clear`, `--tasks`, `--memory`, `--schedules`, `--prompts`, `--refs`
+  (with `--limit`) and `--questions`. A request
   without `--json` is refused, so there is no text answer here. dch checks them by its own rules first; any
   other form (`--follow`, `--requests`, the view, an unknown flag) or a bad
   value is answered `{"req":N,"stderr":"dch: ..."}` and
@@ -2522,6 +2525,41 @@ the host's dch does not know --tasks` (exit 1).
 transcript that is gone
 says `dch: no x-ray corpus` (exit 1). On `host:name` it runs on that host's
 `dch serve`.
+
+`dch --xray <n> --prompts --json` and `dch --xray <n> --refs --json`
+(#767) are light reads of the corpus `--xray <n> --json` builds: the same
+read, but only its prompts or its refs go out, newest first, so a client
+drawing those two lists need not fetch the whole object. JSON lines:
+`{"schema":1,"block":"prompts|refs","session","session_id","source":"claude|codex|shell|none","live":bool,"partial":bool}`
+(`source` is the object's `corpus`, `partial` its `complete` negated), then
+one row each, then `{"done":true,"count":N,"dropped":M}`.
+- **`--prompts`**: `{"prompt":{"anchor","i","offset","at","kind","text"}}`
+  per chapter, newest first; `anchor`, `i`, `offset`, `at` and `kind` are
+  the object's chapter's, `text` its `title` (the prompt's first line, 120
+  characters at most, the corpus keeps no more), then `"cut":true` when
+  that line was cut at 120, and `auto`, `summary` and `peer` as a chapter
+  has them. `dropped` counts the chapters the corpus dropped (its 5000 cap)
+  and those past `--limit`.
+- **`--refs`**: `{"ref":{"key","shape","text","count","last_offset","last_at"}}`
+  per ref the object would list, latest mention first (`last_at`, the
+  epoch second of that mention, `null` when unknown; then `last_offset`);
+  `key`, `shape`, `text`, `count` and `last_offset` are the object's.
+  `dropped` counts the keys the index dropped and those past `--limit`.
+- **`--limit N`**: at most N rows, 1 to 1000, 50 without it; anything else
+  is `dch: bad usage: --limit takes 1 to 1000` (exit 2), and `--limit`
+  without `--prompts` or `--refs` is a usage error too.
+- The cost is the corpus build's, as `--json` (the transcript is decoded
+  the same way); what it saves is the output: a few KB instead of up to
+  4 MiB.
+
+Each takes `--json` and `--limit` only (`dch: bad usage: --prompts and
+--tasks`, also `--refs`, `--ref`, `--search`, `--chapter`, `--clear`,
+`--follow`, `--memory`, `--questions`, `--schedules`, `--since`,
+`--answer`), is a `--requests` request, and on `host:name` runs on that
+host's `dch serve`. A dch before #767 exits 2 on either flag (`--prompts
+is not an --xray flag of this dch`; a host's serve refuses it), so a
+client can fall back to the whole `--json` read. Exit codes are
+`--json`'s.
 
 `dch --xray <n> --memory --json` lists what `<n>`'s agent remembers and
 the instruction files in force, as JSON lines (#322):

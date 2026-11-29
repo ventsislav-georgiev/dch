@@ -463,6 +463,12 @@ struct xr_answer
 /* Write the object and a newline; past XR_OUT_MAX the oldest chapters go,
 ** with complete:false, why:"output". 0, or -1 when the write failed. */
 int xr_print(FILE *f, const struct xr_answer *a);
+/* --prompts / --refs (#767): JSON lines, a header, newest first, limit rows
+** at most, then done. 0, or -1 when the write failed. */
+#define XR_LIGHT_DEF   50		/* --limit's default */
+#define XR_LIGHT_MAX   1000		/* --limit's most */
+int xr_light_print(FILE *f, const struct xr_answer *a, int refs,
+                   size_t limit);
 /* A JSON string as --ls-json writes it (dch_json_quote). */
 void xr_put_str(FILE *f, const char *s);
 
