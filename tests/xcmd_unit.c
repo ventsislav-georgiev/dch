@@ -117,7 +117,7 @@ line(enum xcmd_kind k, const char *s, int first)
 	return xcmd_line(k, s, strlen(s), first, 3, out, sizeof out);
 }
 
-#define NULLS "\"active\":null,\"note\":null,\"created\":null," \
+#define NULLS "\"active\":null,\"note\":null,\"description\":null,\"created\":null," \
 	"\"updated\":null,\"chapter\":null,\"created_chapter\":null"
 
 static void
@@ -141,12 +141,13 @@ t_task(void)
 	CHECK("task: every field kept, label wins over the status word",
 	      line(XCMD_TASK, "{\"id\":\"a\",\"title\":\"T\",\"status\":\"done\","
 	           "\"label\":\"PARKED\",\"active\":\"Doing\",\"note\":\"n\","
-	           "\"created\":\"2026-11-14T07:01:02Z\",\"updated\":\"u\","
+	           "\"description\":\"d\",\"cut\":true,\"created\":\"2026-11-14T07:01:02Z\",\"updated\":\"u\","
 	           "\"chapter\":\"x\",\"blocked_by\":[1,\"b\",true,null,{},[]],"
 	           "\"url\":\"https://e.x/1?a=b\",\"group\":\"g\"}", 0) == XCMD_ROW &&
 	      !strcmp(out, "{\"task\":{\"id\":\"a\",\"title\":\"T\",\"status\":"
 	              "\"done\",\"label\":\"PARKED\",\"active\":\"Doing\",\"note\":"
-	              "\"n\",\"created\":\"2026-11-14T07:01:02Z\",\"updated\":"
+	              "\"n\",\"description\":\"d\",\"cut\":true,\"created\":"
+	              "\"2026-11-14T07:01:02Z\",\"updated\":"
 	              "\"u\",\"chapter\":null,\"created_chapter\":null,"
 	              "\"blocked_by\":[\"1\",\"b\"],\"url\":\"https://e.x/1?a=b\","
 	              "\"group\":\"g\"}}"));
@@ -213,7 +214,7 @@ t_task(void)
 	CHECK("task: title and note cut at 120 scalars",
 	      line(XCMD_TASK, big, 0) == XCMD_ROW && strstr(out, "\xc3\xa9\",") &&
 	      strlen(strstr(out, "\"note\":\"")) == 8 + 120 + 1 +
-	      strlen(",\"created\":null,\"updated\":null,\"chapter\":null,"
+	      strlen(",\"description\":null,\"created\":null,\"updated\":null,\"chapter\":null,"
 	             "\"created_chapter\":null,\"blocked_by\":[],\"url\":null,"
 	             "\"group\":null}}"));
 	CHECK("task: control characters and bidi marks written as \\u",

@@ -321,7 +321,7 @@ newer). A tarball holds `dch`, `dch.1`, `COPYING` and this README; the
 full build also holds `LICENSE.libghostty-vt`.
 
 ```sh
-v=1.215.0 t=darwin-arm64           # or darwin-x86_64, linux-aarch64, linux-x86_64
+v=1.216.0 t=darwin-arm64           # or darwin-x86_64, linux-aarch64, linux-x86_64
 d=dch-$v-$t                       # or dch-lite-$v-$t
 u=https://github.com/ventsislav-georgiev/dch/releases/download/v$v
 curl -fLO $u/$d.tar.gz -fLO $u/$d.tar.gz.sha256
@@ -2603,7 +2603,9 @@ memory_command = ~/bin/my-notes
   such as `id`. A row has `title` (required), `id`, `status` (`pending`,
   `active`, `done`, `dropped`, or `in_progress`, `completed`, `deleted`; any
   other word is pending with the word as its `label`), `label`, `active`,
-  `note`, `created`, `updated` (passed through as text: a reader treats a
+  `note`, `description` (the whole text, cut at 16 KB on a character, then
+  `"cut":true` follows it, which a row may also send for a text it cut itself;
+  `null` when absent or blank), `created`, `updated` (passed through as text: a reader treats a
   value that is not ISO 8601 as `null`), `blocked_by` (ids), `url` and
   `group`, bare or wrapped as `{"task":{…}}`. Text fields are cut as
   chapter titles are (120 characters, the first line); `url` is kept whole.
