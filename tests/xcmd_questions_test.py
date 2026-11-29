@@ -259,6 +259,34 @@ q(id="N10", options=["a\u0085b\u202ec", "\u009bz"], recommended="r\u2066s")
           all("asker" not in R.get(i, {"asker": 1}) for i in
               ("N5", "N6", "N7")) and R.get("N9", {}).get("asker") == "a" * 64,
           [R.get(i) for i in ("N5", "N6", "N7", "N9")])
+    # --- #781: description, as a task's but left out when none ---------
+    config(script("qd.py", r'''
+import json
+def q(**k):
+    print(json.dumps(dict(title="t", **k)))
+q(id="a", note="n", description="whole\nline two \u00e9")
+q(id="b", description="\u00e9" * 10000)
+q(id="c", description="short", cut=True)
+q(id="d", cut=True)
+q(id="e", description="  \n ")
+q(id="f", description=5)
+''', py=True))
+    rc, out, ls, err = qs()
+    D = {l["question"]["id"]: l["question"] for l in ls if "question" in l}
+    K = {i: list(v) for i, v in D.items()}
+    check("question description: whole, right after note, no cut",
+          len(D) == 6 and D["a"].get("description") ==
+          "whole\nline two \u00e9" and "cut" not in D["a"] and
+          K["a"][K["a"].index("note") + 1] == "description", (out, err))
+    check("question description: over 16 KB cut on a UTF-8 boundary, cut",
+          len(D["b"].get("description", "").encode()) == 16384 and
+          set(D["b"]["description"]) == {"\u00e9"} and
+          K["b"][K["b"].index("description") + 1] == "cut" and
+          D["b"].get("cut") is True and D["c"].get("cut") is True,
+          (out[:300], err))
+    check("question description: absent, blank or not text: no key, no cut",
+          all("description" not in D[k] and "cut" not in D[k]
+              for k in "def"), (out, err))
     config(script("new.py", "exit 0\n"), answer="")
     rc, out, ls, err = qs()
     check("answer_command empty: no \"answer\" key", rc == 0 and

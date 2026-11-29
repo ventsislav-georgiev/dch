@@ -2704,7 +2704,9 @@ questions_command = ~/bin/my-questions
   `active`, `done`, `dropped`, any other word pending with the word as its
   `label`), `label`, `note`, `created`, `updated` and `url`, bare or
   wrapped as `{"question":{…}}`, cut and checked as task rows are. Optional, left
-  out when absent or malformed: `options` (at most 8 strings, 300 bytes each),
+  out when absent or malformed: `description` (right after `note`, the
+  whole text as a task's, cut at 16 KB with `"cut":true` after it; left
+  out, not `null`, when absent, blank or not text), `options` (at most 8 strings, 300 bytes each),
   `recommended` (a string, 300 bytes) and `asker` (a session-like name, 64
   bytes). Control characters, C1 and bidi controls are removed from them as
   from titles. The header gains `"answer":true` when `answer_command` is set.
