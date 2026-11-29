@@ -524,6 +524,9 @@ qs_tick(void)
 {
 	if (qs_pid > 0 && waitpid(qs_pid, NULL, WNOHANG) != 0)
 		qs_pid = 0;		/* reaped, or not ours to reap (-1) */
+	else if (qs_pid > 0 && ms_since(&qs_at) > 20000)
+		kill(qs_pid, SIGKILL);	/* hung: it holds the machine-wide lock;
+					** unreaped, so the pid is still ours */
 	if (!qs_pid && ms_since(&qs_at) >= qs_wait)
 	{
 		if (qs_spawn())	/* queued behind another run: qs_at stays */
