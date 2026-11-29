@@ -57,7 +57,9 @@ order; an ambiguous one with id null; --stop-shell by a monitor's id.
 makes that ended agent "background"; a main one unchanged. #762: a
 subagent monitor's and a shell owner's file last in readdir order after
 12 / 17 1.2 MB files of later subagents (or of ones with one line before
-it): still found, the agent background.
+it): still found, the agent background. #768: "agents" counts the
+running and background subagents (running only, both, background only
+off the panel, none with an ended one on it), not the panel's rows.
 
 Run:  python3 tests/transcript_test.py        (uses ./dch)
 """
@@ -1199,13 +1201,25 @@ def main():
 
         lite = run("--read", sa).returncode == 3
 
+        def onscreen(types):
+            o = run("--read", sa).stdout
+            return "⏺ main" in o and [
+                ln.split("◯ ", 1)[1].split("  ")[0] for ln in o.splitlines()
+                if ln.lstrip().startswith("◯ ")] == list(types)
+
+        lastag = [None]	# the "agents" read with panel()'s "subagents"
+
         def panel(*types, act="Waiting …"):
             with open(sapf + ".tmp", "w") as f:
                 f.write("⏺ main\n" + "".join(
                     "◯ %s  %s\n" % (t, act) for t in types))
             os.rename(sapf + ".tmp", sapf)
-            until(lambda: lite or field(sa, "agents") == len(types))
-            got = field(sa, "subagents")
+            # "agents" counts the transcript's live subagents (#768), so
+            # the screen is waited on by its text
+            until(lambda: lite or onscreen(types))
+            r = rows().get(sa, {})
+            got = r.get("subagents", MISSING)
+            lastag[0] = r.get("agents", MISSING)
             return {s["id"]: s for s in got} if isinstance(got, list) \
                 else {}, got
 
@@ -1250,6 +1264,11 @@ def main():
               "meta left out (%s)" % ids,
               ids == ["aERR", "aRUN", "aFERR", "aFIN", "aDONE", "aBG",
                       "aKILL", "aSLOW"])
+        nlive = sum(s.get("state") in ("running", "background")
+                    for s in got) if isinstance(got, list) else -1
+        check("#768: agents counts the running subagents, not the 7 panel "
+              "rows (%s, %d live)" % (lastag[0], nlive),
+              lastag[0] == 2 and nlive == 2)
 
         def want(aid, typ, desc, start, state, row, ended=None):
             w = {"id": aid, "type": typ, "description": desc,
@@ -1311,6 +1330,87 @@ def main():
               "started, state, ended (an ended one), row (%s)" % keys,
               keys == ["shells", "subagents", "id", "type", "description",
                        "started", "state", "ended", "row"])
+        # #771: <sock dir>/.subdirs keeps each subagents dir's agent file
+        # names, keyed on the dir's dev, inode, mtime and ctime (a dir
+        # changed in the last 2 s is not kept); every file is still stat'ed
+        sdc = os.path.join(tmp, "dch-%d" % os.getuid(), ".subdirs")
+
+        def cached():
+            # {dir: (key line, [ids])} of a well-formed cache, else None
+            try:
+                with open(sdc, "rb") as f:
+                    b = f.read().decode()
+            except (OSError, UnicodeDecodeError):
+                return None
+            ls, out = b.split("\n"), {}
+            if ls[0] != "dch-subdirs 1" or ls[-1] != "":
+                return None
+            i = 1
+            try:
+                while i < len(ls) - 1:
+                    h = ls[i].split(" ", 7)
+                    n = int(h[6])
+                    if i + 1 + n > len(ls) - 1:
+                        return None	# truncated
+                    out[h[7]] = (" ".join(h[:6]), ls[i + 1:i + 1 + n])
+                    i += 1 + n
+            except (IndexError, ValueError):
+                return None
+            return out
+
+        def sids():
+            return {s["id"]: s["state"] for s in
+                    (rows().get(sa, {}).get("subagents") or [])}
+
+        time.sleep(3.1)	# the fixture's dir changes 2 s old in whole seconds
+        base = sids()
+        c0 = cached() or {}
+        agent("aNEW", "Explore", "New one", now - 5, int(time.time()))
+        g1 = sids()
+        check("#771: a new agent file after a cached listing of its dir is "
+              "listed (%s; cached %s)" % (g1.get("aNEW"), sad in c0),
+              sad in c0 and "aSTALE" in c0[sad][1] and
+              "aNEW" not in c0[sad][1] and g1.get("aNEW") == "running")
+        time.sleep(3.1)
+        g1 = sids()
+        c1, d0 = cached() or {}, os.stat(sad).st_mtime_ns
+        with open(os.path.join(sad, "agent-aSTALE.jsonl"), "a") as f:
+            f.write(jl2({"type": "user", "isSidechain": True,
+                         "agentId": "aSTALE", "timestamp": iso2(time.time())}))
+        g2 = sids()
+        check("#771: an old agent file appended (its dir's times as cached) "
+              "turns running (%s -> %s)" % (g1.get("aSTALE"),
+                                            g2.get("aSTALE")),
+              sad in c1 and "aNEW" in c1[sad][1] and
+              os.stat(sad).st_mtime_ns == d0 and (cached() or {}).get(
+                  sad, (0,))[0] == c1[sad][0] and
+              "aSTALE" not in g1 and g2.get("aSTALE") == "running")
+        with open(sdc, "wb") as f:
+            f.write(b"\x00garbage\n1 2 3\xff")
+        g3 = sids()
+        check("#771: a garbage cache: the same list, rewritten whole (%s)"
+              % sorted(g3), g3 == g2 and sad in (cached() or {}))
+        key = c1.get(sad, ("",))[0]
+        forged = "dch-subdirs 1\n%s 1 %s\naRUN\n" % (key, sad)
+        with open(sdc, "w") as f:	# a truncated one: 9 names, 1 there
+            f.write(forged.replace(" 1 /", " 9 /"))
+        g3 = sids()
+        check("#771: a truncated cache is dropped whole (%s)" % sorted(g3),
+              g3 == g2 and len((cached() or {}).get(sad, ("", []))[1]) > 1)
+        with open(sdc, "w") as f:	# control: one of ours is trusted
+            f.write(forged)
+        g3 = sids()
+        fp = os.path.join(tmp, "forged-subdirs")
+        with open(fp, "w") as f:
+            f.write(forged)
+        os.unlink(sdc)
+        os.symlink(fp, sdc)
+        g4 = sids()
+        check("#771: a cache that is a symlink is ignored and replaced, "
+              "its target untouched (trusted file %s; symlink %s)"
+              % (sorted(g3), sorted(g4)),
+              list(g3) == ["aRUN"] and g4 == g2 and
+              not os.path.islink(sdc) and open(fp).read() == forged)
         for fn in os.listdir(sad):
             os.unlink(os.path.join(sad, fn))
         # #758: a background one is aligned like a running one
@@ -1339,11 +1439,24 @@ def main():
               "(%s, %s)" % (g.get("aB758", {}).get("state"), r),
               g.get("aB758", {}).get("state") == "background" and
               r == nul(0, 1))
+        check("#768: agents counts running and background (%s)" % lastag[0],
+              lastag[0] == 2)
+        for fn in ("agent-aR758.jsonl", "agent-aR758.meta.json"):
+            os.unlink(os.path.join(sad, fn))
+        g, _ = panel()
+        check("#768: agents counts a background one off the panel (%s, %s)"
+              % (lastag[0], g.get("aB758", {}).get("state")),
+              lastag[0] == 1 and
+              g.get("aB758", {}).get("state") == "background")
         for q in sbp:
             try:
                 os.kill(q, signal.SIGKILL)
             except OSError:
                 pass
+        g, _ = panel("Explore")	# the ended one lingering on the panel
+        z = until(lambda: field(sa, "agents") == 0)
+        check("#768: none live, one ended on the panel: agents 0 (%s)"
+              % field(sa, "agents"), z)
         for fn in os.listdir(sad):
             os.unlink(os.path.join(sad, fn))
         open(satp, "w").close()
