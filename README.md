@@ -321,7 +321,7 @@ newer). A tarball holds `dch`, `dch.1`, `COPYING` and this README; the
 full build also holds `LICENSE.libghostty-vt`.
 
 ```sh
-v=1.218.0 t=darwin-arm64           # or darwin-x86_64, linux-aarch64, linux-x86_64
+v=1.219.0 t=darwin-arm64           # or darwin-x86_64, linux-aarch64, linux-x86_64
 d=dch-$v-$t                       # or dch-lite-$v-$t
 u=https://github.com/ventsislav-georgiev/dch/releases/download/v$v
 curl -fLO $u/$d.tar.gz -fLO $u/$d.tar.gz.sha256
@@ -2694,7 +2694,11 @@ questions_command = ~/bin/my-questions
   session that runs the command cleanly stores its count the same way, so
   the list follows an answer at once. With no `questions_command` the
   file goes and the key with it. `DCH_QUESTIONS_TICK_MS` (test-only)
-  replaces both delays and turns their jitter off.
+  replaces both delays and turns their jitter off. From 1.219.0 a
+  `--questions` read stores the count only for a master that reports 1.217.0
+  or later (an older or unknown one never refreshes it), and a master whose
+  `dch` binary can no longer be run (exit 127, such as an upgraded-away
+  keg) removes the file, so the key goes away instead of going stale.
 
 `--questions` goes with no other flag but `--json` (`dch: bad usage:
 --questions and --tasks`, also with `--memory`, `--ref`, `--search`,

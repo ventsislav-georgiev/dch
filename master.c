@@ -522,8 +522,18 @@ qs_spawn(void)
 static long
 qs_tick(void)
 {
-	if (qs_pid > 0 && waitpid(qs_pid, NULL, WNOHANG) != 0)
+	int st = 0, w = qs_pid > 0 ? waitpid(qs_pid, &st, WNOHANG) : 0;
+
+	if (w != 0)
+	{
+		char p[1100];
+
 		qs_pid = 0;		/* reaped, or not ours to reap (-1) */
+		/* exec failed (the binary's keg is gone): unknown, not stale */
+		if (w > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 127 &&
+		    sidecar_path(".questions", p, sizeof p) == 0)
+			unlink(p);
+	}
 	else if (qs_pid > 0 && ms_since(&qs_at) > 20000)
 		kill(qs_pid, SIGKILL);	/* hung: it holds the machine-wide lock;
 					** unreaped, so the pid is still ours */

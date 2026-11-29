@@ -92,6 +92,71 @@ def until(name, pred, secs=8.0):
         time.sleep(0.1)
 
 
+def verfile(name):
+    for d, _, fs in os.walk(T):
+        if name + ".sock.ver" in fs:
+            return os.path.join(d, name + ".sock.ver")
+
+
+def old_master():
+    """#760: --questions on a master older than 1.217.0 (or with no version
+    sidecar) writes no count; one that reports 1.217.0 does."""
+    slow = dict(ENV, DCH_QUESTIONS_TICK_MS="600000")
+    mode("2")
+    config(True)
+    dch("--spawn", "lqo", "sh", "-c", "sleep 120", env=slow)
+    try:
+        vf = verfile("lqo")
+        check("version sidecar found", vf is not None)
+        for what, ver in (("1.216.0", "1.216.0"), ("no sidecar", None),
+                          ("empty", ""), ("1.217.0", "1.217.0")):
+            if ver is None:
+                os.unlink(vf)
+            else:
+                with open(vf, "w") as f:
+                    f.write(ver)
+            q = dch("--xray", "lqo", "--questions", "--json")
+            got = row("lqo")
+            want = 2 if ver == "1.217.0" else None
+            check("--questions on a master with version %s: %s" % (what,
+                  "count stored" if want else "no sidecar"),
+                  q.returncode == 0 and got.get("questions") == want,
+                  (q.returncode, got))
+            for d, _, fs in os.walk(T):
+                for x in fs:
+                    if x == "lqo.sock.questions":
+                        os.unlink(os.path.join(d, x))
+    finally:
+        dch("-k", "lqo")
+
+
+def gone_exe():
+    """#760: the master's dch binary vanishes (brew upgrade removed the
+    keg): the next tick drops the count; a failing run (exit 1) kept it."""
+    X = os.path.join(T, "cellar", "1.217.0", "bin")
+    os.makedirs(X)
+    exe = os.path.join(X, "dch")
+    shutil.copy2(DCH, exe)
+    fast = dict(ENV, DCH_QUESTIONS_TICK_MS="300")
+    mode("2")
+    config(True)
+    subprocess.run([exe, "--spawn", "lqx", "sh", "-c", "sleep 120"],
+                   env=fast, stdin=subprocess.DEVNULL, capture_output=True)
+    try:
+        got = until("lqx", lambda x: x.get("questions") == 2)
+        check("count 2 through the copied binary", got.get("questions") == 2,
+              got)
+        mode("fail")
+        time.sleep(1.5)
+        check("exit 1 keeps the count", row("lqx").get("questions") == 2)
+        os.rename(os.path.dirname(X), os.path.dirname(X) + ".gone")
+        got = until("lqx", lambda x: "questions" not in x)
+        check("binary gone (exec fails, 127): the key goes away",
+              "questions" not in got and got.get("name") == "lqx", got)
+    finally:
+        dch("-k", "lqx")
+
+
 def serial():
     """3 masters contend: their runs must never overlap."""
     log = os.path.join(T, "runs.log")
@@ -195,6 +260,8 @@ def main():
     finally:
         dch("-k", "lq")
         dch("-k", "lq2")
+    old_master()
+    gone_exe()
     serial()
     print("%s: %d failure(s)" % (os.path.basename(__file__), fails[0]))
     return 1 if fails[0] else 0
