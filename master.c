@@ -342,7 +342,7 @@ unlink_socket(void)
 {
 	static const char *suffix[] = { ".act", ".state", ".ver", ".resume",
 	                                ".meta", ".killed", ".stopped",
-	                                ".allowed", ".questions" };
+	                                ".allowed", ".questions", ".schedules" };
 	struct stat st;
 	char side[1100];
 	size_t i;
@@ -441,7 +441,11 @@ touch_activity(void)
 ** exit, so many sessions run one at a time; the child is niced to 10. The
 ** first run is 3 s + 0-10 s and each period 60 s + 0-5 s, jittered per pid.
 ** DCH_QUESTIONS_TICK_MS (test-only) replaces both delays, without jitter
-** (the busy retry stays jittered). */
+** (the busy retry stays jittered).
+** The same run (DCH_LIST_PASS=1 in its environment) also counts the live
+** session's pending schedules into <sock>.schedules (#766), so it runs with
+** no questions_command too; that read skips a transcript unchanged since
+** its last count. */
 #define QS_MS 60000L
 #define QS_FIRST_MS 3000L
 static pid_t qs_pid;
@@ -465,12 +469,9 @@ qs_spawn(void)
 	pid_t pid;
 	int set = dch_config_get("questions_command", cmd, sizeof cmd), fd, lk;
 
-	if (set <= 0 || !cmd[0])
-	{
-		if (sidecar_path(".questions", path, sizeof path) == 0)
-			unlink(path);
-		return 0;
-	}
+	if ((set <= 0 || !cmd[0]) &&
+	    sidecar_path(".questions", path, sizeof path) == 0)
+		unlink(path);
 	if (!dch_exe || snprintf(dir, sizeof dir, "%s", sockname) >=
 	    (int)sizeof dir || !strchr(dir, '/'))
 		return 0;
@@ -508,7 +509,8 @@ qs_spawn(void)
 
 		if (n < 6 || n - 5 >= sizeof nm ||
 		    strcmp(name + n - 5, ".sock") != 0 ||
-		    setenv("DCH_SOCKET_DIR", dir, 1) != 0)
+		    setenv("DCH_SOCKET_DIR", dir, 1) != 0 ||
+		    setenv("DCH_LIST_PASS", "1", 1) != 0)
 			_exit(1);
 		memcpy(nm, name, n - 5);
 		nm[n - 5] = '\0';
@@ -530,9 +532,13 @@ qs_tick(void)
 
 		qs_pid = 0;		/* reaped, or not ours to reap (-1) */
 		/* exec failed (the binary's keg is gone): unknown, not stale */
-		if (w > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 127 &&
-		    sidecar_path(".questions", p, sizeof p) == 0)
-			unlink(p);
+		if (w > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 127)
+		{
+			if (sidecar_path(".questions", p, sizeof p) == 0)
+				unlink(p);
+			if (sidecar_path(".schedules", p, sizeof p) == 0)
+				unlink(p);
+		}
 	}
 	else if (qs_pid > 0 && ms_since(&qs_at) > 20000)
 		kill(qs_pid, SIGKILL);	/* hung: it holds the machine-wide lock;
@@ -1817,7 +1823,7 @@ static void
 touch_sidecars(void)
 {
 	static const char *suffix[] = { ".act", ".state", ".alias", ".meta",
-	                                ".allowed", ".questions" };
+	                                ".allowed", ".questions", ".schedules" };
 	struct timespec times[2];
 	char path[1100];
 	size_t i;
@@ -5295,6 +5301,8 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 		char qp[1100];
 
 		if (sidecar_path(".questions", qp, sizeof qp) == 0)
+			unlink(qp);
+		if (sidecar_path(".schedules", qp, sizeof qp) == 0)
 			unlink(qp);
 	}
 	clock_gettime(CLOCK_MONOTONIC, &qs_at);

@@ -87,7 +87,9 @@ def main():
               # #446: --follow carries --tasks and --memory
               ["--follow", "--tasks", "--json"],
               ["--memory", "--follow", "--json"],
-              ["--json", "--memory", "--follow", "--tasks"]]
+              ["--json", "--memory", "--follow", "--tasks"],
+              # #767: the light reads, --limit theirs
+              ["--prompts", "--json"], ["--refs", "--limit", "50", "--json"]]
         names = ["9f9f9f9f-0000-4000-8000-000000000000", "rec.json",
                  "m0123456789abcdef"]
         no = [([], "--xray needs --json (the view is client-side only)"),
@@ -154,6 +156,13 @@ def main():
                "--ref, --search, --tasks, --memory, --questions, --follow, "
                "--chapter and "
                "--clear exclude each other"),
+              (["--prompts", "--refs", "--json"],
+               "--ref, --search, --tasks, --memory, --questions, --follow, "
+               "--chapter and "
+               "--clear exclude each other"),
+              (["--limit", "5", "--json"],
+               "--limit comes with --prompts or --refs"),
+              (["--prompts", "--json", "--limit"], "--limit needs a value"),
               (["--memory", "--scope", "session", "--json"],
                "--scope, --full and --budget-ms come with --ref"),
               (["--search", "ab", "--full", "--json"],
@@ -1087,6 +1096,18 @@ def main():
                   x.get("group_manual", 1) is None
                   for n, x in rows.items() if n != "svc-ret") and
               len(rows) > 1, rows)
+        # #766: a shell's pending schedules, 0, once its master's pass ran
+        end = time.time() + 15
+        while time.time() < end and rows.get("svc-ret", {}).get(
+                "schedules") is None:
+            time.sleep(0.3)
+            c = conn(port)
+            send(c, 0x03)
+            t, pl = frame(c)
+            c.close()
+            rows = {x.get("name"): x for x in json.loads(pl)}
+        check("#766: 0x11 rows: a shell's \"schedules\":0",
+              rows.get("svc-ret", {}).get("schedules") == 0, rows)
         check("0x11 rows: keys sorted, compact",
               pl == json.dumps(json.loads(pl), sort_keys=True,
                                separators=(",", ":"),
@@ -1912,6 +1933,51 @@ def main():
                   "through them", got_list(ws[0], 8) is not None and
                   os.path.getsize(victim) == 0)
             ws[0].close()
+            stop(p7)
+            # #769: a young cache that does not parse leads to a fresh run
+            cf = os.path.join(sd7[0], ".serve-ls.json")
+            for f in (cf, os.path.join(sd7[0], ".serve-ls.lock")):
+                os.unlink(f)
+            p7, port7, _ = serve(argv0="dch", e=e7)
+            with open(cf, "w") as f:
+                f.write("garbage, not JSON")
+            n0 = len(text(lsl).split())
+            ws = watchers(port7, 1)
+            pl = got_list(ws[0], 3)
+            try:
+                ok = isinstance(json.loads(pl or b""), list)
+                with open(cf) as f:
+                    ok = ok and isinstance(json.load(f), list)
+            except ValueError:
+                ok = False
+            check("#769: a fresh garbage cache is replaced by a fresh run: "
+                  "the watch gets a valid snapshot", ok and
+                  len(text(lsl).split()) > n0, pl)
+            ws[0].close()
+            # #769: a 0x03 list does not wait behind a stuck lock holder
+            hk = subprocess.Popen(
+                [sys.executable, "-c", "import fcntl, sys, time\n"
+                 "f = open(sys.argv[1], 'a')\n"
+                 "fcntl.flock(f, fcntl.LOCK_EX)\n"
+                 "print('held', flush=True)\ntime.sleep(60)\n",
+                 os.path.join(sd7[0], ".serve-ls.lock")],
+                stdout=subprocess.PIPE)
+            try:
+                hk.stdout.readline()
+                c = conn(port7)
+                t0 = time.time()
+                send(c, 0x03)
+                try:
+                    t, pl = frame(c)
+                except (socket.timeout, EOFError):
+                    t = None
+                dt = time.time() - t0
+                c.close()
+                check("#769: a 0x03 list behind a held lock answers in "
+                      "well under 1 s", t == 0x11 and dt < 0.8, dt)
+            finally:
+                hk.kill()
+                hk.wait()
             stop(p7)
         hold = socket.socket()
         hold.bind(("127.0.0.1", 0))

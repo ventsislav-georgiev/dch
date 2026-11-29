@@ -463,6 +463,12 @@ struct xr_answer
 /* Write the object and a newline; past XR_OUT_MAX the oldest chapters go,
 ** with complete:false, why:"output". 0, or -1 when the write failed. */
 int xr_print(FILE *f, const struct xr_answer *a);
+/* --prompts / --refs (#767): JSON lines, a header, newest first, limit rows
+** at most, then done. 0, or -1 when the write failed. */
+#define XR_LIGHT_DEF   50		/* --limit's default */
+#define XR_LIGHT_MAX   1000		/* --limit's most */
+int xr_light_print(FILE *f, const struct xr_answer *a, int refs,
+                   size_t limit);
 /* A JSON string as --ls-json writes it (dch_json_quote). */
 void xr_put_str(FILE *f, const char *s);
 
@@ -761,6 +767,10 @@ void xr_scheds_durable(struct xr_scheds *s, const char *cwd, char *warn,
 int xr_scheds_print(FILE *f, const struct xr_scheds *s, const char *session,
                     const char *session_id, int partial, const char *warn,
                     int live, long long now);
+/* #766: how many rows xr_scheds_print(.., live, now) lists as "pending";
+** *until: the earliest time one of them expires, -1 none. */
+size_t xr_scheds_pending(const struct xr_scheds *s, int live, long long now,
+                         long long *until);
 /* #695: xr_scheds_print after xr_scheds_durable, on s unchanged after (the
 ** follow's block); the durable warn is the header's warn. */
 int xr_scheds_print_durable(FILE *f, struct xr_scheds *s, const char *cwd,

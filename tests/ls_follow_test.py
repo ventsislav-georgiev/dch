@@ -228,7 +228,10 @@ def main():
         e = dict(base, XDG_RUNTIME_DIR=d, XDG_STATE_HOME=os.path.join(d, "st"),
                  HOME=os.path.join(d, "home"), DCH_LOGIN_ENV="0",
                  DCH_CONFIG=os.path.join(d, "config"), SHELL="/bin/sh",
-                 PATH=fake + ":/usr/bin:/bin", TERM="xterm")
+                 PATH=fake + ":/usr/bin:/bin", TERM="xterm",
+                 # no questions/schedules pass (#766): its first run adds
+                 # "schedules":0 to a row, a change the quiet check would see
+                 DCH_QUESTIONS_TICK_MS="600000")
         e.update(kw)
         return e
 
