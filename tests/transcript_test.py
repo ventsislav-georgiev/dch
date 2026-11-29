@@ -1330,6 +1330,87 @@ def main():
               "started, state, ended (an ended one), row (%s)" % keys,
               keys == ["shells", "subagents", "id", "type", "description",
                        "started", "state", "ended", "row"])
+        # #771: <sock dir>/.subdirs keeps each subagents dir's agent file
+        # names, keyed on the dir's dev, inode, mtime and ctime (a dir
+        # changed in the last 2 s is not kept); every file is still stat'ed
+        sdc = os.path.join(tmp, "dch-%d" % os.getuid(), ".subdirs")
+
+        def cached():
+            # {dir: (key line, [ids])} of a well-formed cache, else None
+            try:
+                with open(sdc, "rb") as f:
+                    b = f.read().decode()
+            except (OSError, UnicodeDecodeError):
+                return None
+            ls, out = b.split("\n"), {}
+            if ls[0] != "dch-subdirs 1" or ls[-1] != "":
+                return None
+            i = 1
+            try:
+                while i < len(ls) - 1:
+                    h = ls[i].split(" ", 7)
+                    n = int(h[6])
+                    if i + 1 + n > len(ls) - 1:
+                        return None	# truncated
+                    out[h[7]] = (" ".join(h[:6]), ls[i + 1:i + 1 + n])
+                    i += 1 + n
+            except (IndexError, ValueError):
+                return None
+            return out
+
+        def sids():
+            return {s["id"]: s["state"] for s in
+                    (rows().get(sa, {}).get("subagents") or [])}
+
+        time.sleep(3.1)	# the fixture's dir changes 2 s old in whole seconds
+        base = sids()
+        c0 = cached() or {}
+        agent("aNEW", "Explore", "New one", now - 5, int(time.time()))
+        g1 = sids()
+        check("#771: a new agent file after a cached listing of its dir is "
+              "listed (%s; cached %s)" % (g1.get("aNEW"), sad in c0),
+              sad in c0 and "aSTALE" in c0[sad][1] and
+              "aNEW" not in c0[sad][1] and g1.get("aNEW") == "running")
+        time.sleep(3.1)
+        g1 = sids()
+        c1, d0 = cached() or {}, os.stat(sad).st_mtime_ns
+        with open(os.path.join(sad, "agent-aSTALE.jsonl"), "a") as f:
+            f.write(jl2({"type": "user", "isSidechain": True,
+                         "agentId": "aSTALE", "timestamp": iso2(time.time())}))
+        g2 = sids()
+        check("#771: an old agent file appended (its dir's times as cached) "
+              "turns running (%s -> %s)" % (g1.get("aSTALE"),
+                                            g2.get("aSTALE")),
+              sad in c1 and "aNEW" in c1[sad][1] and
+              os.stat(sad).st_mtime_ns == d0 and (cached() or {}).get(
+                  sad, (0,))[0] == c1[sad][0] and
+              "aSTALE" not in g1 and g2.get("aSTALE") == "running")
+        with open(sdc, "wb") as f:
+            f.write(b"\x00garbage\n1 2 3\xff")
+        g3 = sids()
+        check("#771: a garbage cache: the same list, rewritten whole (%s)"
+              % sorted(g3), g3 == g2 and sad in (cached() or {}))
+        key = c1.get(sad, ("",))[0]
+        forged = "dch-subdirs 1\n%s 1 %s\naRUN\n" % (key, sad)
+        with open(sdc, "w") as f:	# a truncated one: 9 names, 1 there
+            f.write(forged.replace(" 1 /", " 9 /"))
+        g3 = sids()
+        check("#771: a truncated cache is dropped whole (%s)" % sorted(g3),
+              g3 == g2 and len((cached() or {}).get(sad, ("", []))[1]) > 1)
+        with open(sdc, "w") as f:	# control: one of ours is trusted
+            f.write(forged)
+        g3 = sids()
+        fp = os.path.join(tmp, "forged-subdirs")
+        with open(fp, "w") as f:
+            f.write(forged)
+        os.unlink(sdc)
+        os.symlink(fp, sdc)
+        g4 = sids()
+        check("#771: a cache that is a symlink is ignored and replaced, "
+              "its target untouched (trusted file %s; symlink %s)"
+              % (sorted(g3), sorted(g4)),
+              list(g3) == ["aRUN"] and g4 == g2 and
+              not os.path.islink(sdc) and open(fp).read() == forged)
         for fn in os.listdir(sad):
             os.unlink(os.path.join(sad, fn))
         # #758: a background one is aligned like a running one

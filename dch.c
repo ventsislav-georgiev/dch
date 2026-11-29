@@ -7460,6 +7460,243 @@ sub_meta(const char *dir, const char *id, char *desc, size_t dcap,
 enum { SUB_BUDGET = 16 << 20 };
 static size_t sub_read;
 
+/* The agent-<id>.jsonl files of a subagents dir (#771), in readdir order:
+** 700 to 5000 entries a session, read every --ls-json poll. The names are
+** kept in <sock dir>/.subdirs keyed on the dir's device, inode, mtime and
+** ctime (an entry added, removed or renamed changes both), so a warm call
+** skips the readdir. Every file is still stat'ed: an append (a resumed
+** agent) changes no time of the dir. A dir changed in the last 2 s is not
+** kept, as a coarse clock could hide a second change in that tick. One
+** --ls-json stats a dir once: sub_list and sub_collect share it (a
+** longer-lived caller, the picker, stats it on every call). The file
+** is only trusted as a regular file of ours, no symlink, under SD_MAX;
+** anything it does not parse as is dropped whole (a full scan). */
+struct sfile { char id[64]; time_t mt, bt; int ok, reg; };
+struct sdir { char *path; long long key[6]; int n, used, stat, keep;
+              struct sfile *f; };
+enum { SD_MAX = 8 << 20 };
+static struct sdir *sdv;
+static int sdn, sd_state;	/* 1 loaded, 2 loaded and to be written */
+static int sd_pass;	/* in one --ls-json: a dir's stats are reused */
+
+#ifdef __APPLE__
+#define SD_MT(s) (s).st_mtimespec
+#define SD_CT(s) (s).st_ctimespec
+#else
+#define SD_MT(s) (s).st_mtim
+#define SD_CT(s) (s).st_ctim
+#endif
+
+static void
+sd_load(void)
+{
+	char p[PATH_MAX], *b = NULL, *s, *e, *nl;
+	struct stat st;
+	int fd, i, bad = 0;
+
+	sd_state = 2;
+	if (!*sock_dir ||
+	    snprintf(p, sizeof p, "%s/.subdirs", sock_dir) >= (int)sizeof p ||
+	    (fd = open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) < 0)
+		return;
+	if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
+	    st.st_size > 0 && st.st_size < SD_MAX &&
+	    (b = malloc((size_t)st.st_size + 1)) &&
+	    read(fd, b, (size_t)st.st_size) == st.st_size)
+	{
+		b[st.st_size] = '\0';
+		e = b + st.st_size;
+		bad = strncmp(b, "dch-subdirs 1\n", 14) != 0;
+		for (s = b + 14; !bad && s < e; )
+		{
+			struct sdir d = { 0 }, *nv;
+			char *q = s;
+
+			for (i = 0; i < 6; i++)
+				d.key[i] = strtoll(q, &q, 10);
+			d.n = (int)strtol(q, &q, 10);
+			if (*q++ != ' ' || !(nl = strchr(q, '\n')) || nl == q ||
+			    d.n < 0 || d.n > (int)((e - q) / 2) ||
+			    !(nv = realloc(sdv, (size_t)(sdn + 1) * sizeof *sdv)))
+			{
+				bad = 1;
+				break;
+			}
+			sdv = nv;
+			*nl = '\0';
+			d.path = strdup(q);
+			d.f = calloc((size_t)d.n + 1, sizeof *d.f);
+			d.keep = 1;
+			sdv[sdn++] = d;
+			if (!d.path || !d.f)
+				bad = 1;
+			for (s = nl + 1, i = 0; !bad && i < d.n; i++, s = nl + 1)
+				if (!(nl = memchr(s, '\n', (size_t)(e - s))) || nl == s ||
+				    nl - s >= (int)sizeof d.f->id || memchr(s, '/', nl - s))
+					bad = 1;
+				else
+					memcpy(d.f[i].id, s, (size_t)(nl - s));
+		}
+		sd_state = bad ? 2 : 1;
+	}
+	close(fd);
+	free(b);
+	if (sd_state == 2)	/* unreadable or not ours: all scanned anew */
+	{
+		for (i = 0; i < sdn; i++)
+			free(sdv[i].path), free(sdv[i].f);
+		sdn = 0;
+	}
+}
+
+/* --ls-json's end: the dirs it read, when one was scanned or dropped */
+static void
+sd_save(void)
+{
+	char tp[PATH_MAX], fp[PATH_MAX];
+	size_t w = 0;
+	FILE *f;
+	int i, j, fd;
+
+	sd_pass = 0;
+	for (i = 0; i < sdn && sd_state == 1; i++)
+		if (!sdv[i].used)
+			sd_state = 2;	/* a transcript gone: dropped */
+	if (sd_state != 2 || !*sock_dir ||
+	    snprintf(tp, sizeof tp, "%s/.subdirs.%ld.tmp", sock_dir,
+	             (long)getpid()) >= (int)sizeof tp ||
+	    snprintf(fp, sizeof fp, "%s/.subdirs", sock_dir) >= (int)sizeof fp ||
+	    (fd = open(tp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+	               0600)) < 0)
+		return;
+	if (!(f = fdopen(fd, "w")))
+	{
+		close(fd);
+		unlink(tp);
+		return;
+	}
+	fputs("dch-subdirs 1\n", f);
+	for (i = 0; i < sdn; i++)
+	{
+		struct sdir *d = &sdv[i];
+		size_t dw = strlen(d->path) + 64;
+
+		for (j = 0; j < d->n; j++)
+			dw += strlen(d->f[j].id) + 1;
+		/* shortcut: dirs past SD_MAX are left out (scanned every call),
+		** raise it if sessions ever keep 200k+ agent files */
+		if (!d->used || !d->keep || strchr(d->path, '\n') ||
+		    (w += dw) >= SD_MAX - 64)
+			continue;
+		fprintf(f, "%lld %lld %lld %lld %lld %lld %d %s\n", d->key[0],
+		        d->key[1], d->key[2], d->key[3], d->key[4], d->key[5],
+		        d->n, d->path);
+		for (j = 0; j < d->n; j++)
+			fprintf(f, "%s\n", d->f[j].id);
+	}
+	if (fclose(f) != 0 || rename(tp, fp) != 0)
+		unlink(tp);
+}
+
+/* dir's agent files, each stat'ed once in this process, or NULL */
+static struct sdir *
+sd_scan(const char *dir)
+{
+	struct dirent *e;
+	struct stat st;
+	struct sdir *d = NULL, *nv;
+	size_t el;
+	long long k[6];
+	int i, fd, dfd;
+	DIR *dd;
+
+	if (!sd_state)
+		sd_load();
+	for (i = 0; i < sdn && strcmp(sdv[i].path, dir); i++)
+		;
+	if (i < sdn && sdv[i].stat && sd_pass)
+		return &sdv[i];
+	if ((fd = open(dir, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NONBLOCK)) <
+	    0 || fstat(fd, &st))
+	{
+		if (fd >= 0)
+			close(fd);
+		return NULL;
+	}
+	/* before the readdir: a change during it leaves a newer key */
+	k[0] = (long long)st.st_dev, k[1] = (long long)st.st_ino;
+	k[2] = SD_MT(st).tv_sec, k[3] = SD_MT(st).tv_nsec;
+	k[4] = SD_CT(st).tv_sec, k[5] = SD_CT(st).tv_nsec;
+	if (i < sdn && !memcmp(sdv[i].key, k, sizeof k))
+		d = &sdv[i];
+	else if ((dfd = dup(fd)) >= 0 && (dd = fdopendir(dfd)))
+	{
+		struct sdir n = { 0 };
+		int cap = 0;
+
+		if (!(n.path = strdup(dir)))
+		{
+			closedir(dd);
+			close(fd);
+			return NULL;
+		}
+		while ((e = readdir(dd)))
+		{
+			if ((el = strlen(e->d_name)) <= 12 ||
+			    el - 12 >= sizeof n.f->id ||
+			    strncmp(e->d_name, "agent-", 6) ||
+			    strcmp(e->d_name + el - 6, ".jsonl"))
+				continue;
+			if (n.n == cap)
+			{
+				struct sfile *nf = realloc(n.f, (size_t)(cap = cap * 2 + 64)
+				                           * sizeof *nf);
+
+				if (!nf)
+					break;
+				n.f = nf;
+			}
+			memset(&n.f[n.n], 0, sizeof *n.f);
+			memcpy(n.f[n.n++].id, e->d_name + 6, el - 12);
+		}
+		memcpy(n.key, k, sizeof k);
+		n.keep = SD_MT(st).tv_sec < time(NULL) - 2 &&
+		         SD_CT(st).tv_sec < time(NULL) - 2;
+		if (i < sdn)
+			free(sdv[i].path), free(sdv[i].f), sdv[i] = n;
+		else if ((nv = realloc(sdv, (size_t)(sdn + 1) * sizeof *sdv)))
+			(sdv = nv)[sdn++] = n;
+		else
+		{
+			free(n.path), free(n.f);
+			closedir(dd);
+			close(fd);
+			return NULL;
+		}
+		d = &sdv[i];
+		sd_state = 2;
+		closedir(dd);
+	}
+	else if (dfd >= 0)
+		close(dfd);
+	for (i = 0; d && i < d->n; i++)
+	{
+		char nm[80];
+
+		snprintf(nm, sizeof nm, "agent-%s.jsonl", d->f[i].id);
+		d->f[i].ok = !fstatat(fd, nm, &st, 0);
+		d->f[i].reg = d->f[i].ok && S_ISREG(st.st_mode);
+		d->f[i].mt = st.st_mtime;
+#ifdef __APPLE__
+		d->f[i].bt = st.st_birthtime;
+#endif
+	}
+	if (d)
+		d->stat = d->used = 1;
+	close(fd);
+	return d;
+}
+
 /* The agent files of subagents dir written since tmin into sv[256], their
 ** count.
 ** shortcut: the first 256 files written since tmin; more leave an owner
@@ -7467,27 +7704,16 @@ static size_t sub_read;
 static int
 sub_list(const char *dir, struct sub *sv, time_t tmin)
 {
-	struct dirent *e;
-	struct stat st;
-	size_t el;
-	int n = 0, dfd;
-	DIR *d;
+	struct sdir *d = sd_scan(dir);
+	int n = 0, i;
 
-	if (!(d = opendir(dir)))
-		return 0;
-	dfd = dirfd(d);
-	while (dfd >= 0 && n < 256 && (e = readdir(d)))
-		if ((el = strlen(e->d_name)) > 12 && el - 12 < sizeof sv->id &&
-		    !strncmp(e->d_name, "agent-", 6) &&
-		    !strcmp(e->d_name + el - 6, ".jsonl") &&
-		    !fstatat(dfd, e->d_name, &st, 0) && st.st_mtime >= tmin)
+	for (i = 0; d && n < 256 && i < d->n; i++)
+		if (d->f[i].ok && d->f[i].mt >= tmin)
 		{
-			snprintf(sv[n].id, sizeof sv->id, "%.*s", (int)(el - 12),
-			         e->d_name + 6);
+			memcpy(sv[n].id, d->f[i].id, sizeof sv->id);
 			sv[n].t0 = 0;
-			sv[n++].mt = st.st_mtime;
+			sv[n++].mt = d->f[i].mt;
 		}
-	closedir(d);
 	return n;
 }
 
@@ -8273,37 +8499,31 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 	       FWD = 4 << 20, BACK2 = 1 << 20, BUDGET = 16 << 20,
 	       CAP = FWD + BACK2 / 2 };
 	char dir[PATH_MAX], f[PATH_MAX + 100], *b = NULL, *b2 = NULL;
-	struct dirent *e;
 	struct stat st;
+	struct sdir *d;
 	time_t now = time(NULL), tmin = now;
-	size_t l = tp ? strlen(tp) : 0, el, r0 = tx_read;
+	size_t l = tp ? strlen(tp) : 0, r0 = tx_read;
 	ssize_t n = 0;
 	off_t at = 0, w0 = 0;
 	ssize_t n2 = 0;
-	int na = 0, no = 0, i, j, v, fd, vis[SUB_CAND];
-	DIR *d;
+	int na = 0, no = 0, i, j, v, fd, vis[SUB_CAND], di;
 
 	if (l > 6 && snprintf(dir, sizeof dir, "%.*s/subagents", (int)(l - 6),
-	                      tp) < (int)sizeof dir && (d = opendir(dir)))
+	                      tp) < (int)sizeof dir && (d = sd_scan(dir)))
 	{
-		int dfd = dirfd(d);
-
-		while (dfd >= 0 && na < CAND && (e = readdir(d)))
+		for (di = 0; na < CAND && di < d->n; di++)
 		{
 			struct sag *s = &a[na];
+			struct sfile *sf = &d->f[di];
 			int k;
 
-			if ((el = strlen(e->d_name)) <= 12 || el - 12 >= sizeof s->id ||
-			    strncmp(e->d_name, "agent-", 6) ||
-			    strcmp(e->d_name + el - 6, ".jsonl") ||
-			    fstatat(dfd, e->d_name, &st, 0) || !S_ISREG(st.st_mode))
+			if (!sf->reg)
 				continue;
-			snprintf(s->id, sizeof s->id, "%.*s", (int)(el - 12),
-			         e->d_name + 6);
+			memcpy(s->id, sf->id, sizeof s->id);
 			for (k = 0; k < nag && strcmp(ag[k], s->id); k++)
 				;
 			s->bg = k < nag;	/* owns a live shell: read whatever its age */
-			if (!s->bg && st.st_mtime < now - SUB_MAX_RUN)
+			if (!s->bg && sf->mt < now - SUB_MAX_RUN)
 				continue;
 			/* finished well before the window: its end line can't be in it
 			** (one-minute slack for the end line written after the meta) */
@@ -8311,10 +8531,10 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 			             s->tu, &s->fin, &s->stop) < 0 || !*s->tu ||
 			    (!s->bg && s->fin && s->fin < now - SUB_WIN - 60))
 				continue;
-			s->mt = st.st_mtime;
+			s->mt = sf->mt;
 			s->started = -1;
 			iso_ms = 0;
-			snprintf(f, sizeof f, "%s/%s", dir, e->d_name);
+			snprintf(f, sizeof f, "%s/agent-%s.jsonl", dir, s->id);
 			if (tx_read - r0 < BUDGET &&
 			    (fd = open(f, O_RDONLY | O_CLOEXEC | O_NONBLOCK)) >= 0)
 			{
@@ -8322,17 +8542,16 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 				close(fd);
 			}
 #ifdef __APPLE__
-			if (s->started < 0 && st.st_birthtime > 0)
-				s->started = (long)st.st_birthtime;
+			if (s->started < 0 && sf->bt > 0)
+				s->started = (long)sf->bt;
 #endif
 			if (s->started < 0)
-				s->started = (long)st.st_mtime;
+				s->started = (long)sf->mt;
 			s->key = (long long)s->started * 1000 + iso_ms;
 			if (s->mt < tmin)
 				tmin = s->mt;
 			na++;
 		}
-		closedir(d);
 	}
 	/* one window for all: from the oldest's last write, or SUB_WIN (and a
 	** minute) ago if later, as an earlier end is dropped anyway; at most
@@ -22336,6 +22555,7 @@ main_run(int argc, char **argv)
 		int nd = 0;
 
 		proc_tree_keep = 1;
+		sd_pass = 1;
 		for (k = 0; cr.v && k < sl.n; k++)
 		{
 			struct cmd_info ci;
@@ -22518,6 +22738,7 @@ main_run(int argc, char **argv)
 			if (gs.g[gk].mode == 1)
 				regfree(&gs.g[gk].re);
 		proc_tree_keep = 0;
+		sd_save();	/* #771 */
 		if (hfd >= 0)
 			close(hfd);
 		if (opt_remote)
