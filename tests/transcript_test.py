@@ -1397,6 +1397,19 @@ def main():
         g3 = sids()
         check("#771: a truncated cache is dropped whole (%s)" % sorted(g3),
               g3 == g2 and len((cached() or {}).get(sad, ("", []))[1]) > 1)
+        sdd = os.path.dirname(sdc)
+        # #775: a count past int (2^32 + 1 read as 1 before), and one past
+        # SD_NAMES (8 MB / 32) with the bytes to back it: a full rescan
+        for what, n, tail in (("a wrapped count", 4294967297, "aRUN\n"),
+                              ("an over-cap count", 262145, "a\n" * 262145)):
+            with open(sdc, "w") as f:
+                f.write("dch-subdirs 1\n%s %d %s\n%s" % (key, n, sad, tail))
+            g3 = sids()
+            tmps = [x for x in os.listdir(sdd) if x.endswith(".tmp")]
+            check("#775: a cache with %s is dropped whole (%s; tmp %s)"
+                  % (what, sorted(g3), tmps),
+                  g3 == g2 and not tmps and
+                  len((cached() or {}).get(sad, ("", []))[1]) > 1)
         with open(sdc, "w") as f:	# control: one of ours is trusted
             f.write(forged)
         g3 = sids()
