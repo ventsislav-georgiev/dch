@@ -481,6 +481,7 @@ static const struct ctl_verb
 	{ "-d",         CN_ONE,  CT_NONE,  0, "" },
 	{ "--spawn",    CN_ONE,  CT_TEXT,  CTL_CREATE, " --size --group " },
 	{ "--history",  CN_NONE, CT_NONE,  CTL_JSON, "" },
+	{ "--ls-json",  CN_NONE, CT_NONE,  0, "" },	/* bare, read-only (#778) */
 	{ "--revive",   CN_ONE,  CT_NONE,  CTL_CREATE | CTL_LONG | CTL_JSON,
 	                " --as --no-message --codex-drop-provider"
 	                " --codex-config " },
@@ -873,7 +874,8 @@ ctl_check(int argc, char *const argv[], unsigned char *kind, char *why,
 	const struct ctl_verb *v;
 	int i = 1, names = 0, json = 0, all = 0, dd = 0, cxn = 0, grp = 0;
 
-	if (argc < 2)
+	/* --ls-json alone is the one verb that takes nothing (#778) */
+	if (argc < 2 && (argc < 1 || strcmp(argv[0], "--ls-json")))
 		return ctl_no(why, cap, "a ctl request takes a verb and a "
 		              "session name");
 	if (argc > CTL_ARGV_MAX)

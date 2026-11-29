@@ -321,7 +321,7 @@ newer). A tarball holds `dch`, `dch.1`, `COPYING` and this README; the
 full build also holds `LICENSE.libghostty-vt`.
 
 ```sh
-v=1.226.0 t=darwin-arm64           # or darwin-x86_64, linux-aarch64, linux-x86_64
+v=1.227.0 t=darwin-arm64           # or darwin-x86_64, linux-aarch64, linux-x86_64
 d=dch-$v-$t                       # or dch-lite-$v-$t
 u=https://github.com/ventsislav-georgiev/dch/releases/download/v$v
 curl -fLO $u/$d.tar.gz -fLO $u/$d.tar.gz.sha256
@@ -4135,6 +4135,7 @@ for a local session named that way.
 | `-m` | `-m <n> <alias>` | 60 s |
 | `--spawn` | `--spawn <n> [--size CxR] [--group <g>] [--] <cmd...>`, with `cwd`; needs `--allow-create`; `--group` (#723, `create_group` in `ops`) is checked by the host's dch against its config: no such group is that dch's own `dch: --group: no group <g> in the config (no_group)` on stderr and exit 1, nothing started | 60 s |
 | `--history` | `--history --json` | 60 s |
+| `--ls-json` | `--ls-json`, nothing else (#778); answered from the list streams' shared run when it is under 1.5 s old, else run | 60 s |
 | `--revive` | `--revive <n> [--as <new>] [--no-message] [--codex-drop-provider] [--codex-config K=V]... --json`; needs `--allow-create`; never `--env` or `--unset` (local only) | 660 s |
 | `--pin`, `--unpin`, `--forget` | `--pin <n>... --json`; `--forget --all --json` | 60 s |
 | `--stop` | `--stop <n>... --json` | 660 s |
@@ -4148,7 +4149,8 @@ for a local session named that way.
 | `--xray` | `--xray <n> --answer <qid> <text> [--notify <session>] --json` (the client's `-` read and put in its place; the host's `answer_command` gets it on stdin, its ctl child's argv a `-`; `--notify`'s session checked as the client does) | 60 s |
 | `--xray` | `--xray <n> --memory --json` | 60 s |
 
-Refused, before anything runs: an `argv` of fewer than 2 elements; a verb
+Refused, before anything runs: an `argv` of fewer than 2 elements (but
+`["--ls-json"]`); a verb
 or flag not in the table; a bad name; `--config`, `serve`, `-h` or `-f`
 anywhere outside the free text (`--send`'s words, `--keys`' keys,
 `--spawn`'s command, `--say`'s text, `-m`'s alias); `--all` except in
