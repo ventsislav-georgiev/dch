@@ -90,6 +90,7 @@
 				** done, or after this long */
 #define REFUSE_N 16		/* refused peers the parent waits on so */
 #define WATCH_POLL_MS 2000
+#define WATCH_REUSE_MS 1500	/* a shared list run this young is reused */
 #define WATCH_BEAT_MS 25000	/* spec heartbeat */
 #define MAX_CONN 64
 #define MAX_PER_PEER 16
@@ -963,18 +964,124 @@ notify(char kind, const char *s)
 		(void)!write(g_notify, m, (size_t)k);
 }
 
-/* The listResp payload into *b from a fresh `dch --ls-json`: 0, or -1. */
-static int
-list_payload(struct sb *b)
+/* `dch --ls-json`'s output, or NULL. */
+static char *
+ls_run(void)
 {
 	char *av[] = { dch_exe, "--ls-json", NULL }, *ls;
 	int st = rf_run(av, &ls, NULL, SB_LIMIT, NULL, 0, 10000);
-	int rc = -1;
 
 	if (st >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0)
-		rc = rows_wire(ls, b);
+		return ls;
 	if (st >= 0)
 		free(ls);
+	return NULL;
+}
+
+/* Open `name` in the sock dir (0600, no symlink) and keep it only when it
+** is a regular file of ours: the dir is shared. */
+static int
+ls_open(const char *name, int flags)
+{
+	char p[PATH_MAX];
+	struct stat st;
+	int fd;
+
+	if (snprintf(p, sizeof p, "%s/%s", dch_sock_dir(), name) >= (int)sizeof p)
+		return -1;
+	fd = open(p, flags | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+	if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	                st.st_uid != geteuid()))
+	{
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* The list run, shared by every serve process: under an flock on
+** .serve-ls.lock the first caller runs `dch --ls-json` and writes it to
+** .serve-ls.json (temp + rename); one younger than max_age ms is read
+** instead, so streams due together cost one run per poll. A busy lock is
+** retried for 10 s, then the run is unshared. Output, or NULL. */
+static char *
+ls_shared(long max_age)
+{
+	char *ls = NULL, *buf;
+	char tp[PATH_MAX], fp[PATH_MAX];
+	struct stat st;
+	struct timespec ts;
+	ssize_t n;
+	int lk, fd, i;
+
+	lk = ls_open(".serve-ls.lock", O_RDWR | O_CREAT);
+	for (i = 0; lk >= 0 && flock(lk, LOCK_EX | LOCK_NB) != 0; i++)
+		if (errno != EWOULDBLOCK || i >= 200)
+		{
+			close(lk);
+			lk = -1;
+		}
+		else
+			usleep(50000);
+	if (lk < 0)
+		return ls_run();
+	if (max_age > 0 && (fd = ls_open(".serve-ls.json", O_RDONLY)) >= 0)
+	{
+		clock_gettime(CLOCK_REALTIME, &ts);
+		if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < SB_LIMIT &&
+		    (buf = malloc((size_t)st.st_size + 1)))
+		{
+			n = read(fd, buf, (size_t)st.st_size);
+#ifdef __APPLE__
+			if (n == st.st_size &&
+			    (ts.tv_sec - st.st_mtimespec.tv_sec) * 1000L +
+			    (ts.tv_nsec - st.st_mtimespec.tv_nsec) / 1000000L < max_age)
+#else
+			if (n == st.st_size &&
+			    (ts.tv_sec - st.st_mtim.tv_sec) * 1000L +
+			    (ts.tv_nsec - st.st_mtim.tv_nsec) / 1000000L < max_age)
+#endif
+			{
+				buf[n] = '\0';
+				ls = buf;
+			}
+			else
+				free(buf);
+		}
+		close(fd);
+	}
+	if (!ls && (ls = ls_run()))
+	{
+		if (snprintf(tp, sizeof tp, "%s/.serve-ls.%ld.tmp", dch_sock_dir(),
+		             (long)getpid()) < (int)sizeof tp &&
+		    snprintf(fp, sizeof fp, "%s/.serve-ls.json", dch_sock_dir()) <
+		    (int)sizeof fp &&
+		    (fd = open(tp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC |
+		               O_NOFOLLOW, 0600)) >= 0)
+		{
+			n = write(fd, ls, strlen(ls));
+			if (close(fd) != 0 || n != (ssize_t)strlen(ls) ||
+			    rename(tp, fp) != 0)
+				unlink(tp);
+		}
+	}
+	close(lk);
+	return ls;
+}
+
+/* The listResp payload into *b from `dch --ls-json`, one at most
+** max_age ms old (0: a fresh run): 0, or -1. */
+static int
+list_payload(struct sb *b, long max_age)
+{
+	char *ls = ls_shared(max_age);
+	int rc = -1;
+
+	if (ls)
+	{
+		rc = rows_wire(ls, b);
+		free(ls);
+	}
 	return rc;
 }
 
@@ -988,7 +1095,7 @@ session_listed(const char *name)
 	char got[NAME_CAP + 2];
 	int i, hit = 0;
 
-	if (list_payload(&b) < 0 || dch_json_parse(&jp, b.p) < 0)
+	if (list_payload(&b, 0) < 0 || dch_json_parse(&jp, b.p) < 0)
 	{
 		free(b.p);
 		return -1;
@@ -1826,7 +1933,7 @@ on_list(struct conn *c)
 {
 	struct sb b = {0};
 
-	if (list_payload(&b) < 0)
+	if (list_payload(&b, 0) < 0)
 	{
 		slog("%s: dch --ls-json failed; answering []", c->ipstr);
 		free(b.p);
@@ -1868,7 +1975,7 @@ on_watch(struct conn *c, const unsigned char *p, size_t n)
 		c->closing = 1;
 		return;
 	}
-	if (list_payload(&b) < 0)
+	if (list_payload(&b, WATCH_REUSE_MS) < 0)
 	{
 		free(b.p);
 		out_err(c, "the session list is unavailable");
@@ -1901,7 +2008,7 @@ watch_tick(struct conn *c, long long now)
 	if (now >= c->next_poll)
 	{
 		c->next_poll = now + WATCH_POLL_MS;
-		if (list_payload(&b) == 0 && strcmp(b.p, c->last_list))
+		if (list_payload(&b, WATCH_REUSE_MS) == 0 && strcmp(b.p, c->last_list))
 		{
 			out_frame(c, 0x11, b.p, b.n);
 			free(c->last_list);
