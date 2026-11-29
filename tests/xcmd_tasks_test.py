@@ -211,6 +211,41 @@ print(json.dumps({"id": "e", "title": "E", "cut": True}))
           rc == 0 and ls and ls[0]["source"] == "claude", out[:300])
 
 
+def descriptions():
+    """a row's description passes through like a memory body (#754)"""
+    config(script("tdesc.py", r'''
+import json
+print(json.dumps({"id": "a", "title": "A", "note": "n",
+                  "description": "whole\nline two \u00e9"}))
+print(json.dumps({"id": "b", "title": "B", "description": "\u00e9" * 10000}))
+print(json.dumps({"id": "c", "title": "C", "description": "short",
+                  "cut": True}))
+print(json.dumps({"id": "d", "title": "D", "description": "short",
+                  "cut": False}))
+print(json.dumps({"id": "e", "title": "E", "cut": True}))
+print(json.dumps({"id": "f", "title": "F", "description": "  \n "}))
+print(json.dumps({"id": "g", "title": "G", "description": 5}))
+''', py=True))
+    rc, out, ls, err = tasks("xt-ended")
+    t = {l["task"]["id"]: l["task"] for l in ls if "task" in l}
+    raw = {l["task"]["id"]: list(l["task"]) for l in ls if "task" in l}
+    check("task description: passed whole, key order note, description",
+          len(t) == 7 and t["a"]["description"] == "whole\nline two \u00e9" and
+          "cut" not in t["a"] and
+          raw["a"][raw["a"].index("note") + 1] == "description", (out, err))
+    check("task description: over 16 KB cut on a UTF-8 boundary, then cut",
+          len(t["b"]["description"].encode()) == 16384 and
+          set(t["b"]["description"]) == {"\u00e9"} and
+          raw["b"][raw["b"].index("description") + 1] == "cut" and
+          t["b"]["cut"] is True, (out[:300], err))
+    check("task description: the command's own cut:true kept, false none",
+          t["c"]["cut"] is True and "cut" not in t["d"] and
+          raw["c"][raw["c"].index("description") + 1] == "cut", (out, err))
+    check("task description: absent, blank or not text -> null, no cut",
+          all(t[k]["description"] is None and "cut" not in t[k]
+              for k in "efg"), (out, err))
+
+
 def main():
     ended_claude()
     config(None)
@@ -219,6 +254,8 @@ def main():
           rc == 0 and len(bls) == 3 and bls[0]["source"] == "claude" and
           bls[1]["task"]["title"] == "Built-in task" and
           bls[2] == {"done": True, "count": 1, "dropped": 0}, (rc, base, err))
+
+    descriptions()
 
     # --- rows: the command is the source ----------------------------------
     config("%s 'one arg' two" % ENVS)

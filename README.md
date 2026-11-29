@@ -2603,7 +2603,9 @@ memory_command = ~/bin/my-notes
   such as `id`. A row has `title` (required), `id`, `status` (`pending`,
   `active`, `done`, `dropped`, or `in_progress`, `completed`, `deleted`; any
   other word is pending with the word as its `label`), `label`, `active`,
-  `note`, `created`, `updated` (passed through as text: a reader treats a
+  `note`, `description` (the whole text, cut at 16 KB on a character, then
+  `"cut":true` follows it, which a row may also send for a text it cut itself;
+  `null` when absent or blank), `created`, `updated` (passed through as text: a reader treats a
   value that is not ISO 8601 as `null`), `blocked_by` (ids), `url` and
   `group`, bare or wrapped as `{"task":{…}}`. Text fields are cut as
   chapter titles are (120 characters, the first line); `url` is kept whole.

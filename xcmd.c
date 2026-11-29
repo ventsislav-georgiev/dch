@@ -226,13 +226,43 @@ status_of(const char *w)
 	return NULL;
 }
 
+/* Field f of row r as text cut at XCMD_BODY_MAX on a UTF-8 boundary (*cutp
+** set when cut); NULL when absent or not text. */
+static const char *
+body_text(const struct json_parser *p, int r, const char *f, char *tmp,
+          int *cutp)
+{
+	const char *s = text(p, dch_json_field(p, r, f), 0, tmp);
+	size_t l;
+
+	if (s && strlen(s) > XCMD_BODY_MAX)
+	{
+		/* decoded text is valid UTF-8: back off continuation bytes */
+		for (l = XCMD_BODY_MAX; ((unsigned char)tmp[l] & 0xc0) == 0x80; l--)
+			;
+		tmp[l] = '\0';
+		*cutp = 1;
+	}
+	return s;
+}
+
+/* The command's own "cut":true on row r (it may cut a text itself). */
+static int
+own_cut(const struct json_parser *p, int r)
+{
+	int c = dch_json_field(p, r, "cut");
+
+	return c >= 0 && p->tok[c].kind == JSON_PRIMITIVE &&
+	       p->text[p->tok[c].start] == 't';
+}
+
 static void
 row_task(struct xc_out *w, const struct json_parser *p, int r, char *tmp,
          const char *id, const char *title)
 {
 	char b[XR_TITLE_MAX * 4 + 1], lb[XR_TITLE_MAX * 4 + 1];
-	const char *st, *word, *label;
-	int t, i;
+	const char *st, *word, *label, *desc;
+	int t, i, dcut = own_cut(p, r);
 
 	word = cut(p, dch_json_field(p, r, "status"), 0, tmp, b);
 	st = word ? status_of(word) : NULL;
@@ -250,6 +280,16 @@ row_task(struct xc_out *w, const struct json_parser *p, int r, char *tmp,
 	putq(w, cut(p, dch_json_field(p, r, "active"), 0, tmp, b));
 	key(w, "note");
 	putq(w, cut(p, dch_json_field(p, r, "note"), 0, tmp, b));
+	key(w, "description");
+	desc = body_text(p, r, "description", tmp, &dcut);
+	if (desc && !desc[strspn(desc, " \t\n\r")])	/* blank: none */
+		desc = NULL;
+	putq(w, desc);
+	if (desc && dcut)
+	{
+		key(w, "cut");
+		put(w, "true");
+	}
 	key(w, "created");
 	putq(w, cut(p, dch_json_field(p, r, "created"), 0, tmp, b));
 	key(w, "updated");
@@ -392,12 +432,7 @@ row_memory(struct xc_out *w, const struct json_parser *p, int r, char *tmp,
 {
 	char b[XR_TITLE_MAX * 4 + 1];
 	const char *s;
-	size_t l;
-	int bodycut, c = dch_json_field(p, r, "cut");
-
-	/* the command's own "cut":true kept: it may cut the text itself */
-	bodycut = c >= 0 && p->tok[c].kind == JSON_PRIMITIVE &&
-	          p->text[p->tok[c].start] == 't';
+	int bodycut = own_cut(p, r);
 
 	put(w, "{\"memory\":{");
 	key(w, "id");
@@ -420,15 +455,7 @@ row_memory(struct xc_out *w, const struct json_parser *p, int r, char *tmp,
 	key(w, "chapter");
 	put(w, "null");
 	key(w, "body");
-	if ((s = text(p, dch_json_field(p, r, "body"), 0, tmp)) &&
-	    strlen(s) > XCMD_BODY_MAX)
-	{
-		/* decoded text is valid UTF-8: back off continuation bytes */
-		for (l = XCMD_BODY_MAX; ((unsigned char)tmp[l] & 0xc0) == 0x80; l--)
-			;
-		tmp[l] = '\0';
-		bodycut = 1;
-	}
+	s = body_text(p, r, "body", tmp, &bodycut);
 	putq(w, s);
 	if (bodycut && s)	/* no body: nothing was cut */
 	{
