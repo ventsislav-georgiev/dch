@@ -53,6 +53,8 @@ wrapper whose command a Monitor tool_use names) in "shells" with its task
 id, output, description and "monitor":true, newest first beside a Bash
 shell; a child no call fits left out; two of one command paired by start
 order; an ambiguous one with id null; --stop-shell by a monitor's id.
+#759: a subagent's Monitor with its agent and agent_description, which
+makes that ended agent "background"; a main one unchanged.
 
 Run:  python3 tests/transcript_test.py        (uses ./dch)
 """
@@ -943,6 +945,90 @@ def main():
             check("a full cap of one command's calls: its monitor listed "
                   "with id null (%s)" % got.get(p7b),
                   p7b in got and got[p7b].get("id") is None)
+            # --- #759: a subagent's Monitor: its agent, and "background" --
+            for nm in os.listdir(sub):	# #487's 250 busy files: not here
+                if nm.startswith("agent-aBIG"):
+                    os.unlink(os.path.join(sub, nm))
+            def side(line, aid):
+                return line.replace('"isSidechain":false',
+                                    '"isSidechain":true,"agentId":"%s"' % aid)
+
+            def magent(aid, fin, lines):
+                mp = os.path.join(sub, "agent-%s.meta.json" % aid)
+                with open(mp, "w") as f:
+                    json.dump({"agentType": "worker", "description":
+                               "PR watch " + aid, "finished": True,
+                               "isBuiltIn": False,
+                               "toolUseId": "toolu_" + aid}, f)
+                os.utime(mp, (fin, fin))
+                with open(os.path.join(sub, "agent-%s.jsonl" % aid),
+                          "w") as f:
+                    f.write("".join(side(x, aid) for x in lines))
+            c9s = "sleep 120.0759; echo sub"
+            c9m = "sleep 120.0759; echo main"
+            c9d = "sleep 120.0759; echo dup"
+            p9s = shell("mon759s", shlex.quote(c9s), out=mlog)
+            p9m = shell("mon759m", shlex.quote(c9m), out=mlog)
+            p9d1 = shell("mon759d1", shlex.quote(c9d), out=mlog)
+            time.sleep(1.1)
+            p9d2 = shell("mon759d2", shlex.quote(c9d), out=mlog)
+            t9s, t9m, t9d1, t9d2 = (started(p) for p in
+                                    (p9s, p9m, p9d1, p9d2))
+            tn = int(time.time())
+            with open(stp, "w") as f:
+                f.write(filler(t9s - 3600, 20))
+                f.write(mcall("toolu_9m", t9m, c9m, "Main watch"))
+                f.write(mres("toolu_9m", t9m, "b759m"))
+                f.write(mcall("toolu_9d1", t9d1, c9d, "Dup main"))
+                f.write(mres("toolu_9d1", t9d1, "b759d1"))
+            magent("aMON1", tn - 900, [
+                mcall("toolu_9s", t9s, c9s, "Watch\tPR"),
+                mres("toolu_9s", t9s, "b759s", arr=True)])
+            magent("aMON2", tn - 900, [
+                mcall("toolu_9d2", t9d2, c9d, "Dup sub"),
+                mres("toolu_9d2", t9d2, "b759d2")])
+            got = mons([p9s, p9m, p9d1, p9d2])
+            check("#759: a subagent's monitor: its id, agent, "
+                  "agent_description, description (%s)" % got.get(p9s),
+                  got.get(p9s) == {
+                      "id": "b759s", "pid": p9s, "started": t9s,
+                      "command": c9s, "pgid": os.getpgid(p9s),
+                      "agent": "aMON1", "agent_description": "PR watch aMON1",
+                      "description": "Watch PR", "monitor": True})
+            keys = []
+            for r in json.loads(run("--ls-json").stdout,
+                                object_pairs_hook=lambda kv: kv):
+                for x in dict(r).get("shells", []):
+                    if dict(x).get("pid") == p9s:
+                        keys = [k for k, _ in x]
+            check("#759: keys in order (%s)" % keys, keys == [
+                "id", "pid", "started", "command", "pgid", "agent",
+                "agent_description", "description", "monitor"])
+            check("#759: a main monitor: unchanged, no agent (%s)"
+                  % got.get(p9m), got.get(p9m) == {
+                      "id": "b759m", "pid": p9m, "started": t9m,
+                      "command": c9m, "pgid": os.getpgid(p9m),
+                      "description": "Main watch", "monitor": True})
+            d1, d2 = got.get(p9d1, {}), got.get(p9d2, {})
+            check("#759: one command by main and a subagent: each id null "
+                  "or its own, never the other's agent (%s, %s)" % (d1, d2),
+                  p9d1 in got and p9d2 in got and
+                  (d1.get("id"), d1.get("agent")) in ((None, None),
+                                                      ("b759d1", None)) and
+                  (d2.get("id"), d2.get("agent")) in ((None, None),
+                                                      ("b759d2", "aMON2")))
+            g = subs()
+            check("#759: ended 15 min ago, its Monitor live: background "
+                  "(%s)" % g.get("aMON1"),
+                  stof(g, "aMON1") == ("background", tn - 900))
+            for q in [p9s] + [int(k) for k in subprocess.run(
+                    ["/usr/bin/pgrep", "-P", str(p9s)], capture_output=True,
+                    text=True).stdout.split()]:
+                os.kill(q, signal.SIGKILL)
+            until(lambda: p9s not in mons([p9s]))
+            g = subs()
+            check("#759: its Monitor gone: dropped (%s)" % sorted(g),
+                  "aMON1" not in g)
             os.unlink(os.path.join(sessdir, "%d.json" % hp))
             check("its record gone: no shells key", field(h, "shells") ==
                   MISSING)
