@@ -45,7 +45,10 @@ in Claude Code's key order (before tool_use_id) and on a two-result line
 bound to its own block; meta stoppedByUser:true is failed; "ended" for
 ended ones; X Y X in one ms nulls both X; an agent with no end last
 written before its Claude started is left out; a panel cut at det_panel's
-4096 bytes gives null rows. #725: a Monitor task (a direct child in the
+4096 bytes gives null rows. #758: an ended agent (finished, also 30 min ago, or stoppedByUser) owning
+a live shell is "background" with "ended", aligned to the panel like a
+running one; once the shell exits it is done or dropped; a running owner
+stays running. #725: a Monitor task (a direct child in the
 wrapper whose command a Monitor tool_use names) in "shells" with its task
 id, output, description and "monitor":true, newest first beside a Bash
 shell; a child no call fits left out; two of one command paired by start
@@ -441,6 +444,69 @@ def main():
             check("keys in order after command (%s)" % keys, keys == [
                 "id", "pid", "started", "command", "output", "pgid", "agent",
                 "agent_description", "description", "background"])
+
+            # --- #758: an ended agent owning a live shell: "background" ---
+            def bgown(aid, key, fin, stop=False):
+                p = shell(key, "'sleep 120'")
+                t = started(p)
+                mp = os.path.join(sub, "agent-%s.meta.json" % aid)
+                with open(mp, "w") as f:
+                    json.dump({"agentType": "Explore", "description": aid,
+                               "finished": True, "stoppedByUser": stop,
+                               "isBuiltIn": True,
+                               "toolUseId": "toolu_" + aid}, f)
+                os.utime(mp, (fin, fin))
+                with open(os.path.join(sub, "agent-%s.jsonl" % aid),
+                          "w") as f:
+                    f.write(call("toolu_" + key, t, "bg", aid))
+                    f.write(result("toolu_" + key, key, t, aid))
+                return p
+
+            def subs():
+                g = field(h, "subagents")
+                return {s["id"]: s for s in g} if isinstance(g, list) else {}
+
+            def stof(g, aid):
+                s = g.get(aid)
+                return s and (s.get("state"), s.get("ended"))
+            tn = int(time.time())
+            pb1 = bgown("aBGOLD", "bsh7bg1", tn - 1800)
+            pb2 = bgown("aBGNEW", "bsh7bg2", tn - 60)
+            bgown("aBGERR", "bsh7bg3", tn - 1800, stop=True)
+            g = subs()
+            check("#758: finished 30 min ago, owns a live shell: background, "
+                  "ended kept (%s)" % g.get("aBGOLD"),
+                  stof(g, "aBGOLD") == ("background", tn - 1800))
+            check("#758: finished a minute ago, owns a live shell: "
+                  "background (%s)" % g.get("aBGNEW"),
+                  stof(g, "aBGNEW") == ("background", tn - 60))
+            check("#758: failed (stoppedByUser), owns a live shell: "
+                  "background (%s)" % g.get("aBGERR"),
+                  stof(g, "aBGERR") == ("background", tn - 1800))
+            check("#758: running with a live shell stays running (%s)"
+                  % g.get("aSUB1"), stof(g, "aSUB1") == ("running", None))
+            for p in (pb1, pb2):
+                kids = subprocess.run(["/usr/bin/pgrep", "-P", str(p)],
+                                      capture_output=True, text=True).stdout
+                for q in [p] + [int(k) for k in kids.split()]:
+                    try:
+                        os.kill(q, signal.SIGKILL)
+                    except OSError:
+                        pass
+            until(lambda: not {"bsh7bg1", "bsh7bg2"} &
+                  {s.get("id") for s in field(h, "shells") or []})
+            g = subs()
+            check("#758: its shell gone, finished 30 min ago: dropped (%s)"
+                  % sorted(g), "aBGOLD" not in g)
+            check("#758: its shell gone, finished a minute ago: done (%s)"
+                  % g.get("aBGNEW"),
+                  stof(g, "aBGNEW") == ("done", tn - 60))
+            check("#758: another's shell still live: still background (%s)"
+                  % g.get("aBGERR"),
+                  stof(g, "aBGERR") == ("background", tn - 1800))
+            for aid in ("aBGOLD", "aBGNEW", "aBGERR"):
+                for ext in (".meta.json", ".jsonl"):
+                    os.unlink(os.path.join(sub, "agent-" + aid + ext))
 
             # --- #487: C1 controls, edge rows, FIFOs, a bounded cost ------
             # C1 controls (U+0085, U+009B) as spaces, one per byte as X-ray
@@ -896,9 +962,12 @@ def main():
         # "<glyph> <agentType>  <activity>", reprinted per case from a file
         sa = "tt-sa"
         sapf = os.path.join(tmp, "sa-panel")
+        # <sapf>.sh names a .output: a background shell on it (#758)
         sap = spawn(sa, "--size", "300x40", "/bin/sh", "-c",
                     "while :; do if [ -f %s ]; then printf '\\033[2J\\033[H'; "
-                    "cat %s; rm -f %s; fi; sleep 0.2; done" % (sapf, sapf, sapf))
+                    "cat %s; rm -f %s; fi; if [ -f %s.sh ]; then "
+                    "o=$(cat %s.sh); rm -f %s.sh; sleep 120 > \"$o\" & fi; "
+                    "sleep 0.2; done" % ((sapf,) * 6))
         sa_sid = "71271271-2712-7127-1271-271271271271"
         now = int(time.time())
 
@@ -1076,6 +1145,39 @@ def main():
               "started, state, ended (an ended one), row (%s)" % keys,
               keys == ["shells", "subagents", "id", "type", "description",
                        "started", "state", "ended", "row"])
+        for fn in os.listdir(sad):
+            os.unlink(os.path.join(sad, fn))
+        # #758: a background one is aligned like a running one
+        sat = os.path.join(tmp, "claude-%d" % os.getuid(), "-tmp-proj",
+                           sa_sid, "tasks")
+        os.makedirs(sat, exist_ok=True)
+        with open(sapf + ".sh.tmp", "w") as f:	# whole when the loop reads it
+            f.write(os.path.join(sat, "bsa758.output"))
+        os.rename(sapf + ".sh.tmp", sapf + ".sh")
+        until(lambda: any(s.get("id") == "bsa758"
+                          for s in field(sa, "shells") or []))
+        sbp = [s["pid"] for s in field(sa, "shells") if s["id"] == "bsa758"]
+        tn = int(time.time())
+        agent("aR758", "Plan", "run", tn - 100, tn)
+        agent("aB758", "Explore", "bg", tn - 200, tn, fin=tn - 1800)
+        with open(os.path.join(sad, "agent-aB758.jsonl"), "a") as f:
+            f.write(jl2({"type": "user", "isSidechain": True,
+                         "agentId": "aB758", "timestamp": iso2(tn),
+                         "message": {"role": "user", "content": [
+                             {"type": "tool_result", "tool_use_id": "toolu_b",
+                              "content": "running"}]},
+                         "toolUseResult": {"backgroundTaskId": "bsa758"}}))
+        g, _ = panel("Explore", "Plan")
+        r = rowsof(g, "aB758", "aR758")
+        check("#758: background then running on the panel: both aligned "
+              "(%s, %s)" % (g.get("aB758", {}).get("state"), r),
+              g.get("aB758", {}).get("state") == "background" and
+              r == nul(0, 1))
+        for q in sbp:
+            try:
+                os.kill(q, signal.SIGKILL)
+            except OSError:
+                pass
         for fn in os.listdir(sad):
             os.unlink(os.path.join(sad, fn))
         open(satp, "w").close()
