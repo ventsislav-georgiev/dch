@@ -7902,8 +7902,11 @@ claude_shells(long pid, const char *sid, const char *tp, struct shl *sh,
 	return ns;
 }
 
+/* show: also each owning agent's id into ag[0, *nag) (64 long, NULL
+** none) for put_subagents' "background" (#758) */
 static int
-put_shells(long pid, const char *sid, const char *tp, int show)
+put_shells(long pid, const char *sid, const char *tp, int show,
+           char (*ag)[64], int *nag)
 {
 	static struct shl sh[64];	/* 64 x PATH_MAX: off the stack */
 	char agent[64], adesc[201], desc[201];
@@ -7979,6 +7982,8 @@ put_shells(long pid, const char *sid, const char *tp, int show)
 				fputs("null", stdout);
 			else if (own == 2)
 				put_json_str(agent);
+			if (own == 2 && ag && *nag < 64)
+				snprintf(ag[(*nag)++], 64, "%s", agent);
 			if (own == 2 && *adesc)
 				fputs(",\"agent_description\":", stdout),
 				put_json_str(adesc);
@@ -8069,7 +8074,9 @@ sub_type_is(const char *t, const char *w, size_t wl)
 ** every running one; else (none, two, no panel, a cut one) every row -1. */
 struct sag { char id[64], type[64], tu[128], desc[201];
              long started, end; long long key; time_t mt, fin;
-             int stop, state, row; };
+             int stop, state, row, bg; };
+/* running, or ended but owning a live shell ("background", #758) */
+#define SAG_LIVE(s) (!(s)->state || (s)->bg)
 /* the stored desc was cut at its cap, so it matches only as a prefix */
 #define SAG_CUT(s) ((s) && strlen(s) + 4 >= sizeof ((struct sag *)0)->desc)
 
@@ -8082,7 +8089,7 @@ sub_rows(struct sag *a, const int *ord, int no)
 	int m = 0, i, k, o, nr = 0, hit = -1, good;
 
 	for (i = 0; i < no; i++)
-		a[ord[i]].row = -1, nr += !a[ord[i]].state;
+		a[ord[i]].row = -1, nr += SAG_LIVE(&a[ord[i]]);
 	if (det_cut)
 		return;
 	for (r = det_panel; *r && (nx = strchr(r, '\n')); r = nx + 1)
@@ -8097,13 +8104,13 @@ sub_rows(struct sag *a, const int *ord, int no)
 	if (nr == m)	/* the running ones alone */
 	{
 		for (good = 1, i = k = 0; good && i < no; i++)
-			if (!a[ord[i]].state)
+			if (SAG_LIVE(&a[ord[i]]))
 				good = k < m && sub_type_is(a[ord[i]].type, w[k],
 				                            wl[k]), k++;
 		if (good)
 		{
 			for (i = k = 0; i < no; i++)
-				if (!a[ord[i]].state)
+				if (SAG_LIVE(&a[ord[i]]))
 					a[ord[i]].row = k++;
 			return;
 		}
@@ -8113,7 +8120,7 @@ sub_rows(struct sag *a, const int *ord, int no)
 		for (good = 1, i = 0; good && i < no; i++)
 			good = i >= o && i < o + m
 			       ? sub_type_is(a[ord[i]].type, w[i - o], wl[i - o])
-			       : a[ord[i]].state != 0;
+			       : !SAG_LIVE(&a[ord[i]]);
 		if (good && hit >= 0)
 			return;	/* two offsets fit: don't guess */
 		if (good)
@@ -8135,11 +8142,14 @@ sub_rows(struct sag *a, const int *ord, int no)
 ** in the last SUB_MAX_RUN s. shortcut: a running agent silent that long is
 ** missed; widen SUB_MAX_RUN if day-long silent agents ever matter. An agent with no end
 ** last written before its Claude started (cstart, -1 unknown) is a dead
-** Claude's leftover: not listed. sub_collect fills a[] and ord[] (both
+** Claude's leftover: not listed. An ended agent named in ag[0, nag) (the
+** owners of the row's live shells) is "background" (bg), read and listed
+** whatever its age (#758). sub_collect fills a[] and ord[] (both
 ** SUB_CAND long) and returns how many are listed; put_subagents prints. */
 #define SUB_CAND 128
 static int
-sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord)
+sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
+            char (*ag)[64], int nag)
 {
 	enum { SUB_WIN = 600, SUB_MAX_RUN = 86400, CAND = SUB_CAND,
 	       FWD = 4 << 20, BACK2 = 1 << 20, BUDGET = 16 << 20,
@@ -8163,20 +8173,25 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord)
 		while (dfd >= 0 && na < CAND && (e = readdir(d)))
 		{
 			struct sag *s = &a[na];
+			int k;
 
 			if ((el = strlen(e->d_name)) <= 12 || el - 12 >= sizeof s->id ||
 			    strncmp(e->d_name, "agent-", 6) ||
 			    strcmp(e->d_name + el - 6, ".jsonl") ||
-			    fstatat(dfd, e->d_name, &st, 0) || !S_ISREG(st.st_mode) ||
-			    st.st_mtime < now - SUB_MAX_RUN)
+			    fstatat(dfd, e->d_name, &st, 0) || !S_ISREG(st.st_mode))
 				continue;
 			snprintf(s->id, sizeof s->id, "%.*s", (int)(el - 12),
 			         e->d_name + 6);
+			for (k = 0; k < nag && strcmp(ag[k], s->id); k++)
+				;
+			s->bg = k < nag;	/* owns a live shell: read whatever its age */
+			if (!s->bg && st.st_mtime < now - SUB_MAX_RUN)
+				continue;
 			/* finished well before the window: its end line can't be in it
 			** (one-minute slack for the end line written after the meta) */
 			if (sub_meta(dir, s->id, s->desc, sizeof s->desc, s->type,
 			             s->tu, &s->fin, &s->stop) < 0 || !*s->tu ||
-			    (s->fin && s->fin < now - SUB_WIN - 60))
+			    (!s->bg && s->fin && s->fin < now - SUB_WIN - 60))
 				continue;
 			s->mt = st.st_mtime;
 			s->started = -1;
@@ -8294,8 +8309,9 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord)
 		}
 		if (!a[i].state && a[i].fin)	/* finished, no end line seen */
 			a[i].state = a[i].stop ? 2 : 1, a[i].end = (long)a[i].fin;
-		if (a[i].state ? a[i].end < (long)(now - SUB_WIN)
-		               : cstart > 0 && a[i].mt < cstart)
+		a[i].bg = a[i].bg && a[i].state;
+		if (!a[i].bg && (a[i].state ? a[i].end < (long)(now - SUB_WIN)
+		                            : cstart > 0 && a[i].mt < cstart))
 			continue;
 		for (j = no++; j > 0 && a[ord[j - 1]].key > a[i].key; j--)
 			ord[j] = ord[j - 1];
@@ -8309,13 +8325,13 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord)
 }
 
 static void
-put_subagents(const char *tp, time_t cstart)
+put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag)
 {
 	static struct sag a[SUB_CAND];
 	int ord[SUB_CAND], no, i, j;
 
 	fputs(",\"subagents\":[", stdout);
-	no = sub_collect(tp, cstart, a, ord);
+	no = sub_collect(tp, cstart, a, ord, ag, nag);
 	sub_rows(a, ord, no);
 	for (i = 0; i < no; i++)	/* one type twice in one start ms: no order */
 		for (j = 0; j < no; j++)
@@ -8333,7 +8349,8 @@ put_subagents(const char *tp, time_t cstart)
 		fputs(",\"description\":", stdout);
 		put_json_str(s->desc);
 		printf(",\"started\":%ld,\"state\":\"%s\"", s->started,
-		       s->state == 2 ? "failed" : s->state ? "done" : "running");
+		       s->bg ? "background" : s->state == 2 ? "failed"
+		       : s->state ? "done" : "running");
 		if (s->state)
 			printf(",\"ended\":%ld", s->end);
 		fputs(",\"row\":", stdout);
@@ -11612,7 +11629,7 @@ do_view_agent_verb(const char *name, const char *id, int json)
 	if (claude_transcript(&r, tp, sizeof tp) != 0)
 		tp[0] = '\0';
 	no = *tp && strcmp(id, "main") ? sub_collect(tp, proc_started(r.pid),
-	                                              a, ord) : 0;
+	                                              a, ord, NULL, 0) : 0;
 	for (k = 0; k < no && strcmp(a[ord[k]].id, id); k++)
 		;
 	ver = va_version(*tp ? tp : NULL, vb, sizeof vb,
@@ -12749,7 +12766,7 @@ pk_shells(const char *name)
 		return 0;
 	if (xr_live_claude(&ci, &c))
 		n = put_shells(c.pid, c.sid, claude_transcript(&c, tp, sizeof tp)
-		               ? NULL : tp, 0);
+		               ? NULL : tp, 0, NULL, NULL);
 	cmd_info_free(&ci);
 	return n;
 }
@@ -22129,9 +22146,13 @@ main_run(int argc, char **argv)
 				       fg ? "true" : "false");
 			if (c)
 			{
-				(void)put_shells(c->pid, c->sid, tp_ok ? tp : NULL, 1);
+				char ag[64][64];
+				int nag = 0;
+
+				(void)put_shells(c->pid, c->sid, tp_ok ? tp : NULL, 1,
+				                 ag, &nag);
 				put_subagents(tp_ok ? tp : NULL,
-				              proc_started(c->pid));
+				              proc_started(c->pid), ag, nag);
 			}
 			/* omitted, not 0, when the master can't answer */
 			if (sz && sz[k][0] >= 0)
