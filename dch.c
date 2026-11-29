@@ -17888,14 +17888,22 @@ xr_answer(struct xcmd_ctx *c, char *cmd, size_t cap)
 ** questions_command leaves the pending count in <sock>.questions for
 ** --ls-json (the master's tick runs exactly this read); NULL otherwise */
 static const char *xr_qs_sock;
+static const char *xr_qs_name;
 
 static void
 xr_qs_store(unsigned long n)
 {
 	char p[1100], tmp[1200], b[32];
 	struct stat st;
-	int fd, len;
+	const char *v;
+	int fd, len, a, b2;
 
+	/* only a master that refreshes it (1.217.0+); an older or unknown one
+	** would keep this count for ever (#760) */
+	v = xr_qs_name ? session_version(xr_qs_name) : NULL;
+	if (!v || sscanf(v, "%d.%d", &a, &b2) != 2 || a < 1 ||
+	    (a == 1 && b2 < 217))
+		return;
 	if (!xr_qs_sock ||
 	    snprintf(p, sizeof p, "%s.questions", xr_qs_sock) >= (int)sizeof p ||
 	    snprintf(tmp, sizeof tmp, "%s.%ld", p, (long)getpid()) >=
@@ -18040,7 +18048,10 @@ xr_list_q(const struct xr_target *t, enum xcmd_kind kind, int sch)
 	if ((qc = cmd_query(t->sock, &ci)) == -4)
 		return xr_no_session();
 	if (kind == XCMD_QUESTION)
+	{
 		xr_qs_sock = t->sock;
+		xr_qs_name = t->name;
+	}
 	if (qc == 0 && ci.pid > 0)
 		(void)proc_cwd(ci.pid, cwd, sizeof cwd);
 	claude = qc == 0 && xr_live_claude(&ci, &c);

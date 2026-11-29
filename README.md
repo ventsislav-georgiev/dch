@@ -2694,7 +2694,11 @@ questions_command = ~/bin/my-questions
   session that runs the command cleanly stores its count the same way, so
   the list follows an answer at once. With no `questions_command` the
   file goes and the key with it. `DCH_QUESTIONS_TICK_MS` (test-only)
-  replaces both delays and turns their jitter off.
+  replaces both delays and turns their jitter off. From 1.219.0 a
+  `--questions` read stores the count only for a master that reports 1.217.0
+  or later (an older or unknown one never refreshes it), and a master whose
+  `dch` binary can no longer be run (exit 127, such as an upgraded-away
+  keg) removes the file, so the key goes away instead of going stale.
 
 `--questions` goes with no other flag but `--json` (`dch: bad usage:
 --questions and --tasks`, also with `--memory`, `--ref`, `--search`,
