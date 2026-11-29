@@ -867,6 +867,13 @@ def groups():
           s.split("\n")[0])
     s = to_tab("pk13", "Sessions")
 
+    # an empty () is a copy too: glibc ate 3 GB on ((()){,99}){,99} (#710)
+    setcfg("group = Big = gr-api(((){,99}){,99})*-qa\ngroup = Ops = gr-web\n")
+    s = wait_screen("pk13", lambda s: "Ops" in tabs(s))
+    check("#710: group = Big = gr-api(((){,99}){,99})*-qa is text: no Big "
+          "tab", tabs(s) == ["Sessions", "Ops", "History"], s.split("\n")[0])
+    s = to_tab("pk13", "Sessions")
+
     # every session in a group: the picker opens on it, not on empty Sessions
     setcfg("group = Everyone = .\n")
     picker("pk19", "160x30", "NO_COLOR=1", "TERM=xterm-256color")

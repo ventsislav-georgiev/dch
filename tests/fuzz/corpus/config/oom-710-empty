@@ -1,0 +1,3 @@
+# an empty () repeated still copies (#710)
+group = Big = ((){,99}){,99}
+group = Web = gr-web

@@ -12891,8 +12891,8 @@ pk_rebig(const char *p)
 		{
 			if (*p == ')' && d)
 			{
-				d--;
-				last[d] = sum[d + 1];
+				d--;	/* glibc copies an empty () too (#710) */
+				last[d] = sum[d + 1] ? sum[d + 1] : 1;
 			}
 			else
 			{
