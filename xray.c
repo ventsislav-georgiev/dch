@@ -17370,6 +17370,26 @@ sch_status(const struct sch_row *r, int live, long long now, long long *exp)
 	return st;
 }
 
+/* #766: the rows xr_scheds_print lists as pending; *until the earliest
+** time one of them expires (-1 none), when the count changes unread */
+size_t
+xr_scheds_pending(const struct xr_scheds *s, int live, long long now,
+                  long long *until)
+{
+	size_t k, n = 0;
+	long long exp;
+
+	*until = -1;
+	for (k = 0; s && k < s->n; k++)
+		if (sch_status(&s->v[k], live, now, &exp) == SCS_PENDING)
+		{
+			n++;
+			if (exp >= 0 && (*until < 0 || exp < *until))
+				*until = exp;
+		}
+	return n;
+}
+
 struct sch_ord
 {
 	size_t k;

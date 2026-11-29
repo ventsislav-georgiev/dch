@@ -1399,17 +1399,18 @@ session_version(const char *name)
 }
 
 /* The open-questions count the master's tick left in <sock>.questions
-** (#755): -1 when missing or not a plain non-negative integer (the runtime
+** (#755), or with suf ".schedules" the pending schedules' (#766): its first
+** line; -1 when missing or not a plain non-negative integer (the runtime
 ** dir is shared: same care as session_version). */
 static long
-session_questions(const char *name)
+session_count(const char *name, const char *suf)
 {
 	char p[1300], cb[256], b[32];
 	struct stat st;
 	int fd, r, n;
 
-	n = snprintf(p, sizeof(p), "%s/%s.sock.questions", sock_dir,
-	             canon_name(name, cb, sizeof(cb)));
+	n = snprintf(p, sizeof(p), "%s/%s.sock%s", sock_dir,
+	             canon_name(name, cb, sizeof(cb)), suf);
 	if (n < 0 || (size_t)n >= sizeof(p) ||
 	    (fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) < 0)
 		return -1;
@@ -2846,6 +2847,9 @@ end_session(const char *name, const char *mark)
 	if (meta_file_path(name, side, sizeof(side)) == 0)
 		unlink(side);
 	if (snprintf(side, sizeof side, "%s/%s.sock.questions", sock_dir,
+	             name) > 0)
+		unlink(side);
+	if (snprintf(side, sizeof side, "%s/%s.sock.schedules", sock_dir,
 	             name) > 0)
 		unlink(side);
 	return 0;
@@ -17756,6 +17760,11 @@ xr_tasks_none(const char *session, const char *sid, const char *warn)
 	                                  warn, "tasks") == 0);
 }
 
+static int xr_sc_pass;
+static int xr_sc_fresh(const struct stat *st, const char *cwd, int live,
+                       char *k, size_t cap);
+static void xr_sc_store(size_t n, const char *k, long long until);
+
 /* A looked-up transcript (codex: a rollout), read as --json reads it, its
 ** task records gathered on the way; live >= 0: its schedules instead
 ** (#685), live the session's Claude running; cwd: the session's, for a
@@ -17769,8 +17778,11 @@ xr_tasks_file(const char *path, const struct stat *st, int codex,
 	struct xr_scheds *sc = NULL;
 	struct xr_claude *d = NULL;
 	int fd, capped = 0, rc = -1;
-	char dw[128] = "";
+	char dw[128] = "", key[200] = "";
 
+	if (live >= 0 && xr_sc_pass &&
+	    xr_sc_fresh(st, codex ? NULL : cwd, live, key, sizeof key))
+		return 0;	/* #766: the stored count stands, nothing read */
 	if ((fd = xr_seam_open(path, st)) < 0)	/* there but unreadable: 3 */
 		return errno == EACCES || errno == EPERM || errno == EIO
 		       ? xr_failed() : xr_tasks_none(session, sid, warn);
@@ -17789,6 +17801,13 @@ xr_tasks_file(const char *path, const struct stat *st, int codex,
 	xr_claude_free(d);
 	if (sc && rc >= 0 && !codex)
 		xr_scheds_durable(sc, cwd, dw, sizeof dw);
+	if (sc && rc >= 0 && xr_sc_pass)
+	{
+		long long now = (long long)time(NULL), until;
+		size_t n = xr_scheds_pending(sc, live, now, &until);
+
+		xr_sc_store(n, key, until);
+	}
 	rc = rc < 0 ? xr_failed()
 	     : xr_out_exit((tk ? xr_tasks_print(stdout, tk, session, sid, capped,
 	                                        warn, "tasks")
@@ -18003,27 +18022,23 @@ xr_answer(struct xcmd_ctx *c, char *cmd, size_t cap)
 ** --ls-json (the master's tick runs exactly this read); NULL otherwise */
 static const char *xr_qs_sock;
 static const char *xr_qs_name;
+/* #766: xr_sc_pass, this run is the master's pass (DCH_LIST_PASS): after
+** --questions it reads --schedules quietly, its pending count to
+** <sock>.schedules */
 
+/* b, len bytes, as <xr_qs_sock><suf>, replaced whole */
 static void
-xr_qs_store(unsigned long n)
+xr_side_store(const char *suf, const char *b, int len)
 {
-	char p[1100], tmp[1200], b[32];
+	char p[1100], tmp[1200];
 	struct stat st;
-	const char *v;
-	int fd, len, a, b2;
+	int fd;
 
-	/* only a master that refreshes it (1.217.0+); an older or unknown one
-	** would keep this count for ever (#760) */
-	v = xr_qs_name ? session_version(xr_qs_name) : NULL;
-	if (!v || sscanf(v, "%d.%d", &a, &b2) != 2 || a < 1 ||
-	    (a == 1 && b2 < 217))
-		return;
-	if (!xr_qs_sock ||
-	    snprintf(p, sizeof p, "%s.questions", xr_qs_sock) >= (int)sizeof p ||
+	if (!xr_qs_sock || len <= 0 ||
+	    snprintf(p, sizeof p, "%s%s", xr_qs_sock, suf) >= (int)sizeof p ||
 	    snprintf(tmp, sizeof tmp, "%s.%ld", p, (long)getpid()) >=
 	    (int)sizeof tmp)
 		return;
-	len = snprintf(b, sizeof b, "%lu\n", n);
 	unlink(tmp);
 	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) < 0)
 		return;
@@ -18032,6 +18047,76 @@ xr_qs_store(unsigned long n)
 	    stat(xr_qs_sock, &st) != 0 || !S_ISSOCK(st.st_mode) ||
 	    rename(tmp, p) != 0)
 		unlink(tmp);
+}
+
+static void
+xr_qs_store(unsigned long n)
+{
+	char b[32];
+	const char *v;
+	int a, b2;
+
+	/* only a master that refreshes it (1.217.0+); an older or unknown one
+	** would keep this count for ever (#760) */
+	v = xr_qs_name ? session_version(xr_qs_name) : NULL;
+	if (!v || sscanf(v, "%d.%d", &a, &b2) != 2 || a < 1 ||
+	    (a == 1 && b2 < 217))
+		return;
+	xr_side_store(".questions", b, snprintf(b, sizeof b, "%lu\n", n));
+}
+
+/* #766: "<n>\n", and with a key "k <key> <until>\n" for xr_sc_fresh */
+static void
+xr_sc_store(size_t n, const char *k, long long until)
+{
+	char b[300];
+	int len = k ? snprintf(b, sizeof b, "%zu\nk %s %lld\n", n, k, until)
+	          : snprintf(b, sizeof b, "%zu\n", n);
+
+	if (len > 0 && len < (int)sizeof b)
+		xr_side_store(".schedules", b, len);
+}
+
+/* #766, the pass only: the key of what a schedules read counts (the
+** transcript's inode, size and mtime, the durable file's size and mtime,
+** live) into k; 1 when <sock>.schedules holds a count for that same key
+** whose rows cannot expire before now, so the read is skipped. A
+** transcript is append-only: same inode and size, same rows. */
+static int
+xr_sc_fresh(const struct stat *st, const char *cwd, int live, char *k,
+            size_t cap)
+{
+	char p[PATH_MAX + 40], b[256];
+	struct stat ds;
+	long long until;
+	size_t kl;
+	int fd, r;
+
+	memset(&ds, 0, sizeof ds);
+	if (cwd && cwd[0] && snprintf(p, sizeof p, "%s/.claude/scheduled_tasks"
+	    ".json", cwd) < (int)sizeof p && stat(p, &ds) != 0)
+		memset(&ds, 0, sizeof ds);
+	snprintf(k, cap, "%llu %lld %lld %lld %lld %d",
+	         (unsigned long long)st->st_ino, (long long)st->st_size,
+	         (long long)st->st_mtime, (long long)ds.st_size,
+	         (long long)ds.st_mtime, live);
+	if (!xr_qs_sock ||
+	    snprintf(p, sizeof p, "%s.schedules", xr_qs_sock) >= (int)sizeof p ||
+	    (fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) < 0)
+		return 0;
+	r = (int)read(fd, b, sizeof b - 1);
+	close(fd);
+	if (r <= 0)
+		return 0;
+	b[r] = '\0';
+	/* "<count>\nk <key> <until>\n" */
+	r = (int)strcspn(b, "\n");
+	if (b[r] != '\n' || strncmp(b + r + 1, "k ", 2) != 0)
+		return 0;
+	kl = strlen(k);
+	return !strncmp(b + r + 3, k, kl) && b[r + 3 + kl] == ' ' &&
+	       sscanf(b + r + 4 + kl, "%lld", &until) == 1 &&
+	       (until < 0 || (long long)time(NULL) < until);
 }
 
 /* The user's tasks_command or memory_command (their own dch config only),
@@ -18106,6 +18191,8 @@ static int
 xr_list_none(const char *session, const char *sid, const char *warn,
              int sch)
 {
+	if (sch && xr_sc_pass)
+		xr_sc_store(0, NULL, -1);	/* #766: a shell's none */
 	return xr_out_exit((sch ? xr_scheds_print(stdout, NULL, session, sid, 0,
 	                                          warn, 0, 0)
 	                    : xr_tasks_print(stdout, NULL, session, sid, 0,
@@ -18161,7 +18248,7 @@ xr_list_q(const struct xr_target *t, enum xcmd_kind kind, int sch)
 	}
 	if ((qc = cmd_query(t->sock, &ci)) == -4)
 		return xr_no_session();
-	if (kind == XCMD_QUESTION)
+	if (kind == XCMD_QUESTION || (sch && xr_sc_pass))
 	{
 		xr_qs_sock = t->sock;
 		xr_qs_name = t->name;
@@ -20539,7 +20626,7 @@ xray_main(int argc, char **argv)
 	const char *chapter = NULL, *search = NULL, *since = NULL, *qid = NULL;
 	const char *notify = NULL;
 	int json = 0, clear = 0, full = 0, follow = 0, k, rc, nr, ni = 0, qi = 0;
-	int requests = 0, tasks = 0, memory = 0, nogh = 0, questions = 0;
+	int requests = 0, tasks = 0, memory = 0, nogh = 0, questions = 0, live;
 	int schedules = 0;
 	struct hrec *r = NULL;
 	struct xr_target t;
@@ -20952,6 +21039,7 @@ xray_main(int argc, char **argv)
 	write_fail_line = "dch: no such session\n";
 	nr = history_load(&r);
 	rc = xr_resolve(n, r, nr, clear, &t);
+	live = rc == 0;
 	if (rc == 0)
 		rc = clear ? xr_clear(&t) : follow ? xr_follow(&t, tasks, memory, schedules)
 		     : chapter ? xr_chapter(&t, chapter)
@@ -20961,6 +21049,14 @@ xray_main(int argc, char **argv)
 		     : qid ? xr_list_q(&t, XCMD_ANSWER, 0)
 		     : memory ? xr_memory(&t)
 		     : xr_json(&t, ref || search || since ? &q : NULL, 0);
+	/* #766: the master's pass counts its schedules in the same run; their
+	** lines go nowhere, the exit stays --questions' */
+	if (questions && live && t.kind == XR_LIVE && getenv("DCH_LIST_PASS") &&
+	    freopen("/dev/null", "w", stdout))
+	{
+		xr_sc_pass = 1;
+		(void)xr_list_q(&t, XCMD_TASK, 1);
+	}
 	hrec_free(r, nr);
 	return rc;
 }
@@ -22230,10 +22326,12 @@ main_run(int argc, char **argv)
 			       version_or_empty(sl.v[k]),
 			       detect_agents(sl.v[k]),
 			       meta ? meta : "null", mep);
-			long qn = session_questions(sl.v[k]);
+			long qn = session_count(sl.v[k], ".questions");
 
 			if (qn >= 0)	/* left out: no questions_command (#755) */
 				printf(",\"questions\":%ld", qn);
+			if ((qn = session_count(sl.v[k], ".schedules")) >= 0)
+				printf(",\"schedules\":%ld", qn);	/* #766 */
 			const char *aa = session_allowed(sl.v[k], &mep);
 			fputs(",\"auto_allowed\":", stdout);
 			if (aa)

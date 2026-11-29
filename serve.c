@@ -333,7 +333,8 @@ meta_wire(struct sb *b, size_t base, const struct json_parser *jp, int meta,
 ** the harness name; state when one of the four; agents when > 0; shells (the live
 ** background shells' count) when > 0 (#722); agent
 ** when claude or codex (#677); meta; group and group_manual, each a
-** string or null (#714); questions when present (#755); cwd
+** string or null (#714); questions and schedules when present (#755,
+** #766); cwd
 ** when known (#115, a dch client's --ls-json --remote shows it). Keys
 ** sorted, so equal rows are equal bytes (the watch stream compares). Rows
 ** that would take the payload past the send limit are left out. 0, or -1
@@ -356,7 +357,7 @@ rows_wire(const char *ls, struct sb *b)
 		char grp[2][64];
 		static const char *const gk[2] = { "group", "group_manual" };
 		int g;
-		long long agents = 0, ep = 0, qn = -1;
+		long long agents = 0, ep = 0, qn = -1, sn = -1;
 		int sh, shells = 0;
 		struct sb r = {0};
 		size_t base;
@@ -388,6 +389,8 @@ rows_wire(const char *ls, struct sb *b)
 			ep = 0;
 		if (jint(&jp, i, "questions", &qn) != 1)	/* #755 */
 			qn = -1;
+		if (jint(&jp, i, "schedules", &sn) != 1)	/* #766 */
+			sn = -1;
 		for (g = 0; g < 2; g++)
 			if (jstr(&jp, i, gk[g], grp[g], sizeof grp[g]) != 1)
 				grp[g][0] = '\0';
@@ -428,6 +431,11 @@ rows_wire(const char *ls, struct sb *b)
 		{
 			sb_key(&r, base, "questions");
 			sb_ll(&r, qn);
+		}
+		if (sn >= 0)
+		{
+			sb_key(&r, base, "schedules");
+			sb_ll(&r, sn);
 		}
 		if (shells > 0)
 		{

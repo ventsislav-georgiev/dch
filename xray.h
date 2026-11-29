@@ -761,6 +761,10 @@ void xr_scheds_durable(struct xr_scheds *s, const char *cwd, char *warn,
 int xr_scheds_print(FILE *f, const struct xr_scheds *s, const char *session,
                     const char *session_id, int partial, const char *warn,
                     int live, long long now);
+/* #766: how many rows xr_scheds_print(.., live, now) lists as "pending";
+** *until: the earliest time one of them expires, -1 none. */
+size_t xr_scheds_pending(const struct xr_scheds *s, int live, long long now,
+                         long long *until);
 /* #695: xr_scheds_print after xr_scheds_durable, on s unchanged after (the
 ** follow's block); the durable warn is the header's warn. */
 int xr_scheds_print_durable(FILE *f, struct xr_scheds *s, const char *cwd,

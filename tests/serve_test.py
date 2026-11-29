@@ -1087,6 +1087,18 @@ def main():
                   x.get("group_manual", 1) is None
                   for n, x in rows.items() if n != "svc-ret") and
               len(rows) > 1, rows)
+        # #766: a shell's pending schedules, 0, once its master's pass ran
+        end = time.time() + 15
+        while time.time() < end and rows.get("svc-ret", {}).get(
+                "schedules") is None:
+            time.sleep(0.3)
+            c = conn(port)
+            send(c, 0x03)
+            t, pl = frame(c)
+            c.close()
+            rows = {x.get("name"): x for x in json.loads(pl)}
+        check("#766: 0x11 rows: a shell's \"schedules\":0",
+              rows.get("svc-ret", {}).get("schedules") == 0, rows)
         check("0x11 rows: keys sorted, compact",
               pl == json.dumps(json.loads(pl), sort_keys=True,
                                separators=(",", ":"),
