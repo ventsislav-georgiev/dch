@@ -1324,7 +1324,7 @@ xm_live_print(FILE *f, struct xm_live *l, int partial, const char *warn)
 	{
 		memset(&none, 0, sizeof none);
 		none.dfd = -1;
-		return xm_emit(f, &none, &q, 0);
+		return xm_emit(f, &none, &q, partial > 1);
 	}
 	xm_live_rows(l);
 	for (k = 0; k < l->s.n; k++)
@@ -1336,7 +1336,7 @@ xm_live_print(FILE *f, struct xm_live *l, int partial, const char *warn)
 			snprintf(l->s.v[k].chapter, sizeof l->s.v[k].chapter, "%s",
 			         h->chapter);
 		}
-	rc = xm_emit(f, &l->s, &q, partial && l->s.n);
+	rc = xm_emit(f, &l->s, &q, partial > 1 || (partial && l->s.n));
 	(void)xm_bypaths(&l->s);	/* xm_emit's order moved the rows */
 	return rc;
 }

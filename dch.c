@@ -18816,6 +18816,7 @@ struct xf
 	** [2] the same way, built in only (no command) */
 	int tasks, memory, schedules;
 	int cmd[2];		/* tasks_command, memory_command set */
+	int ran[2];		/* the command has answered once (#783) */
 	char *blk[3];		/* the block last written */
 	char *cmdout[3];	/* the command's last answer, NULL: built in */
 	char warn[3][XCMD_WARN_MAX];
@@ -19399,6 +19400,7 @@ xf_cmd(struct xf *f, int b)
 
 	xf_job_kill(f, b);
 	(void)xf_cmd_run(f, b, &f->cmdout[b]);
+	f->ran[b] = 1;
 	xf_cadence(f, b, old);
 	free(old);
 }
@@ -19516,6 +19518,7 @@ xf_job_read(struct xf *f, int b)
 	else if (f->jn[b])
 		snprintf(f->warn[b], sizeof f->warn[b], "%s", f->jbuf[b] + 1);
 	xf_job_kill(f, b);	/* exited already: reaped */
+	f->ran[b] = 1;
 	xf_cadence(f, b, old);
 	free(old);
 	return 1;
@@ -19530,6 +19533,8 @@ xf_blk_text(struct xf *f, int b)
 	size_t n = 0;
 	FILE *m;
 	int capped = f->cl && f->cl->capped;
+	/* #783: the built-in block stands in until the command first answers */
+	int wait = b < 2 && f->cmd[b] && !f->ran[b];
 
 	if (f->cmdout[b])
 		return strdup(f->cmdout[b]);
@@ -19551,13 +19556,14 @@ xf_blk_text(struct xf *f, int b)
 	}
 	else if (b)
 	{
-		(void)xm_live_print(m, f->cl ? f->cl->xm : NULL, capped,
+		(void)xm_live_print(m, f->cl ? f->cl->xm : NULL,
+		                    wait ? 2 : capped,
 		                    f->warn[1]);
 		f->mtouched = xm_live_touched(f->cl ? f->cl->xm : NULL);
 	}
 	else
 		(void)xr_tasks_print(m, f->cl ? f->cl->tk : NULL, f->t->name,
-		                     f->sid, capped, f->warn[0], "tasks");
+		                     f->sid, capped || wait, f->warn[0], "tasks");
 	if (fclose(m) != 0)
 	{
 		free(t);

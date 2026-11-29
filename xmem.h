@@ -45,7 +45,9 @@ void xm_live_free(struct xm_live *l);
 void xm_live_attach(struct xm_live *l, struct xr_claude *d, uint64_t ino);
 /* moves when a touch is kept: the block may have changed */
 unsigned long xm_live_touched(const struct xm_live *l);
-/* xm_print's lines, the rows listed again now; l NULL: source none */
+/* xm_print's lines, the rows listed again now; l NULL: source none.
+** partial 1: the transcript capped, said with rows only; 2: said always
+** (more rows to come, #783) */
 int xm_live_print(FILE *f, struct xm_live *l, int partial, const char *warn);
 
 /* The parsers (the units and fuzz_xmem). A span is bytes [s, s + n) of

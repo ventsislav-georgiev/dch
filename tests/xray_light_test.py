@@ -144,6 +144,14 @@ def test_refs():
     check("refs --limit 1: the newest one, the rest dropped",
           rc == 0 and len(rows) == 1 and rows[0]["ref"] == rs[0] and
           done == {"done": True, "count": 1, "dropped": len(want) - 1}, out)
+    # #783: a read range that skipped bytes says so on both light reads
+    caps = dict(ENV, DCH_XRAY_CAPS="0:0:0:200:300")
+    for blk in ("--prompts", "--refs"):
+        r = dch("--xray", n, blk, "--limit", "1", "--json", env=caps)
+        hs = ref_lines(r.stdout) or [{}]
+        check("%s: a capped read's header says partial true (#783)" % blk,
+              r.returncode == 0 and hs[0].get("partial") is True and
+              hs[-1].get("done") is True, r.stdout)
 
 
 def test_empty():
