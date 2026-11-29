@@ -54,7 +54,10 @@ id, output, description and "monitor":true, newest first beside a Bash
 shell; a child no call fits left out; two of one command paired by start
 order; an ambiguous one with id null; --stop-shell by a monitor's id.
 #759: a subagent's Monitor with its agent and agent_description, which
-makes that ended agent "background"; a main one unchanged.
+makes that ended agent "background"; a main one unchanged. #762: a
+subagent monitor's and a shell owner's file last in readdir order after
+12 / 17 1.2 MB files of later subagents (or of ones with one line before
+it): still found, the agent background.
 
 Run:  python3 tests/transcript_test.py        (uses ./dch)
 """
@@ -509,6 +512,44 @@ def main():
             for aid in ("aBGOLD", "aBGNEW", "aBGERR"):
                 for ext in (".meta.json", ".jsonl"):
                     os.unlink(os.path.join(sub, "agent-" + aid + ext))
+            # --- #762: the owner's file last in readdir order after 17
+            # 1.2 MB files of later subagents (a window each, ~1.06 MB, took
+            # the 16 MB budget): skipped after their first line, or (one
+            # line before the shell, then later ones) after a 64 KB step
+            for shape, pre in (("later", 0), ("one line before", 1)):
+                tn = int(time.time())
+                src = os.path.join(tmp, "late.jsonl")
+                with open(src, "w") as f:
+                    f.write(filler(tn - 5, pre) + filler(tn + 100, 1200))
+                names = ["agent-aL62%02d.jsonl" % k for k in range(18)]
+                for nm in names:
+                    shutil.copyfile(src, os.path.join(sub, nm))
+                order = [n for n in os.listdir(sub) if n in names]
+                a62 = order[-1][6:-6]
+                k62 = "bsh762x%d" % pre
+                p62 = bgown(a62, k62, tn - 1800)	# same inode
+                for nm in order[:-1]:	# written after the shell started
+                    os.utime(os.path.join(sub, nm), (tn + 60, tn + 60))
+                check("#762 fixture (%s): the owner's file last in readdir "
+                      "order" % shape,
+                      [n for n in os.listdir(sub) if n in names] == order)
+                got = {s.get("id"): s for s in field(h, "shells") or []}
+                check("#762 (%s): owner's file after 17 1.2 MB files: agent "
+                      "found (%s)" % (shape, got.get(k62)),
+                      got.get(k62, {}).get("agent") == a62)
+                g = subs()
+                check("#762 (%s): and that ended agent is background (%s)"
+                      % (shape, g.get(a62)),
+                      stof(g, a62) == ("background", tn - 1800))
+                for q in [p62] + [int(k) for k in subprocess.run(
+                        ["/usr/bin/pgrep", "-P", str(p62)],
+                        capture_output=True, text=True).stdout.split()]:
+                    os.kill(q, signal.SIGKILL)
+                until(lambda: k62 not in
+                      {s.get("id") for s in field(h, "shells") or []})
+                os.unlink(os.path.join(sub, "agent-%s.meta.json" % a62))
+                for nm in names:
+                    os.unlink(os.path.join(sub, nm))
 
             # --- #487: C1 controls, edge rows, FIFOs, a bounded cost ------
             # C1 controls (U+0085, U+009B) as spaces, one per byte as X-ray
@@ -1029,6 +1070,45 @@ def main():
             g = subs()
             check("#759: its Monitor gone: dropped (%s)" % sorted(g),
                   "aMON1" not in g)
+            # --- #762: QA's P3: the monitor's file last in readdir order
+            # after 12 1.2 MB files of later subagents (a window each took
+            # the 8 MB half budget): skipped after their first line, or (one
+            # line before the child, then later ones) at the first later line
+            for shape, pre in (("later", 0), ("one line before", 1)):
+                c62 = "sleep 120.0762; echo %d" % pre
+                p62 = shell("mon762x%d" % pre, shlex.quote(c62), out=mlog)
+                t62 = started(p62)
+                src = os.path.join(tmp, "late.jsonl")
+                with open(src, "w") as f:
+                    f.write(filler(t62 - 5, pre) + filler(t62 + 100, 1200))
+                names = ["agent-aM62%02d.jsonl" % k for k in range(13)]
+                for nm in names:
+                    shutil.copyfile(src, os.path.join(sub, nm))
+                order = [n for n in os.listdir(sub) if n in names]
+                a62 = order[-1][6:-6]
+                tn = int(time.time())
+                magent(a62, tn - 900, [	# "w": the same inode
+                    mcall("toolu_762", t62, c62, "PR watch"),
+                    mres("toolu_762", t62, "b762")])
+                check("#762 fixture (%s): the monitor's file last in readdir "
+                      "order" % shape,
+                      [n for n in os.listdir(sub) if n in names] == order)
+                got = mons([p62]).get(p62, {})
+                check("#762 (%s): monitor's file after 12 1.2 MB files: id "
+                      "and agent (%s)" % (shape, got),
+                      (got.get("id"), got.get("agent")) == ("b762", a62))
+                g = subs()
+                check("#762 (%s): and that ended agent is background (%s)"
+                      % (shape, g.get(a62)),
+                      stof(g, a62) == ("background", tn - 900))
+                for q in [p62] + [int(k) for k in subprocess.run(
+                        ["/usr/bin/pgrep", "-P", str(p62)],
+                        capture_output=True, text=True).stdout.split()]:
+                    os.kill(q, signal.SIGKILL)
+                until(lambda: p62 not in mons([p62]))
+                os.unlink(os.path.join(sub, "agent-%s.meta.json" % a62))
+                for nm in names:
+                    os.unlink(os.path.join(sub, nm))
             os.unlink(os.path.join(sessdir, "%d.json" % hp))
             check("its record gone: no shells key", field(h, "shells") ==
                   MISSING)

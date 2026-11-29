@@ -7295,19 +7295,21 @@ ts_seek(int fd, off_t size, time_t t)
 /* The transcript at `path`: whether it holds the background Bash result of
 ** shell `id` started at `t`. 1 yes (*side its isSidechain, desc[dcap] its
 ** call's input.description, "" without one), 0 no. Only complete lines
-** count: a line still being written, or cut by the window, is skipped. */
+** count: a line still being written, or cut by the window, is skipped.
+** sub (a subagent file, #762): the window ends at the first STEP whose
+** last complete line is past t + 10 s. */
 static int
 tx_shell(const char *path, const char *id, time_t t, int *side, char *desc,
-         size_t dcap)
+         size_t dcap, int sub)
 {
 	enum { BACK = 64 << 10, FWD = 1 << 20, STEP = 64 << 10 };
 	struct json_parser p;
 	struct stat st;
 	static char *b;	/* one window for every call, kept to the exit */
-	char nd[96], tu[128], *m, *ls, *le, *u;
+	char nd[96], tu[128], *m, *ls, *le, *u, *x, *y;
 	off_t lo, at;
 	ssize_t n, k;
-	int fd, i, r = 0;
+	int fd, i, r = 0, past = 0;
 	size_t nl = (size_t)snprintf(nd, sizeof nd, "\"backgroundTaskId\":\"%s\"",
 	                             id);
 
@@ -7321,7 +7323,7 @@ tx_shell(const char *path, const char *id, time_t t, int *side, char *desc,
 	lo = ts_seek(fd, st.st_size, t);
 	/* forward from there by STEP until the result line is read whole */
 	at = lo > BACK ? lo - BACK : 0;
-	for (n = 0, m = b; !r && n < BACK + FWD &&
+	for (n = 0, m = b; !r && !past && n < BACK + FWD &&
 	     (k = pread(fd, b + n, STEP, at + n)) > 0; )
 	{
 		n += k;
@@ -7350,6 +7352,16 @@ tx_shell(const char *path, const char *id, time_t t, int *side, char *desc,
 		}
 		if (!m)	/* a match may start in the last nl - 1 bytes */
 			m = (size_t)n >= nl ? b + n - nl + 1 : b;
+		if (!sub || r)
+			continue;
+		/* lines are in time order: the last complete one past t + 10 s */
+		for (y = b + n; y > b && y[-1] != '\n'; y--)
+			;
+		for (x = y > b ? y - 1 : b; x > b && x[-1] != '\n'; x--)
+			;
+		past = y > b && (x > b || at == 0) &&
+		       (x = mem_find(x, y, "\"timestamp\":\"", 13)) &&
+		       iso_epoch(x + 13) > (long)t + 10;
 	}
 	if (!r)
 		goto out;
@@ -7382,7 +7394,8 @@ out:
 }
 
 /* A subagent transcript: <tp less .jsonl>/subagents/agent-<id>.jsonl. */
-struct sub { char id[64]; time_t mt; };
+/* t0: its first line's timestamp (#762), 0 not read yet, -1 none */
+struct sub { char id[64]; time_t mt; long t0; };
 
 /* <dir>/agent-<id>.meta.json: desc[dcap] its "description" (cut_text), and
 ** with type, type[64] its "agentType", tu[128] its "toolUseId" ("" for
@@ -7467,10 +7480,31 @@ sub_list(const char *dir, struct sub *sv, time_t tmin)
 		{
 			snprintf(sv[n].id, sizeof sv->id, "%.*s", (int)(el - 12),
 			         e->d_name + 6);
+			sv[n].t0 = 0;
 			sv[n++].mt = st.st_mtime;
 		}
 	closedir(d);
 	return n;
+}
+
+/* Whether subagent file f (s) began more than 10 s after t, so it cannot
+** hold a call or result of then (#762): its first line's timestamp, read
+** once per list with one small read (into tx_read). */
+static int
+sub_late(const char *f, struct sub *s, time_t t)
+{
+	int fd;
+
+	if (!s->t0)
+	{
+		s->t0 = -1;
+		if ((fd = open(f, O_RDONLY | O_CLOEXEC | O_NONBLOCK)) >= 0)
+		{
+			s->t0 = line_ts(fd, 0);
+			close(fd);
+		}
+	}
+	return s->t0 > (long)t + 10;
 }
 
 static int
@@ -7482,7 +7516,7 @@ shell_owner(const char *tp, const char *id, time_t t, time_t tmin,
 	size_t l = strlen(tp), r0;
 	int side, i, hit = 0;
 
-	if (tx_shell(tp, id, t, &side, desc, dcap))
+	if (tx_shell(tp, id, t, &side, desc, dcap, 0))
 		return side ? 3 : 1;
 	if (l < 7 || snprintf(dir, sizeof dir, "%.*s/subagents", (int)(l - 6),
 	                      tp) >= (int)sizeof dir)
@@ -7494,7 +7528,8 @@ shell_owner(const char *tp, const char *id, time_t t, time_t tmin,
 		                              sv[i].id) < (int)sizeof f)
 		{
 			r0 = tx_read;
-			hit = tx_shell(f, id, t, &side, desc, dcap);
+			hit = !sub_late(f, &sv[i], t) &&
+			      tx_shell(f, id, t, &side, desc, dcap, 1);
 			sub_read += tx_read - r0;
 			if (hit)
 				break;
@@ -7587,12 +7622,13 @@ mtu_of(struct mtu *mv, int *nm, const char *tu, int add)
 ** A call of cm[j] dropped by the cap sets ov[j]: its children get null ids.
 ** shortcut: 64 kept calls (same-command Monitor calls); raise mv and c when
 ** a session arms more of one command. ag: the agentId a subagent file tp
-** is of, kept calls get it ("" the main transcript). */
+** is of, kept calls get it ("" the main transcript); a subagent file's
+** window ends at the first line past t + 10 s (#762). */
 static void
 tx_monitors(const char *tp, time_t t, struct mtu *mv, int *nm,
             char *const *cm, int ncm, char *ov, const char *ag)
 {
-	enum { BACK = 64 << 10, FWD = 1 << 20, MAX = 4 << 20 };
+	enum { BACK = 64 << 10, FWD = 1 << 20, MAX = 4 << 20, STEP = 64 << 10 };
 	static char *b;	/* one window for every call, kept to the exit */
 	struct json_parser p;
 	struct stat st;
@@ -7615,8 +7651,9 @@ tx_monitors(const char *tp, time_t t, struct mtu *mv, int *nm,
 	skip = at > 0;	/* a cut first line */
 	/* b[0, n) holds the unparsed tail; refill it until past t + 10 s */
 more:
-	if (got >= MAX || (past && got >= BACK + FWD) ||
-	    (k = pread(fd, b + n, (size_t)(BACK + FWD - n), at)) <= 0)
+	if (got >= MAX || (past && (*ag || got >= BACK + FWD)) ||
+	    (k = pread(fd, b + n, (size_t)(BACK + FWD - n < STEP ? BACK + FWD - n
+	                                   : STEP), at)) <= 0)
 		goto out;
 	at += k;
 	got += (size_t)k;
@@ -7799,7 +7836,8 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 			    "%s/agent-%s.jsonl", dir, sv[k].id) < (int)sizeof af)
 			{
 				r0 = tx_read;
-				tx_monitors(af, tl, mv, &nm, cm, nc, ov, sv[k].id);
+				if (!sub_late(af, &sv[k], tl))
+					tx_monitors(af, tl, mv, &nm, cm, nc, ov, sv[k].id);
 				sub_read += tx_read - r0;
 			}
 	}
