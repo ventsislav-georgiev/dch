@@ -356,6 +356,10 @@ def files(root):
     for dp, dn, fn in os.walk(root):
         for f in dn + fn:
             p = os.path.join(dp, f)
+            # the master's questions/schedules pass (#755, #766), not the read
+            if re.search(r"(^\.questions\.lock|\.sock\.(questions|schedules)"
+                         r"(\.\d+)?)$", f):
+                continue
             st = os.lstat(p)
             if not p.endswith(".sock"):
                 out[p] = (st.st_size, st.st_mtime_ns)
