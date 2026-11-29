@@ -2,7 +2,7 @@
 (split from the one xray_cli_test.py): the isolated env, check(), the dch and
 xray runners, and the helpers more than one of them uses."""
 import json, os, random, re, shutil, socket, stat, struct, subprocess, sys
-import tempfile, threading, time
+import tempfile, threading, time, atexit, signal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -33,6 +33,19 @@ ENV.update(XDG_RUNTIME_DIR=T, XDG_STATE_HOME=os.path.join(T, "state"),
            DCH_LOGIN_ENV="0", DCH_NO_REMOTE="1")
 os.environ.update(XDG_RUNTIME_DIR=T)     # xray_ring.sock_path
 os.environ.pop("DCH_SOCKET_DIR", None)
+
+
+def kill_all():
+    """Every session this run started lives in T (XDG_RUNTIME_DIR): stop them
+    all, however the run ends (callers: before rmtree(T); atexit, SIGTERM)."""
+    try:
+        subprocess.run([DCH, "-kl"], capture_output=True, timeout=60, env=ENV)
+    except Exception:
+        pass
+
+
+atexit.register(kill_all)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
 
 def dch(*a, env=None):
