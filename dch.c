@@ -7474,7 +7474,9 @@ static size_t sub_read;
 struct sfile { char id[64]; time_t mt, bt; int ok, reg; };
 struct sdir { char *path; long long key[6]; int n, used, stat, keep;
               struct sfile *f; };
-enum { SD_MAX = 8 << 20 };
+/* SD_NAMES caps the names of one load (88 bytes each: 23 MB); a file
+** declaring more is dropped whole, and sd_save writes no more */
+enum { SD_MAX = 8 << 20, SD_NAMES = SD_MAX / 32 };
 static struct sdir *sdv;
 static int sdn, sd_state;	/* 1 loaded, 2 loaded and to be written */
 static int sd_pass;	/* in one --ls-json: a dir's stats are reused */
@@ -7492,7 +7494,7 @@ sd_load(void)
 {
 	char p[PATH_MAX], *b = NULL, *s, *e, *nl;
 	struct stat st;
-	int fd, i, bad = 0;
+	int fd, i, bad = 0, tot = 0;
 
 	sd_state = 2;
 	if (!*sock_dir ||
@@ -7511,18 +7513,21 @@ sd_load(void)
 		{
 			struct sdir d = { 0 }, *nv;
 			char *q = s;
+			long n;
 
 			for (i = 0; i < 6; i++)
 				d.key[i] = strtoll(q, &q, 10);
-			d.n = (int)strtol(q, &q, 10);
+			n = strtol(q, &q, 10);	/* checked before the int cast */
 			if (*q++ != ' ' || !(nl = strchr(q, '\n')) || nl == q ||
-			    d.n < 0 || d.n > (int)((e - q) / 2) ||
+			    n < 0 || n > (e - q) / 2 || n > SD_NAMES - tot ||
 			    !(nv = realloc(sdv, (size_t)(sdn + 1) * sizeof *sdv)))
 			{
 				bad = 1;
 				break;
 			}
 			sdv = nv;
+			d.n = (int)n;
+			tot += d.n;
 			*nl = '\0';
 			d.path = strdup(q);
 			d.f = calloc((size_t)d.n + 1, sizeof *d.f);
@@ -7530,12 +7535,16 @@ sd_load(void)
 			sdv[sdn++] = d;
 			if (!d.path || !d.f)
 				bad = 1;
-			for (s = nl + 1, i = 0; !bad && i < d.n; i++, s = nl + 1)
+			/* s moves only past a good line: nl is NULL on a missing one */
+			for (s = nl + 1, i = 0; !bad && i < d.n; i++)
 				if (!(nl = memchr(s, '\n', (size_t)(e - s))) || nl == s ||
 				    nl - s >= (int)sizeof d.f->id || memchr(s, '/', nl - s))
 					bad = 1;
 				else
+				{
 					memcpy(d.f[i].id, s, (size_t)(nl - s));
+					s = nl + 1;
+				}
 		}
 		sd_state = bad ? 2 : 1;
 	}
@@ -7556,7 +7565,7 @@ sd_save(void)
 	char tp[PATH_MAX], fp[PATH_MAX];
 	size_t w = 0;
 	FILE *f;
-	int i, j, fd;
+	int i, j, fd, nn = 0;
 
 	sd_pass = 0;
 	for (i = 0; i < sdn && sd_state == 1; i++)
@@ -7583,10 +7592,11 @@ sd_save(void)
 
 		for (j = 0; j < d->n; j++)
 			dw += strlen(d->f[j].id) + 1;
-		/* shortcut: dirs past SD_MAX are left out (scanned every call),
-		** raise it if sessions ever keep 200k+ agent files */
+		/* shortcut: dirs past SD_MAX bytes or SD_NAMES names in all are
+		** left out (scanned every call), raise both if sessions ever keep
+		** 200k+ agent files */
 		if (!d->used || !d->keep || strchr(d->path, '\n') ||
-		    (w += dw) >= SD_MAX - 64)
+		    (w += dw) >= SD_MAX - 64 || (nn += d->n) > SD_NAMES)
 			continue;
 		fprintf(f, "%lld %lld %lld %lld %lld %lld %d %s\n", d->key[0],
 		        d->key[1], d->key[2], d->key[3], d->key[4], d->key[5],
@@ -12891,8 +12901,8 @@ pk_rebig(const char *p)
 		{
 			if (*p == ')' && d)
 			{
-				d--;
-				last[d] = sum[d + 1];
+				d--;	/* glibc copies an empty () too (#710) */
+				last[d] = sum[d + 1] ? sum[d + 1] : 1;
 			}
 			else
 			{
