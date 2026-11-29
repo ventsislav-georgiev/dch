@@ -7443,42 +7443,52 @@ sub_meta(const char *dir, const char *id, char *desc, size_t dcap,
 enum { SUB_BUDGET = 16 << 20 };
 static size_t sub_read;
 
+/* The agent files of subagents dir written since tmin into sv[256], their
+** count.
+** shortcut: the first 256 files written since tmin; more leave an owner
+** unknown, raise it if sessions ever keep that many alive */
+static int
+sub_list(const char *dir, struct sub *sv, time_t tmin)
+{
+	struct dirent *e;
+	struct stat st;
+	size_t el;
+	int n = 0, dfd;
+	DIR *d;
+
+	if (!(d = opendir(dir)))
+		return 0;
+	dfd = dirfd(d);
+	while (dfd >= 0 && n < 256 && (e = readdir(d)))
+		if ((el = strlen(e->d_name)) > 12 && el - 12 < sizeof sv->id &&
+		    !strncmp(e->d_name, "agent-", 6) &&
+		    !strcmp(e->d_name + el - 6, ".jsonl") &&
+		    !fstatat(dfd, e->d_name, &st, 0) && st.st_mtime >= tmin)
+		{
+			snprintf(sv[n].id, sizeof sv->id, "%.*s", (int)(el - 12),
+			         e->d_name + 6);
+			sv[n++].mt = st.st_mtime;
+		}
+	closedir(d);
+	return n;
+}
+
 static int
 shell_owner(const char *tp, const char *id, time_t t, time_t tmin,
             struct sub *sv, int *ns, char *agent, char *adesc, size_t adcap,
             char *desc, size_t dcap)
 {
 	char dir[PATH_MAX], f[PATH_MAX + 100];
-	struct dirent *e;
-	struct stat st;
-	size_t l = strlen(tp), el;
+	size_t l = strlen(tp), r0;
 	int side, i, hit = 0;
-	size_t r0;
-	DIR *d;
 
 	if (tx_shell(tp, id, t, &side, desc, dcap))
 		return side ? 3 : 1;
 	if (l < 7 || snprintf(dir, sizeof dir, "%.*s/subagents", (int)(l - 6),
 	                      tp) >= (int)sizeof dir)
 		return 0;
-	/* shortcut: the first 256 files written since tmin; more leave an
-	** owner unknown, raise it if sessions ever keep that many alive */
-	if (*ns < 0 && (*ns = 0, d = opendir(dir)))
-	{
-		int dfd = dirfd(d);
-
-		while (dfd >= 0 && *ns < 256 && (e = readdir(d)))
-			if ((el = strlen(e->d_name)) > 12 && el - 12 < sizeof sv->id &&
-			    !strncmp(e->d_name, "agent-", 6) &&
-			    !strcmp(e->d_name + el - 6, ".jsonl") &&
-			    !fstatat(dfd, e->d_name, &st, 0) && st.st_mtime >= tmin)
-			{
-				snprintf(sv[*ns].id, sizeof sv->id, "%.*s", (int)(el - 12),
-				         e->d_name + 6);
-				sv[(*ns)++].mt = st.st_mtime;
-			}
-		closedir(d);
-	}
+	if (*ns < 0)
+		*ns = sub_list(dir, sv, tmin);
 	for (i = 0; i < *ns && sub_read < SUB_BUDGET; i++)
 		if (sv[i].mt >= t && snprintf(f, sizeof f, "%s/agent-%s.jsonl", dir,
 		                              sv[i].id) < (int)sizeof f)
@@ -7510,15 +7520,26 @@ shell_owner(const char *tp, const char *id, time_t t, time_t tmin,
 ** itself, as a foreground Bash call looks. So only a child whose eval'd
 ** command equals a Monitor tool_use's input.command, started from that
 ** call's timestamp to 10 s past its result (which names the task id), is
-** one; see mon_shells. */
+** one; see mon_shells. A subagent's Monitor (#759): agent its agentId,
+** adesc its meta's description ("" for a main one). */
 struct shl { long pid, pgid; time_t t; int mon;
-             char id[64], cmd[201], out[PATH_MAX], desc[201]; };
+             char id[64], cmd[201], out[PATH_MAX], desc[201], agent[64],
+                  adesc[201]; };
 
-/* A Monitor tool_use of the main transcript (#725): tu its id, tsu its
-** line's timestamp (ms), tsr its result's (s, -1 none yet), task the id
-** that result names ("" none), cmd its input.command (malloc'd). */
-struct mtu { long long tsu; long tsr; char tu[128], task[64], desc[201];
-             char *cmd; };
+/* A Monitor tool_use of the main transcript (#725), or of a subagent's
+** (#759, ag its agentId, "" main): tu its id, tsu its line's timestamp
+** (ms), tsr its result's (s, -1 none yet), task the id that result names
+** ("" none), cmd its input.command (malloc'd). */
+struct mtu { long long tsu; long tsr; char tu[128], task[64], desc[201],
+             ag[64]; char *cmd; };
+
+/* 1 when a child running cmd, started at t, fits Monitor call m */
+static int
+mtu_fits(const struct mtu *m, const char *cmd, time_t t)
+{
+	return m->cmd && *m->task && !strcmp(m->cmd, cmd) &&
+	       (long long)t >= m->tsu / 1000 && (long)t <= m->tsr + 10;
+}
 
 /* String token `tok` decoded into a malloc'd string, NULL none. */
 static char *
@@ -7565,10 +7586,11 @@ mtu_of(struct mtu *mv, int *nm, const char *tu, int add)
 ** result only for a kept tool_use, so unrelated Monitor calls take no slot.
 ** A call of cm[j] dropped by the cap sets ov[j]: its children get null ids.
 ** shortcut: 64 kept calls (same-command Monitor calls); raise mv and c when
-** a session arms more of one command. */
+** a session arms more of one command. ag: the agentId a subagent file tp
+** is of, kept calls get it ("" the main transcript). */
 static void
 tx_monitors(const char *tp, time_t t, struct mtu *mv, int *nm,
-            char *const *cm, int ncm, char *ov)
+            char *const *cm, int ncm, char *ov, const char *ag)
 {
 	enum { BACK = 64 << 10, FWD = 1 << 20, MAX = 4 << 20 };
 	static char *b;	/* one window for every call, kept to the exit */
@@ -7643,6 +7665,7 @@ more:
 					}
 					m->tsu = tsu;
 					m->cmd = cmd;
+					snprintf(m->ag, sizeof m->ag, "%s", ag);
 					(void)json_cut(&p, jfield(&p, jfield(&p, i, "input"),
 					               "description"), m->desc, sizeof m->desc);
 				}
@@ -7694,8 +7717,10 @@ out:
 ** child start then pid) when those children and the tool_uses they could
 ** be are as many and each k-th fits the k-th; else a child that fits only
 ** one tool_use no other child fits gets its id, the rest "" (null).
-** shortcut: the main transcript only, a subagent's Monitor is left out;
-** walk subagents/ as shell_owner does if they ever matter. */
+** A child no main call fits may be a subagent's (#759): the subagent
+** files written since 10 s before its start are searched the same way,
+** their reads charged to SUB_BUDGET, and every child is paired over the
+** calls of all; a subagent's call sets the row's agent. */
 static void
 mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
            struct shl *sh, int *ns, int show)
@@ -7705,10 +7730,13 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 	struct { long pid; time_t t; char *cmd; int u, fit; unsigned long long e; }
 	    c[64];
 	char root[PATH_MAX], f[PATH_MAX], rp[PATH_MAX], **v, *cm[64];
+	char dir[PATH_MAX], af[PATH_MAX + 100];
 	char ov[64] = {0};	/* a call of c[i]'s command dropped by the cap */
+	struct sub sv[256];
 	const char *sl, *se;
 	time_t tl;
-	int nc = 0, nm = 0, i, j, k, q, w, ev, ok;
+	size_t r0, l = tp ? strlen(tp) : 0;
+	int nc = 0, nm = 0, nsv = -1, i, j, k, q, w, ev, ok;
 
 	for (i = 1; tp && i < n && nc < 64; i++)
 	{
@@ -7738,7 +7766,42 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 				j = i;
 		if (j < 0)
 			break;
-		tx_monitors(tp, tl = c[j].t, mv, &nm, cm, nc, ov);
+		tx_monitors(tp, tl = c[j].t, mv, &nm, cm, nc, ov, "");
+	}
+	/* the subagents' calls (#759), for the starts of children no main
+	** call fits, newest first as shells spend the budget; only its first
+	** half (a window reads at most 4 MB), so foreground Bash calls
+	** (children no call fits either) leave the shells' owners some */
+	*dir = '\0';
+	if (l > 6 && snprintf(dir, sizeof dir, "%.*s/subagents", (int)(l - 6),
+	                      tp) >= (int)sizeof dir)
+		*dir = '\0';
+	for (tl = 0, i = 0; *dir && i < nc; i++)
+	{
+		for (k = 0; k < nm && !c[i].fit; k++)
+			c[i].fit = mtu_fits(&mv[k], c[i].cmd, c[i].t);
+		if (!c[i].fit && (!tl || c[i].t < tl))
+			tl = c[i].t;	/* the oldest such start */
+	}
+	if (tl)
+		nsv = sub_list(dir, sv, tl - 10);
+	for (tl = 0; nsv > 0; )
+	{
+		for (j = -1, i = 0; i < nc; i++)
+			if (!c[i].fit && (!tl || c[i].t < tl) &&
+			    (j < 0 || c[i].t > c[j].t))
+				j = i;
+		if (j < 0)
+			break;
+		tl = c[j].t;
+		for (k = 0; k < nsv && sub_read < SUB_BUDGET / 2; k++)
+			if (sv[k].mt >= tl - 10 && snprintf(af, sizeof af,
+			    "%s/agent-%s.jsonl", dir, sv[k].id) < (int)sizeof af)
+			{
+				r0 = tx_read;
+				tx_monitors(af, tl, mv, &nm, cm, nc, ov, sv[k].id);
+				sub_read += tx_read - r0;
+			}
 	}
 	for (i = 0; i < nc; i++)	/* a dropped call: no id guessed */
 		for (j = 0; j < nc; j++)
@@ -7746,10 +7809,8 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 				ov[i] = 1;
 	/* the tool_uses each child fits: bit k for mv[k] */
 	for (i = 0; i < nc; i++)
-		for (c[i].e = 0, k = 0; k < nm; k++)
-			if (mv[k].cmd && *mv[k].task && !strcmp(mv[k].cmd, c[i].cmd) &&
-			    (long long)c[i].t >= mv[k].tsu / 1000 &&
-			    (long)c[i].t <= mv[k].tsr + 10)
+		for (c[i].e = 0, c[i].fit = 0, k = 0; k < nm; k++)
+			if (mtu_fits(&mv[k], c[i].cmd, c[i].t))
 				c[i].e |= 1ULL << k, c[i].fit++;
 	for (i = 0; i < nc; i++)
 	{
@@ -7818,6 +7879,12 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 			{
 				snprintf(x.id, sizeof x.id, "%s", mv[c[i].u].task);
 				snprintf(x.desc, sizeof x.desc, "%s", mv[c[i].u].desc);
+				if (*mv[c[i].u].ag && *dir)
+				{
+					snprintf(x.agent, sizeof x.agent, "%s", mv[c[i].u].ag);
+					(void)sub_meta(dir, x.agent, x.adesc, sizeof x.adesc,
+					               NULL, NULL, NULL, NULL);
+				}
 				if (show && sl && snprintf(f, sizeof f, "%s/claude-%ld/%.*s/%s"
 				    "/tasks/%s.output", root, (long)getuid(), (int)(se - sl),
 				    sl, sid, x.id) < (int)sizeof f && realpath(f, rp))
@@ -7885,7 +7952,7 @@ claude_shells(long pid, const char *sid, const char *tp, struct shl *sh,
 			continue;	/* a shell's child, or gone */
 		x.pgid = (long)getpgid((pid_t)x.pid);
 		snprintf(x.out, sizeof x.out, "%s", path);
-		x.cmd[0] = x.desc[0] = '\0';
+		x.cmd[0] = x.desc[0] = x.agent[0] = x.adesc[0] = '\0';
 		x.mon = 0;
 		if (show && (v = proc_argv(x.pid)))	/* the count needs no argv */
 		{
@@ -7967,6 +8034,15 @@ put_shells(long pid, const char *sid, const char *tp, int show,
 		printf(",\"pgid\":%ld", sh[i].pgid);
 		if (sh[i].mon)
 		{
+			if (*sh[i].agent)	/* a subagent's (#759), as on a Bash shell */
+			{
+				fputs(",\"agent\":", stdout), put_json_str(sh[i].agent);
+				if (ag && *nag < 64)
+					snprintf(ag[(*nag)++], 64, "%s", sh[i].agent);
+				if (*sh[i].adesc)
+					fputs(",\"agent_description\":", stdout),
+					put_json_str(sh[i].adesc);
+			}
 			if (*sh[i].desc)
 				fputs(",\"description\":", stdout), put_json_str(sh[i].desc);
 			fputs(",\"monitor\":true}", stdout);
