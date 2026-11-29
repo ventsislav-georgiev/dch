@@ -7,8 +7,8 @@ session's schedules and caches the pending count in <sock>.schedules;
 Covered: a live (fake) Claude whose transcript has 1 pending cron (another
 deleted) -> "schedules":1, what `--xray <n> --schedules --json` lists as
 pending, with no questions_command set; a new cron -> 2 at the next tick;
-an unchanged transcript (same inode, size, mtime) is not read again; a
-shell -> 0; before the first run (long tick) and after a manual
+an unchanged transcript (same inode, size, mtime) is not read again; the
+transcript renamed away -> no key (#773); a shell -> 0; before the first run (long tick) and after a manual
 --schedules read: no key.
 DCH_QUESTIONS_TICK_MS (test-only) shortens the tick. Temp HOME, DCH_CONFIG,
 runtime dir.
@@ -123,6 +123,11 @@ def live_claude():
     os.utime(path, (NOW + 5, NOW + 5))
     got = until(n, lambda x: x.get("schedules") == 3)
     check("its mtime moved: read again -> 3", got.get("schedules") == 3, got)
+    # #773: no corpus any more: the stale count goes, missing is unknown
+    os.rename(path, path + ".away")
+    got = until(n, lambda x: "schedules" not in x)
+    check("transcript renamed away -> no key (#773)",
+          got.get("name") == n and "schedules" not in got, got)
 
 
 def shells():

@@ -18000,6 +18000,8 @@ xr_tasks_none(const char *session, const char *sid, const char *warn)
 }
 
 static int xr_sc_pass;
+/* #773: the pass stored a count, or kept a fresh one */
+static int xr_sc_kept;
 static int xr_sc_fresh(const struct stat *st, const char *cwd, int live,
                        char *k, size_t cap);
 static void xr_sc_store(size_t n, const char *k, long long until);
@@ -18021,7 +18023,10 @@ xr_tasks_file(const char *path, const struct stat *st, int codex,
 
 	if (live >= 0 && xr_sc_pass &&
 	    xr_sc_fresh(st, codex ? NULL : cwd, live, key, sizeof key))
+	{
+		xr_sc_kept = 1;
 		return 0;	/* #766: the stored count stands, nothing read */
+	}
 	if ((fd = xr_seam_open(path, st)) < 0)	/* there but unreadable: 3 */
 		return errno == EACCES || errno == EPERM || errno == EIO
 		       ? xr_failed() : xr_tasks_none(session, sid, warn);
@@ -18312,6 +18317,7 @@ xr_sc_store(size_t n, const char *k, long long until)
 	int len = k ? snprintf(b, sizeof b, "%zu\nk %s %lld\n", n, k, until)
 	          : snprintf(b, sizeof b, "%zu\n", n);
 
+	xr_sc_kept = 1;
 	if (len > 0 && len < (int)sizeof b)
 		xr_side_store(".schedules", b, len);
 }
@@ -21344,6 +21350,16 @@ xray_main(int argc, char **argv)
 	{
 		xr_sc_pass = 1;
 		(void)xr_list_q(&t, XCMD_TASK, 1);
+		/* #773: no corpus or a failed read: the old count goes, missing
+		** is unknown */
+		if (!xr_sc_kept && xr_qs_sock)
+		{
+			char p[1100];
+
+			if (snprintf(p, sizeof p, "%s.schedules", xr_qs_sock) <
+			    (int)sizeof p)
+				unlink(p);
+		}
 	}
 	hrec_free(r, nr);
 	return rc;
