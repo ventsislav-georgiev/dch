@@ -23,7 +23,7 @@ the real one is attached too. Self-isolating (own XDG_RUNTIME_DIR).
 
 Run:  python3 tests/scrollback_test.py            (uses ./dch)
 """
-import os, pty, sys, time, json, fcntl, struct, termios, socket, select
+import os, sys, time, json, fcntl, struct, termios, socket, select
 import shutil, signal, tempfile, threading, subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -194,13 +194,28 @@ class OldMaster:
 _procs = []  # keep Popen objects alive: stop() reaps by pid, no ResourceWarning
 
 
+def openpty():
+    # #761: on macOS runners (lite only) the first openpty here failed 3
+    # times with the suite holding at most ~64 of 511 ptys and no master
+    # leaked, so it is no exhaustion by the suite: retry a few times and log
+    # the real errno (pty.openpty() hid it behind "out of pty devices").
+    for n in range(5):
+        try:
+            return os.openpty()
+        except OSError as e:
+            print("  note: openpty try %d failed: %r" % (n + 1, e), flush=True)
+            if n == 4:
+                raise
+            time.sleep(0.5)
+
+
 def client(args, cols=40, rows=10, env=None):
     # openpty + Popen, no fork from Python (forkpty() fails with EBADF once
     # a thread exists). Sized on the slave before exec: set from the parent
     # after, it races the client's first REDRAW (a 0x0 one, then a WINCH).
     # No preexec_fn (unsafe with threads), so no TIOCSCTTY: the child gets a
     # new session but no controlling tty; dch only uses fds 0/1/2.
-    master, slave = pty.openpty()
+    master, slave = openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, ws(cols, rows))
     try:
         p = subprocess.Popen([DCH, "-E"] + args, env=env or ENV,
