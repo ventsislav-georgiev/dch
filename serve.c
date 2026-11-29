@@ -1012,6 +1012,7 @@ ls_shared(long max_age)
 	struct stat st;
 	struct timespec ts;
 	ssize_t n;
+	long age;
 	int lk, fd, i;
 
 	lk = ls_open(".serve-ls.lock", O_RDWR | O_CREAT);
@@ -1033,14 +1034,14 @@ ls_shared(long max_age)
 		{
 			n = read(fd, buf, (size_t)st.st_size);
 #ifdef __APPLE__
-			if (n == st.st_size &&
-			    (ts.tv_sec - st.st_mtimespec.tv_sec) * 1000L +
-			    (ts.tv_nsec - st.st_mtimespec.tv_nsec) / 1000000L < max_age)
+			age = (ts.tv_sec - st.st_mtimespec.tv_sec) * 1000L +
+			      (ts.tv_nsec - st.st_mtimespec.tv_nsec) / 1000000L;
 #else
-			if (n == st.st_size &&
-			    (ts.tv_sec - st.st_mtim.tv_sec) * 1000L +
-			    (ts.tv_nsec - st.st_mtim.tv_nsec) / 1000000L < max_age)
+			age = (ts.tv_sec - st.st_mtim.tv_sec) * 1000L +
+			      (ts.tv_nsec - st.st_mtim.tv_nsec) / 1000000L;
 #endif
+			/* a file from the future (the clock stepped back) is stale */
+			if (n == st.st_size && age >= 0 && age < max_age)
 			{
 				buf[n] = '\0';
 				ls = buf;
