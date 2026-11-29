@@ -230,19 +230,19 @@ print(json.dumps({"id": "g", "title": "G", "description": 5}))
     t = {l["task"]["id"]: l["task"] for l in ls if "task" in l}
     raw = {l["task"]["id"]: list(l["task"]) for l in ls if "task" in l}
     check("task description: passed whole, key order note, description",
-          len(t) == 7 and t["a"]["description"] == "whole\nline two \u00e9" and
+          len(t) == 7 and t["a"].get("description", "MISSING") == "whole\nline two \u00e9" and
           "cut" not in t["a"] and
           raw["a"][raw["a"].index("note") + 1] == "description", (out, err))
     check("task description: over 16 KB cut on a UTF-8 boundary, then cut",
-          len(t["b"]["description"].encode()) == 16384 and
-          set(t["b"]["description"]) == {"\u00e9"} and
+          len(t["b"].get("description", "MISSING").encode()) == 16384 and
+          set(t["b"].get("description", "MISSING")) == {"\u00e9"} and
           raw["b"][raw["b"].index("description") + 1] == "cut" and
-          t["b"]["cut"] is True, (out[:300], err))
+          t["b"].get("cut") is True, (out[:300], err))
     check("task description: the command's own cut:true kept, false none",
-          t["c"]["cut"] is True and "cut" not in t["d"] and
+          t["c"].get("cut") is True and "cut" not in t["d"] and
           raw["c"][raw["c"].index("description") + 1] == "cut", (out, err))
     check("task description: absent, blank or not text -> null, no cut",
-          all(t[k]["description"] is None and "cut" not in t[k]
+          all(t[k].get("description", "MISSING") is None and "cut" not in t[k]
               for k in "efg"), (out, err))
 
 
