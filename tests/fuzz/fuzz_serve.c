@@ -226,7 +226,8 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 
 	if (fl < 0)
 		return;
-	if (ac < 2 || ac > CTL_ARGV_MAX ||
+	if (ac < 1 || (ac < 2 && strcmp(av[0], "--ls-json")) ||
+	    ac > CTL_ARGV_MAX ||
 	    (!ctl_known(av[0]) && strcmp(av[0], "--xray")) ||
 	    kind[0] != CK_VERB ||
 	    (fl & ~(CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_NOCAP |

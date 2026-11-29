@@ -253,6 +253,42 @@ def main():
               got == ("ran", loc.returncode, None, loc.stdout, loc.stderr)
               and (not mirror or got[1] == 0), (got, loc))
 
+        # #778: a bare --ls-json (argc 1: the phone's Agents/Shells tabs)
+        # runs read only (svx runs no Claude: no subagents/shells); two within WATCH_REUSE_MS share one run of dch --ls-json
+        def lsm():
+            f = [os.path.join(r, "-") for r, _, fs in os.walk(tmp)
+                 if ".serve-ls.json" in fs]
+            return [os.stat(x[:-1] + ".serve-ls.json").st_mtime_ns
+                    for x in f]
+        lsr, lsmt = [], []
+        for _ in range(2):
+            lsr.append(ctl1(port, ["--ls-json"]))
+            lsmt.append(lsm())
+        try:
+            rows = {r["name"]: r for r in json.loads(lsr[0][3])}
+        except (ValueError, TypeError, KeyError, IndexError):
+            rows = {}
+        chk("serve: ctl --ls-json answers the session rows, exit 0",
+            lsr[0][:3] == ("ran", 0, None) and "svx" in rows,
+            (lsr[0][:3], rows.get("svx", sorted(rows))))
+        chk("serve: a second ctl --ls-json within 1.5 s shares the run",
+            lsr[1] == lsr[0] and len(lsmt[0]) == 1 and lsmt[1] == lsmt[0] and
+            text(log).count("ctl --ls-json (shared list)") >= 2 and
+            " ctl --ls-json  (pid" not in text(log), (lsmt, text(log)[-600:]))
+        lsn = text(log).count("ctl --ls-json (shared list)")
+        for a, why in ((["--remote"], "--remote is not allowed with "
+                        "--ls-json"),
+                       (["--follow"], "--follow is not allowed with "
+                        "--ls-json"),
+                       (["x"], "unexpected x after --ls-json"),
+                       (["--json"], "--json is not allowed with --ls-json")):
+            got = ctl1(port, ["--ls-json"] + a)
+            chk("serve: ctl --ls-json %s refused: %s" % (a[0], why),
+                got == ("refused", why), got)
+        check("serve: ...and no --ls-json ran for them",
+              text(log).count("ctl --ls-json (shared list)") == lsn and
+              " ctl --ls-json  (pid" not in text(log))
+
         def follow(s, extra=()):
             send(s, 0x30, {"argv": ["--xray", "svx", "--follow", "--json"] +
                            list(extra)})

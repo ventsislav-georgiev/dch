@@ -1639,6 +1639,8 @@ static void
 on_ctl(struct conn *c, const unsigned char *p, size_t n)
 {
 	char why[200], cwd[PATH_MAX], **av = NULL, *argv[CTL_ARGV_MAX + 2];
+	char *ls = NULL;
+	size_t lsn = 0, o;
 	struct stat st;
 	int ac, fl, po[2] = { -1, -1 }, pe[2] = { -1, -1 }, k;
 	int pi[2] = { -1, -1 }, sx = -1;
@@ -1667,6 +1669,24 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 		snprintf(why, sizeof why, "no such directory");
 	else
 		why[0] = '\0';
+	/* #778: a bare --ls-json from the list streams' shared run, framed as
+	** its child's would be (0x31s, exit 0); on any failure, the child */
+	if (!why[0] && ac == 1 && (ls = ls_shared(WATCH_REUSE_MS)) &&
+	    (lsn = strlen(ls)) <= g_ctl_cap)
+	{
+		for (o = 0; o < lsn; o += CTL_CHUNK)
+			out_frame(c, 0x31, ls + o,
+			          lsn - o < CTL_CHUNK ? lsn - o : CTL_CHUNK);
+		out_frame(c, 0x33, "{\"exit\":0}", 10);
+		slog("%s: ctl --ls-json (shared list), done", c->ipstr);
+		free(ls);
+		free(av);
+		c->closing = 0;
+		c->ctl = -1;
+		c->last_frame = now_ms();
+		return;
+	}
+	free(ls);
 	if (!why[0])
 	{
 		argv[0] = dch_exe;
@@ -1757,7 +1777,8 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 		slog("%s: ctl %s %s --ref %s (pid %ld)", c->ipstr, av[0], av[1],
 		     av[sx], (long)pid);
 	else
-		slog("%s: ctl %s %s (pid %ld)", c->ipstr, av[0], av[1], (long)pid);
+		slog("%s: ctl %s %s (pid %ld)", c->ipstr, av[0], ac > 1 ? av[1] : "",
+		     (long)pid);
 	if (c->ctl_follow)
 		notify('F', av[1]);
 	free(av);
