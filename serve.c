@@ -1008,35 +1008,18 @@ ls_open(const char *name, int flags)
 	return fd;
 }
 
-/* The list run, shared by every serve process: under an flock on
-** .serve-ls.lock the first caller runs `dch --ls-json` and writes it to
-** .serve-ls.json (temp + rename); one younger than max_age ms is read
-** instead, so streams due together cost one run per poll. A busy lock is
-** retried for 10 s (once for max_age 0, which never reads the cache), then
-** the run is unshared. Output, or NULL. */
+/* .serve-ls.json when younger than max_age ms, or NULL. */
 static char *
-ls_shared(long max_age)
+ls_cache(long max_age)
 {
 	char *ls = NULL, *buf;
-	char tp[PATH_MAX], fp[PATH_MAX];
 	struct stat st;
 	struct timespec ts;
 	ssize_t n;
 	long age;
-	int lk, fd, i;
+	int fd;
 
-	lk = ls_open(".serve-ls.lock", O_RDWR | O_CREAT);
-	for (i = 0; lk >= 0 && flock(lk, LOCK_EX | LOCK_NB) != 0; i++)
-		if (errno != EWOULDBLOCK || i >= 200 || max_age <= 0)
-		{
-			close(lk);
-			lk = -1;
-		}
-		else
-			usleep(50000);
-	if (lk < 0)
-		return ls_run();
-	if (max_age > 0 && (fd = ls_open(".serve-ls.json", O_RDONLY)) >= 0)
+	if ((fd = ls_open(".serve-ls.json", O_RDONLY)) >= 0)
 	{
 		clock_gettime(CLOCK_REALTIME, &ts);
 		if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < SB_LIMIT &&
@@ -1061,6 +1044,41 @@ ls_shared(long max_age)
 		}
 		close(fd);
 	}
+	return ls;
+}
+
+/* The list run, shared by every serve process: under an flock on
+** .serve-ls.lock the first caller runs `dch --ls-json` and writes it to
+** .serve-ls.json (temp + rename); one younger than max_age ms is read
+** instead, so streams due together cost one run per poll. A busy lock is
+** retried tries x 50 ms (once for max_age 0, which never reads the cache);
+** while it is busy a young .serve-ls.json is read unlocked (rename makes
+** that safe), else after the wait the run is unshared and never written. Output, or NULL. */
+static char *
+ls_shared(long max_age, int tries)
+{
+	char *ls = NULL;
+	char tp[PATH_MAX], fp[PATH_MAX];
+	ssize_t n;
+	int lk, fd, i;
+
+	lk = ls_open(".serve-ls.lock", O_RDWR | O_CREAT);
+	for (i = 0; lk >= 0 && flock(lk, LOCK_EX | LOCK_NB) != 0; i++)
+		/* busy: a young cache answers now, without waiting the holder out */
+		if (errno != EWOULDBLOCK || i >= tries || max_age <= 0 ||
+		    (i == 0 && (ls = ls_cache(max_age))))
+		{
+			close(lk);
+			lk = -1;
+		}
+		else
+			usleep(50000);
+	if (ls)
+		return ls;
+	if (max_age > 0)
+		ls = ls_cache(max_age);
+	if (lk < 0)
+		return ls ? ls : ls_run();
 	if (!ls && (ls = ls_run()))
 	{
 		if (snprintf(tp, sizeof tp, "%s/.serve-ls.%ld.tmp", dch_sock_dir(),
@@ -1085,7 +1103,7 @@ ls_shared(long max_age)
 static int
 list_payload(struct sb *b, long max_age)
 {
-	char *ls = ls_shared(max_age);
+	char *ls = ls_shared(max_age, 200);
 	int rc = -1;
 
 	if (ls)
@@ -1671,7 +1689,7 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 		why[0] = '\0';
 	/* #778: a bare --ls-json from the list streams' shared run, framed as
 	** its child's would be (0x31s, exit 0); on any failure, the child */
-	if (!why[0] && ac == 1 && (ls = ls_shared(WATCH_REUSE_MS)) &&
+	if (!why[0] && ac == 1 && (ls = ls_shared(WATCH_REUSE_MS, 30)) &&
 	    (lsn = strlen(ls)) <= g_ctl_cap)
 	{
 		for (o = 0; o < lsn; o += CTL_CHUNK)
