@@ -260,6 +260,9 @@ def main():
                  if ".serve-ls.json" in fs]
             return [os.stat(x[:-1] + ".serve-ls.json").st_mtime_ns
                     for x in f]
+        # a shared run younger than 1.5 s may predate svx's --spawn: let
+        # it age out, so the pair's first call runs (or reads) a list with svx
+        time.sleep(1.6)
         lsr, lsmt = [], []
         for _ in range(2):
             lsr.append(ctl1(port, ["--ls-json"]))
