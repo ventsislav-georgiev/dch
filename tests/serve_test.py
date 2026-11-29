@@ -1846,6 +1846,73 @@ def main():
                                 timeout=20)
             check("--bind %s refused (Q13)" % bad,
                   p2.returncode == 2 and "unicast" in p2.stderr)
+        # --- #757: watch streams share one --ls-json run per poll ---------
+        wd7 = os.path.join(tmp, "w757")
+        os.makedirs(wd7)
+        lsl = os.path.join(wd7, "runs")
+        with open(os.path.join(wd7, "dch"), "w") as f:
+            f.write('#!/bin/sh\n[ "$1" = --ls-json ] && echo x >> "%s"\n'
+                    'exec "%s" "$@"\n' % (lsl, DCH))
+        os.chmod(os.path.join(wd7, "dch"), 0o755)
+        e7 = dict(benv, PATH=wd7 + ":" + env["PATH"])
+
+        def watchers(port, n):
+            ws = []
+            for i in range(n):
+                w = conn(port)
+                w.settimeout(0.3)
+                send(w, 0x2e, {"device_id": "t757-%d" % i})
+                ws.append(w)
+            return ws
+
+        def got_list(w, wait):
+            end = time.time() + wait
+            while time.time() < end:
+                try:
+                    t, pl = frame(w)
+                except (socket.timeout, EOFError):
+                    continue
+                if t == 0x11:
+                    return pl
+            return None
+        p7, port7, _ = serve(argv0="dch", e=e7)
+        ws = watchers(port7, 3)
+        for w in ws:
+            got_list(w, 3)
+        time.sleep(6)
+        runs = len(text(lsl).split())
+        check("#757: 3 watch streams for ~6 s share one --ls-json run per "
+              "poll (about 4 runs, not about 12)", 2 <= runs <= 6, runs)
+        subprocess.run([DCH, "--spawn", "svc-757", "sleep", "600"], env=env,
+                       capture_output=True, timeout=10)
+        check("#757: a list change reaches every stream within one poll "
+              "period", all(b"svc-757" in (got_list(w, 3.5) or b"")
+                            for w in ws))
+        for w in ws:
+            w.close()
+        stop(p7)
+        subprocess.run([DCH, "-k", "svc-757"], env=env, capture_output=True,
+                       timeout=10)
+        sd7 = [os.path.dirname(os.path.join(r, n)) for r, _, fs in
+               os.walk(tmp) for n in fs if n == ".serve-ls.lock"]
+        check("#757: the cache sits in the runtime dir, mode 0600",
+              len(sd7) == 1 and os.stat(os.path.join(
+                  sd7[0], ".serve-ls.json")).st_mode & 0o777 == 0o600, sd7)
+        if len(sd7) == 1:
+            victim = os.path.join(wd7, "victim")
+            open(victim, "w").close()
+            os.unlink(os.path.join(sd7[0], ".serve-ls.json"))
+            os.symlink(victim, os.path.join(sd7[0], ".serve-ls.json"))
+            os.unlink(os.path.join(sd7[0], ".serve-ls.lock"))
+            os.mkfifo(os.path.join(sd7[0], ".serve-ls.lock"))
+            p7, port7, _ = serve(argv0="dch", e=e7)
+            ws = watchers(port7, 1)
+            check("#757: a planted symlink (cache) and FIFO (lock) are "
+                  "ignored: the snapshot still comes, nothing written "
+                  "through them", got_list(ws[0], 8) is not None and
+                  os.path.getsize(victim) == 0)
+            ws[0].close()
+            stop(p7)
         hold = socket.socket()
         hold.bind(("127.0.0.1", 0))
         hold.listen(1)
