@@ -1424,6 +1424,30 @@ def main():
               % (sorted(g3), sorted(g4)),
               list(g3) == ["aRUN"] and g4 == g2 and
               not os.path.islink(sdc) and open(fp).read() == forged)
+        # #786: a second session's dir past SD_MAX (131072 names of 63
+        # bytes, 8 MB with their newlines) is left out, and is no change:
+        # the file is not rewritten while the in-cap one stays kept
+        sb_sid = "78678678-6786-7867-8678-678678678678"
+        sbd = os.path.join(os.path.dirname(transcript(sb_sid)), sb_sid,
+                           "subagents")
+        os.makedirs(sbd)
+        for k in range(131072):
+            open(os.path.join(sbd, "agent-%063d.jsonl" % k), "w").close()
+        record(spawn("tt-sb786", "/bin/sh", "-c", "sleep 600"), sb_sid)
+        time.sleep(3.1)	# the dir's last change 2 s old
+        rows()
+        s1 = os.stat(sdc)
+        rows()
+        s2, c2 = os.stat(sdc), cached() or {}
+        check("#786: a dir past the caps: .subdirs not rewritten (ino %d -> "
+              "%d, mtime %d -> %d), the in-cap dir kept, the big one not "
+              "(%s)" % (s1.st_ino, s2.st_ino, s1.st_mtime_ns, s2.st_mtime_ns,
+                        sorted(c2)),
+              (s1.st_ino, s1.st_mtime_ns) == (s2.st_ino, s2.st_mtime_ns) and
+              sad in c2 and sbd not in c2)
+        run("-k", "tt-sb786")
+        for fn in os.listdir(sbd):
+            os.unlink(os.path.join(sbd, fn))
         for fn in os.listdir(sad):
             os.unlink(os.path.join(sad, fn))
         # #758: a background one is aligned like a running one

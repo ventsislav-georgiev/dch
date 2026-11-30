@@ -7472,13 +7472,13 @@ static size_t sub_read;
 ** is only trusted as a regular file of ours, no symlink, under SD_MAX;
 ** anything it does not parse as is dropped whole (a full scan). */
 struct sfile { char id[64]; time_t mt, bt; int ok, reg; };
-struct sdir { char *path; long long key[6]; int n, used, stat, keep;
+struct sdir { char *path; long long key[6]; int n, used, stat, keep, ld, wr;
               struct sfile *f; };
 /* SD_NAMES caps the names of one load (88 bytes each: 23 MB); a file
 ** declaring more is dropped whole, and sd_save writes no more */
 enum { SD_MAX = 8 << 20, SD_NAMES = SD_MAX / 32 };
 static struct sdir *sdv;
-static int sdn, sd_state;	/* 1 loaded, 2 loaded and to be written */
+static int sdn, sd_state;	/* 1 loaded, 2 none or bad: to be written */
 static int sd_pass;	/* in one --ls-json: a dir's stats are reused */
 
 #ifdef __APPLE__
@@ -7531,7 +7531,7 @@ sd_load(void)
 			*nl = '\0';
 			d.path = strdup(q);
 			d.f = calloc((size_t)d.n + 1, sizeof *d.f);
-			d.keep = 1;
+			d.keep = d.ld = 1;	/* ld: in the file (2 once rescanned) */
 			sdv[sdn++] = d;
 			if (!d.path || !d.f)
 				bad = 1;
@@ -7568,10 +7568,30 @@ sd_save(void)
 	int i, j, fd, nn = 0;
 
 	sd_pass = 0;
-	for (i = 0; i < sdn && sd_state == 1; i++)
-		if (!sdv[i].used)
-			sd_state = 2;	/* a transcript gone: dropped */
-	if (sd_state != 2 || !*sock_dir ||
+	/* written only when the set to write differs from the file's (a dir
+	** gone, rescanned or newly kept; #786: one past the caps, never in
+	** the file, is no change) or the file did not load (sd_state 2) */
+	for (i = 0; i < sdn; i++)
+	{
+		struct sdir *d = &sdv[i];
+		size_t dw = strlen(d->path) + 64;
+
+		for (j = 0; j < d->n; j++)
+			dw += strlen(d->f[j].id) + 1;
+		/* shortcut: dirs past SD_MAX bytes or SD_NAMES names in all are
+		** left out (scanned every call), raise both if sessions ever keep
+		** 200k+ agent files; a skipped dir does not count, so a
+		** smaller later one is still kept */
+		d->wr = d->used && d->keep && !strchr(d->path, '\n') &&
+		        w + dw < SD_MAX - 64 && nn + d->n <= SD_NAMES;
+		if (d->wr)
+			w += dw, nn += d->n;
+	}
+	for (i = 0; i < sdn && sdv[i].wr == sdv[i].ld; i++)
+		;
+	if (sd_state == 1 && i == sdn)
+		return;
+	if (!sd_state || !*sock_dir ||
 	    snprintf(tp, sizeof tp, "%s/.subdirs.%ld.tmp", sock_dir,
 	             (long)getpid()) >= (int)sizeof tp ||
 	    snprintf(fp, sizeof fp, "%s/.subdirs", sock_dir) >= (int)sizeof fp ||
@@ -7588,19 +7608,9 @@ sd_save(void)
 	for (i = 0; i < sdn; i++)
 	{
 		struct sdir *d = &sdv[i];
-		size_t dw = strlen(d->path) + 64;
 
-		for (j = 0; j < d->n; j++)
-			dw += strlen(d->f[j].id) + 1;
-		/* shortcut: dirs past SD_MAX bytes or SD_NAMES names in all are
-		** left out (scanned every call), raise both if sessions ever keep
-		** 200k+ agent files; a skipped dir does not count, so a
-		** smaller later one is still kept */
-		if (!d->used || !d->keep || strchr(d->path, '\n') ||
-		    w + dw >= SD_MAX - 64 || nn + d->n > SD_NAMES)
+		if (!d->wr)
 			continue;
-		w += dw;
-		nn += d->n;
 		fprintf(f, "%lld %lld %lld %lld %lld %lld %d %s\n", d->key[0],
 		        d->key[1], d->key[2], d->key[3], d->key[4], d->key[5],
 		        d->n, d->path);
@@ -7675,7 +7685,8 @@ sd_scan(const char *dir)
 		memcpy(n.key, k, sizeof k);
 		n.keep = SD_MT(st).tv_sec < time(NULL) - 2 &&
 		         SD_CT(st).tv_sec < time(NULL) - 2;
-		if (i < sdn)
+		if (i < sdn)	/* ld 2: in the file, now changed */
+			n.ld = sdv[i].ld ? 2 : 0,
 			free(sdv[i].path), free(sdv[i].f), sdv[i] = n;
 		else if ((nv = realloc(sdv, (size_t)(sdn + 1) * sizeof *sdv)))
 			(sdv = nv)[sdn++] = n;
@@ -7687,7 +7698,6 @@ sd_scan(const char *dir)
 			return NULL;
 		}
 		d = &sdv[i];
-		sd_state = 2;
 		closedir(dd);
 	}
 	else if (dfd >= 0)
