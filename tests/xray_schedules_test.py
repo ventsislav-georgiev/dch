@@ -585,6 +585,7 @@ def test_chain():
     History session holding a deleted twin of one of them"""
     cfg = os.path.join(HOME, ".claude")
     P, X = "check the deploy", "*/5 * * * *"
+    L = "review the daily spend " * 8   # 184 chars: the title is its 120
     # another session: the deleted twin of the live one's "solo" cron
     ocwd = "/home/demo/other"
     osid = "11111111-2222-4333-8444-5555555555db"
@@ -642,12 +643,18 @@ def test_chain():
                nxt=NOW + 300) +
           # its twin is deleted in another session only: no carry
           cron(B + 620, "s1", "5050aaaa", "solo", True, cr=X,
-               nxt=NOW + 300))
+               nxt=NOW + 300) +
+          # #804: re-created with the prompt's tail edited: still a chain
+          cron(B + 70, "e1", "eeee0001", L + " old tail", True, cr=X) +
+          [fire(B + 80, "eeee0001")] +
+          gone(B + 90, "e1d", "eeee0001") +
+          cron(B + 630, "e2", "eeee0002", L + " new, longer tail", True,
+               cr=X, nxt=NOW + 300))
     try:
         def ready():
             rc, h, rows, done, err, out = scheds(n)
             by = {x["id"]: x for x in rows if x}
-            return (by, out) if len(by) == 6 and h.get("live") else None
+            return (by, out) if len(by) == 8 and h.get("live") else None
         got = wait_for(ready, 10)
         by, out = got if got else ({}, None)
         c1, c2, c3 = (by.get(k, {}) for k in ("8b4b0001", "8b4b0002",
@@ -674,6 +681,10 @@ def test_chain():
               s1.get("status") == "pending" and s1.get("fires") == 0 and
               s1.get("last_fired") is None and s1.get("previous_id") is None,
               out)
+        e2 = by.get("eeee0002", {})
+        check("#804 chain: a prompt edited past its title still carries",
+              e2.get("fires") == 1 and e2.get("last_fired") == iso(B + 80)
+              and e2.get("previous_id") == "eeee0001", out)
         rc, h, rows, done, err, out = scheds("xs-other")
         check("chain: the other session's deleted twin unchanged",
               rc == 0 and len(rows) == 1 and rows[0]["fires"] == 2 and
