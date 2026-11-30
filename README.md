@@ -2469,8 +2469,8 @@ the host's dch does not know --tasks` (exit 1).
 (`ScheduleWakeup`) and Codex heartbeats, as JSON lines, and exits 0:
 ```json
 {"schema":1,"block":"schedules","session":"api","session_id":"…","source":"claude","live":true,"title":null,"partial":false}
-{"schedule":{"id":"3f9a12bc","kind":"cron","status":"pending","recurring":true,"cron":"*/10 * * * *","human":"every 10 minutes","durable":false,"prompt":"check CI on #812","reason":null,"created":"2026-11-27T08:00:00Z","next":"2026-11-27T08:10:00Z","last_fired":null,"expires":"2026-12-04T08:00:00Z","fires":0,"noop_streak":null,"chapter":"f1a2:4096","created_chapter":"f1a2:4096"}}
-{"schedule":{"id":"wakeup","kind":"wakeup","status":"pending","recurring":false,"cron":null,"human":"in 20m","durable":false,"prompt":"check again","reason":"waiting on the PR CI","created":"2026-11-27T08:05:00Z","next":"2026-11-27T08:25:00Z","last_fired":"2026-11-27T08:04:00Z","expires":null,"fires":14,"noop_streak":6,"chapter":"f1a2:8192","created_chapter":"f1a2:8192"}}
+{"schedule":{"id":"3f9a12bc","kind":"cron","status":"pending","recurring":true,"cron":"*/10 * * * *","human":"every 10 minutes","durable":false,"prompt":"check CI on #812","reason":null,"created":"2026-11-27T08:00:00Z","next":"2026-11-27T08:10:00Z","last_fired":null,"expires":"2026-12-04T08:00:00Z","fires":0,"noop_streak":null,"chapter":"f1a2:4096","created_chapter":"f1a2:4096","previous_id":null}}
+{"schedule":{"id":"wakeup","kind":"wakeup","status":"pending","recurring":false,"cron":null,"human":"in 20m","durable":false,"prompt":"check again","reason":"waiting on the PR CI","created":"2026-11-27T08:05:00Z","next":"2026-11-27T08:25:00Z","last_fired":"2026-11-27T08:04:00Z","expires":null,"fires":14,"noop_streak":6,"chapter":"f1a2:8192","created_chapter":"f1a2:8192","previous_id":null}}
 {"done":true,"count":2,"dropped":0}
 ```
 - **Rows.** One per id: a cron's `id` is its task id; the one `/loop`
@@ -2482,7 +2482,13 @@ the host's dch does not know --tasks` (exit 1).
   are ISO 8601 UTC or `null`. `fires` counts the fire lines; `noop_streak`
   is the newest fire's no-op streak (a wake-up's: its trailing no-op
   calls), `null` for a cron without one. `chapter` and `created_chapter`
-  are anchors, as for tasks.
+  are anchors, as for tasks. A session re-creates its non-durable cron
+  after a restart: a pending cron whose cron and prompt equal deleted
+  crons' of the same transcript, created before it, counts their fires in
+  `fires`, shows the latest of their fires in `last_fired`, and names the
+  most recently deleted one in `previous_id` (`null` otherwise; only the
+  newest such pending cron carries the chain; the deleted rows are
+  unchanged).
 - **Status.** `pending`: created and not done, `next` its next fire time
   (a recurring cron that has fired shows `next: null` and `last_fired`;
   `next` only shows on a pending row). `deleted`: `CronDelete`, a stopped

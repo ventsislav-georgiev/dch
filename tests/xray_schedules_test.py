@@ -13,6 +13,9 @@ wake-up and Codex heartbeats as JSON lines, over fake transcripts only.
   - an ended Codex rollout: a heartbeat envelope's row; none: the warn
   - a shell: source "none"; the usage errors
   - the tasks and memory headers carry "block" too
+  - #801: a pending cron re-created with a deleted one's cron and prompt
+    carries the chain's fires, last_fired and previous_id; a different
+    prompt or another session's deleted twin does not
   - durable crons (#689) against the project's .claude/scheduled_tasks.json:
     listed stays pending with its lastFiredAt, not listed ended, a job only
     the file names not added; absent, a symlink or over 1 MiB: the
@@ -28,7 +31,7 @@ HEAD = ["schema", "block", "session", "session_id", "source", "live",
         "title", "partial"]
 KEYS = ["id", "kind", "status", "recurring", "cron", "human", "durable",
         "prompt", "reason", "created", "next", "last_fired", "expires",
-        "fires", "noop_streak", "chapter", "created_chapter"]
+        "fires", "noop_streak", "chapter", "created_chapter", "previous_id"]
 HSID = "11111111-2222-4333-8444-5555555555d1"
 TID = "019a3333-4444-7555-8666-7777888899d1"
 TID2 = "019a3333-4444-7555-8666-7777888899d2"
@@ -556,6 +559,112 @@ def test_durable():
     put(None)
 
 
+def gone(t, tuid, cid):
+    return [use(t, tuid, "CronDelete", {"id": cid}), res(t, tuid, {"id": cid})]
+
+
+def test_chain():
+    """#801: a live fake Claude re-creating its crons after restarts; a
+    History session holding a deleted twin of one of them"""
+    cfg = os.path.join(HOME, ".claude")
+    P, X = "check the deploy", "*/5 * * * *"
+    # another session: the deleted twin of the live one's "solo" cron
+    ocwd = "/home/demo/other"
+    osid = "11111111-2222-4333-8444-5555555555db"
+    odir = os.path.join(cfg, "projects", key(ocwd))
+    os.makedirs(odir, exist_ok=True)
+    write(os.path.join(odir, osid + ".jsonl"),
+          [ask(B, "other", ocwd)] + cron(B + 10, "o1", "9999aaaa", "solo",
+                                         True, cr=X) +
+          [fire(B + 20, "9999aaaa"), fire(B + 30, "9999aaaa")] +
+          gone(B + 40, "o2", "9999aaaa"))
+    history("xs-other", osid, cfg, ocwd)
+    n = "xs-chain"
+    bindir = os.path.join(T, "bin")
+    fdir = os.path.join(T, "fake2")
+    proj = os.path.join(T, "proj2")
+    for d in (bindir, fdir, proj):
+        os.makedirs(d, exist_ok=True)
+    shutil.copy(os.path.join(HERE, "fake_claude.py"),
+                os.path.join(bindir, "claude"))
+    os.chmod(os.path.join(bindir, "claude"), 0o755)
+    env = dict(ENV, PATH=bindir + ":" + ENV.get("PATH", "/usr/bin:/bin"),
+               FAKE_CLAUDE_DIR=fdir, DCH_RECORD_MS="300")
+    r = dch("--spawn", n, "--size", "80x24", "--cwd", proj, "claude",
+            env=env)
+    check("chain: fake claude spawned", r.returncode == 0, r.stderr)
+    sdir = os.path.join(HOME, ".claude", "sessions")
+    sid = wait_for(lambda: next((json.load(open(os.path.join(sdir, f)))
+                                 ["sessionId"] for f in os.listdir(sdir)
+                                 if f.endswith(".json") and
+                                 json.load(open(os.path.join(sdir, f)))
+                                 .get("cwd") in (proj, os.path.realpath(proj))),
+                                None)
+                   if os.path.isdir(sdir) else None, 10)
+    if not sid:
+        check("chain: the fake's session record", False, os.listdir(sdir))
+        dch("-k", n)
+        return
+    pdir = os.path.join(cfg, "projects", key(proj))
+    os.makedirs(pdir, exist_ok=True)
+    write(os.path.join(pdir, sid + ".jsonl"),
+          [ask(B, "jobs", proj)] +
+          # the chain of 3: two deleted, one pending
+          cron(B + 60, "c1", "8b4b0001", P, True, cr=X) +
+          [fire(B + 120, "8b4b0001"), fire(B + 180, "8b4b0001")] +
+          gone(B + 200, "c1d", "8b4b0001") +
+          cron(B + 300, "c2", "8b4b0002", P, True, cr=X) +
+          [fire(B + 400, "8b4b0002")] +
+          gone(B + 500, "c2d", "8b4b0002") +
+          cron(B + 600, "c3", "ee990003", P, True, cr=X, nxt=NOW + 300) +
+          # the same cron, another prompt: no carry
+          cron(B + 60, "d1", "dddd0011", "check the build", True, cr=X) +
+          [fire(B + 90, "dddd0011")] +
+          gone(B + 100, "d1d", "dddd0011") +
+          cron(B + 610, "d2", "dddd0012", "check the tests", True, cr=X,
+               nxt=NOW + 300) +
+          # its twin is deleted in another session only: no carry
+          cron(B + 620, "s1", "5050aaaa", "solo", True, cr=X,
+               nxt=NOW + 300))
+    try:
+        def ready():
+            rc, h, rows, done, err, out = scheds(n)
+            by = {x["id"]: x for x in rows if x}
+            return (by, out) if len(by) == 6 and h.get("live") else None
+        got = wait_for(ready, 10)
+        by, out = got if got else ({}, None)
+        c1, c2, c3 = (by.get(k, {}) for k in ("8b4b0001", "8b4b0002",
+                                              "ee990003"))
+        check("chain: the pending one carries fires 2+1+0, last_fired the "
+              "latest, previous_id the second",
+              c3.get("status") == "pending" and c3.get("fires") == 3 and
+              c3.get("last_fired") == iso(B + 400) and
+              c3.get("previous_id") == "8b4b0002", out)
+        check("chain: the deleted rows unchanged",
+              c1.get("status") == "deleted" and c1.get("fires") == 2 and
+              c1.get("last_fired") == iso(B + 180) and
+              c1.get("previous_id") is None and
+              c2.get("status") == "deleted" and c2.get("fires") == 1 and
+              c2.get("last_fired") == iso(B + 400) and
+              c2.get("previous_id") is None, out)
+        d2 = by.get("dddd0012", {})
+        check("chain: the same cron with another prompt carries nothing",
+              d2.get("status") == "pending" and d2.get("fires") == 0 and
+              d2.get("last_fired") is None and d2.get("previous_id") is None,
+              out)
+        s1 = by.get("5050aaaa", {})
+        check("chain: another session's deleted twin carries nothing",
+              s1.get("status") == "pending" and s1.get("fires") == 0 and
+              s1.get("last_fired") is None and s1.get("previous_id") is None,
+              out)
+        rc, h, rows, done, err, out = scheds("xs-other")
+        check("chain: the other session's deleted twin unchanged",
+              rc == 0 and len(rows) == 1 and rows[0]["fires"] == 2 and
+              rows[0]["previous_id"] is None, out)
+    finally:
+        dch("-k", n)
+
+
 def main():
     print("xray_schedules_test: %s" % DCH)
     try:
@@ -566,6 +675,7 @@ def main():
         test_shell()
         test_live_claude()
         test_durable()
+        test_chain()
     finally:
         kill_all()
         shutil.rmtree(T, ignore_errors=True)

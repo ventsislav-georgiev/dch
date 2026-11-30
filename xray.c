@@ -17537,6 +17537,9 @@ struct sch_ord
 	size_t k;
 	int grp, st;
 	long long key, exp;
+	long fires;		/* #801: the row's own plus its chain's */
+	long long last;		/* the chain's latest fire, -1 none */
+	const char *prev;	/* the immediate predecessor's id, NULL none */
 };
 
 static int
@@ -17574,10 +17577,10 @@ sch_put(FILE *f, const struct xr_scheds *s, const struct sch_row *r,
 	fputs(",\"next\":", f);
 	tk_iso(f, o->st == SCS_PENDING ? r->next : -1);
 	fputs(",\"last_fired\":", f);
-	tk_iso(f, r->last);
+	tk_iso(f, o->last);
 	fputs(",\"expires\":", f);
 	tk_iso(f, o->exp);
-	fprintf(f, ",\"fires\":%ld,\"noop_streak\":", r->fires);
+	fprintf(f, ",\"fires\":%ld,\"noop_streak\":", o->fires);
 	if (r->noop >= 0)
 		fprintf(f, "%ld", r->noop);
 	else
@@ -17586,7 +17589,64 @@ sch_put(FILE *f, const struct xr_scheds *s, const struct sch_row *r,
 	tk_anchor(f, s->ino, r->ch);
 	fputs(",\"created_chapter\":", f);
 	tk_anchor(f, s->ino, r->cch);
+	fputs(",\"previous_id\":", f);
+	put_or_null(f, o->prev);
 	fputs("}}\n", f);
+}
+
+/* #801: a session re-creates its non-durable cron after each restart
+** (CronCreate, the same cron and prompt). A pending cron carries the chain
+** of the deleted crons of the same schedule set (one transcript) with an
+** equal cron and an equal stored prompt (the stored one, cut as stored),
+** created before it: fires summed, last_fired the latest, previous_id the
+** most recently deleted of them. When several pending crons match the same
+** deleted ones, only the newest pending (by created, then by row) carries;
+** the others and the deleted rows print as they are. o[k].st is set. */
+static void
+sch_chain(const struct xr_scheds *s, struct sch_ord *o, size_t n)
+{
+	const struct sch_row *p, *q;
+	size_t i, j;
+	uint64_t pu;
+
+	/* shortcut: pending x rows pairs; fine at XR_SCHEDS, hash by cron
+	** if a session ever keeps thousands of pending crons */
+	for (i = 0; i < n; i++)
+	{
+		p = &s->v[i];
+		if (o[i].st != SCS_PENDING || p->kind != SCK_CRON || !p->cron ||
+		    !p->prompt || p->created < 0)
+			continue;
+		for (j = 0; j < n; j++)	/* a newer pending twin carries instead */
+		{
+			q = &s->v[j];
+			if (j != i && o[j].st == SCS_PENDING && q->kind == SCK_CRON &&
+			    q->cron && q->prompt && !strcmp(q->cron, p->cron) &&
+			    !strcmp(q->prompt, p->prompt) &&
+			    (q->created > p->created ||
+			     (q->created == p->created && j > i)))
+				break;
+		}
+		if (j < n)
+			continue;
+		pu = 0;
+		for (j = 0; j < n; j++)
+		{
+			q = &s->v[j];
+			if (o[j].st != SCS_DELETED || q->kind != SCK_CRON || !q->cron ||
+			    !q->prompt || q->created < 0 || q->created >= p->created ||
+			    strcmp(q->cron, p->cron) || strcmp(q->prompt, p->prompt))
+				continue;
+			o[i].fires += q->fires;
+			if (q->last > o[i].last)
+				o[i].last = q->last;
+			if (!o[i].prev || q->upd > pu)
+			{
+				o[i].prev = q->id;
+				pu = q->upd;
+			}
+		}
+	}
 }
 
 /* #695: the follow's block: xr_scheds_durable on a copy of the rows' four
@@ -17639,6 +17699,8 @@ xr_scheds_print(FILE *f, const struct xr_scheds *s, const char *session,
 		r = &s->v[k];
 		o[k].k = k;
 		o[k].st = sch_status(r, live, now, &o[k].exp);
+		o[k].fires = r->fires;
+		o[k].last = r->last;
 		if (r->kind == SCK_WAKEUP)
 			o[k].grp = 1;
 		else if (o[k].st == SCS_PENDING)
@@ -17652,7 +17714,10 @@ xr_scheds_print(FILE *f, const struct xr_scheds *s, const char *session,
 		}
 	}
 	if (n)
+	{
+		sch_chain(s, o, n);
 		qsort(o, n, sizeof *o, sch_ordcmp);
+	}
 	if (s && s->codex && !n && (!warn || !warn[0]))
 		warn = "Codex CLI has no session scheduler; Codex app automations "
 		       "show when they fire";
