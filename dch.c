@@ -21462,22 +21462,26 @@ main_run(int argc, char **argv)
 	** only an absolute path, and its own fallback re-execs with execv(),
 	** which does no PATH search — a bare "dch" there resolves against the
 	** master's cwd and fails (or runs whatever ./dch sits there).
-	** A path (has a '/') is realpath()ed. A bare name like "dch" came from a
+	** An absolute path is kept as is, so a PATH symlink like
+	** /opt/homebrew/bin/dch keeps following upgrades instead of pinning the
+	** versioned keg the next `brew cleanup` deletes (#788); a relative path
+	** with a '/' is realpath()ed. A bare name like "dch" came from a
 	** PATH lookup by the shell, so repeat that lookup the way execvp() does.
 	** Never realpath() the bare name itself: that resolves RELATIVE TO CWD
 	** and silently picks up an unrelated "./dch" (e.g. a `dch/` source dir),
 	** making the master exec a directory ("failed to spawn"). An absolute
 	** PATH hit is kept as is, so /opt/homebrew/bin/dch stays the symlink and
 	** follows upgrades; a relative hit (empty or relative PATH entry) is
-	** realpath()ed. No hit keeps the bare name for execvp() to search. */
+	** realpath()ed. No hit keeps the bare name for execvp() to search,
+	** unless the running image's own path is found below. */
 	char *exe = argv[0];
-	if (strchr(argv[0], '/'))
+	if (argv[0][0] != '/' && strchr(argv[0], '/'))
 	{
 		char *rp = realpath(argv[0], NULL);
 		if (rp)
 			exe = rp;
 	}
-	else
+	else if (argv[0][0] != '/')
 	{
 		char hit[PATH_MAX];
 		const char *path = getenv("PATH");
@@ -21486,6 +21490,33 @@ main_run(int argc, char **argv)
 			exe = hit[0] == '/' ? strdup(hit) : realpath(hit, NULL);
 		if (!exe)
 			exe = argv[0];
+	}
+	/* argv[0] can name the wrong binary (#788): a master re-execed by an
+	** older --restart keeps the old argv[0], not the binary it landed on,
+	** and brew cleanup deletes that keg. Every side job execs dch_exe, so
+	** take the path of the image actually running when argv[0] is not an
+	** executable file or, on a restart, does not resolve to this image (a
+	** symlink that followed the upgrade does, and is kept). Linux: a
+	** deleted image reads "… (deleted)" and fails the X_OK check. */
+	{
+		struct stat est;
+		char self[PATH_MAX], *rp;
+		int bad = !strchr(exe, '/') || stat(exe, &est) != 0 ||
+		          !S_ISREG(est.st_mode) || access(exe, X_OK) != 0;
+
+		if (proc_exe((long)getpid(), self, sizeof self) == 0 &&
+		    self[0] == '/' && access(self, X_OK) == 0)
+		{
+			if (!bad && getenv("DCH_RESUME") && argc >= 2 &&
+			    strcmp(argv[1], "--master-of") == 0 &&
+			    (rp = realpath(exe, NULL)) != NULL)
+			{
+				bad = strcmp(rp, self) != 0;
+				free(rp);
+			}
+			if (bad && (rp = strdup(self)) != NULL)
+				exe = rp;
+		}
 	}
 
 	/* Publish them for the master: MSG_RESTART re-execs this same image in
