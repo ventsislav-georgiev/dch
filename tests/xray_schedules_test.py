@@ -3,8 +3,11 @@
 wake-up and Codex heartbeats as JSON lines, over fake transcripts only.
 
   - the header ("block":"schedules", live) and row key order, exactly
-  - pending, deleted, fired (a one-shot) and a recurring fire; the 120
-    character prompt cap; a /loop wake-up row; createdAt over 7 days: expired
+  - pending, deleted, fired (a one-shot) and a recurring fire; a 300
+    character prompt whole; a /loop wake-up row; createdAt over 7 days:
+    expired
+  - #800: a prompt past SCH_PROMPT (8 KiB) cut on a scalar, "cut":true
+    right after "prompt"; under it no "cut" key
   - live from the running (fake) Claude; its History record after it exits,
     and a planted one: live false, pending rows "ended"
   - an ended Codex rollout: a heartbeat envelope's row; none: the warn
@@ -84,7 +87,8 @@ def cron(t, tuid, cid, prompt, recurring, cr="*/10 * * * *",
             res(t, tuid, r)]
 
 
-LONG = "watch the deploy " + "x" * 200
+LONG = "watch the deploy " + "x" * 283	# 300: whole (#800)
+CAP = 8192					# SCH_PROMPT
 
 
 def transcript(cwd):
@@ -154,7 +158,7 @@ def want(a0, a1, live):
             chapter=a1, created_chapter=a0),
         row(id="cccc0003", kind="cron", status="fired", recurring=False,
             cron="30 8 * * *", human="at 08:30", durable=False,
-            prompt=LONG[:120], created=iso(B + 60), last_fired=iso(B + 600),
+            prompt=LONG, created=iso(B + 60), last_fired=iso(B + 600),
             fires=1, chapter=a1, created_chapter=a0),
         row(id="eeee0005", kind="cron", status="expired", recurring=True,
             cron="0 9 * * *", durable=False, prompt="old daily",
@@ -186,8 +190,8 @@ def check_rows(what, n, sid, live, a, source="claude"):
           all(r and list(r) == KEYS for r in rows) and
           done == {"done": True, "count": 5, "dropped": 0}, out)
     w = want(a[0], a[1], live) if len(a) == 2 else None
-    check("%s: pending, deleted, fired, the wake-up, expired; the prompt "
-          "cut at 120; %s" % (what, "next set" if live else
+    check("%s: pending, deleted, fired, the wake-up, expired; a 300 "
+          "character prompt whole, no cut key; %s" % (what, "next set" if live else
                               "pending rows ended, no next"),
           rows == w, [(i, k, r.get(k), w[i].get(k)) for i, r in
                       enumerate(rows) if w and i < len(w) for k in KEYS
@@ -329,6 +333,41 @@ def test_history():
     check("memory header: \"block\":\"memory\" after schema",
           r.returncode == 0 and list(h)[:3] == ["schema", "block", "source"]
           and h["block"] == "memory", r.stdout)
+
+
+def test_prompt_cap():
+    """#800: a prompt past the cap is cut on a scalar with "cut":true right
+    after "prompt"; a multibyte one never split mid-character"""
+    cfg = os.path.join(HOME, ".claude")
+    cwd = "/home/demo/schedcap"
+    sid = "11111111-2222-4333-8444-5555555555e2"
+    pdir = os.path.join(cfg, "projects", key(cwd))
+    os.makedirs(pdir, exist_ok=True)
+    big = "line one\n" + "y" * (CAP + 500)
+    euro = "\u20ac" * 3000			# 9000 bytes; CAP % 3 == 2
+    write(os.path.join(pdir, sid + ".jsonl"),
+          [ask(B, "caps", cwd)] +
+          cron(B + 60, "c1", "ffff0001", big, True, nxt=NOW + 600) +
+          cron(B + 60, "c2", "ffff0002", euro, True, nxt=NOW + 700) +
+          cron(B + 60, "c3", "ffff0003", "z" * CAP, True, nxt=NOW + 800))
+    history("xs-cap", sid, cfg, cwd)
+    rc, h, rows, done, err, out = scheds("xs-cap")
+    by = {r.get("id"): r for r in rows if r}
+    a, e, z = by.get("ffff0001", {}), by.get("ffff0002", {}), \
+        by.get("ffff0003", {})
+    after = lambda r: list(r)[list(r).index("prompt") + 1] if r else None
+    check("cap: a prompt past 8 KiB cut at the cap, its lines kept, "
+          "\"cut\":true right after \"prompt\"",
+          rc == 0 and a.get("prompt") == big[:CAP] and a.get("cut") is True
+          and after(a) == "cut", (rc, err, {k: (len(v) if
+                                  isinstance(v, str) else v)
+                                  for k, v in a.items()}))
+    check("cap: a multibyte prompt cut on a character boundary",
+          e.get("prompt") == "\u20ac" * (CAP // 3) and e.get("cut") is True,
+          len(e.get("prompt") or ""))
+    check("cap: a prompt of exactly the cap whole, no cut key",
+          z.get("prompt") == "z" * CAP and "cut" not in z,
+          len(z.get("prompt") or ""))
 
 
 def test_codex():
@@ -521,6 +560,7 @@ def main():
     print("xray_schedules_test: %s" % DCH)
     try:
         test_history()
+        test_prompt_cap()
         test_usage()
         test_codex()
         test_shell()

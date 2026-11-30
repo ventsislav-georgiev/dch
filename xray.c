@@ -16692,6 +16692,10 @@ xr_tasks_print(FILE *f, const struct xr_tasks *t, const char *session,
 #define SCH_SNAP        256		/* tasks or ended ids a snapshot may list */
 #define SCH_MAXAGE      (7 * 86400LL)	/* recurringMaxAgeMs' default */
 #define SCH_ID_MAX      128		/* a Codex automation_id's bytes */
+/* #800: a prompt's bytes, then "cut":true. 8 KiB escapes to 48 KiB at
+** worst (\u00XX), and with cron, human and reason (XR_TITLE_MAX scalars
+** each) a row stays under the 64 KiB line a reader keeps (XV_TLINE) */
+#define SCH_PROMPT      (8u << 10)
 
 enum { SCK_CRON, SCK_WAKEUP, SCK_HEART };
 enum { SCS_PENDING, SCS_FIRED, SCS_DELETED, SCS_EXPIRED, SCS_ENDED };
@@ -16724,6 +16728,7 @@ struct sch_row
 	int kind, status, recurring, durable;
 	int unk;		/* known from a fire only: recurring unsure */
 	int perm;		/* the durable file's permanent: never ages out */
+	int pcut;		/* prompt cut at SCH_PROMPT (#800) */
 	int hnext;		/* the next row of its hash chain, -1 */
 	long fires, noop;	/* noop -1: none */
 	long long created, next, last;	/* epoch seconds, -1 none */
@@ -16738,6 +16743,7 @@ struct sch_open
 	char *a, *b, *c;	/* create: cron, prompt; delete: id; wake-up:
 				** prompt, reason */
 	int kind, flag;		/* SCO_*; create: recurring, wake-up: noop */
+	int cut;		/* b cut at SCH_PROMPT (#800) */
 };
 
 struct xr_scheds
@@ -16903,6 +16909,48 @@ sch_set(char **f, char *v)
 	}
 }
 
+/* s[0..n)'s length at most SCH_PROMPT, cut on a scalar (*cut set) */
+static size_t
+sch_cut(const char *s, size_t n, int *cut)
+{
+	*cut = n > SCH_PROMPT;
+	if (*cut)
+		for (n = SCH_PROMPT; n && ((unsigned char)s[n] & 0xc0) == 0x80; n--)
+			;
+	return n;
+}
+
+/* obj's prompt whole, SCH_PROMPT bytes at most (#800: was its title's 120
+** scalars); NULL for none or empty */
+static char *
+sch_prompt(const struct json_parser *p, int obj, int *cut)
+{
+	size_t n = 0;
+	char *s = obj >= 0 ? k_str(p, obj, A_PROMPT, &n) : NULL;
+
+	*cut = 0;
+	if (s)
+		s[sch_cut(s, n, cut)] = '\0';
+	if (s && !s[0])
+	{
+		free(s);
+		s = NULL;
+	}
+	return s;
+}
+
+/* r's prompt = v when v is some (taken) */
+static void
+sch_setp(struct sch_row *r, char *v, int cut)
+{
+	if (v)
+	{
+		free(r->prompt);
+		r->prompt = v;
+		r->pcut = cut;
+	}
+}
+
 /* epoch seconds of a number in ms (or s) or an ISO string; -1 */
 static long long
 sch_time(const struct json_parser *p, int obj, const char *const *key)
@@ -16953,7 +17001,7 @@ sch_call(struct xr_claude *d, const struct json_parser *p, int use, int in,
 	{
 		o.kind = SCO_CREATE;
 		o.a = sch_text(p, in, A_CRON);
-		o.b = sch_text(p, in, A_PROMPT);
+		o.b = sch_prompt(p, in, &o.cut);
 		o.flag = k_bool(p, in, A_RECUR);
 	}
 	else if (!strcmp(name, "CronDelete"))
@@ -16964,7 +17012,7 @@ sch_call(struct xr_claude *d, const struct json_parser *p, int use, int in,
 	else if (!strcmp(name, "ScheduleWakeup"))
 	{
 		o.kind = SCO_WAKE;
-		o.b = sch_text(p, in, A_PROMPT);
+		o.b = sch_prompt(p, in, &o.cut);
 		o.c = sch_text(p, in, A_REASON);
 		o.flag = k_bool(p, in, A_NOOP);
 	}
@@ -17023,7 +17071,7 @@ sch_result(struct xr_claude *d, const struct json_parser *p, int part)
 		if ((r = sch_get(d, tk_id(p, j_get(p, tur, A_ID)), SCK_CRON)))
 		{
 			sch_set(&r->cron, o.a);
-			sch_set(&r->prompt, o.b);
+			sch_setp(r, o.b, o.cut);
 			o.a = o.b = NULL;
 			sch_set(&r->human, sch_text(p, tur, A_HUMAN));
 			r->recurring = j_get(p, tur, A_RECUR) >= 0
@@ -17067,7 +17115,7 @@ sch_result(struct xr_claude *d, const struct json_parser *p, int part)
 			sch_human(hb, sizeof hb, sec);
 			sch_set(&r->human, tk_dup(hb, strlen(hb)));
 		}
-		sch_set(&r->prompt, o.b);
+		sch_setp(r, o.b, o.cut);
 		sch_set(&r->reason, o.c);
 		o.b = o.c = NULL;
 		r->noop = o.flag ? (r->noop > 0 ? r->noop : 0) + 1 : 0;
@@ -17113,7 +17161,7 @@ sch_fire(struct xr_claude *d, const struct json_parser *p)
 		r->status = r->recurring && !r->unk ? SCS_PENDING : SCS_FIRED;
 	}
 	if (!r->prompt)
-		r->prompt = sch_text(p, 0, A_PROMPT);
+		r->prompt = sch_prompt(p, 0, &r->pcut);
 	r->fires++;
 	r->last = d->at;
 	r->next = -1;
@@ -17153,7 +17201,7 @@ sch_snap(struct xr_claude *d, const struct json_parser *p, int a)
 {
 	struct xr_scheds *s = d->sc;
 	int tasks = j_get(p, a, A_TASKS), ended = j_get(p, a, A_ENDED),
-	    w = j_get(p, a, A_WAKEUP), i;
+	    w = j_get(p, a, A_WAKEUP), i, c;
 	struct sch_row *r;
 	long long t;
 	size_t k;
@@ -17175,7 +17223,7 @@ sch_snap(struct xr_claude *d, const struct json_parser *p, int a)
 				r->created = t;
 			sch_set(&r->cron, sch_text(p, i, A_CRON));
 			if (!r->prompt)
-				r->prompt = sch_text(p, i, A_PROMPT);
+				r->prompt = sch_prompt(p, i, &r->pcut);
 			r->status = SCS_PENDING;
 			r->unk = 0;
 			sch_touch(d, r);
@@ -17205,7 +17253,7 @@ sch_snap(struct xr_claude *d, const struct json_parser *p, int a)
 		}
 		if ((t = sch_time(p, w, A_SCHEDF)) >= 0)
 			r->next = t;
-		sch_set(&r->prompt, sch_text(p, w, A_PROMPT));
+		sch_setp(r, sch_prompt(p, w, &c), c);
 		sch_set(&r->reason, sch_text(p, w, A_REASON));
 		r->snap = s->seq;
 	}
@@ -17256,9 +17304,9 @@ sch_tag(const char *s, size_t n, const char *tag, size_t *len)
 static void
 sch_codex(struct xr_claude *d, const struct json_parser *p)
 {
-	int pl = k_obj(p, 0, A_PAYLOAD), c, i;
+	int pl = k_obj(p, 0, A_PAYLOAD), c, i, cut;
 	const char *b, *x;
-	char *s, *id, ts[64], tb[XR_TITLE_MAX * 4 + 1];
+	char *s, *id, ts[64];
 	size_t n, l, k;
 	struct sch_row *r;
 	long long at;
@@ -17301,11 +17349,10 @@ sch_codex(struct xr_claude *d, const struct json_parser *p)
 			r->last = at >= 0 ? at : d->at;
 			if (r->fires == 1)
 				r->created = r->last;
-			if ((x = sch_tag(b, n, "instructions", &l)))
+			if ((x = sch_tag(b, n, "instructions", &l)) && l)
 			{
-				xr_title(x, l, tb, sizeof tb);
-				if (tb[0])
-					sch_set(&r->prompt, tk_dup(tb, strlen(tb)));
+				l = sch_cut(x, l, &cut);
+				sch_setp(r, tk_dup(x, l), cut);
 			}
 			sch_touch(d, r);
 		}
@@ -17518,6 +17565,8 @@ sch_put(FILE *f, const struct xr_scheds *s, const struct sch_row *r,
 	put_or_null(f, r->human);
 	fprintf(f, ",\"durable\":%s,\"prompt\":", r->durable ? "true" : "false");
 	put_or_null(f, r->prompt);
+	if (r->prompt && r->pcut)
+		fputs(",\"cut\":true", f);
 	fputs(",\"reason\":", f);
 	put_or_null(f, r->reason);
 	fputs(",\"created\":", f);
