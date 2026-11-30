@@ -349,6 +349,18 @@ def main():
         v = until(lambda: viewing(n) == "main", 5)
         check("#796: after switching back: main", v, viewing(n))
         safe("main from viewing", ev)
+        # #797: a titled session's rule holds its title on main, as live
+        n = sess("tm", {"version": V, "agents": [ag("h1", "Other one")],
+                        "rows": [row("Other one", "h1")]},
+                 name="Prosper Work", peer={"name": "Prosper Work"})
+        v = until(lambda: viewing(n) == "main", 5)
+        check("#797: a title on the rule, no agent: main", v, viewing(n))
+        n = sess("tx", {"version": V, "agents": [ag("k1", "Other one")],
+                        "rows": [row("Other one", "k1")]},
+                 name="Not the title", peer={"name": "Prosper Work"})
+        time.sleep(1)
+        check("#797: a label that is neither: no viewing key",
+              viewing(n) == "-", viewing(n))
         n = sess("am2", {"version": V, "agents": [ag("g1", "One"),
                                                   ag("g2", "Two")],
                          "rows": [SHELL, row("One", "g1"), row("Two", "g2")]})

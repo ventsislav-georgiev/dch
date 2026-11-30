@@ -8473,36 +8473,54 @@ sub_state(char *b, ssize_t n, off_t at, const char *id, const char *tu,
 }
 
 /* How the Agent call tu was launched, from b[0, n) (#792): 1 backgrounded
-** (its tool_use's "run_in_background":true, or its "async_launched"
-** result), 0 a blocking call (its tool_use with neither), -1 unknown (no
-** tool_use in b). --ls-json's "run_in_background" and --view-agent's
+** (its tool_use block's input "run_in_background":true, or a line whose
+** only tool_result is for tu saying "toolUseResult":{"status":
+** "async_launched"}), 0 a blocking call (its tool_use block with neither),
+** -1 unknown (no whole line in b holding either: one cut by the read is no
+** fact, NIT-XI53). --ls-json's "run_in_background" and --view-agent's
 ** foreground refusal both read it, through sub_collect. */
 static int
 sub_launch(char *b, ssize_t n, const char *tu)
 {
-	char nd[160], *m, *ls, *le;
+	char nd[160], v[32], *m, *ls, *le;
+	struct json_parser p;
 	size_t nl;
-	int r = -1;
+	int r = -1, k, i, a, c;
 
-	nl = (size_t)snprintf(nd, sizeof nd, "\"tool_use_id\":\"%s\"", tu);
-	for (m = b; nl < sizeof nd && r < 1 && (m = mem_find(m, b + n, nd, nl));
-	     m++)
+	for (k = 0; k < 2 && r < 1; k++)
 	{
-		for (ls = m; ls > b && ls[-1] != '\n'; ls--)
-			;
-		le = memchr(m, '\n', (size_t)(b + n - m));
-		if (mem_find(ls, le ? le : b + n, "\"async_launched\"", 16))
-			r = 1;
-	}
-	nl = (size_t)snprintf(nd, sizeof nd, "\"id\":\"%s\"", tu);
-	for (m = b; nl < sizeof nd && r < 1 && (m = mem_find(m, b + n, nd, nl));
-	     m++)
-	{
-		for (ls = m; ls > b && ls[-1] != '\n'; ls--)
-			;
-		le = memchr(m, '\n', (size_t)(b + n - m));
-		r = mem_find(ls, le ? le : b + n, "\"run_in_background\":true",
-		             24) != NULL;
+		nl = (size_t)(k ? snprintf(nd, sizeof nd, "\"id\":\"%s\"", tu)
+		                : snprintf(nd, sizeof nd, "\"tool_use_id\":\"%s\"",
+		                           tu));
+		for (m = b; nl < sizeof nd && r < 1 &&
+		     (m = mem_find(m, b + n, nd, nl)); m++)
+		{
+			for (ls = m; ls > b && ls[-1] != '\n'; ls--)
+				;
+			if (!(le = memchr(m, '\n', (size_t)(b + n - m))))
+				break;	/* its end past the read */
+			i = content_with(&p, ls, le, k ? "id" : "tool_use_id", tu);
+			if (i >= 0 && k)
+				r = jtrue(&p, jfield(&p, jfield(&p, i, "input"),
+				                     "run_in_background"));
+			else if (i >= 0)
+			{
+				a = jfield(&p, jfield(&p, 0, "message"), "content");
+				for (c = 0, i = a + 1; i < p.tok[a].next;
+				     i = p.tok[i].next)
+					c += dch_json_decode(&p, jfield(&p, i, "type"), v,
+					                     sizeof v) == 0 &&
+					     !strcmp(v, "tool_result");
+				if (c == 1 &&
+				    dch_json_decode(&p, jfield(&p, jfield(&p, 0,
+				                    "toolUseResult"), "status"), v,
+				                    sizeof v) == 0 &&
+				    !strcmp(v, "async_launched"))
+					r = 1;
+			}
+			dch_json_free(&p);
+			m = le;
+		}
 	}
 	return r;
 }
@@ -8819,9 +8837,25 @@ sub_view_is(const char *lab, const char *d)
 /* --ls-json's "viewing" (#796), set by put_subagents: "" none */
 static char ls_viewing[64];
 
+/* #797: is the rule's label lab (folded) the session's own title t (its
+** record's "name", derived ones too)? Claude Code draws it there on main, so
+** the rule is bare only untitled. t whole, from the label's start or after a
+** two-blank gap. */
+static int
+view_is_title(const char *lab, const char *t)
+{
+	if (!t || !*t)
+		return 0;
+	for (; lab; lab = (lab = strstr(lab, "  ")) ? lab + 2 : NULL)
+		if (!strcasecmp(lab, t))
+			return 1;
+	return 0;
+}
+
 /* returns how many it listed are running or "background" (#768) */
 static int
-put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag)
+put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag,
+              const char *title)
 {
 	static struct sag a[SUB_CAND];
 	int ord[SUB_CAND], no, i, j, live = 0;
@@ -8868,6 +8902,8 @@ put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag)
 			snprintf(ls_viewing, sizeof ls_viewing, "%s", a[ord[i]].id);
 	if (j > 1)
 		ls_viewing[0] = '\0';	/* two agents fit: don't guess */
+	else if (!j && det_view == 1 && view_is_title(det_vlab, title))
+		strcpy(ls_viewing, "main");	/* #797: the title, no agent */
 	return live;
 }
 
@@ -8879,7 +8915,7 @@ ls_subs(const struct crec *c, const char *tp)
 	int nag = 0;
 
 	(void)put_shells(c->pid, c->sid, tp, 1, ag, &nag);
-	return put_subagents(tp, proc_started(c->pid), ag, nag);
+	return put_subagents(tp, proc_started(c->pid), ag, nag, c->name);
 }
 
 /* --json (--stop, --restart, --revive): {"name","phase"} as a session
