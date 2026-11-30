@@ -2729,14 +2729,19 @@ questions_command = ~/bin/my-questions
   or command never gets it; gone with the session, with
   `questions_command`, and, every session's in the socket directory,
   after a successful `--answer`: the questions behind them are shared).
-  A read finds it and:
+  An `--answer` also blocks runs that started before it from keeping the
+  old list again: it notes its time in `.questions.dropped` in the socket
+  directory, and a run that started earlier keeps nothing, its kept answer
+  read as none (#795). A clean answer over 4 MB is not kept, and the older
+  kept answer goes with it (#795). A read finds it and:
   - **Fresh** (under 10 s old: it absorbs a burst of reads, such as the
     drawer's, and never hides a new question longer): answers it at once,
     the command not run; the header gains `"cached":true,"age":<seconds>`.
     A read never starts a background refresh; the master's pass keeps the
     answer for the stale fallback.
   - **Older** (a normal read): runs the command. Clean: its answer, kept
-    again. Failed or timed out: the kept answer, its header with
+    again. Failed, timed out or stopped at a cap (50000 rows, 32 MB): the
+    kept answer, its header with
     `"cached":true,"age":<seconds>,"stale":true` and the failed run's
     `warn` (`"questions_command: exit 1"`, `"…: stopped early after 5 s"`),
     exit 0.

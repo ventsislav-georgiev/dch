@@ -18294,6 +18294,70 @@ xr_qs_drop_all(void)
 	closedir(d);
 }
 
+/* #795: <sock dir>/.questions.dropped, the time (us) of the last
+** successful --answer: a questions run that started before it keeps
+** nothing, and a kept answer from such a run reads as none */
+static int
+xr_qs_drop_path(char *p, size_t cap)
+{
+	const char *sl = xr_qs_sock ? strrchr(xr_qs_sock, '/') : NULL;
+
+	return sl && snprintf(p, cap, "%.*s/.questions.dropped",
+	                      (int)(sl - xr_qs_sock), xr_qs_sock) < (int)cap
+	       ? 0 : -1;
+}
+
+static long long
+xr_us_now(void)
+{
+	struct timeval tv;
+
+	gettimeofday(&tv, NULL);
+	return (long long)tv.tv_sec * 1000000 + tv.tv_usec;
+}
+
+/* the last drop (us), -1 none: a regular file of ours only, no symlink */
+static long long
+xr_qs_dropped(void)
+{
+	char p[1100], b[32];
+	struct stat st;
+	long long at = -1;
+	ssize_t r = -1;
+	int fd;
+
+	if (xr_qs_drop_path(p, sizeof p) != 0 ||
+	    (fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)) < 0)
+		return -1;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+	    st.st_uid == getuid())
+		r = read(fd, b, sizeof b - 1);
+	close(fd);
+	if (r <= 0)
+		return -1;
+	b[r] = '\0';
+	return sscanf(b, "%lld", &at) == 1 ? at : -1;
+}
+
+/* the drop time, written whole by rename (0600, O_EXCL|O_NOFOLLOW temp) */
+static void
+xr_qs_drop_mark(void)
+{
+	char p[1100], tmp[1200], b[32];
+	int fd, len = snprintf(b, sizeof b, "%lld\n", xr_us_now());
+
+	if (xr_qs_drop_path(p, sizeof p) != 0 ||
+	    snprintf(tmp, sizeof tmp, "%s.%ld", p, (long)getpid()) >=
+	    (int)sizeof tmp)
+		return;
+	unlink(tmp);
+	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) < 0)
+		return;
+	if (write(fd, b, (size_t)len) != len || close(fd) != 0 ||
+	    rename(tmp, p) != 0)
+		unlink(tmp);
+}
+
 static int
 xr_answer(struct xcmd_ctx *c, char *cmd, size_t cap)
 {
@@ -18329,7 +18393,10 @@ xr_answer(struct xcmd_ctx *c, char *cmd, size_t cap)
 	else
 		why = "failed", detail = res.err[0] ? res.err : res.warn;
 	if (rc == 0 && xr_qs_sock)	/* #789: the list follows the answer */
+	{
 		xr_qs_drop_all();
+		xr_qs_drop_mark();	/* #795: and runs in flight keep nothing */
+	}
 	if (rc == 0 && xr_ans_notify)	/* before the line: --say forks */
 		xr_tell(told, sizeof told);
 	fputs(rc ? "{\"answered\":false" : "{\"answered\":true", stdout);
@@ -18440,10 +18507,10 @@ xr_qs_cached(unsigned long long key, char **b, size_t *n)
 	char p[1100], *s, *e;
 	struct stat st;
 	unsigned long long k;
-	long long at, now = (long long)time(NULL);
+	long long at, us = -1, dr, now = (long long)time(NULL);
 	size_t got = 0;
 	ssize_t r;
-	int fd;
+	int fd, f;
 
 	*b = NULL;
 	if (!xr_qs_sock || snprintf(p, sizeof p, "%s.questions.json",
@@ -18462,8 +18529,11 @@ xr_qs_cached(unsigned long long key, char **b, size_t *n)
 		got += (size_t)r;
 	close(fd);
 	s[got] = '\0';
-	/* "K <key> <epoch>\n{…}\n…": the header a whole JSON line */
-	if (sscanf(s, "K %llx %lld", &k, &at) != 2 || k != key || at > now ||
+	/* "K <key> <epoch> <us>\n{…}\n…": the header a whole JSON line;
+	** a run that started before the last --answer is none (#795) */
+	dr = xr_qs_dropped();
+	if ((f = sscanf(s, "K %llx %lld %lld", &k, &at, &us)) < 2 || k != key ||
+	    at > now || (dr >= 0 && dr > (f == 3 ? us : at * 1000000 + 999999)) ||
 	    !(e = memchr(s, '\n', got)) || e[1] != '{' ||
 	    !(*b = memchr(e + 1, '\n', got - (size_t)(e + 1 - s))) ||
 	    (*b)[-1] != '}')
@@ -18504,17 +18574,26 @@ xr_qs_print(const char *b, size_t n, long age, const char *warn)
 	return xr_out_exit(fflush(stdout) == 0 && !ferror(stdout));
 }
 
-/* a clean run's lines (b, n bytes) as the kept answer for key */
+/* a clean run's lines (b, n bytes) as the kept answer for key; the epoch
+** is the run's start (t0, us), so the age never understates. Started
+** before the last --answer: nothing kept (#795). Too big to keep: the
+** older kept answer goes too, never served as the last good list. */
 static void
-xr_qs_keep(unsigned long long key, const char *b, size_t n)
+xr_qs_keep(unsigned long long key, const char *b, size_t n, long long t0)
 {
-	char *s;
+	char p[1100], *s;
 	int h;
 
-	if (!xr_qs_sock || n == 0 || n > (size_t)XR_QS_CAP - 64 ||
-	    !(s = malloc(n + 64)))
+	if (!xr_qs_sock || xr_qs_dropped() > t0)
 		return;
-	h = snprintf(s, 64, "K %llx %lld\n", key, (long long)time(NULL));
+	if (n == 0 || n > (size_t)XR_QS_CAP - 64 || !(s = malloc(n + 64)))
+	{
+		if (snprintf(p, sizeof p, "%s.questions.json", xr_qs_sock) <
+		    (int)sizeof p)
+			unlink(p);
+		return;
+	}
+	h = snprintf(s, 64, "K %llx %lld %lld\n", key, t0 / 1000000, t0);
 	memcpy(s + h, b, n);
 	xr_side_store(".questions.json", s, h + (int)n);
 	free(s);
@@ -18593,6 +18672,7 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 	char hn[600], an[600], *mb = NULL, *cb = NULL;
 	size_t ml = 0, cn = 0;
 	unsigned long long key = 0;
+	long long t0;
 	long age = -1;
 	int set, clean, qs = kind == XCMD_QUESTION && xr_qs_sock;
 	/* a session cwd not known: HOME, never the querying process's (a
@@ -18630,6 +18710,7 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 		else
 			o = stdout, qs = 0;
 	}
+	t0 = xr_us_now();	/* #795: before the run, for xr_qs_keep */
 	set = xcmd_rows(kind, &c, xr_tkc_row, &k, &res) != 0;
 	clean = res.ran && res.code == 0 && !res.stopped;
 	if (kind == XCMD_QUESTION && clean)
@@ -18666,8 +18747,8 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 	if (qs)
 	{
 		set = fclose(o) == 0;
-		if (set && clean)
-			xr_qs_keep(key, mb, ml);
+		if (clean)	/* not written whole: none kept (#795) */
+			xr_qs_keep(key, set ? mb : NULL, set ? ml : 0, t0);
 		if (set && ml)
 			fwrite(mb, 1, ml, stdout);
 		free(mb);
