@@ -18432,14 +18432,17 @@ static int
 xr_qs_print(const char *b, size_t n, long age, const char *warn)
 {
 	const char *nl = memchr(b, '\n', n);
-	size_t h = (size_t)(nl - b);
+	size_t h = (size_t)(nl - b), i;
+	int has = 0;	/* the header's own warn (no memmem: glibc's is GNU) */
 
+	for (i = 0; !has && i + 7 <= h; i++)
+		has = !memcmp(b + i, "\"warn\":", 7);
 	fwrite(b, 1, h - 1, stdout);
 	printf(",\"cached\":true,\"age\":%ld", age);
 	if (warn)
 	{
 		fputs(",\"stale\":true", stdout);
-		if (warn[0] && !memmem(b, h, "\"warn\":", 7))
+		if (warn[0] && !has)
 		{
 			fputs(",\"warn\":", stdout);
 			xr_put_str(stdout, warn);
