@@ -16692,6 +16692,10 @@ xr_tasks_print(FILE *f, const struct xr_tasks *t, const char *session,
 #define SCH_SNAP        256		/* tasks or ended ids a snapshot may list */
 #define SCH_MAXAGE      (7 * 86400LL)	/* recurringMaxAgeMs' default */
 #define SCH_ID_MAX      128		/* a Codex automation_id's bytes */
+/* #800: a prompt's bytes, then "cut":true. 8 KiB escapes to 48 KiB at
+** worst (\u00XX), and with cron, human and reason (XR_TITLE_MAX scalars
+** each) a row stays under the 64 KiB line a reader keeps (XV_TLINE) */
+#define SCH_PROMPT      (8u << 10)
 
 enum { SCK_CRON, SCK_WAKEUP, SCK_HEART };
 enum { SCS_PENDING, SCS_FIRED, SCS_DELETED, SCS_EXPIRED, SCS_ENDED };
@@ -16724,6 +16728,7 @@ struct sch_row
 	int kind, status, recurring, durable;
 	int unk;		/* known from a fire only: recurring unsure */
 	int perm;		/* the durable file's permanent: never ages out */
+	int pcut;		/* prompt cut at SCH_PROMPT (#800) */
 	int hnext;		/* the next row of its hash chain, -1 */
 	long fires, noop;	/* noop -1: none */
 	long long created, next, last;	/* epoch seconds, -1 none */
@@ -16738,6 +16743,7 @@ struct sch_open
 	char *a, *b, *c;	/* create: cron, prompt; delete: id; wake-up:
 				** prompt, reason */
 	int kind, flag;		/* SCO_*; create: recurring, wake-up: noop */
+	int cut;		/* b cut at SCH_PROMPT (#800) */
 };
 
 struct xr_scheds
@@ -16903,6 +16909,48 @@ sch_set(char **f, char *v)
 	}
 }
 
+/* s[0..n)'s length at most SCH_PROMPT, cut on a scalar (*cut set) */
+static size_t
+sch_cut(const char *s, size_t n, int *cut)
+{
+	*cut = n > SCH_PROMPT;
+	if (*cut)
+		for (n = SCH_PROMPT; n && ((unsigned char)s[n] & 0xc0) == 0x80; n--)
+			;
+	return n;
+}
+
+/* obj's prompt whole, SCH_PROMPT bytes at most (#800: was its title's 120
+** scalars); NULL for none or empty */
+static char *
+sch_prompt(const struct json_parser *p, int obj, int *cut)
+{
+	size_t n = 0;
+	char *s = obj >= 0 ? k_str(p, obj, A_PROMPT, &n) : NULL;
+
+	*cut = 0;
+	if (s)
+		s[sch_cut(s, n, cut)] = '\0';
+	if (s && !s[0])
+	{
+		free(s);
+		s = NULL;
+	}
+	return s;
+}
+
+/* r's prompt = v when v is some (taken) */
+static void
+sch_setp(struct sch_row *r, char *v, int cut)
+{
+	if (v)
+	{
+		free(r->prompt);
+		r->prompt = v;
+		r->pcut = cut;
+	}
+}
+
 /* epoch seconds of a number in ms (or s) or an ISO string; -1 */
 static long long
 sch_time(const struct json_parser *p, int obj, const char *const *key)
@@ -16953,7 +17001,7 @@ sch_call(struct xr_claude *d, const struct json_parser *p, int use, int in,
 	{
 		o.kind = SCO_CREATE;
 		o.a = sch_text(p, in, A_CRON);
-		o.b = sch_text(p, in, A_PROMPT);
+		o.b = sch_prompt(p, in, &o.cut);
 		o.flag = k_bool(p, in, A_RECUR);
 	}
 	else if (!strcmp(name, "CronDelete"))
@@ -16964,7 +17012,7 @@ sch_call(struct xr_claude *d, const struct json_parser *p, int use, int in,
 	else if (!strcmp(name, "ScheduleWakeup"))
 	{
 		o.kind = SCO_WAKE;
-		o.b = sch_text(p, in, A_PROMPT);
+		o.b = sch_prompt(p, in, &o.cut);
 		o.c = sch_text(p, in, A_REASON);
 		o.flag = k_bool(p, in, A_NOOP);
 	}
@@ -17023,7 +17071,7 @@ sch_result(struct xr_claude *d, const struct json_parser *p, int part)
 		if ((r = sch_get(d, tk_id(p, j_get(p, tur, A_ID)), SCK_CRON)))
 		{
 			sch_set(&r->cron, o.a);
-			sch_set(&r->prompt, o.b);
+			sch_setp(r, o.b, o.cut);
 			o.a = o.b = NULL;
 			sch_set(&r->human, sch_text(p, tur, A_HUMAN));
 			r->recurring = j_get(p, tur, A_RECUR) >= 0
@@ -17067,7 +17115,7 @@ sch_result(struct xr_claude *d, const struct json_parser *p, int part)
 			sch_human(hb, sizeof hb, sec);
 			sch_set(&r->human, tk_dup(hb, strlen(hb)));
 		}
-		sch_set(&r->prompt, o.b);
+		sch_setp(r, o.b, o.cut);
 		sch_set(&r->reason, o.c);
 		o.b = o.c = NULL;
 		r->noop = o.flag ? (r->noop > 0 ? r->noop : 0) + 1 : 0;
@@ -17113,7 +17161,7 @@ sch_fire(struct xr_claude *d, const struct json_parser *p)
 		r->status = r->recurring && !r->unk ? SCS_PENDING : SCS_FIRED;
 	}
 	if (!r->prompt)
-		r->prompt = sch_text(p, 0, A_PROMPT);
+		r->prompt = sch_prompt(p, 0, &r->pcut);
 	r->fires++;
 	r->last = d->at;
 	r->next = -1;
@@ -17153,8 +17201,9 @@ sch_snap(struct xr_claude *d, const struct json_parser *p, int a)
 {
 	struct xr_scheds *s = d->sc;
 	int tasks = j_get(p, a, A_TASKS), ended = j_get(p, a, A_ENDED),
-	    w = j_get(p, a, A_WAKEUP), i;
+	    w = j_get(p, a, A_WAKEUP), i, c;
 	struct sch_row *r;
+	char *v;
 	long long t;
 	size_t k;
 
@@ -17175,7 +17224,7 @@ sch_snap(struct xr_claude *d, const struct json_parser *p, int a)
 				r->created = t;
 			sch_set(&r->cron, sch_text(p, i, A_CRON));
 			if (!r->prompt)
-				r->prompt = sch_text(p, i, A_PROMPT);
+				r->prompt = sch_prompt(p, i, &r->pcut);
 			r->status = SCS_PENDING;
 			r->unk = 0;
 			sch_touch(d, r);
@@ -17205,7 +17254,8 @@ sch_snap(struct xr_claude *d, const struct json_parser *p, int a)
 		}
 		if ((t = sch_time(p, w, A_SCHEDF)) >= 0)
 			r->next = t;
-		sch_set(&r->prompt, sch_text(p, w, A_PROMPT));
+		v = sch_prompt(p, w, &c);	/* c set first: argument order */
+		sch_setp(r, v, c);
 		sch_set(&r->reason, sch_text(p, w, A_REASON));
 		r->snap = s->seq;
 	}
@@ -17256,9 +17306,9 @@ sch_tag(const char *s, size_t n, const char *tag, size_t *len)
 static void
 sch_codex(struct xr_claude *d, const struct json_parser *p)
 {
-	int pl = k_obj(p, 0, A_PAYLOAD), c, i;
+	int pl = k_obj(p, 0, A_PAYLOAD), c, i, cut;
 	const char *b, *x;
-	char *s, *id, ts[64], tb[XR_TITLE_MAX * 4 + 1];
+	char *s, *id, ts[64];
 	size_t n, l, k;
 	struct sch_row *r;
 	long long at;
@@ -17301,11 +17351,10 @@ sch_codex(struct xr_claude *d, const struct json_parser *p)
 			r->last = at >= 0 ? at : d->at;
 			if (r->fires == 1)
 				r->created = r->last;
-			if ((x = sch_tag(b, n, "instructions", &l)))
+			if ((x = sch_tag(b, n, "instructions", &l)) && l)
 			{
-				xr_title(x, l, tb, sizeof tb);
-				if (tb[0])
-					sch_set(&r->prompt, tk_dup(tb, strlen(tb)));
+				l = sch_cut(x, l, &cut);
+				sch_setp(r, tk_dup(x, l), cut);
 			}
 			sch_touch(d, r);
 		}
@@ -17490,6 +17539,9 @@ struct sch_ord
 	size_t k;
 	int grp, st;
 	long long key, exp;
+	long fires;		/* #801: the row's own plus its chain's */
+	long long last;		/* the chain's latest fire, -1 none */
+	const char *prev;	/* the immediate predecessor's id, NULL none */
 };
 
 static int
@@ -17504,10 +17556,111 @@ sch_ordcmp(const void *x, const void *y)
 	return a->k < b->k ? -1 : a->k > b->k;
 }
 
+/* #802: a number of at most 4 digits; 0 for none */
+static int
+sch_cnum(const char **s, const char *e, long *v)
+{
+	int n = 0;
+
+	for (*v = 0; *s < e && n < 5 && **s >= '0' && **s <= '9'; (*s)++, n++)
+		*v = *v * 10 + (**s - '0');
+	return n > 0 && n < 5;
+}
+
+/* #802: one cron field [s, e) as a bit mask in Claude Code's grammar (a
+** comma list of *, * / n, a-b, a-b / n, n; day of week 7 is 0); -1 for a
+** malformed or empty one */
+static int
+sch_cfield(const char *s, const char *e, int lo, int hi,
+           unsigned long long *m)
+{
+	int dow = lo == 0 && hi == 6;
+	long a, b, st, x;
+	const char *c;
+
+	for (*m = 0; s < e; s = c + 1)
+	{
+		if (!(c = memchr(s, ',', (size_t)(e - s))))
+			c = e;
+		st = 1;
+		if (*s == '*')
+		{
+			a = lo, b = hi, s++;
+			if (s < c && (*s++ != '/' || !sch_cnum(&s, c, &st)))
+				return -1;
+		}
+		else if (!sch_cnum(&s, c, &a))
+			return -1;
+		else if (s == c)
+			b = a = dow && a == 7 ? 0 : a;
+		else if (*s++ != '-' || !sch_cnum(&s, c, &b) ||
+		         (s < c && (*s++ != '/' || !sch_cnum(&s, c, &st))) ||
+		         a > b || b > (dow ? 7 : hi))
+			return -1;
+		if (s != c || st < 1 || a < lo || b > (dow ? 7 : hi))
+			return -1;
+		for (x = a; x <= b; x += st)
+			*m |= 1ULL << (dow && x == 7 ? 0 : x);
+		if (c == e)
+			break;
+	}
+	return *m ? 0 : -1;
+}
+
+/* #802: the seconds a recurring cron's next fire sits after its plain cron
+** time, -1 when not known. Claude Code 2.1.332 (getCronJitterConfig) puts
+** a recurring fire min(frac(id) x recurringFrac x period, recurringCapMs)
+** after the match, or 15 s short of a 5-minute period; its config caps
+** recurringCapMs at 30 min, so the plain time is the newest local match at
+** most 30 min before next. next is the tool's nextFireAt, jitter in it. */
+static long long
+sch_jitter(const struct sch_row *r, long long next)
+{
+	static const int lo[5] = { 0, 0, 1, 1, 0 }, hi[5] = { 59, 23, 31, 12, 6 };
+	unsigned long long m[5];
+	const char *s, *e;
+	struct tm tm;
+	time_t t;
+	int k, dom, dow, day;
+
+	if (r->kind != SCK_CRON || !r->recurring || !r->cron || next < 0)
+		return -1;
+	for (s = r->cron, k = 0; k < 5; k++, s = e)
+	{
+		while (*s == ' ' || *s == '\t')
+			s++;
+		for (e = s; *e && *e != ' ' && *e != '\t'; e++)
+			;
+		if (s == e || sch_cfield(s, e, lo[k], hi[k], &m[k]) < 0)
+			return -1;
+	}
+	while (*s == ' ' || *s == '\t')
+		s++;
+	if (*s)
+		return -1;
+	dom = m[2] == 0xfffffffeULL;	/* all of 1-31 */
+	dow = m[4] == 0x7fULL;
+	for (k = 0; k <= 30; k++)
+	{
+		t = (time_t)(next / 60 * 60 - k * 60);
+		if (!localtime_r(&t, &tm))
+			return -1;
+		day = dom && dow ? 1 : dom ? (int)(m[4] >> tm.tm_wday & 1)
+		      : dow ? (int)(m[2] >> tm.tm_mday & 1)
+		      : (int)((m[2] >> tm.tm_mday | m[4] >> tm.tm_wday) & 1);
+		if (day && (m[0] >> tm.tm_min & 1) && (m[1] >> tm.tm_hour & 1) &&
+		    (m[3] >> (tm.tm_mon + 1) & 1))
+			return next - (long long)t;
+	}
+	return -1;
+}
+
 static void
 sch_put(FILE *f, const struct xr_scheds *s, const struct sch_row *r,
        const struct sch_ord *o)
 {
+	long long jit = o->st == SCS_PENDING ? sch_jitter(r, r->next) : -1;
+
 	fputs("{\"schedule\":{\"id\":", f);
 	xr_put_str(f, r->id);
 	fprintf(f, ",\"kind\":\"%s\",\"status\":\"%s\",\"recurring\":%s,"
@@ -17518,17 +17671,24 @@ sch_put(FILE *f, const struct xr_scheds *s, const struct sch_row *r,
 	put_or_null(f, r->human);
 	fprintf(f, ",\"durable\":%s,\"prompt\":", r->durable ? "true" : "false");
 	put_or_null(f, r->prompt);
+	if (r->prompt && r->pcut)
+		fputs(",\"cut\":true", f);
 	fputs(",\"reason\":", f);
 	put_or_null(f, r->reason);
 	fputs(",\"created\":", f);
 	tk_iso(f, r->created);
 	fputs(",\"next\":", f);
 	tk_iso(f, o->st == SCS_PENDING ? r->next : -1);
+	fputs(",\"jitter_s\":", f);
+	if (jit >= 0)
+		fprintf(f, "%lld", jit);
+	else
+		fputs("null", f);
 	fputs(",\"last_fired\":", f);
-	tk_iso(f, r->last);
+	tk_iso(f, o->last);
 	fputs(",\"expires\":", f);
 	tk_iso(f, o->exp);
-	fprintf(f, ",\"fires\":%ld,\"noop_streak\":", r->fires);
+	fprintf(f, ",\"fires\":%ld,\"noop_streak\":", o->fires);
 	if (r->noop >= 0)
 		fprintf(f, "%ld", r->noop);
 	else
@@ -17537,7 +17697,64 @@ sch_put(FILE *f, const struct xr_scheds *s, const struct sch_row *r,
 	tk_anchor(f, s->ino, r->ch);
 	fputs(",\"created_chapter\":", f);
 	tk_anchor(f, s->ino, r->cch);
+	fputs(",\"previous_id\":", f);
+	put_or_null(f, o->prev);
 	fputs("}}\n", f);
+}
+
+/* #801: a session re-creates its non-durable cron after each restart
+** (CronCreate, the same cron and prompt). A pending cron carries the chain
+** of the deleted crons of the same schedule set (one transcript) with an
+** equal cron and an equal stored prompt (the stored one, cut as stored),
+** created before it: fires summed, last_fired the latest, previous_id the
+** most recently deleted of them. When several pending crons match the same
+** deleted ones, only the newest pending (by created, then by row) carries;
+** the others and the deleted rows print as they are. o[k].st is set. */
+static void
+sch_chain(const struct xr_scheds *s, struct sch_ord *o, size_t n)
+{
+	const struct sch_row *p, *q;
+	size_t i, j;
+	uint64_t pu;
+
+	/* shortcut: pending x rows pairs; fine at XR_SCHEDS, hash by cron
+	** if a session ever keeps thousands of pending crons */
+	for (i = 0; i < n; i++)
+	{
+		p = &s->v[i];
+		if (o[i].st != SCS_PENDING || p->kind != SCK_CRON || !p->cron ||
+		    !p->prompt || p->created < 0)
+			continue;
+		for (j = 0; j < n; j++)	/* a newer pending twin carries instead */
+		{
+			q = &s->v[j];
+			if (j != i && o[j].st == SCS_PENDING && q->kind == SCK_CRON &&
+			    q->cron && q->prompt && !strcmp(q->cron, p->cron) &&
+			    !strcmp(q->prompt, p->prompt) &&
+			    (q->created > p->created ||
+			     (q->created == p->created && j > i)))
+				break;
+		}
+		if (j < n)
+			continue;
+		pu = 0;
+		for (j = 0; j < n; j++)
+		{
+			q = &s->v[j];
+			if (o[j].st != SCS_DELETED || q->kind != SCK_CRON || !q->cron ||
+			    !q->prompt || q->created < 0 || q->created >= p->created ||
+			    strcmp(q->cron, p->cron) || strcmp(q->prompt, p->prompt))
+				continue;
+			o[i].fires += q->fires;
+			if (q->last > o[i].last)
+				o[i].last = q->last;
+			if (!o[i].prev || q->upd > pu)
+			{
+				o[i].prev = q->id;
+				pu = q->upd;
+			}
+		}
+	}
 }
 
 /* #695: the follow's block: xr_scheds_durable on a copy of the rows' four
@@ -17590,6 +17807,8 @@ xr_scheds_print(FILE *f, const struct xr_scheds *s, const char *session,
 		r = &s->v[k];
 		o[k].k = k;
 		o[k].st = sch_status(r, live, now, &o[k].exp);
+		o[k].fires = r->fires;
+		o[k].last = r->last;
 		if (r->kind == SCK_WAKEUP)
 			o[k].grp = 1;
 		else if (o[k].st == SCS_PENDING)
@@ -17603,7 +17822,10 @@ xr_scheds_print(FILE *f, const struct xr_scheds *s, const char *session,
 		}
 	}
 	if (n)
+	{
+		sch_chain(s, o, n);
 		qsort(o, n, sizeof *o, sch_ordcmp);
+	}
 	if (s && s->codex && !n && (!warn || !warn[0]))
 		warn = "Codex CLI has no session scheduler; Codex app automations "
 		       "show when they fire";

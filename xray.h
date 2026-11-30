@@ -758,7 +758,9 @@ void xr_scheds_durable(struct xr_scheds *s, const char *cwd, char *warn,
 ** "source","live","title",
 ** "partial"[,"warn"]}, one {"schedule":{"id","kind","status","recurring",
 ** "cron","human","durable","prompt","reason","created","next","last_fired",
-** "expires","fires","noop_streak","chapter","created_chapter"}} per row
+** "expires","fires","noop_streak","chapter","created_chapter",
+** "previous_id"}} per row (#801: a pending cron re-created with a deleted
+** one's cron and prompt adds that chain's fires and last fire)
 ** (pending crons by next, the wake-up, the rest newest first),
 ** {"done":true,"count","dropped"}. s NULL: source "none". live: the
 ** session's Claude is running (else a pending session row is ended); now:

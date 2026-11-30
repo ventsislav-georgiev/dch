@@ -8031,7 +8031,8 @@ t_scheds(void)
 	             "\"cron\":\"*/10 * * * *\",\"human\":\"every 10 minutes\","
 	             "\"durable\":false,\"prompt\":\"check CI\",\"reason\":null,"
 	             "\"created\":\"2026-11-27T08:00:00Z\",\"next\":"
-	             "\"2026-11-27T08:10:00Z\",\"last_fired\":null,\"expires\":"
+	             "\"2026-11-27T08:10:00Z\",\"jitter_s\":0,"
+	             "\"last_fired\":null,\"expires\":"
 	             "\"2026-12-04T08:00:00Z\",\"fires\":0,\"noop_streak\":null,"
 	             "\"chapter\":", NULL) &&
 	      strstr(o, "{\"done\":true,\"count\":1,\"dropped\":0}\n"));
