@@ -18237,6 +18237,36 @@ xr_tell(char *out, size_t cap)
 ** 3 refused, its 2, or failed; 1 no command). Its stdout is ignored. */
 static const char *xr_qs_sock;	/* below */
 
+/* #789: an answer changes the ledger every session's questions_command
+** reads, so every kept answer in the socket dir goes (a regular file of
+** ours named *.sock.questions.json), not only this session's */
+static void
+xr_qs_drop_all(void)
+{
+	static const char suf[] = ".sock.questions.json";
+	char dir[1100], p[1400];
+	struct dirent *e;
+	struct stat st;
+	size_t l, sl = sizeof suf - 1;
+	char *sl_at;
+	DIR *d;
+
+	if (snprintf(dir, sizeof dir, "%s", xr_qs_sock) >= (int)sizeof dir ||
+	    !(sl_at = strrchr(dir, '/')))
+		return;
+	*sl_at = '\0';
+	if (!(d = opendir(dir)))
+		return;
+	while ((e = readdir(d)) != NULL)
+		if ((l = strlen(e->d_name)) > sl &&
+		    !strcmp(e->d_name + l - sl, suf) &&
+		    snprintf(p, sizeof p, "%s/%s", dir, e->d_name) <
+		    (int)sizeof p && lstat(p, &st) == 0 && S_ISREG(st.st_mode) &&
+		    st.st_uid == getuid())
+			unlink(p);
+	closedir(d);
+}
+
 static int
 xr_answer(struct xcmd_ctx *c, char *cmd, size_t cap)
 {
@@ -18272,13 +18302,7 @@ xr_answer(struct xcmd_ctx *c, char *cmd, size_t cap)
 	else
 		why = "failed", detail = res.err[0] ? res.err : res.warn;
 	if (rc == 0 && xr_qs_sock)	/* #789: the list follows the answer */
-	{
-		char p[1100];
-
-		if (snprintf(p, sizeof p, "%s.questions.json", xr_qs_sock) <
-		    (int)sizeof p)
-			unlink(p);
-	}
+		xr_qs_drop_all();
 	if (rc == 0 && xr_ans_notify)	/* before the line: --say forks */
 		xr_tell(told, sizeof told);
 	fputs(rc ? "{\"answered\":false" : "{\"answered\":true", stdout);
@@ -18352,8 +18376,9 @@ xr_qs_store(unsigned long n)
 ** master's pass (every 60 s + 0-5 s) and any clean read rewrite it. A read
 ** finds it under XR_QS_FRESH_S old: the answer at once, no run; older, the
 ** command runs and, failed or timed out, this answer comes back with
-** "stale":true. A regular file of ours under XR_QS_CAP only. */
-#define XR_QS_FRESH_S 90L
+** "stale":true. A regular file of ours under XR_QS_CAP only. 10 s: it
+** absorbs a drawer's burst of reads, never hides a new question for long. */
+#define XR_QS_FRESH_S 10L
 #define XR_QS_CAP (4L << 20)
 
 static unsigned long long

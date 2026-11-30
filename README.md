@@ -2727,14 +2727,16 @@ questions_command = ~/bin/my-questions
   a regular file of yours up to 4 MB, keyed to the session id and the
   `questions_command` and `answer_command` lines, so another conversation
   or command never gets it; gone with the session, with
-  `questions_command`, and after a successful `--answer` on that session).
+  `questions_command`, and, every session's in the socket directory,
+  after a successful `--answer`: the questions behind them are shared).
   A read finds it and:
-  - **Fresh** (under 90 s old: the pass's 60 s + 0-5 s period plus room
-    for the machine-wide queue): answers it at once, the command not run;
-    the header gains `"cached":true,"age":<seconds>`. The pass is the
-    refresh: a read never starts one in the background.
-  - **Older**: runs the command. Clean: its answer, kept again. Failed or
-    timed out: the kept answer, its header with
+  - **Fresh** (under 10 s old: it absorbs a burst of reads, such as the
+    drawer's, and never hides a new question longer): answers it at once,
+    the command not run; the header gains `"cached":true,"age":<seconds>`.
+    A read never starts a background refresh; the master's pass keeps the
+    answer for the stale fallback.
+  - **Older** (a normal read): runs the command. Clean: its answer, kept
+    again. Failed or timed out: the kept answer, its header with
     `"cached":true,"age":<seconds>,"stale":true` and the failed run's
     `warn` (`"questions_command: exit 1"`, `"…: stopped early after 5 s"`),
     exit 0.

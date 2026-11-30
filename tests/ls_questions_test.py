@@ -399,15 +399,20 @@ for i in range(int(mode)):
               0 <= h.get("age", -1) < 5 and "stale" not in h and
               h.get("source") == "command" and len(rows) == 3 and
               rows[-1].get("count") == 2, (rc, nruns(), r.stdout))
+        age_by(11)
+        rc, h, rows, r = read()
+        check("kept: 11 s old (budget 10 s): the command runs, 3 rows",
+              rc == 0 and nruns() == 2 and "cached" not in h and
+              len(rows) == 4, (rc, nruns(), r.stdout))
         age_by(200)
         mode("fail")
         rc, h, rows, r = read()
         check("kept: stale + a failing run: the kept answer, stale, age, "
               "the warn, exit 0",
-              rc == 0 and nruns() == 2 and h.get("stale") is True and
+              rc == 0 and nruns() == 3 and h.get("stale") is True and
               h.get("cached") is True and h.get("age", 0) >= 200 and
               h.get("warn") == "questions_command: exit 1" and
-              len(rows) == 3 and rows[0]["question"]["id"] == "K0",
+              len(rows) == 4 and rows[0]["question"]["id"] == "K0",
               (rc, nruns(), r.stdout))
         mode("hang")
         t0 = time.time()
@@ -415,12 +420,12 @@ for i in range(int(mode)):
         check("kept: stale + a timed-out run: stale, exit 0 (%.1fs)"
               % (time.time() - t0),
               rc == 0 and h.get("stale") is True and
-              "stopped" in h.get("warn", "") and len(rows) == 3,
+              "stopped" in h.get("warn", "") and len(rows) == 4,
               (rc, nruns(), r.stdout))
-        mode("3")
+        mode("4")
         rc, h, rows, r = read()
         check("kept: stale + a clean run: the new answer, kept again",
-              rc == 0 and "cached" not in h and len(rows) == 4 and
+              rc == 0 and "cached" not in h and len(rows) == 5 and
               read()[1].get("cached") is True, (rc, nruns(), r.stdout))
         os.unlink(side)
         mode("fail")
@@ -440,15 +445,27 @@ for i in range(int(mode)):
               rc == 0 and h.get("source") == "none" and "warn" not in h and
               "cached" not in h and nruns() == n, (rc, nruns(), r.stdout))
         conf(True, answer=True)
+        dch("--spawn", "lqk2", "sh", "-c", "sleep 120", env=slow)
+        side2 = verfile("lqk2")[:-4] + ".questions.json"
         read()
+        b = dch("--xray", "lqk2", "--questions", "--json")
+        check("kept: session B keeps its answer", b.returncode == 0 and
+              os.path.exists(side2), b.stdout)
         a = subprocess.run([DCH, "--xray", "lqk", "--answer", "K0", "-",
                             "--json"], input="yes", capture_output=True,
                            text=True, env=ENV, timeout=30)
         check("kept: an answer drops the kept answer (the list follows)",
               a.returncode == 0 and not os.path.exists(side),
               (a.returncode, a.stdout, a.stderr))
+        n = nruns()
+        b = dch("--xray", "lqk2", "--questions", "--json")
+        check("kept: an answer in A drops B's too: B's read runs, not "
+              "cached", b.returncode == 0 and nruns() == n + 1 and
+              '"cached"' not in b.stdout.split("\n")[0], (nruns(), n,
+                                                          b.stdout))
     finally:
         dch("-k", "lqk")
+        dch("-k", "lqk2")
     check("kept: gone with the session", not os.path.exists(side))
 
 
