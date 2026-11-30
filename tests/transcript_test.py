@@ -216,7 +216,9 @@ def main():
 
         # --- hand-written records on a plain child ------------------------
         a = "tt-rec"
-        pa = spawn(a, "/bin/sleep", "120")
+        # 600 s: it must outlive every row up to the exit one near the end
+        # (#786's 131072 files took a loaded run past 120 s)
+        pa = spawn(a, "/bin/sleep", "600")
         s1 = "11111111-2222-3333-4444-555555555555"
         s2 = "66666666-7777-8888-9999-aaaaaaaaaaaa"
         record(pa, s1)
@@ -241,7 +243,7 @@ def main():
 
         # --- a session with no Claude -------------------------------------
         b = "tt-none"
-        spawn(b, "/bin/sleep", "120")
+        spawn(b, "/bin/sleep", "600")
         check("non-claude session: both null",
               field(b, "claude_session_id") is None
               and field(b, "transcript_path") is None)
@@ -1433,21 +1435,26 @@ def main():
         os.makedirs(sbd)
         for k in range(131072):
             open(os.path.join(sbd, "agent-%063d.jsonl" % k), "w").close()
-        record(spawn("tt-sb786", "/bin/sh", "-c", "sleep 600"), sb_sid)
+        p786 = spawn("tt-sb786", "/bin/sh", "-c", "sleep 600")
+        record(p786, sb_sid)
         time.sleep(3.1)	# the dir's last change 2 s old
         rows()
-        s1 = os.stat(sdc)
+        st1 = os.stat(sdc)
         rows()
-        s2, c2 = os.stat(sdc), cached() or {}
+        st2, c2 = os.stat(sdc), cached() or {}
         check("#786: a dir past the caps: .subdirs not rewritten (ino %d -> "
               "%d, mtime %d -> %d), the in-cap dir kept, the big one not "
-              "(%s)" % (s1.st_ino, s2.st_ino, s1.st_mtime_ns, s2.st_mtime_ns,
-                        sorted(c2)),
-              (s1.st_ino, s1.st_mtime_ns) == (s2.st_ino, s2.st_mtime_ns) and
-              sad in c2 and sbd not in c2)
+              "(%s)" % (st1.st_ino, st2.st_ino, st1.st_mtime_ns,
+                        st2.st_mtime_ns, sorted(c2)),
+              (st1.st_ino, st1.st_mtime_ns) ==
+              (st2.st_ino, st2.st_mtime_ns) and sad in c2 and sbd not in c2)
         run("-k", "tt-sb786")
         for fn in os.listdir(sbd):
             os.unlink(os.path.join(sbd, fn))
+        os.unlink(os.path.join(sessdir, "%d.json" % p786))
+        os.rmdir(sbd)
+        os.rmdir(os.path.dirname(sbd))
+        os.unlink(transcript(sb_sid))
         for fn in os.listdir(sad):
             os.unlink(os.path.join(sad, fn))
         # #758: a background one is aligned like a running one
