@@ -191,7 +191,8 @@ exit_up = []         # /exit's "Background work is running" prompt, its work
 # (the view switches) and closes, Enter opens a detail pane, Esc closes, x
 # logs stop. Detail: f takes the agent, Space or Enter close, Left goes
 # back, Esc closes. Outside the dialog Esc or Ctrl-C while viewing an agent
-# logs kill (it would stop the agent) and goes back to main. Every byte read
+# logs kill (it would stop the agent) and goes back to main. While viewing an
+# agent its description labels the composer's top rule (#796). Every byte read
 # is logged as byte (hex) with the view and dialog; also tasks_open, view,
 # esc, kill, stop.
 vagent = None        # the agent id the main view shows, None main
@@ -547,6 +548,12 @@ def paint(c):
         top = rule
         if c.get("name"):
             top = "─" * 50 + " %s ─" % c["name"]
+        if vagent is not None:
+            # 2.1.332 (#796): the viewed subagent's description takes the
+            # rule's label (the session title's place), "──── <desc> ─"
+            d = [a.get("desc") for a in (tasks() or {}).get("agents", [])
+                 if a.get("id") == vagent]
+            top = "─" * 50 + " %s ─" % (d[0] if d else vagent)
         if torn(c):
             n = out.write(("\033[H\033[2J" + "\r\n".join(rows)).encode())
             out.flush()

@@ -5018,6 +5018,49 @@ det_glyph(const char *p)
 static char det_panel[4096];	/* its rows, '\n' each (folded): #712 */
 static int det_cut;	/* det_panel lost rows: no row is sure */
 
+/* #796: what the composer's top rule says, read in the same pass. Claude
+** Code (2.1.332) draws the viewed subagent's description (a named one's
+** "@name") at the right end of that rule, "───── <label> ─"; on main the
+** rule is bare, or holds the session's title or a mode tag (left of the
+** label, two blanks apart). det_view: -1 unknown (no screen, no composer,
+** a prompt or form up), 0 a bare rule (main), 1 det_vlab holds the label
+** (folded, as the screen). */
+static int det_view = -1;
+static char det_vlab[512];
+
+static void
+det_view_read(char *fold)
+{
+	char *comp, *end, *ls, *e, *s;
+
+	det_view = -1;
+	if (det_match(det_suppress,
+	              sizeof(det_suppress) / sizeof(det_suppress[0]), fold) ||
+	    det_blocker(fold) || !(comp = composer_find(fold, &end)) ||
+	    comp == fold)
+		return;
+	for (ls = comp - 1; ls > fold && ls[-1] != '\n'; ls--)
+		;
+	for (e = comp - 1; e > ls && e[-1] == ' '; e--)
+		;
+	if (e - ls >= 3 && !strncmp(e - 3, "\xe2\x94\x80", 3))
+		e -= 3;	/* the rule's last "─", after the label */
+	while (e > ls && e[-1] == ' ')
+		e--;
+	for (s = e; s - ls >= 3 && strncmp(s - 3, "\xe2\x94\x80", 3); s--)
+		;
+	while (s < e && *s == ' ')
+		s++;
+	if (s == e)
+		det_view = 0;
+	else if ((size_t)(e - s) < sizeof det_vlab)
+	{
+		memcpy(det_vlab, s, (size_t)(e - s));
+		det_vlab[e - s] = '\0';
+		det_view = 1;
+	}
+}
+
 static int
 detect_agents(const char *name)
 {
@@ -5027,11 +5070,13 @@ detect_agents(const char *name)
 
 	det_panel[0] = '\0';
 	det_cut = 0;
+	det_view = -1;
 	if (dch_env_on("DCH_NO_DETECT") || make_sock_path(name) < 0)
 		return 0;
 	fold = screen_tail(sock_path, &novt);
 	if (!fold)
 		return 0;
+	det_view_read(fold);	/* before the loop below cuts fold's lines */
 	for (line = fold; line; line = next)
 	{
 		char *p = line, *q;
@@ -8742,6 +8787,31 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 	return no;
 }
 
+static int va_title(const char *det, const char *d, int cut);
+
+/* #796: is the composer rule's label lab (folded) description d? d whole
+** or cut as va_title reads a pane title, from the label's start or after a
+** two-blank gap (a mode tag before it). */
+static int
+sub_view_is(const char *lab, const char *d)
+{
+	char low[sizeof ((struct sag *)0)->desc];
+	size_t k;
+
+	for (k = 0; d[k] && k + 1 < sizeof low; k++)
+		low[k] = d[k] >= 'A' && d[k] <= 'Z' ? d[k] + 32 : d[k];
+	low[k] = '\0';
+	if (!*low)
+		return 0;
+	for (; lab; lab = (lab = strstr(lab, "  ")) ? lab + 2 : NULL)
+		if (va_title(lab, low, SAG_CUT(d)))
+			return 1;
+	return 0;
+}
+
+/* --ls-json's "viewing" (#796), set by put_subagents: "" none */
+static char ls_viewing[64];
+
 /* returns how many it listed are running or "background" (#768) */
 static int
 put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag)
@@ -8782,6 +8852,15 @@ put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag)
 			fputs("null}", stdout);
 	}
 	putchar(']');
+	/* #796: main on a bare rule; a label, the one listed agent it names */
+	ls_viewing[0] = '\0';
+	if (det_view == 0)
+		strcpy(ls_viewing, "main");
+	for (i = j = 0; det_view == 1 && i < no; i++)
+		if (sub_view_is(det_vlab, a[ord[i]].desc) && j++ == 0)
+			snprintf(ls_viewing, sizeof ls_viewing, "%s", a[ord[i]].id);
+	if (j > 1)
+		ls_viewing[0] = '\0';	/* two agents fit: don't guess */
 	return live;
 }
 
@@ -23100,6 +23179,8 @@ main_run(int argc, char **argv)
 			FILE *so = stdout, *mf = c ? open_memstream(&sj, &sjl)
 			                           : NULL;
 
+			ls_viewing[0] = '\0';	/* #796: Claude rows alone */
+
 			/* shortcut: stdout assigned (glibc, macOS; not musl,
 			** whose stdout is const), upgrade by passing a FILE *
 			** through put_shells/put_subagents for such a target */
@@ -23120,6 +23201,11 @@ main_run(int argc, char **argv)
 			       session_state(sl.v[k]),
 			       version_or_empty(sl.v[k]),
 			       nagt, meta ? meta : "null", mep);
+			if (*ls_viewing)	/* #796 */
+			{
+				fputs(",\"viewing\":", stdout);
+				put_json_str(ls_viewing);
+			}
 			long qn = session_count(sl.v[k], ".questions");
 
 			if (qn >= 0)	/* left out: no questions_command (#755) */

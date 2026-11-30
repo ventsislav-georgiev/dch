@@ -136,6 +136,14 @@ def main():
             o = r.stderr
         return r.returncode, o, ev
 
+    def viewing(n, env=None):
+        """--ls-json's "viewing" of session n (#796), "-" when absent."""
+        r = run("--ls-json", env=dict(os.environ, **env) if env else None)
+        for o in json.loads(r.stdout):
+            if o.get("name") == n:
+                return o.get("viewing", "-")
+        return None
+
     def keys(ev):
         """(bytes after /tasks opened, lone Escs with the view then)."""
         i = next((k for k, e in enumerate(ev) if e["ev"] == "tasks_open"),
@@ -189,6 +197,8 @@ def main():
             check("lite: refused no_screen, exit 1, nothing typed",
                   rc == 1 and is_(o, "refused", "no_screen") and
                   not [e for e in ev if e["ev"] == "byte"], (rc, o))
+            check("#796 lite: no viewing key", viewing(n) == "-",
+                  viewing(n))
             c = sess("lnc", cmd=("sh",))
             rc, o, ev = view(c, "main")
             check("lite: a plain shell is not_claude", rc == 1 and
@@ -198,6 +208,8 @@ def main():
               rc == 0 and is_(o, "switched"), (rc, o))
         check("2nd subagent: the fake views a2", views(ev) == ["a2"],
               views(ev))
+        v = until(lambda: viewing(n) == "a2", 5)
+        check("#796: viewing an agent: its id", v, viewing(n))
         safe("2nd subagent", ev)
         rc, o, ev = view(n, "a3")
         check("3rd subagent, from viewing a2 (main row first): switched",
@@ -303,6 +315,18 @@ def main():
         check("a prompt up: --say's prompt code, no byte sent",
               rc == 1 and is_(o, "refused", "prompt") and
               not [e for e in ev if e["ev"] == "byte"], (rc, o))
+        check("#796: a prompt covering the composer: no viewing key",
+              viewing(n) == "-", viewing(n))
+
+        # #796: the /tasks dialog in the composer's place, viewing an agent
+        t = sess("tv", {"version": V, "view": "h1",
+                        "agents": [ag("h1", "Viewed one")],
+                        "rows": [row("Viewed one", "h1")]})
+        run("--run", t, "/tasks")
+        v = until(lambda: [e for e in events(t) if e["ev"] == "tasks_open"],
+                  5) and (time.sleep(0.3) or viewing(t))
+        check("#796: the /tasks dialog covering the composer: no viewing "
+              "key", v == "-", v)
 
         # --- not_claude ----------------------------------------------------
         c = sess("nc", cmd=("sh",))
@@ -314,10 +338,16 @@ def main():
         n = sess("mv", {"version": V, "view": "f1",
                         "agents": [ag("f1", "Viewed one")],
                         "rows": [row("Viewed one", "f1")]})
+        check("#796: viewing at start: its id", viewing(n) == "f1",
+              viewing(n))
+        check("#796: DCH_NO_DETECT: no viewing key",
+              viewing(n, {"DCH_NO_DETECT": "1"}) == "-")
         rc, o, ev = view(n, "main")
         check("main from viewing an agent: switched, the fake on main",
               rc == 0 and is_(o, "switched") and views(ev) == ["main"],
               (rc, o, views(ev)))
+        v = until(lambda: viewing(n) == "main", 5)
+        check("#796: after switching back: main", v, viewing(n))
         safe("main from viewing", ev)
         n = sess("am2", {"version": V, "agents": [ag("g1", "One"),
                                                   ag("g2", "Two")],
