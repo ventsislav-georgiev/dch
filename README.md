@@ -321,7 +321,7 @@ newer). A tarball holds `dch`, `dch.1`, `COPYING` and this README; the
 full build also holds `LICENSE.libghostty-vt`.
 
 ```sh
-v=1.230.0 t=darwin-arm64           # or darwin-x86_64, linux-aarch64, linux-x86_64
+v=1.231.0 t=darwin-arm64           # or darwin-x86_64, linux-aarch64, linux-x86_64
 d=dch-$v-$t                       # or dch-lite-$v-$t
 u=https://github.com/ventsislav-georgiev/dch/releases/download/v$v
 curl -fLO $u/$d.tar.gz -fLO $u/$d.tar.gz.sha256
@@ -2720,6 +2720,40 @@ questions_command = ~/bin/my-questions
 - **No built-in list.** No command, a command with no row, or a failure:
   `"source":"none"`, no row (a failure's `warn` in the header, as
   `--tasks` gives it), exit 0.
+- **The kept answer** (#789, live sessions). A clean run (exit 0, not
+  stopped by the clock or a cap) of a live session's read, the master's
+  pass below included, keeps its whole answer, the lines as printed, in
+  `<sock>.questions.json` (written whole by rename, mode 0600, read only as
+  a regular file of yours up to 4 MB, keyed to the session id and the
+  `questions_command` and `answer_command` lines, so another conversation
+  or command never gets it; gone with the session, with
+  `questions_command`, and, every session's in the socket directory,
+  after a successful `--answer`: the questions behind them are shared).
+  A read finds it and:
+  - **Fresh** (under 10 s old: it absorbs a burst of reads, such as the
+    drawer's, and never hides a new question longer): answers it at once,
+    the command not run; the header gains `"cached":true,"age":<seconds>`.
+    A read never starts a background refresh; the master's pass keeps the
+    answer for the stale fallback.
+  - **Older** (a normal read): runs the command. Clean: its answer, kept
+    again. Failed or timed out: the kept answer, its header with
+    `"cached":true,"age":<seconds>,"stale":true` and the failed run's
+    `warn` (`"questions_command: exit 1"`, `"…: stopped early after 5 s"`),
+    exit 0.
+  - **None kept** (a session that is not live, a first read, a key
+    mismatch): as before; a failure is `"source":"none"` with its `warn`,
+    exit 0. No `questions_command`: `"source":"none"` and no `warn`, never
+    a kept answer.
+
+  The rows are unchanged. A client tells the answers apart by the header:
+  `"stale":true` (the last good list, `age` seconds old, the refresh
+  failed: say so), `"source":"none"` with `warn` (the command failed and
+  nothing is kept), `"source":"none"` without `warn` (no command, or no
+  question). Every one of these exits 0. A non-zero exit is never the
+  command's: 1 no such session (not running, or its master did not
+  answer), 2 bad usage, 3 the answer could not be written to standard
+  output; through `host:name` also 4 gate, 6 the host lacks `xray`, 7
+  unreachable.
 - **The count in `--ls-json`** (#755). Each live session's master runs
   this same read (`--questions` on itself, the same environment and 5 s
   clock) a few seconds (3 s plus a random 0-10 s) after it starts and then
