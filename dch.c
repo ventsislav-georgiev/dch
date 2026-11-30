@@ -7594,10 +7594,13 @@ sd_save(void)
 			dw += strlen(d->f[j].id) + 1;
 		/* shortcut: dirs past SD_MAX bytes or SD_NAMES names in all are
 		** left out (scanned every call), raise both if sessions ever keep
-		** 200k+ agent files */
+		** 200k+ agent files; a skipped dir does not count, so a
+		** smaller later one is still kept */
 		if (!d->used || !d->keep || strchr(d->path, '\n') ||
-		    (w += dw) >= SD_MAX - 64 || (nn += d->n) > SD_NAMES)
+		    w + dw >= SD_MAX - 64 || nn + d->n > SD_NAMES)
 			continue;
+		w += dw;
+		nn += d->n;
 		fprintf(f, "%lld %lld %lld %lld %lld %lld %d %s\n", d->key[0],
 		        d->key[1], d->key[2], d->key[3], d->key[4], d->key[5],
 		        d->n, d->path);

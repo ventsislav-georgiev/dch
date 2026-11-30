@@ -376,7 +376,7 @@ row_question(struct xc_out *w, const struct json_parser *p, int r, char *tmp,
 	char b[XR_TITLE_MAX * 4 + 1], lb[XR_TITLE_MAX * 4 + 1];
 	char ob[XQ_CUT + 1];
 	const char *st, *word, *label, *s;
-	int t, i, n = 0;
+	int t, i, n = 0, dcut = own_cut(p, r);
 
 	word = cut(p, dch_json_field(p, r, "status"), 0, tmp, b);
 	st = word ? status_of(word) : NULL;
@@ -392,6 +392,18 @@ row_question(struct xc_out *w, const struct json_parser *p, int r, char *tmp,
 	putq(w, label ? label : word);
 	key(w, "note");
 	putq(w, cut(p, dch_json_field(p, r, "note"), 0, tmp, b));
+	/* description (#781): as a task's, but left out when none */
+	s = body_text(p, r, "description", tmp, &dcut);
+	if (s && s[strspn(s, " \t\n\r")])
+	{
+		key(w, "description");
+		putq(w, s);
+		if (dcut)
+		{
+			key(w, "cut");
+			put(w, "true");
+		}
+	}
 	key(w, "created");
 	putq(w, cut(p, dch_json_field(p, r, "created"), 0, tmp, b));
 	key(w, "updated");
