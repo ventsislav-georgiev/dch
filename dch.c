@@ -8787,14 +8787,20 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 	return no;
 }
 
+#ifdef HAVE_LIBGHOSTTY_VT
 static int va_title(const char *det, const char *d, int cut);
+#endif
 
 /* #796: is the composer rule's label lab (folded) description d? d whole
 ** or cut as va_title reads a pane title, from the label's start or after a
-** two-blank gap (a mode tag before it). */
+** two-blank gap (a mode tag before it). dch-lite reads no screen: never. */
 static int
 sub_view_is(const char *lab, const char *d)
 {
+#ifndef HAVE_LIBGHOSTTY_VT
+	(void)lab, (void)d;
+	return 0;
+#else
 	char low[sizeof ((struct sag *)0)->desc];
 	size_t k;
 
@@ -8807,6 +8813,7 @@ sub_view_is(const char *lab, const char *d)
 		if (va_title(lab, low, SAG_CUT(d)))
 			return 1;
 	return 0;
+#endif
 }
 
 /* --ls-json's "viewing" (#796), set by put_subagents: "" none */
