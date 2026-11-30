@@ -9033,7 +9033,6 @@ proc_cwd(long pid, char *out, size_t outsz)
 ** cut dch serve ctl's reader may be gone. */
 static volatile sig_atomic_t ty_sig;	/* stop: any of them, or SIGUSR1 */
 static volatile sig_atomic_t ty_own;	/* an INT, TERM or HUP came */
-static int ty_let;	/* --view-agent's close rule: its keys pass a signal */
 static pid_t *ty_kids;		/* in a --say parent: its children */
 static int ty_nkids;
 
@@ -9323,6 +9322,8 @@ xv_plain(const char *raw, size_t n)
 }
 
 #ifdef HAVE_LIBGHOSTTY_VT
+
+static int ty_let;	/* --view-agent's close rule: its keys pass a signal */
 
 /* The screen at `path` as plain text plus a per-byte faint flag in *dimp
 ** (both malloc'd), CRs dropped. NULL on failure, *err = CG_NOVT when the
