@@ -321,7 +321,7 @@ newer). A tarball holds `dch`, `dch.1`, `COPYING` and this README; the
 full build also holds `LICENSE.libghostty-vt`.
 
 ```sh
-v=1.228.0 t=darwin-arm64           # or darwin-x86_64, linux-aarch64, linux-x86_64
+v=1.229.0 t=darwin-arm64           # or darwin-x86_64, linux-aarch64, linux-x86_64
 d=dch-$v-$t                       # or dch-lite-$v-$t
 u=https://github.com/ventsislav-georgiev/dch/releases/download/v$v
 curl -fLO $u/$d.tar.gz -fLO $u/$d.tar.gz.sha256
@@ -2963,6 +2963,16 @@ which a client can use as its version probe.
   `session`; a memory header does not. A session with no corpus gives a
   `source: "none"` block. Each header's `block` (`"tasks"`, `"memory"`)
   says which block it opens.
+- **Complete or not (#783).** Every list header on the wire, one-shot or in
+  the stream (tasks, memory, schedules, questions, prompts, refs), carries
+  `partial`; the `--json` object and each snapshot carry `complete` and
+  `why`. `partial: false` is the whole list as dch knows it now, an empty
+  one included. `partial: true` means rows may be missing and more are on
+  the way or were cut: the 32 MB fast snapshot's blocks and a capped read's
+  (the reset `full` and its whole blocks follow), a capped one-shot read,
+  and a block that stands in until a `tasks_command` or `memory_command`
+  first answers. A client shows `partial: true` as loading, never as "no
+  rows" or as the final count.
 - Then, in the same 250 ms batches as the other deltas:
   - `{"task":{…}}`: a task's whole row, keyed by `id`, when it changes or
     is new. A row that leaves the list (a shorter TodoWrite list) sends
@@ -2997,7 +3007,8 @@ which a client can use as its version probe.
   never holds back the transcript's lines. So the block after a snapshot
   is the command's last answer, or the built-in block (`source: "none"`
   or the transcript's, as when the command gives no answer) before its
-  first answer, as at the start; the answer replaces it when it lands,
+  first answer, as at the start, with `partial: true` (#783: rows to
+  come, not an empty list); the answer replaces it when it lands,
   whole when its header differs, else as row deltas. One still running
   when the follow ends, or is signalled, is stopped with it.
 

@@ -648,6 +648,10 @@ def test_follow_tasks_memory():
               "after the built-in one",
               ob[1].get("source") != "command" and ob[d1 + 1:] == tc1 and
               tc1[0]["source"] == "command", (ob, tc1))
+        check("tasks+memory: the built-in block sent while the command's "
+              "first run is out says partial true, the command's answer "
+              "partial false (#783)", ob[1].get("partial") is True and
+              ob[d1 + 1].get("partial") is False, (ob[:2], ob[d1 + 1:]))
         k5 = len(cf.got)
         with open(rows, "w") as f:
             f.write(json.dumps({"id": "c2", "title": "Moved"}) + "\n")
@@ -1096,6 +1100,10 @@ def test_follow_slow_cmd():
         check("slow command: its block is the fallback, with its warn",
               hdr.get("task", {}).get("source") != "command" and
               "stopped early" in hdr.get("task", {}).get("warn", ""), hdr)
+        check("slow command: the fallback before the run's end says partial "
+              "true, the one after its warn partial false (#783)",
+              fl.objs()[1].get("partial") is True and
+              hdr.get("task", {}).get("partial") is False, (fl.objs(), hdr))
         fl.stop()
 
         # 3. a hung memory_command beside a tasks_command
@@ -1114,6 +1122,10 @@ def test_follow_slow_cmd():
         check("slow command: a hung memory_command and a tasks_command "
               "leave every ref delta within 0.6 s, across a second "
               "memory run", prompt(lat) and runs >= 2, (lat, runs))
+        mh = [o for o in fl.objs() if o.get("block") == "memory"]
+        check("slow command: the memory block while a memory_command has "
+              "not answered yet says partial true (#783)",
+              mh and mh[0].get("partial") is True, mh)
         fl.stop()
 
         # a shell's follow (xf_shell) takes the same path
@@ -1487,6 +1499,11 @@ def test_follow_fast():
               sorted(hdr0) == ["memory", "task"] and
               [t["title"] for t in tk0.values()] == ["New task"],
               (ks[:8], tk0))
+        check("fast: the window's blocks say partial true (rows to come: "
+              "the old task), the full read's partial false (#783)",
+              hdr0.get("task", {}).get("partial") is True and
+              tk1[0].get("partial") is False and
+              mm1[0].get("partial") is False, (hdr0, tk1[:1], mm1[:1]))
         nb = len(tk1) + len(mm1)
         check("fast: then reset full, the one-shot snapshot and both "
               "blocks again, the one-shot --tasks and --memory",

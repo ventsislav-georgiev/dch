@@ -772,9 +772,11 @@ int xr_scheds_print(FILE *f, const struct xr_scheds *s, const char *session,
 size_t xr_scheds_pending(const struct xr_scheds *s, int live, long long now,
                          long long *until);
 /* #695: xr_scheds_print after xr_scheds_durable, on s unchanged after (the
-** follow's block); the durable warn is the header's warn. */
+** follow's block); the durable warn is the header's warn; *until: when
+** its first pending row expires, -1 none (#782). */
 int xr_scheds_print_durable(FILE *f, struct xr_scheds *s, const char *cwd,
                             const char *session, const char *session_id,
-                            int partial, int live, long long now);
+                            int partial, int live, long long now,
+                            long long *until);
 
 #endif /* DCH_XRAY_H */

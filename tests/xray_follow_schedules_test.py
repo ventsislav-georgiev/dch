@@ -317,12 +317,90 @@ def test_durable():
             fl.stop()
 
 
+def test_expiry():
+    """#782: a recurring cron reaching its 7-day expiry with nothing
+    written: the follow block, the one-shot and the --ls-json count all
+    flip; a row whose expires is past never prints "pending" """
+    n = "xfs-exp"
+    env, proj = fake_env("exp")
+    env["DCH_QUESTIONS_TICK_MS"] = "300"
+    had = records()
+    r = subprocess.run([DCH, "--spawn", n, "--size", "80x24", "--cwd", proj,
+                        "claude"], capture_output=True, text=True, timeout=30,
+                       env=env)
+    check("expiry: claude spawned", r.returncode == 0, r.stderr)
+    fl = None
+    t0 = int(time.time())
+    exp = t0 + 8			# created a week ago less 8 s
+
+    def made(t, tuid, cid):
+        o = cron(tuid, cid, "p " + cid)
+        for x in o:
+            x["timestamp"] = ts(t)
+        return o
+
+    def ls_count():
+        try:
+            return {x["name"]: x for x in json.loads(dch("--ls-json").stdout)
+                    }.get(n, {}).get("schedules")
+        except ValueError:
+            return None
+
+    try:
+        sid = new_record(had)
+        pdir = os.path.join(HOME, ".claude", "projects", key(proj))
+        os.makedirs(pdir, exist_ok=True)
+        with open(os.path.join(pdir, sid + ".jsonl"), "w") as f:
+            f.write("".join(json.dumps(o) + "\n" for o in
+                            [{"type": "user", "cwd": proj,
+                              "timestamp": ts(t0 - 7 * 86400 - 120),
+                              "message": {"content": "jobs"}}] +
+                            made(t0 - 7 * 86400 - 60, "tu0", "eeee0000") +
+                            made(exp - 7 * 86400, "tu1", "eeee0001")))
+        wait_for(lambda: (xray(n, "--json")[1] or {}).get("corpus") ==
+                 "claude", 10)
+        fl = Follow(n, extra=["--schedules"])
+        fl.wait(lambda o: "done" in o)
+        r0 = rows(sched_blocks(fl.objs())[0])
+        check("expiry: before, the cron is pending, the old one expired",
+              r0["eeee0001"]["status"] == "pending" and
+              r0["eeee0000"]["status"] == "expired", r0)
+        check("expiry: before, --ls-json counts it",
+              wait_for(lambda: ls_count() == 1, 5), ls_count())
+        k0 = len(fl.got)
+        e = fl.wait(lambda o: "schedule" in o and
+                    o["schedule"]["id"] == "eeee0001" and
+                    o["schedule"]["status"] == "expired", secs=20, frm=k0)
+        late = time.time() - exp
+        check("expiry: the follow sends the row expired at its expiry, "
+              "nothing written (%.1f s after)" % late,
+              e and late < 3 and e[0]["schedule"]["expires"] ==
+              ts(exp).replace(".000", ""), fl.objs(k0))
+        one = rows(sched_lines(n))
+        check("expiry: the one-shot lists it expired",
+              one["eeee0001"]["status"] == "expired", one)
+        check("expiry: --ls-json drops it within a tick",
+              wait_for(lambda: ls_count() == 0, 5), ls_count())
+        bad = [(at, o) for at, o in fl.got if "schedule" in o and
+               o["schedule"]["status"] == "pending" and
+               o["schedule"]["expires"] and
+               time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(at))) >
+               o["schedule"]["expires"]]
+        check("expiry: no line ever says pending past its expires", not bad,
+              bad)
+    finally:
+        dch("-k", n)
+        if fl:
+            fl.stop()
+
+
 def main():
     print("xray_follow_schedules_test: %s" % DCH)
     try:
         test_shell_claude_exit()
         test_all_blocks()
         test_durable()
+        test_expiry()
     finally:
         kill_all()
         shutil.rmtree(T, ignore_errors=True)

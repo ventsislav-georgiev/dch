@@ -18816,6 +18816,7 @@ struct xf
 	** [2] the same way, built in only (no command) */
 	int tasks, memory, schedules;
 	int cmd[2];		/* tasks_command, memory_command set */
+	int ran[2];		/* the command has answered once (#783) */
 	char *blk[3];		/* the block last written */
 	char *cmdout[3];	/* the command's last answer, NULL: built in */
 	char warn[3][XCMD_WARN_MAX];
@@ -18824,6 +18825,7 @@ struct xf
 	struct xr_scheds *sc_gone;
 	char sid_gone[64];
 	int capped_gone, dead;	/* dead: the session ended, its last block */
+	long long sc_at;	/* xr_now_ms when a pending row expires, 0 none */
 	long long at[2];	/* the command's next run; [1] the listing's */
 	long tms;		/* the tasks command's cadence: doubled per same
 				** answer up to 6x xf_tasks_ms (#532), 0 unset */
@@ -19398,6 +19400,7 @@ xf_cmd(struct xf *f, int b)
 
 	xf_job_kill(f, b);
 	(void)xf_cmd_run(f, b, &f->cmdout[b]);
+	f->ran[b] = 1;
 	xf_cadence(f, b, old);
 	free(old);
 }
@@ -19515,6 +19518,7 @@ xf_job_read(struct xf *f, int b)
 	else if (f->jn[b])
 		snprintf(f->warn[b], sizeof f->warn[b], "%s", f->jbuf[b] + 1);
 	xf_job_kill(f, b);	/* exited already: reaped */
+	f->ran[b] = 1;
 	xf_cadence(f, b, old);
 	free(old);
 	return 1;
@@ -19529,6 +19533,8 @@ xf_blk_text(struct xf *f, int b)
 	size_t n = 0;
 	FILE *m;
 	int capped = f->cl && f->cl->capped;
+	/* #783: the built-in block stands in until the command first answers */
+	int wait = b < 2 && f->cmd[b] && !f->ran[b];
 
 	if (f->cmdout[b])
 		return strdup(f->cmdout[b]);
@@ -19537,20 +19543,27 @@ xf_blk_text(struct xf *f, int b)
 	/* live: the Claude followed now; one that left, or the session's end,
 	** prints its pending rows ended (#686) */
 	if (b == 2)
+	{
+		long long now = (long long)time(NULL), until;
+
 		(void)xr_scheds_print_durable(m, f->cl ? f->cl->sc : f->sc_gone,
 		                      f->cwd, f->t->name, f->cl || !f->sc_gone
 		                      ? f->sid : f->sid_gone, f->cl ? capped
-		                      : f->capped_gone, f->cl && !f->dead,
-		                      (long long)time(NULL));
+		                      : f->capped_gone, f->cl && !f->dead, now,
+		                      &until);
+		/* #782: an expiry with nothing written moves the block too */
+		f->sc_at = until < 0 ? 0 : xr_now_ms() + (until - now) * 1000;
+	}
 	else if (b)
 	{
-		(void)xm_live_print(m, f->cl ? f->cl->xm : NULL, capped,
+		(void)xm_live_print(m, f->cl ? f->cl->xm : NULL,
+		                    wait ? 2 : capped,
 		                    f->warn[1]);
 		f->mtouched = xm_live_touched(f->cl ? f->cl->xm : NULL);
 	}
 	else
 		(void)xr_tasks_print(m, f->cl ? f->cl->tk : NULL, f->t->name,
-		                     f->sid, capped, f->warn[0], "tasks");
+		                     f->sid, capped || wait, f->warn[0], "tasks");
 	if (fclose(m) != 0)
 	{
 		free(t);
@@ -19780,6 +19793,8 @@ xf_side_ms(const struct xf *f)
 		if (m >= 0)
 			at = at < 0 || m < at ? m : at;
 	}
+	if (f->schedules && f->sc_at && (at < 0 || f->sc_at < at))
+		at = f->sc_at;
 	return at < 0 ? -1 : at > now ? (long)(at - now) : 0;
 }
 
@@ -19803,6 +19818,8 @@ xf_side(struct xf *f)
 			return 1;
 	if (f->tasks && f->cmd[0] && !f->job[0] && now >= f->at[0] &&
 	    xf_job(f, 0) && xf_blk(f, 0, 0))
+		return 1;
+	if (f->schedules && f->sc_at && now >= f->sc_at && xf_blk(f, 2, 0))
 		return 1;
 	if (f->mretry && now >= f->mretry)
 		f->mretry = 0, f->mdirty = 1;

@@ -314,6 +314,10 @@ def test_history():
     rc, h, rows, done, err, out = scheds("xs-hist", env=caps)
     check("history: a read range that skipped bytes is partial",
           rc == 0 and h.get("partial") is True and done.get("done"), out)
+    r = dch("--xray", "xs-hist", "--tasks", "--json", env=caps)
+    h = (ref_lines(r.stdout) or [{}])[0]
+    check("history: --tasks over the same cut range is partial (#783)",
+          r.returncode == 0 and h.get("partial") is True, r.stdout)
     # the other blocks' headers say which block they are (#685)
     r = dch("--xray", "xs-hist", "--tasks", "--json")
     h = (ref_lines(r.stdout) or [{}])[0]
