@@ -8840,14 +8840,20 @@ static char ls_viewing[64];
 /* #797: is the rule's label lab (folded) the session's own title t (its
 ** record's "name", derived ones too)? Claude Code draws it there on main, so
 ** the rule is bare only untitled. t whole, from the label's start or after a
-** two-blank gap. */
+** two-blank gap; #803: or cut, a stem of t then "…" (a title wider than the
+** rule). */
 static int
 view_is_title(const char *lab, const char *t)
 {
+	size_t n;
+
 	if (!t || !*t)
 		return 0;
 	for (; lab; lab = (lab = strstr(lab, "  ")) ? lab + 2 : NULL)
-		if (!strcasecmp(lab, t))
+		if (!strcasecmp(lab, t) ||
+		    ((n = strlen(lab)) > 3 &&
+		     !strcmp(lab + n - 3, "\xe2\x80\xa6") &&
+		     n - 3 < strlen(t) && !strncasecmp(lab, t, n - 3)))
 			return 1;
 	return 0;
 }

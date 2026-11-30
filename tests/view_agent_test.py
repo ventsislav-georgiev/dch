@@ -361,6 +361,18 @@ def main():
         time.sleep(1)
         check("#797: a label that is neither: no viewing key",
               viewing(n) == "-", viewing(n))
+        # #803: a title wider than the rule, cut with "…"
+        n = sess("tc", {"version": V, "agents": [ag("m1", "Other one")],
+                        "rows": [row("Other one", "m1")]},
+                 name="Prosper Wo…", peer={"name": "Prosper Work"})
+        v = until(lambda: viewing(n) == "main", 5)
+        check("#803: the title cut with …, no agent: main", v, viewing(n))
+        n = sess("td", {"version": V, "agents": [ag("q1", "Other one")],
+                        "rows": [row("Other one", "q1")]},
+                 name="Prosper Xy…", peer={"name": "Prosper Work"})
+        time.sleep(1)
+        check("#803: a cut label that is no stem of the title: no viewing key",
+              viewing(n) == "-", viewing(n))
         n = sess("am2", {"version": V, "agents": [ag("g1", "One"),
                                                   ag("g2", "Two")],
                          "rows": [SHELL, row("One", "g1"), row("Two", "g2")]})
