@@ -1535,7 +1535,8 @@ fi
 # their rows out of the counts; ASAN_OPTIONS set (any value) is "sanitized".
 if command -v python3 >/dev/null 2>&1; then
     rs=${ASAN_OPTIONS:-detect_leaks=0}
-    (ASAN_OPTIONS=$rs DCH_RETRY_ONCE=$RUN/retry1; export ASAN_OPTIONS DCH_RETRY_ONCE
+    (unset GITHUB_ACTIONS GITHUB_STEP_SUMMARY   # the job's own summary: no rows
+     ASAN_OPTIONS=$rs DCH_RETRY_ONCE=$RUN/retry1; export ASAN_OPTIONS DCH_RETRY_ONCE
      pyrun "r1" retry_fake.py; printf '%s\n' "$flakies") >"$TMP/rt.out" 2>&1
     grep -q '^  ok   r1 (flaky: passed on retry)$' "$TMP/rt.out" &&
         grep -q 'first run fails' "$TMP/rt.out" &&
@@ -1569,7 +1570,8 @@ if command -v python3 >/dev/null 2>&1; then
     # environment, so one pool per kind
     mkdir "$RUN/p4" "$RUN/p5"
     (RUN=$RUN/p4 pn=0 prun='' pser='' pjobs=2 ASAN_OPTIONS=$rs DCH_RETRY_ONCE=$RUN/retry4
-     export ASAN_OPTIONS DCH_RETRY_ONCE; pyrun "r4" retry_fake.py; pdrain
+     export ASAN_OPTIONS DCH_RETRY_ONCE; unset GITHUB_ACTIONS GITHUB_STEP_SUMMARY
+     pyrun "r4" retry_fake.py; pdrain
      ) >"$TMP/rt.out" 2>&1
     (RUN=$RUN/p5 pn=0 prun='' pser='' pjobs=2 ASAN_OPTIONS=$rs DCH_RETRY_ALWAYS=1
      export ASAN_OPTIONS DCH_RETRY_ALWAYS; pyrun "r5" retry_fake.py; pdrain
