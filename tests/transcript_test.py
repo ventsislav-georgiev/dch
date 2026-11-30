@@ -1693,34 +1693,70 @@ def main():
             os.unlink(os.path.join(sad, fn))
         tb = int(time.time())
 
-        def tuse(tu, t, bg):
-            inp = {"description": "d", "prompt": "p"}
+        def tblk(tu, bg, kb=0):
+            # kb: a prompt of kb KB, written before the key as Claude
+            # Code does
+            inp = {"description": "d", "prompt": "p" * (kb * 1024 or 1)}
             if bg:
                 inp["run_in_background"] = True
+            return {"type": "tool_use", "id": tu, "name": "Agent",
+                    "input": inp}
+
+        def tuse(tu, t, bg, kb=0, more=()):
             return jl2({"type": "assistant", "timestamp": iso2(t),
                         "message": {"role": "assistant", "content": [
-                            {"type": "tool_use", "id": tu, "name": "Agent",
-                             "input": inp}]}})
+                            tblk(tu, bg, kb)] + list(more)}})
         for aid, st in (("aRIB", 60), ("aASY", 50), ("aBLK", 40),
-                        ("aUNK", 30), ("aOLDB", 1500)):
+                        ("aUNK", 30), ("aOLDB", 1500), ("aMID", 1520),
+                        ("aBIG", 1450), ("aTW1", 35), ("aTW2", 35),
+                        ("aTR1", 33), ("aTR2", 33)):
             agent(aid, "Explore", aid, tb - st, tb)
         with open(satp, "w") as f:
+            # NIT-XI53: a 240 KB backgrounded line launched before the
+            # window still reads true; a 300 KB one, cut by the 256 KB
+            # look before its key, reads unknown, not false
+            f.write(tuse("toolu_aMID", tb - 1520, True, kb=240))
+            f.write(pad8(tb - 1510))
             f.write(tuse("toolu_aOLDB", tb - 1500, False))
+            for k in range(20):
+                f.write(pad8(tb - 1490 + k))
+            f.write(tuse("toolu_aBIG", tb - 1450, True, kb=300))
             for k in range(300):
                 f.write(pad8(tb - 1400 + k * 2))
             f.write(tuse("toolu_aRIB", tb - 60, True))
             f.write(tuse("toolu_aBLK", tb - 40, False))
             f.write(tres("toolu_aASY", tb - 50, bg=True))
+            # NIT-XI53: two calls on one line read each its own block; a
+            # line with two results saying async_launched is no fact for
+            # either (aTR2's tool_use says blocking)
+            f.write(tuse("toolu_aTW1", tb - 35, True,
+                         more=[tblk("toolu_aTW2", False)]))
+            f.write(tuse("toolu_aTR1", tb - 34, True,
+                         more=[tblk("toolu_aTR2", False)]))
+            f.write(tres("toolu_aTR1", tb - 33, bg=True,
+                         more=[tblock("toolu_aTR2")]))
         g, _ = panel()
-        rb = {i: g.get(i, {}).get("run_in_background", "-")
-              for i in ("aRIB", "aASY", "aBLK", "aUNK", "aOLDB")}
+        ids = ("aRIB", "aASY", "aBLK", "aUNK", "aOLDB", "aMID", "aBIG",
+               "aTW1", "aTW2", "aTR1", "aTR2")
+        rb = {i: g.get(i, {}).get("run_in_background", "-") for i in ids}
         st = [g.get(i, {}).get("state") for i in rb]
         check("#792: run_in_background true (input), true (async_launched "
               "only), false (blocking), no key (no tool_use), false "
               "(blocking, launched before the window); all running (%s, %s)"
               % (rb, st),
-              rb == {"aRIB": True, "aASY": True, "aBLK": False, "aUNK": "-",
-                     "aOLDB": False} and st == ["running"] * 5)
+              {i: rb[i] for i in ids[:5]} ==
+              {"aRIB": True, "aASY": True, "aBLK": False, "aUNK": "-",
+               "aOLDB": False} and st == ["running"] * len(ids))
+        check("NIT-XI53: launched before the window, a 240 KB backgrounded "
+              "line true, a 300 KB one cut by the look no key (%s, %s)"
+              % (rb["aMID"], rb["aBIG"]),
+              rb["aMID"] is True and rb["aBIG"] == "-")
+        check("NIT-XI53: two Agent calls on one line, each its own (%s, "
+              "%s); two results on an async_launched line: true by input, "
+              "false by input (%s, %s)"
+              % (rb["aTW1"], rb["aTW2"], rb["aTR1"], rb["aTR2"]),
+              rb["aTW1"] is True and rb["aTW2"] is False and
+              rb["aTR1"] is True and rb["aTR2"] is False)
         check("a non-Claude row: no subagents key",
               field(b, "subagents") == MISSING)
         os.unlink(os.path.join(sessdir, "%d.json" % sap))
