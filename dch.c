@@ -8819,9 +8819,25 @@ sub_view_is(const char *lab, const char *d)
 /* --ls-json's "viewing" (#796), set by put_subagents: "" none */
 static char ls_viewing[64];
 
+/* #797: is the rule's label lab (folded) the session's own title t (its
+** record's "name", derived ones too)? Claude Code draws it there on main, so
+** the rule is bare only untitled. t whole, from the label's start or after a
+** two-blank gap. */
+static int
+view_is_title(const char *lab, const char *t)
+{
+	if (!t || !*t)
+		return 0;
+	for (; lab; lab = (lab = strstr(lab, "  ")) ? lab + 2 : NULL)
+		if (!strcasecmp(lab, t))
+			return 1;
+	return 0;
+}
+
 /* returns how many it listed are running or "background" (#768) */
 static int
-put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag)
+put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag,
+              const char *title)
 {
 	static struct sag a[SUB_CAND];
 	int ord[SUB_CAND], no, i, j, live = 0;
@@ -8868,6 +8884,8 @@ put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag)
 			snprintf(ls_viewing, sizeof ls_viewing, "%s", a[ord[i]].id);
 	if (j > 1)
 		ls_viewing[0] = '\0';	/* two agents fit: don't guess */
+	else if (!j && det_view == 1 && view_is_title(det_vlab, title))
+		strcpy(ls_viewing, "main");	/* #797: the title, no agent */
 	return live;
 }
 
@@ -8879,7 +8897,7 @@ ls_subs(const struct crec *c, const char *tp)
 	int nag = 0;
 
 	(void)put_shells(c->pid, c->sid, tp, 1, ag, &nag);
-	return put_subagents(tp, proc_started(c->pid), ag, nag);
+	return put_subagents(tp, proc_started(c->pid), ag, nag, c->name);
 }
 
 /* --json (--stop, --restart, --revive): {"name","phase"} as a session
