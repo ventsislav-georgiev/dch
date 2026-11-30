@@ -8,7 +8,9 @@ tick; a failing run keeps the last count; --ls-json stays fast while a slow
 command runs; no questions_command -> no key; a --questions read updates the
 count at once (a session with a long tick, before its first run: no key);
 3 sessions with short ticks run their questions_command one at a time
-(machine-wide lock), each still getting its count.
+(machine-wide lock), each still getting its count. #788: the count pass
+survives the start binary's deletion after --restart onto another copy,
+after a PATH-style symlink is retargeted, and with a dead argv[0].
 DCH_QUESTIONS_TICK_MS (test-only) shortens the tick. Temp HOME, DCH_CONFIG,
 runtime dir.
 
@@ -157,6 +159,121 @@ def gone_exe():
         dch("-k", "lqx")
 
 
+def master_cmd(name):
+    """The command line of the master serving <name> ('' if none)."""
+    r = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True,
+                       text=True)
+    for l in r.stdout.splitlines():
+        if "--master-of" in l and "/%s.sock " % name in l:
+            return l
+    return ""
+
+
+def kept_exe():
+    """#788: the count pass keeps running when the binary a session was
+    started from is deleted after an upgrade."""
+    fast = dict(ENV, DCH_QUESTIONS_TICK_MS="300")
+    mode("2")
+    config(True)
+    bins = {}
+    for d in ("A", "B", "C", "D"):
+        os.makedirs(os.path.join(T, "keg", d))
+        bins[d] = os.path.join(T, "keg", d, "dch")
+        shutil.copy2(DCH, bins[d])
+
+    # --restart onto B, then the old keg A goes (brew cleanup)
+    subprocess.run([bins["A"], "--spawn", "lqr", "sh", "-c", "sleep 120"],
+                   env=fast, stdin=subprocess.DEVNULL, capture_output=True)
+    try:
+        got = until("lqr", lambda x: x.get("questions") == 2)
+        check("restart: count 2 from keg A", got.get("questions") == 2, got)
+        r = subprocess.run([bins["B"], "--restart", "lqr"], env=fast,
+                           stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=30)
+        check("restart onto keg B", r.returncode == 0, r.stderr)
+        shutil.rmtree(os.path.dirname(bins["A"]))
+        check("restart: the master's argv[0] is keg B",
+              master_cmd("lqr").startswith(bins["B"] + " "), master_cmd("lqr"))
+        mode("3")
+        got = until("lqr", lambda x: x.get("questions") == 3)
+        check("restart, keg A deleted: the count pass still runs (3)",
+              got.get("questions") == 3, got)
+        sock = verfile("lqr")[:-4]
+        sockdir = os.path.dirname(sock)
+        check("restart, keg A deleted: <sock>.questions kept",
+              os.path.exists(sock + ".questions"))
+    finally:
+        dch("-k", "lqr")
+
+    # started through an absolute symlink: the master keeps the symlink,
+    # so retargeting it (an upgrade) and deleting the old keg is survived
+    link = os.path.join(T, "keg", "bin-dch")
+    os.symlink(bins["C"], link)
+    mode("2")
+    subprocess.run([link, "--spawn", "lqs", "sh", "-c", "sleep 120"],
+                   env=fast, stdin=subprocess.DEVNULL, capture_output=True)
+    try:
+        check("symlink: the master's argv[0] is the symlink",
+              master_cmd("lqs").startswith(link + " "), master_cmd("lqs"))
+        got = until("lqs", lambda x: x.get("questions") == 2)
+        check("symlink: count 2", got.get("questions") == 2, got)
+        os.unlink(link)
+        os.symlink(bins["D"], link)
+        shutil.rmtree(os.path.dirname(bins["C"]))
+        mode("4")
+        got = until("lqs", lambda x: x.get("questions") == 4)
+        check("symlink retargeted, old keg deleted: count pass runs (4)",
+              got.get("questions") == 4, got)
+    finally:
+        dch("-k", "lqs")
+
+    # a --restart by an older master: the new image (D) comes up with
+    # argv[0] naming the old keg (B, still there), which is deleted later.
+    # DCH_RESUME marks the re-exec (a stale value: this one cold-starts).
+    mode("2")
+    p = subprocess.Popen([bins["B"], "--master-of", os.path.join(sockdir,
+                          "lqp.sock"), "--", "sh", "-c", "sleep 120"],
+                         executable=bins["D"],
+                         env=dict(fast, DCH_RESUME=os.path.join(T, "x")),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        got = until("lqp", lambda x: x.get("questions") == 2)
+        shutil.rmtree(os.path.dirname(bins["B"]))
+        mode("5")
+        got = until("lqp", lambda x: x.get("questions") == 5)
+        check("restart by an older master, old keg deleted after: count "
+              "pass runs (5)", got.get("questions") == 5, got)
+    finally:
+        dch("-k", "lqp")
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+    # an image started with a dead argv[0], as a --restart by an older
+    # master leaves it: it falls back to its own running path
+    mode("2")
+    dead = os.path.join(T, "keg", "gone", "dch")
+    p = subprocess.Popen([dead, "--master-of", os.path.join(sockdir,
+                          "lqd.sock"), "--", "sh", "-c", "sleep 120"],
+                         executable=bins["D"], env=fast,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        got = until("lqd", lambda x: x.get("questions") == 2)
+        check("dead argv[0]: the count pass still runs (2)",
+              got.get("questions") == 2, got)
+    finally:
+        dch("-k", "lqd")
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+
 def serial():
     """3 masters contend: their runs must never overlap."""
     log = os.path.join(T, "runs.log")
@@ -262,6 +379,7 @@ def main():
         dch("-k", "lq2")
     old_master()
     gone_exe()
+    kept_exe()
     serial()
     print("%s: %d failure(s)" % (os.path.basename(__file__), fails[0]))
     return 1 if fails[0] else 0

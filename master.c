@@ -3936,7 +3936,7 @@ static int
 do_restart(struct client *p, const unsigned char *req, unsigned int reqlen)
 {
 	char path[1100], exe[PKT_MAX + 1];
-	const char *target = dch_exe;
+	char *target = dch_exe, *arg0;
 	struct client *q, *next;
 	int lfd = listen_fd, rfd, legacy;
 
@@ -4030,7 +4030,13 @@ do_restart(struct client *p, const unsigned char *req, unsigned int reqlen)
 	if (legacy && core_saved)
 		setrlimit(RLIMIT_CORE, &core_orig);
 	dch_trace("restart exec %s", target);
+	/* The new image takes its dch_exe from argv[0]: name the binary we
+	** land on, not the one we were started from, which an upgrade may
+	** have deleted (#788: every questions/schedules run then failed). */
+	arg0 = dch_argv[0];
+	dch_argv[0] = target;
 	execv(target, dch_argv);
+	dch_argv[0] = arg0;
 	if (legacy && xring.cap)
 		core_off();
 
