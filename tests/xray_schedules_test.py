@@ -30,7 +30,8 @@ from xray_cli_lib import *  # noqa: E402,F401,F403
 HEAD = ["schema", "block", "session", "session_id", "source", "live",
         "title", "partial"]
 KEYS = ["id", "kind", "status", "recurring", "cron", "human", "durable",
-        "prompt", "reason", "created", "next", "last_fired", "expires",
+        "prompt", "reason", "created", "next", "jitter_s", "last_fired",
+        "expires",
         "fires", "noop_streak", "chapter", "created_chapter", "previous_id"]
 HSID = "11111111-2222-4333-8444-5555555555d1"
 TID = "019a3333-4444-7555-8666-7777888899d1"
@@ -38,6 +39,12 @@ TID2 = "019a3333-4444-7555-8666-7777888899d2"
 NOW = int(time.time()) // 60 * 60
 B = NOW - 3600			# the transcript's first line
 WEEK = 7 * 86400
+
+
+def jit10(t):
+    """#802: the seconds t sits after its */10 local cron match"""
+    lt = time.localtime(t)
+    return lt.tm_min % 10 * 60 + lt.tm_sec
 
 
 def iso(t):
@@ -147,7 +154,9 @@ def want(a0, a1, live):
         row(id="aaaa0001", kind="cron", status=pend, recurring=True,
             cron="*/10 * * * *", human="every 10 minutes", durable=False,
             prompt="check CI on #812", created=iso(B + 60),
-            next=iso(NOW + 600) if live else None, expires=iso(B + 60 + WEEK),
+            next=iso(NOW + 600) if live else None,
+            jitter_s=jit10(NOW + 600) if live else None,
+            expires=iso(B + 60 + WEEK),
             fires=0, chapter=a0, created_chapter=a0),
         row(id="wakeup", kind="wakeup", status=pend, recurring=False,
             human="in 30m", durable=False, prompt="check again",
@@ -487,6 +496,14 @@ def test_durable():
     put(None)
     ask_rows("no file: both pending (the transcript's), no warn",
              "pending", "pending")
+    rc, h, rows, done, err, out = scheds("xs-dur")
+    by = {r["id"]: r for r in rows if r}
+    check("#802 durable: the recurring */10 cron's jitter_s is next past "
+          "its match, the one-shot's null",
+          by.get("dddd0001", {}).get("jitter_s") == jit10(NOW + 600) and
+          by.get("dddd0001", {}).get("next") == iso(NOW + 600) and
+          "jitter_s" in by.get("dddd0002", {}) and
+          by["dddd0002"]["jitter_s"] is None, out)
     put(json.dumps({"tasks": [task("dddd0001", recurring=True,
                                    lastFiredAt=(NOW - 30) * 1000),
                               task("ffff0009")]}))
@@ -665,6 +682,44 @@ def test_chain():
         dch("-k", n)
 
 
+def test_jitter():
+    """#802: Claude Code's nextFireAt for a recurring "7 * * * *" with id
+    8000aaaa: the :07 match plus min(0x8000aaaa / 2^32 x 0.5 x 1 h, 30 min)
+    = 900.029 s; jitter_s 900, next the jittered fire"""
+    cfg = os.path.join(HOME, ".claude")
+    cwd = os.path.join(T, "jproj")
+    sid = "11111111-2222-4333-8444-5555555555dc"
+    pdir = os.path.join(cfg, "projects", key(cwd))
+    os.makedirs(pdir, exist_ok=True)
+    os.makedirs(os.path.join(cwd, ".claude"), exist_ok=True)
+    p = NOW + 60
+    while time.localtime(p).tm_min != 7:
+        p += 60
+    ms = p * 1000 + int(0x8000aaaa / 2 ** 32 * 0.5 * 3600000)
+    lines = [ask(B, "hourly jobs", cwd)]
+    for tu, cid, rec, nxt in (("j1", "8000aaaa", True, ms),
+                              ("j2", "8000bbbb", False, p * 1000)):
+        lines += [use(B + 60, tu, "CronCreate", {"cron": "7 * * * *",
+                                                 "prompt": "p " + cid,
+                                                 "recurring": rec,
+                                                 "durable": True}),
+                  res(B + 60, tu, {"id": cid, "humanSchedule": "x",
+                                   "recurring": rec, "durable": True,
+                                   "nextFireAt": nxt})]
+    write(os.path.join(pdir, sid + ".jsonl"), lines)
+    history("xs-jit", sid, cfg, cwd)
+    rc, h, rows, done, err, out = scheds("xs-jit")
+    by = {r["id"]: r for r in rows if r}
+    a, b = by.get("8000aaaa", {}), by.get("8000bbbb", {})
+    check("#802 recurring hourly cron, known id: jitter_s 900 right after "
+          "next, next the plain :07 plus it",
+          rc == 0 and a.get("status") == "pending" and
+          list(a).index("jitter_s") == list(a).index("next") + 1 and
+          a.get("jitter_s") == 900 and a.get("next") == iso(p + 900), out)
+    check("#802 a one-shot cron: jitter_s null", "jitter_s" in b and
+          b["jitter_s"] is None and b.get("next") == iso(p), out)
+
+
 def main():
     print("xray_schedules_test: %s" % DCH)
     try:
@@ -676,6 +731,7 @@ def main():
         test_live_claude()
         test_durable()
         test_chain()
+        test_jitter()
     finally:
         kill_all()
         shutil.rmtree(T, ignore_errors=True)

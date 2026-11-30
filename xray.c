@@ -17554,10 +17554,111 @@ sch_ordcmp(const void *x, const void *y)
 	return a->k < b->k ? -1 : a->k > b->k;
 }
 
+/* #802: a number of at most 4 digits; 0 for none */
+static int
+sch_cnum(const char **s, const char *e, long *v)
+{
+	int n = 0;
+
+	for (*v = 0; *s < e && n < 5 && **s >= '0' && **s <= '9'; (*s)++, n++)
+		*v = *v * 10 + (**s - '0');
+	return n > 0 && n < 5;
+}
+
+/* #802: one cron field [s, e) as a bit mask in Claude Code's grammar (a
+** comma list of *, * / n, a-b, a-b / n, n; day of week 7 is 0); -1 for a
+** malformed or empty one */
+static int
+sch_cfield(const char *s, const char *e, int lo, int hi,
+           unsigned long long *m)
+{
+	int dow = lo == 0 && hi == 6;
+	long a, b, st, x;
+	const char *c;
+
+	for (*m = 0; s < e; s = c + 1)
+	{
+		if (!(c = memchr(s, ',', (size_t)(e - s))))
+			c = e;
+		st = 1;
+		if (*s == '*')
+		{
+			a = lo, b = hi, s++;
+			if (s < c && (*s++ != '/' || !sch_cnum(&s, c, &st)))
+				return -1;
+		}
+		else if (!sch_cnum(&s, c, &a))
+			return -1;
+		else if (s == c)
+			b = a = dow && a == 7 ? 0 : a;
+		else if (*s++ != '-' || !sch_cnum(&s, c, &b) ||
+		         (s < c && (*s++ != '/' || !sch_cnum(&s, c, &st))) ||
+		         a > b || b > (dow ? 7 : hi))
+			return -1;
+		if (s != c || st < 1 || a < lo || b > (dow ? 7 : hi))
+			return -1;
+		for (x = a; x <= b; x += st)
+			*m |= 1ULL << (dow && x == 7 ? 0 : x);
+		if (c == e)
+			break;
+	}
+	return *m ? 0 : -1;
+}
+
+/* #802: the seconds a recurring cron's next fire sits after its plain cron
+** time, -1 when not known. Claude Code 2.1.332 (getCronJitterConfig) puts
+** a recurring fire min(frac(id) x recurringFrac x period, recurringCapMs)
+** after the match, or 15 s short of a 5-minute period; its config caps
+** recurringCapMs at 30 min, so the plain time is the newest local match at
+** most 30 min before next. next is the tool's nextFireAt, jitter in it. */
+static long long
+sch_jitter(const struct sch_row *r, long long next)
+{
+	static const int lo[5] = { 0, 0, 1, 1, 0 }, hi[5] = { 59, 23, 31, 12, 6 };
+	unsigned long long m[5];
+	const char *s, *e;
+	struct tm tm;
+	time_t t;
+	int k, dom, dow, day;
+
+	if (r->kind != SCK_CRON || !r->recurring || !r->cron || next < 0)
+		return -1;
+	for (s = r->cron, k = 0; k < 5; k++, s = e)
+	{
+		while (*s == ' ' || *s == '\t')
+			s++;
+		for (e = s; *e && *e != ' ' && *e != '\t'; e++)
+			;
+		if (s == e || sch_cfield(s, e, lo[k], hi[k], &m[k]) < 0)
+			return -1;
+	}
+	while (*s == ' ' || *s == '\t')
+		s++;
+	if (*s)
+		return -1;
+	dom = m[2] == 0xfffffffeULL;	/* all of 1-31 */
+	dow = m[4] == 0x7fULL;
+	for (k = 0; k <= 30; k++)
+	{
+		t = (time_t)(next / 60 * 60 - k * 60);
+		if (!localtime_r(&t, &tm))
+			return -1;
+		day = dom && dow ? 1 : dom ? (int)(m[4] >> tm.tm_wday & 1)
+		      : dow ? (int)(m[2] >> tm.tm_mday & 1)
+		      : (int)((m[2] >> tm.tm_mday | m[4] >> tm.tm_wday) & 1);
+		if (day && (m[0] >> tm.tm_min & 1) && (m[1] >> tm.tm_hour & 1) &&
+		    (m[3] >> (tm.tm_mon + 1) & 1))
+			return next - (long long)t;
+	}
+	return -1;
+}
+
 static void
 sch_put(FILE *f, const struct xr_scheds *s, const struct sch_row *r,
        const struct sch_ord *o)
 {
+	long long jit = o->st == SCS_PENDING ? sch_jitter(r, r->next) : -1;
+
 	fputs("{\"schedule\":{\"id\":", f);
 	xr_put_str(f, r->id);
 	fprintf(f, ",\"kind\":\"%s\",\"status\":\"%s\",\"recurring\":%s,"
@@ -17576,6 +17677,11 @@ sch_put(FILE *f, const struct xr_scheds *s, const struct sch_row *r,
 	tk_iso(f, r->created);
 	fputs(",\"next\":", f);
 	tk_iso(f, o->st == SCS_PENDING ? r->next : -1);
+	fputs(",\"jitter_s\":", f);
+	if (jit >= 0)
+		fprintf(f, "%lld", jit);
+	else
+		fputs("null", f);
 	fputs(",\"last_fired\":", f);
 	tk_iso(f, o->last);
 	fputs(",\"expires\":", f);

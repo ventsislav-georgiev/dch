@@ -2469,8 +2469,8 @@ the host's dch does not know --tasks` (exit 1).
 (`ScheduleWakeup`) and Codex heartbeats, as JSON lines, and exits 0:
 ```json
 {"schema":1,"block":"schedules","session":"api","session_id":"…","source":"claude","live":true,"title":null,"partial":false}
-{"schedule":{"id":"3f9a12bc","kind":"cron","status":"pending","recurring":true,"cron":"*/10 * * * *","human":"every 10 minutes","durable":false,"prompt":"check CI on #812","reason":null,"created":"2026-11-27T08:00:00Z","next":"2026-11-27T08:10:00Z","last_fired":null,"expires":"2026-12-04T08:00:00Z","fires":0,"noop_streak":null,"chapter":"f1a2:4096","created_chapter":"f1a2:4096","previous_id":null}}
-{"schedule":{"id":"wakeup","kind":"wakeup","status":"pending","recurring":false,"cron":null,"human":"in 20m","durable":false,"prompt":"check again","reason":"waiting on the PR CI","created":"2026-11-27T08:05:00Z","next":"2026-11-27T08:25:00Z","last_fired":"2026-11-27T08:04:00Z","expires":null,"fires":14,"noop_streak":6,"chapter":"f1a2:8192","created_chapter":"f1a2:8192","previous_id":null}}
+{"schedule":{"id":"3f9a12bc","kind":"cron","status":"pending","recurring":true,"cron":"*/10 * * * *","human":"every 10 minutes","durable":false,"prompt":"check CI on #812","reason":null,"created":"2026-11-27T08:00:00Z","next":"2026-11-27T08:10:00Z","jitter_s":0,"last_fired":null,"expires":"2026-12-04T08:00:00Z","fires":0,"noop_streak":null,"chapter":"f1a2:4096","created_chapter":"f1a2:4096","previous_id":null}}
+{"schedule":{"id":"wakeup","kind":"wakeup","status":"pending","recurring":false,"cron":null,"human":"in 20m","durable":false,"prompt":"check again","reason":"waiting on the PR CI","created":"2026-11-27T08:05:00Z","next":"2026-11-27T08:25:00Z","jitter_s":null,"last_fired":"2026-11-27T08:04:00Z","expires":null,"fires":14,"noop_streak":6,"chapter":"f1a2:8192","created_chapter":"f1a2:8192","previous_id":null}}
 {"done":true,"count":2,"dropped":0}
 ```
 - **Rows.** One per id: a cron's `id` is its task id; the one `/loop`
@@ -2491,7 +2491,13 @@ the host's dch does not know --tasks` (exit 1).
   unchanged).
 - **Status.** `pending`: created and not done, `next` its next fire time
   (a recurring cron that has fired shows `next: null` and `last_fired`;
-  `next` only shows on a pending row). `deleted`: `CronDelete`, a stopped
+  `next` only shows on a pending row). `jitter_s` (#802): the seconds a
+  pending recurring cron's `next` sits after its plain cron time in local
+  time (Claude Code delays a recurring fire by up to half its period,
+  capped at 30 min, fixed per task id; `next` is Claude Code's own
+  `nextFireAt`, so it includes it); `human` is the plain time. `null`
+  without a `next`, and for a one-shot cron, a wake-up or a heartbeat.
+  `deleted`: `CronDelete`, a stopped
   `/loop`, or listed as ended by Claude Code's carried-over list. `fired`:
   a one-shot cron that ran, or a wake-up whose fire came after it.
   `expired`: a recurring cron 7 days after its `created` (`expires` is
