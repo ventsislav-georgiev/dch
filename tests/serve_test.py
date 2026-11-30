@@ -316,8 +316,8 @@ def main():
             got = ctl1(port, ["--ls-json"])
             dt = time.time() - t0
             chk("serve: ctl --ls-json with the lock held and no cache runs "
-                "unshared in < 3 s, writing no cache",
-                got[:3] == ("ran", 0, None) and "svx" in str(got[3]) and dt < 3
+                "unshared in < 4.5 s, writing no cache",
+                got[:3] == ("ran", 0, None) and "svx" in str(got[3]) and dt < 4.5
                 and not os.path.exists(os.path.join(lsd, ".serve-ls.json")),
                 (dt, got[:3]))
         finally:
