@@ -17203,6 +17203,7 @@ sch_snap(struct xr_claude *d, const struct json_parser *p, int a)
 	int tasks = j_get(p, a, A_TASKS), ended = j_get(p, a, A_ENDED),
 	    w = j_get(p, a, A_WAKEUP), i, c;
 	struct sch_row *r;
+	char *v;
 	long long t;
 	size_t k;
 
@@ -17253,7 +17254,8 @@ sch_snap(struct xr_claude *d, const struct json_parser *p, int a)
 		}
 		if ((t = sch_time(p, w, A_SCHEDF)) >= 0)
 			r->next = t;
-		sch_setp(r, sch_prompt(p, w, &c), c);
+		v = sch_prompt(p, w, &c);	/* c set first: argument order */
+		sch_setp(r, v, c);
 		sch_set(&r->reason, sch_text(p, w, A_REASON));
 		r->snap = s->seq;
 	}
