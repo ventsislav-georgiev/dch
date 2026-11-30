@@ -5018,6 +5018,49 @@ det_glyph(const char *p)
 static char det_panel[4096];	/* its rows, '\n' each (folded): #712 */
 static int det_cut;	/* det_panel lost rows: no row is sure */
 
+/* #796: what the composer's top rule says, read in the same pass. Claude
+** Code (2.1.332) draws the viewed subagent's description (a named one's
+** "@name") at the right end of that rule, "───── <label> ─"; on main the
+** rule is bare, or holds the session's title or a mode tag (left of the
+** label, two blanks apart). det_view: -1 unknown (no screen, no composer,
+** a prompt or form up), 0 a bare rule (main), 1 det_vlab holds the label
+** (folded, as the screen). */
+static int det_view = -1;
+static char det_vlab[512];
+
+static void
+det_view_read(char *fold)
+{
+	char *comp, *end, *ls, *e, *s;
+
+	det_view = -1;
+	if (det_match(det_suppress,
+	              sizeof(det_suppress) / sizeof(det_suppress[0]), fold) ||
+	    det_blocker(fold) || !(comp = composer_find(fold, &end)) ||
+	    comp == fold)
+		return;
+	for (ls = comp - 1; ls > fold && ls[-1] != '\n'; ls--)
+		;
+	for (e = comp - 1; e > ls && e[-1] == ' '; e--)
+		;
+	if (e - ls >= 3 && !strncmp(e - 3, "\xe2\x94\x80", 3))
+		e -= 3;	/* the rule's last "─", after the label */
+	while (e > ls && e[-1] == ' ')
+		e--;
+	for (s = e; s - ls >= 3 && strncmp(s - 3, "\xe2\x94\x80", 3); s--)
+		;
+	while (s < e && *s == ' ')
+		s++;
+	if (s == e)
+		det_view = 0;
+	else if ((size_t)(e - s) < sizeof det_vlab)
+	{
+		memcpy(det_vlab, s, (size_t)(e - s));
+		det_vlab[e - s] = '\0';
+		det_view = 1;
+	}
+}
+
 static int
 detect_agents(const char *name)
 {
@@ -5027,11 +5070,13 @@ detect_agents(const char *name)
 
 	det_panel[0] = '\0';
 	det_cut = 0;
+	det_view = -1;
 	if (dch_env_on("DCH_NO_DETECT") || make_sock_path(name) < 0)
 		return 0;
 	fold = screen_tail(sock_path, &novt);
 	if (!fold)
 		return 0;
+	det_view_read(fold);	/* before the loop below cuts fold's lines */
 	for (line = fold; line; line = next)
 	{
 		char *p = line, *q;
@@ -8427,6 +8472,41 @@ sub_state(char *b, ssize_t n, off_t at, const char *id, const char *tu,
 	return best ? r : 0;
 }
 
+/* How the Agent call tu was launched, from b[0, n) (#792): 1 backgrounded
+** (its tool_use's "run_in_background":true, or its "async_launched"
+** result), 0 a blocking call (its tool_use with neither), -1 unknown (no
+** tool_use in b). --ls-json's "run_in_background" and --view-agent's
+** foreground refusal both read it, through sub_collect. */
+static int
+sub_launch(char *b, ssize_t n, const char *tu)
+{
+	char nd[160], *m, *ls, *le;
+	size_t nl;
+	int r = -1;
+
+	nl = (size_t)snprintf(nd, sizeof nd, "\"tool_use_id\":\"%s\"", tu);
+	for (m = b; nl < sizeof nd && r < 1 && (m = mem_find(m, b + n, nd, nl));
+	     m++)
+	{
+		for (ls = m; ls > b && ls[-1] != '\n'; ls--)
+			;
+		le = memchr(m, '\n', (size_t)(b + n - m));
+		if (mem_find(ls, le ? le : b + n, "\"async_launched\"", 16))
+			r = 1;
+	}
+	nl = (size_t)snprintf(nd, sizeof nd, "\"id\":\"%s\"", tu);
+	for (m = b; nl < sizeof nd && r < 1 && (m = mem_find(m, b + n, nd, nl));
+	     m++)
+	{
+		for (ls = m; ls > b && ls[-1] != '\n'; ls--)
+			;
+		le = memchr(m, '\n', (size_t)(b + n - m));
+		r = mem_find(ls, le ? le : b + n, "\"run_in_background\":true",
+		             24) != NULL;
+	}
+	return r;
+}
+
 /* Whether listed agent type t (ASCII case ignored: the screen is folded)
 ** is panel row word w[wl]. */
 static int
@@ -8444,7 +8524,7 @@ sub_type_is(const char *t, const char *w, size_t wl)
 ** every running one; else (none, two, no panel, a cut one) every row -1. */
 struct sag { char id[64], type[64], tu[128], desc[201];
              long started, end; long long key; time_t mt, fin;
-             int stop, state, row, bg; };
+             int stop, state, row, bg, rb; };
 /* running, or ended but owning a live shell ("background", #758) */
 #define SAG_LIVE(s) (!(s)->state || (s)->bg)
 /* the stored desc was cut at its cap, so it matches only as a prefix */
@@ -8514,7 +8594,9 @@ sub_rows(struct sag *a, const int *ord, int no)
 ** last written before its Claude started (cstart, -1 unknown) is a dead
 ** Claude's leftover: not listed. An ended agent named in ag[0, nag) (the
 ** owners of the row's live shells) is "background" (bg), read and listed
-** whatever its age (#758). sub_collect fills a[] and ord[] (both
+** whatever its age (#758). A listed one's launch (rb, sub_launch, #792)
+** is read from that window, else, running and launched before it, from one
+** LOOK read at its start. sub_collect fills a[] and ord[] (both
 ** SUB_CAND long) and returns how many are listed; put_subagents prints. */
 #define SUB_CAND 128
 static int
@@ -8523,7 +8605,7 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 {
 	enum { SUB_WIN = 600, SUB_MAX_RUN = 86400, CAND = SUB_CAND,
 	       FWD = 4 << 20, BACK2 = 1 << 20, BUDGET = 16 << 20,
-	       CAP = FWD + BACK2 / 2 };
+	       CAP = FWD + BACK2 / 2, LOOK = 256 << 10 };
 	char dir[PATH_MAX], f[PATH_MAX + 100], *b = NULL, *b2 = NULL;
 	struct stat st;
 	struct sdir *d;
@@ -8676,6 +8758,24 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 		if (!a[i].bg && (a[i].state ? a[i].end < (long)(now - SUB_WIN)
 		                            : cstart > 0 && a[i].mt < cstart))
 			continue;
+		/* its launch (#792): in the window, else, for a running one
+		** launched before it, one LOOK-byte read from a line before its
+		** start (its tool_use and launch result land within ms of it) */
+		a[i].rb = b ? sub_launch(b, n, a[i].tu) : -1;
+		if (a[i].rb < 0 && b && !a[i].state && tx_read - r0 < BUDGET &&
+		    (b2 || (b2 = malloc(CAP + 1))) &&
+		    (at2 = ts_seek(fd, st.st_size, (time_t)a[i].started)) < at)
+		{
+			ssize_t k = pread(fd, b2, LOOK, at2);
+
+			n2 = 0;	/* b2 no longer holds [w0, w0 + n2) */
+			if (k > 0)
+			{
+				tx_read += (size_t)k;
+				b2[k] = '\0';
+				a[i].rb = sub_launch(b2, k, a[i].tu);
+			}
+		}
 		for (j = no++; j > 0 && a[ord[j - 1]].key > a[i].key; j--)
 			ord[j] = ord[j - 1];
 		ord[j] = i;
@@ -8686,6 +8786,38 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 	free(b2);
 	return no;
 }
+
+#ifdef HAVE_LIBGHOSTTY_VT
+static int va_title(const char *det, const char *d, int cut);
+#endif
+
+/* #796: is the composer rule's label lab (folded) description d? d whole
+** or cut as va_title reads a pane title, from the label's start or after a
+** two-blank gap (a mode tag before it). dch-lite reads no screen: never. */
+static int
+sub_view_is(const char *lab, const char *d)
+{
+#ifndef HAVE_LIBGHOSTTY_VT
+	(void)lab, (void)d;
+	return 0;
+#else
+	char low[sizeof ((struct sag *)0)->desc];
+	size_t k;
+
+	for (k = 0; d[k] && k + 1 < sizeof low; k++)
+		low[k] = d[k] >= 'A' && d[k] <= 'Z' ? d[k] + 32 : d[k];
+	low[k] = '\0';
+	if (!*low)
+		return 0;
+	for (; lab; lab = (lab = strstr(lab, "  ")) ? lab + 2 : NULL)
+		if (va_title(lab, low, SAG_CUT(d)))
+			return 1;
+	return 0;
+#endif
+}
+
+/* --ls-json's "viewing" (#796), set by put_subagents: "" none */
+static char ls_viewing[64];
 
 /* returns how many it listed are running or "background" (#768) */
 static int
@@ -8718,6 +8850,8 @@ put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag)
 		       : s->state ? "done" : "running");
 		if (s->state)
 			printf(",\"ended\":%ld", s->end);
+		if (s->rb >= 0)	/* #792: none when its launch is unknown */
+			printf(",\"run_in_background\":%s", s->rb ? "true" : "false");
 		fputs(",\"row\":", stdout);
 		if (s->row >= 0)
 			printf("%d}", s->row);
@@ -8725,6 +8859,15 @@ put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag)
 			fputs("null}", stdout);
 	}
 	putchar(']');
+	/* #796: main on a bare rule; a label, the one listed agent it names */
+	ls_viewing[0] = '\0';
+	if (det_view == 0)
+		strcpy(ls_viewing, "main");
+	for (i = j = 0; det_view == 1 && i < no; i++)
+		if (sub_view_is(det_vlab, a[ord[i]].desc) && j++ == 0)
+			snprintf(ls_viewing, sizeof ls_viewing, "%s", a[ord[i]].id);
+	if (j > 1)
+		ls_viewing[0] = '\0';	/* two agents fit: don't guess */
 	return live;
 }
 
@@ -9266,6 +9409,8 @@ xv_plain(const char *raw, size_t n)
 
 #ifdef HAVE_LIBGHOSTTY_VT
 
+static int ty_let;	/* --view-agent's close rule: its keys pass a signal */
+
 /* The screen at `path` as plain text plus a per-byte faint flag in *dimp
 ** (both malloc'd), CRs dropped. NULL on failure, *err = CG_NOVT when the
 ** session has no mirror, else CG_UNKNOWN. */
@@ -9542,13 +9687,14 @@ static int
 ty_push(const char *path, const char *text, int paste)
 {
 	sigset_t set, old;
-	int s, r = -4;
+	int s, r = -4, go;
 
 	ty_set(&set);
 	sigprocmask(SIG_BLOCK, &set, &old);
-	if (!ty_sig && (paste || !text))
+	go = !ty_sig || ty_let;
+	if (go && (paste || !text))
 		r = dch_pty_push(path, text) < 0 ? -1 : 0;
-	else if (!ty_sig)
+	else if (go)
 	{
 		r = (s = control_connect_path(path)) < 0 ? -1 : 0;
 		if (s >= 0)
@@ -9570,6 +9716,9 @@ ty_push(const char *path, const char *text, int paste)
 ** -4 before anything is typed; text typed waits to land, then
 ** ty_take_back's -5 or -6 instead of the next Enter; -6 too when it never
 ** landed (it may still paint). */
+/* --view-agent's navigation deadline (#793): ag_type gives up there; 0 none */
+static long long ag_cap;
+
 static int
 ag_type(const char *path, const char *text, int paste)
 {
@@ -9601,7 +9750,8 @@ ag_type(const char *path, const char *text, int paste)
 			break;
 		/* a prompt the paste raised: nothing lands until a human
 		** answers it, so stop waiting */
-		if (wall_ms() >= next + land || claude_gate(path) == CG_DIALOG)
+		if (wall_ms() >= next + land || claude_gate(path) == CG_DIALOG ||
+		    (ag_cap && wall_ms() >= ag_cap))
 			return ty_sig ? -6 : -2;	/* it may paint later */
 	}
 	for (n = 0; ; n++)
@@ -9647,6 +9797,8 @@ ag_type(const char *path, const char *text, int paste)
 				return 0;
 			if (ty_sig)
 				return ty_take_back(path, text, land);
+			if (ag_cap && wall_ms() >= ag_cap)
+				return -3;
 		}
 		if (n == AG_REENTER || h != 1)
 			return -3;
@@ -11387,6 +11539,14 @@ va_say(const char *code, const char *fmt, ...)
 }
 
 #ifdef HAVE_LIBGHOSTTY_VT
+
+/* #793: Prosper kills the verb at 15 s. Navigation ends at va_nav_at (the
+** cap less VA_CLOSE_MS), the close rule then runs to va_close_at; va_stop
+** is set when either a signal or the cap cut navigation short. */
+#define VA_CLOSE_MS 3000
+static long long va_cap_at, va_nav_at, va_close_at;
+static int va_stop;
+
 #define VA_PTR "\xe2\x9d\xaf "		/* "❯ ", the focused row's glyph */
 
 /* ag[i]: row i sits under "Local agents" (the only rows matched, #724);
@@ -11625,8 +11785,10 @@ static int
 va_until(const char *path, struct va_scr *s, int want, const struct va_scr *was,
          long ms)
 {
-	long long end = wall_ms() + ms;
+	long long end = wall_ms() + ms, cap = ty_let ? va_close_at : va_nav_at;
 
+	if (cap && end > cap)
+		end = cap;
 	for (;;)
 	{
 		if (va_read(path, s) == 0 &&
@@ -11635,7 +11797,9 @@ va_until(const char *path, struct va_scr *s, int want, const struct va_scr *was,
 		                    s->n != was->n
 		     : s->mode == want))
 			return 1;
-		if (wall_ms() >= end || ty_sig)
+		if ((ty_sig && !ty_let) || (cap && wall_ms() >= cap))
+			return va_stop = 1, 0;
+		if (wall_ms() >= end)
 			return 0;
 		poll(NULL, 0, AG_POLL_MS / 5);
 	}
@@ -11648,7 +11812,8 @@ va_key(const char *path, const char *k)
 	int t = ty_push(path, k, 0);
 
 	if (t == -4)
-		va_say("interrupted", "a signal came: no more keys sent");
+		va_stop = 1, va_say("interrupted", "a signal came: no more keys "
+		                    "sent");
 	else if (t < 0)
 		va_say("not_typed", "a key could not be sent");
 	return t;
@@ -11697,6 +11862,9 @@ va_close(const char *path, const char *ver)
 	struct va_scr s;
 	long p = env_ms("DCH_VIEW_CLOSE_PAUSE_MS", 0);	/* tests: a row may move */
 
+	/* cut short: the verb runs the rule once, under the close deadline */
+	if (!ty_let && (ty_sig || (va_nav_at && wall_ms() >= va_nav_at)))
+		return va_stop = 1, 0;
 	if (p > 0)
 		poll(NULL, 0, (int)p);
 	if (va_read(path, &s) < 0 || !s.mode)
@@ -11769,7 +11937,10 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 		return va_say(say_code[SAY_NO_SCREEN], "%s",
 		              say_why[SAY_NO_SCREEN]), -1;
 	va_floor = s.top;
-	switch (ag_type(path, "/tasks", 0))
+	t = ag_type(path, "/tasks", 0);
+	if (t && (ty_sig || wall_ms() >= va_nav_at))
+		va_stop = 1;
+	switch (t)
 	{
 	case 0:
 		break;
@@ -11862,19 +12033,56 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 	return 0;
 }
 
+/* #793: navigation was cut by a signal or the cap: the close rule once, to
+** va_close_at (at most VA_CLOSE_MS, never past the cap), its keys let
+** through a signal; refused interrupted or timeout, the outcome in detail. */
+static void
+va_cut(const char *path, const char *ver, long cap)
+{
+	const char *why = ty_own ? "interrupted" : "timeout";
+	char p[64];
+	struct va_scr s;
+	size_t l = strlen(va_detail), n;
+
+	if (ty_own)
+		snprintf(p, sizeof p, "a signal came, navigation stopped (");
+	else if (cap % 1000)
+		snprintf(p, sizeof p, "the %.1f s cap was reached (", cap / 1000.0);
+	else
+		snprintf(p, sizeof p, "the %ld s cap was reached (", cap / 1000);
+	/* the prefix before the last state seen, cut on a UTF-8 boundary */
+	n = strlen(p);
+	if (l > sizeof va_detail - n - 2)
+		for (l = sizeof va_detail - n - 2;
+		     l && ((unsigned char)va_detail[l] & 0xC0) == 0x80; l--)
+			;
+	memmove(va_detail + n, va_detail, l);
+	memcpy(va_detail, p, n);
+	memcpy(va_detail + n + l, ")", 2);
+	va_close_at = wall_ms() + VA_CLOSE_MS;
+	if (va_close_at > va_cap_at)
+		va_close_at = va_cap_at;
+	ty_let = 1;
+	l = strlen(va_detail);
+	if (va_close(path, ver) == 0)
+		snprintf(va_detail + l, sizeof va_detail - l, "; %s",
+		         va_until(path, &s, 0, NULL, 1000) ? "the dialog is closed"
+		         : "the dialog may still be open");
+	ty_let = 0;
+	va_reason = why;
+}
+
 /* The last "version" a line of transcript tp carries, in v; NULL none. */
 static char *
-va_version(const char *tp, char *v, size_t vsz, const char *tu, int *bg)
+va_version(const char *tp, char *v, size_t vsz)
 {
 	enum { TAIL = 4 << 20 };
-	char *b, *m, *x, *last = NULL, nd[160];
+	char *b, *x, *last = NULL;
 	struct stat st;
 	off_t at;
 	ssize_t n;
-	size_t nl;
 	int fd;
 
-	*bg = -1;
 	v[0] = '\0';
 	if (!tp || (fd = open(tp, O_RDONLY | O_CLOEXEC | O_NONBLOCK)) < 0)
 		return NULL;
@@ -11904,33 +12112,6 @@ va_version(const char *tp, char *v, size_t vsz, const char *tu, int *bg)
 		    dch_json_string(last, "version", v, vsz) != 0)
 			v[0] = '\0';
 		*x = c;
-	}
-	/* backgrounded: its Agent call's "run_in_background":true, or its
-	** "async_launched" result; a call with neither is a blocking one */
-	if (tu && *tu)
-	{
-		char *ls, *le;
-
-		nl = (size_t)snprintf(nd, sizeof nd, "\"tool_use_id\":\"%s\"", tu);
-		for (m = b; nl < sizeof nd && *bg < 1 &&
-		     (m = mem_find(m, b + n, nd, nl)); m++)
-		{
-			for (ls = m; ls > b && ls[-1] != '\n'; ls--)
-				;
-			le = memchr(m, '\n', (size_t)(b + n - m));
-			if (mem_find(ls, le ? le : b + n, "\"async_launched\"", 16))
-				*bg = 1;
-		}
-		nl = (size_t)snprintf(nd, sizeof nd, "\"id\":\"%s\"", tu);
-		for (m = b; nl < sizeof nd && *bg < 1 &&
-		     (m = mem_find(m, b + n, nd, nl)); m++)
-		{
-			for (ls = m; ls > b && ls[-1] != '\n'; ls--)
-				;
-			le = memchr(m, '\n', (size_t)(b + n - m));
-			*bg = mem_find(ls, le ? le : b + n,
-			               "\"run_in_background\":true", 24) != NULL;
-		}
 	}
 	free(b);
 	return *v ? v : NULL;
@@ -11971,8 +12152,9 @@ do_view_agent_verb(const char *name, const char *id, int json)
 	const char *want = NULL;
 	struct cmd_info ci;
 	struct crec r;
-	long cx = 0;
-	int st, ord[SUB_CAND], no, k, bg, res;
+	long cx = 0, cap = env_ms("DCH_VIEW_TOTAL_MS", 12000);
+	long long t0 = wall_ms();	/* #793: the cap counts from here */
+	int st, ord[SUB_CAND], no, k, res;
 
 	ty_arm();
 	session_sock_path(name, path, sizeof path);
@@ -11995,8 +12177,8 @@ do_view_agent_verb(const char *name, const char *id, int json)
 		return va_say(say_code[k], "%s", say_why[k]),
 		       va_print(name, -1, json);
 #ifndef HAVE_LIBGHOSTTY_VT
-	(void)a, (void)ord, (void)no, (void)bg, (void)res, (void)want;
-	(void)tp, (void)vb, (void)ver, (void)id;
+	(void)a, (void)ord, (void)no, (void)res, (void)want;
+	(void)tp, (void)vb, (void)ver, (void)id, (void)cap, (void)t0;
 	return va_say(say_code[SAY_NO_SCREEN], "%s", say_why[SAY_NO_SCREEN]),
 	       va_print(name, -1, json);	/* dch-lite: no mirror to gate on */
 #else
@@ -12009,8 +12191,7 @@ do_view_agent_verb(const char *name, const char *id, int json)
 	                                              a, ord, NULL, 0) : 0;
 	for (k = 0; k < no && strcmp(a[ord[k]].id, id); k++)
 		;
-	ver = va_version(*tp ? tp : NULL, vb, sizeof vb,
-	                 k < no ? a[ord[k]].tu : NULL, &bg);
+	ver = va_version(*tp ? tp : NULL, vb, sizeof vb);
 	if (strcmp(id, "main"))
 	{
 		if (k == no)
@@ -12020,16 +12201,22 @@ do_view_agent_verb(const char *name, const char *id, int json)
 			return va_say("not_listed", "subagent %s %s", id,
 			              a[ord[k]].state == 2 ? "failed" : "ended"),
 			       va_print(name, -1, json);
-		if (bg == 0)
+		if (a[ord[k]].rb == 0)	/* the row's "run_in_background":false */
 			return va_say("not_listed", "subagent %s runs in the "
 			              "foreground (not in /tasks)", id),
 			       va_print(name, -1, json);
 		want = a[ord[k]].desc;
 	}
 	ty_codex = 0;
+	/* everything ends by the cap; navigation VA_CLOSE_MS before it */
+	va_cap_at = t0 + cap;
+	ag_cap = va_nav_at = va_cap_at - VA_CLOSE_MS;
 	res = va_drive(path, want, ver, strcmp(r.status, "busy") == 0, a, ord,
 	               no, k);
-	return va_print(name, res, json);
+	ag_cap = 0;
+	if (res != 0 && va_stop)
+		va_cut(path, ver, cap);
+	return va_print(name, res && va_stop ? -1 : res, json);
 #endif
 }
 
@@ -18267,6 +18454,70 @@ xr_qs_drop_all(void)
 	closedir(d);
 }
 
+/* #795: <sock dir>/.questions.dropped, the time (us) of the last
+** successful --answer: a questions run that started before it keeps
+** nothing, and a kept answer from such a run reads as none */
+static int
+xr_qs_drop_path(char *p, size_t cap)
+{
+	const char *sl = xr_qs_sock ? strrchr(xr_qs_sock, '/') : NULL;
+
+	return sl && snprintf(p, cap, "%.*s/.questions.dropped",
+	                      (int)(sl - xr_qs_sock), xr_qs_sock) < (int)cap
+	       ? 0 : -1;
+}
+
+static long long
+xr_us_now(void)
+{
+	struct timeval tv;
+
+	gettimeofday(&tv, NULL);
+	return (long long)tv.tv_sec * 1000000 + tv.tv_usec;
+}
+
+/* the last drop (us), -1 none: a regular file of ours only, no symlink */
+static long long
+xr_qs_dropped(void)
+{
+	char p[1100], b[32];
+	struct stat st;
+	long long at = -1;
+	ssize_t r = -1;
+	int fd;
+
+	if (xr_qs_drop_path(p, sizeof p) != 0 ||
+	    (fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)) < 0)
+		return -1;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+	    st.st_uid == getuid())
+		r = read(fd, b, sizeof b - 1);
+	close(fd);
+	if (r <= 0)
+		return -1;
+	b[r] = '\0';
+	return sscanf(b, "%lld", &at) == 1 ? at : -1;
+}
+
+/* the drop time, written whole by rename (0600, O_EXCL|O_NOFOLLOW temp) */
+static void
+xr_qs_drop_mark(void)
+{
+	char p[1100], tmp[1200], b[32];
+	int fd, len = snprintf(b, sizeof b, "%lld\n", xr_us_now());
+
+	if (xr_qs_drop_path(p, sizeof p) != 0 ||
+	    snprintf(tmp, sizeof tmp, "%s.%ld", p, (long)getpid()) >=
+	    (int)sizeof tmp)
+		return;
+	unlink(tmp);
+	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) < 0)
+		return;
+	if (write(fd, b, (size_t)len) != len || close(fd) != 0 ||
+	    rename(tmp, p) != 0)
+		unlink(tmp);
+}
+
 static int
 xr_answer(struct xcmd_ctx *c, char *cmd, size_t cap)
 {
@@ -18302,7 +18553,10 @@ xr_answer(struct xcmd_ctx *c, char *cmd, size_t cap)
 	else
 		why = "failed", detail = res.err[0] ? res.err : res.warn;
 	if (rc == 0 && xr_qs_sock)	/* #789: the list follows the answer */
+	{
 		xr_qs_drop_all();
+		xr_qs_drop_mark();	/* #795: and runs in flight keep nothing */
+	}
 	if (rc == 0 && xr_ans_notify)	/* before the line: --say forks */
 		xr_tell(told, sizeof told);
 	fputs(rc ? "{\"answered\":false" : "{\"answered\":true", stdout);
@@ -18413,10 +18667,10 @@ xr_qs_cached(unsigned long long key, char **b, size_t *n)
 	char p[1100], *s, *e;
 	struct stat st;
 	unsigned long long k;
-	long long at, now = (long long)time(NULL);
+	long long at, us = -1, dr, now = (long long)time(NULL);
 	size_t got = 0;
 	ssize_t r;
-	int fd;
+	int fd, f;
 
 	*b = NULL;
 	if (!xr_qs_sock || snprintf(p, sizeof p, "%s.questions.json",
@@ -18435,8 +18689,11 @@ xr_qs_cached(unsigned long long key, char **b, size_t *n)
 		got += (size_t)r;
 	close(fd);
 	s[got] = '\0';
-	/* "K <key> <epoch>\n{…}\n…": the header a whole JSON line */
-	if (sscanf(s, "K %llx %lld", &k, &at) != 2 || k != key || at > now ||
+	/* "K <key> <epoch> <us>\n{…}\n…": the header a whole JSON line;
+	** a run that started before the last --answer is none (#795) */
+	dr = xr_qs_dropped();
+	if ((f = sscanf(s, "K %llx %lld %lld", &k, &at, &us)) < 2 || k != key ||
+	    at > now || (dr >= 0 && dr > (f == 3 ? us : at * 1000000 + 999999)) ||
 	    !(e = memchr(s, '\n', got)) || e[1] != '{' ||
 	    !(*b = memchr(e + 1, '\n', got - (size_t)(e + 1 - s))) ||
 	    (*b)[-1] != '}')
@@ -18477,17 +18734,26 @@ xr_qs_print(const char *b, size_t n, long age, const char *warn)
 	return xr_out_exit(fflush(stdout) == 0 && !ferror(stdout));
 }
 
-/* a clean run's lines (b, n bytes) as the kept answer for key */
+/* a clean run's lines (b, n bytes) as the kept answer for key; the epoch
+** is the run's start (t0, us), so the age never understates. Started
+** before the last --answer: nothing kept (#795). Too big to keep: the
+** older kept answer goes too, never served as the last good list. */
 static void
-xr_qs_keep(unsigned long long key, const char *b, size_t n)
+xr_qs_keep(unsigned long long key, const char *b, size_t n, long long t0)
 {
-	char *s;
+	char p[1100], *s;
 	int h;
 
-	if (!xr_qs_sock || n == 0 || n > (size_t)XR_QS_CAP - 64 ||
-	    !(s = malloc(n + 64)))
+	if (!xr_qs_sock || xr_qs_dropped() > t0)
 		return;
-	h = snprintf(s, 64, "K %llx %lld\n", key, (long long)time(NULL));
+	if (n == 0 || n > (size_t)XR_QS_CAP - 64 || !(s = malloc(n + 64)))
+	{
+		if (snprintf(p, sizeof p, "%s.questions.json", xr_qs_sock) <
+		    (int)sizeof p)
+			unlink(p);
+		return;
+	}
+	h = snprintf(s, 64, "K %llx %lld %lld\n", key, t0 / 1000000, t0);
 	memcpy(s + h, b, n);
 	xr_side_store(".questions.json", s, h + (int)n);
 	free(s);
@@ -18566,6 +18832,7 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 	char hn[600], an[600], *mb = NULL, *cb = NULL;
 	size_t ml = 0, cn = 0;
 	unsigned long long key = 0;
+	long long t0;
 	long age = -1;
 	int set, clean, qs = kind == XCMD_QUESTION && xr_qs_sock;
 	/* a session cwd not known: HOME, never the querying process's (a
@@ -18603,6 +18870,7 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 		else
 			o = stdout, qs = 0;
 	}
+	t0 = xr_us_now();	/* #795: before the run, for xr_qs_keep */
 	set = xcmd_rows(kind, &c, xr_tkc_row, &k, &res) != 0;
 	clean = res.ran && res.code == 0 && !res.stopped;
 	if (kind == XCMD_QUESTION && clean)
@@ -18639,8 +18907,8 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 	if (qs)
 	{
 		set = fclose(o) == 0;
-		if (set && clean)
-			xr_qs_keep(key, mb, ml);
+		if (clean)	/* not written whole: none kept (#795) */
+			xr_qs_keep(key, set ? mb : NULL, set ? ml : 0, t0);
 		if (set && ml)
 			fwrite(mb, 1, ml, stdout);
 		free(mb);
@@ -22918,6 +23186,8 @@ main_run(int argc, char **argv)
 			FILE *so = stdout, *mf = c ? open_memstream(&sj, &sjl)
 			                           : NULL;
 
+			ls_viewing[0] = '\0';	/* #796: Claude rows alone */
+
 			/* shortcut: stdout assigned (glibc, macOS; not musl,
 			** whose stdout is const), upgrade by passing a FILE *
 			** through put_shells/put_subagents for such a target */
@@ -22938,6 +23208,11 @@ main_run(int argc, char **argv)
 			       session_state(sl.v[k]),
 			       version_or_empty(sl.v[k]),
 			       nagt, meta ? meta : "null", mep);
+			if (*ls_viewing)	/* #796 */
+			{
+				fputs(",\"viewing\":", stdout);
+				put_json_str(ls_viewing);
+			}
 			long qn = session_count(sl.v[k], ".questions");
 
 			if (qn >= 0)	/* left out: no questions_command (#755) */

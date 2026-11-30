@@ -1272,11 +1272,13 @@ def main():
               "rows (%s, %d live)" % (lastag[0], nlive),
               lastag[0] == 2 and nlive == 2)
 
-        def want(aid, typ, desc, start, state, row, ended=None):
+        def want(aid, typ, desc, start, state, row, ended=None, rb=None):
             w = {"id": aid, "type": typ, "description": desc,
                  "started": start, "state": state}
             if ended is not None:
                 w["ended"] = ended
+            if rb is not None:
+                w["run_in_background"] = rb
             w["row"] = None if lite else row
             return w
         check("running: no end line, no finished (%s)" % g.get("aRUN"),
@@ -1308,10 +1310,10 @@ def main():
         check("background: done by its <task-notification>, the launch "
               "result no end (%s)" % g.get("aBG"),
               g.get("aBG") == want("aBG", "Explore", "Background job",
-                                   now - 200, "done", 2, now - 20))
+                                   now - 200, "done", 2, now - 20, True))
         check("background killed: failed (%s)" % g.get("aKILL"),
               g.get("aKILL") == want("aKILL", "Explore", "Killed job",
-                                     now - 210, "failed", 1, now - 20))
+                                     now - 210, "failed", 1, now - 20, True))
         g, _ = panel("slow-worker", "Explore")
         r = rowsof(g, "aSLOW", "aRUN", "aDONE", "aERR")
         check("panel of the running ones: their rows by launch order, the "
@@ -1325,13 +1327,16 @@ def main():
                              object_pairs_hook=lambda kv: kv):
             if dict(rr).get("name") == sa:
                 rk = [k for k, _ in rr]
-                sub = dict(rr).get("subagents") or [[]]
+                sub = [s for s in dict(rr).get("subagents") or []
+                       if dict(s).get("id") == "aBG"] or [[]]
                 keys = rk[rk.index("shells"):rk.index("shells") + 2] + \
                     [k for k, _ in sub[0]]
         check("keys: subagents right after shells; id, type, description, "
-              "started, state, ended (an ended one), row (%s)" % keys,
+              "started, state, ended (an ended one), run_in_background "
+              "(#792), row (%s)" % keys,
               keys == ["shells", "subagents", "id", "type", "description",
-                       "started", "state", "ended", "row"])
+                       "started", "state", "ended", "run_in_background",
+                       "row"])
         # #771: <sock dir>/.subdirs keeps each subagents dir's agent file
         # names, keyed on the dir's dev, inode, mtime and ctime (a dir
         # changed in the last 2 s is not kept); every file is still stat'ed
@@ -1679,6 +1684,43 @@ def main():
             st = [g.get("aD%d" % i, {}).get("state") for i in range(10)]
             check("10 agents 4 s apart, %d KB 6-9 s after the newest: all "
                   "done (%s)" % (burst, st), st == ["done"] * 10)
+        # #792: "run_in_background", the rule --view-agent refuses by: true
+        # by the Agent call's input or its async_launched result alone,
+        # false for a blocking call, no key with no tool_use; a blocking
+        # one launched before the window (past 300 KB of later lines) is
+        # read by one look at its start
+        for fn in os.listdir(sad):
+            os.unlink(os.path.join(sad, fn))
+        tb = int(time.time())
+
+        def tuse(tu, t, bg):
+            inp = {"description": "d", "prompt": "p"}
+            if bg:
+                inp["run_in_background"] = True
+            return jl2({"type": "assistant", "timestamp": iso2(t),
+                        "message": {"role": "assistant", "content": [
+                            {"type": "tool_use", "id": tu, "name": "Agent",
+                             "input": inp}]}})
+        for aid, st in (("aRIB", 60), ("aASY", 50), ("aBLK", 40),
+                        ("aUNK", 30), ("aOLDB", 1500)):
+            agent(aid, "Explore", aid, tb - st, tb)
+        with open(satp, "w") as f:
+            f.write(tuse("toolu_aOLDB", tb - 1500, False))
+            for k in range(300):
+                f.write(pad8(tb - 1400 + k * 2))
+            f.write(tuse("toolu_aRIB", tb - 60, True))
+            f.write(tuse("toolu_aBLK", tb - 40, False))
+            f.write(tres("toolu_aASY", tb - 50, bg=True))
+        g, _ = panel()
+        rb = {i: g.get(i, {}).get("run_in_background", "-")
+              for i in ("aRIB", "aASY", "aBLK", "aUNK", "aOLDB")}
+        st = [g.get(i, {}).get("state") for i in rb]
+        check("#792: run_in_background true (input), true (async_launched "
+              "only), false (blocking), no key (no tool_use), false "
+              "(blocking, launched before the window); all running (%s, %s)"
+              % (rb, st),
+              rb == {"aRIB": True, "aASY": True, "aBLK": False, "aUNK": "-",
+                     "aOLDB": False} and st == ["running"] * 5)
         check("a non-Claude row: no subagents key",
               field(b, "subagents") == MISSING)
         os.unlink(os.path.join(sessdir, "%d.json" % sap))

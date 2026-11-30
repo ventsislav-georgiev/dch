@@ -8,7 +8,7 @@ version and its subagents' files on disk. The fake logs every byte it reads.
 Covers: switching to the 2nd and the 3rd subagent behind a shell row (the
 second from viewing-agent, past the main row), a label cut with "…",
 ambiguous, not_listed (no such id, ended, failed, a blocking agent: no key
-at all; a label missing from the dialog: from main closed with Esc, from
+at all, its --ls-json row run_in_background false, #792; a label missing from the dialog: from main closed with Esc, from
 viewing-agent with f on main and the detail saying so), prompt_not_empty
 (no byte after the gate), not_claude, main from viewing-agent,
 already_main (Esc), one task straight into its detail pane (the target: f;
@@ -136,6 +136,14 @@ def main():
             o = r.stderr
         return r.returncode, o, ev
 
+    def viewing(n, env=None):
+        """--ls-json's "viewing" of session n (#796), "-" when absent."""
+        r = run("--ls-json", env=dict(os.environ, **env) if env else None)
+        for o in json.loads(r.stdout):
+            if o.get("name") == n:
+                return o.get("viewing", "-")
+        return None
+
     def keys(ev):
         """(bytes after /tasks opened, lone Escs with the view then)."""
         i = next((k for k, e in enumerate(ev) if e["ev"] == "tasks_open"),
@@ -189,6 +197,8 @@ def main():
             check("lite: refused no_screen, exit 1, nothing typed",
                   rc == 1 and is_(o, "refused", "no_screen") and
                   not [e for e in ev if e["ev"] == "byte"], (rc, o))
+            check("#796 lite: no viewing key", viewing(n) == "-",
+                  viewing(n))
             c = sess("lnc", cmd=("sh",))
             rc, o, ev = view(c, "main")
             check("lite: a plain shell is not_claude", rc == 1 and
@@ -198,6 +208,8 @@ def main():
               rc == 0 and is_(o, "switched"), (rc, o))
         check("2nd subagent: the fake views a2", views(ev) == ["a2"],
               views(ev))
+        v = until(lambda: viewing(n) == "a2", 5)
+        check("#796: viewing an agent: its id", v, viewing(n))
         safe("2nd subagent", ev)
         rc, o, ev = view(n, "a3")
         check("3rd subagent, from viewing a2 (main row first): switched",
@@ -251,6 +263,21 @@ def main():
                   not [e for e in ev if e["ev"] == "byte"], (rc, o))
         rc, o, ev = view(n, "c1")
         check("ended: detail names it", "ended" in o.get("detail", ""), o)
+        # #792: the --ls-json row says the rule the refusal reads
+        rc, o, ev = view(n, "c3")
+        sub = {}
+        for r in json.loads(run("--ls-json").stdout):
+            if r.get("name") == n:
+                sub = {s["id"]: s.get("run_in_background", "-")
+                       for s in r.get("subagents") or []}
+        check("#792: blocking: detail says foreground; its row "
+              "run_in_background false, the live one's true (%s, %s)"
+              % (o.get("detail"), sub),
+              "runs in the foreground" in o.get("detail", "") and
+              sub.get("c3") is False and sub.get("c4") is True)
+        rc, o, ev = view(n, "c4")
+        check("#792: backgrounded (run_in_background true): no foreground "
+              "refusal (%s)" % o, "foreground" not in o.get("detail", ""))
 
         # --- not_listed late: the label missing from the dialog ------------
         n = sess("lm", {"version": V, "agents": [ag("d1", "Hidden agent"),
@@ -288,6 +315,18 @@ def main():
         check("a prompt up: --say's prompt code, no byte sent",
               rc == 1 and is_(o, "refused", "prompt") and
               not [e for e in ev if e["ev"] == "byte"], (rc, o))
+        check("#796: a prompt covering the composer: no viewing key",
+              viewing(n) == "-", viewing(n))
+
+        # #796: the /tasks dialog in the composer's place, viewing an agent
+        t = sess("tv", {"version": V, "view": "h1",
+                        "agents": [ag("h1", "Viewed one")],
+                        "rows": [row("Viewed one", "h1")]})
+        run("--run", t, "/tasks")
+        v = until(lambda: [e for e in events(t) if e["ev"] == "tasks_open"],
+                  5) and (time.sleep(0.3) or viewing(t))
+        check("#796: the /tasks dialog covering the composer: no viewing "
+              "key", v == "-", v)
 
         # --- not_claude ----------------------------------------------------
         c = sess("nc", cmd=("sh",))
@@ -299,10 +338,16 @@ def main():
         n = sess("mv", {"version": V, "view": "f1",
                         "agents": [ag("f1", "Viewed one")],
                         "rows": [row("Viewed one", "f1")]})
+        check("#796: viewing at start: its id", viewing(n) == "f1",
+              viewing(n))
+        check("#796: DCH_NO_DETECT: no viewing key",
+              viewing(n, {"DCH_NO_DETECT": "1"}) == "-")
         rc, o, ev = view(n, "main")
         check("main from viewing an agent: switched, the fake on main",
               rc == 0 and is_(o, "switched") and views(ev) == ["main"],
               (rc, o, views(ev)))
+        v = until(lambda: viewing(n) == "main", 5)
+        check("#796: after switching back: main", v, viewing(n))
         safe("main from viewing", ev)
         n = sess("am2", {"version": V, "agents": [ag("g1", "One"),
                                                   ag("g2", "Two")],
@@ -691,6 +736,49 @@ def main():
                   rc == 0 and is_(o, "switched") and views(ev) == ["x81"],
                   (rc, o, views(ev)))
             safe("XI15 " + tag, ev)
+
+        # #793 (Prosper #2222): a hard total cap, and the close rule on
+        # SIGTERM. "stuck" ignores Up/Down, so each key waits out va_until.
+        stuck = {"version": V, "agents": [ag("h1", "Near one"),
+                                          ag("h2", "Far one")],
+                 "rows": [row("Near one", "h1"), row("Far one", "h2")],
+                 "stuck": True}
+        n = sess("hc", stuck)
+        t0 = time.time()
+        rc, o, ev = view(n, "h2", env={"DCH_VIEW_TOTAL_MS": "4500"})
+        took = time.time() - 0.3 - t0
+        check("#793: a stuck focus under DCH_VIEW_TOTAL_MS 4500: timeout, "
+              "the detail names the cap, the list closed by Esc, %.1f s"
+              % took, rc == 1 and is_(o, "refused", "timeout") and
+              "4.5 s cap was reached" in o.get("detail", "") and
+              "the dialog is closed" in o.get("detail", "") and
+              [e["text"] for e in ev if e["ev"] == "tasks_close"] ==
+              ["esc"] and took <= 5.5, (rc, o, took))
+        safe("#793 cap", ev, escs=1)
+        n = sess("hs", stuck)
+        k = len(events(n))
+        p = subprocess.Popen([DCH, "--view-agent", n, "h2", "--json"],
+                             stdout=subprocess.PIPE, text=True)
+        until(lambda: [e for e in events(n)[k:] if e["ev"] == "tasks_open"],
+              10)
+        time.sleep(0.5)     # Down sent, its wait running
+        t0 = time.time()
+        p.send_signal(signal.SIGTERM)
+        out = p.communicate(timeout=20)[0]
+        took = time.time() - t0
+        time.sleep(0.3)
+        ev = events(n)[k:]
+        try:
+            o = json.loads(out)
+        except ValueError:
+            o = {"raw": out}
+        check("#793: SIGTERM mid-drive: interrupted, the list closed by Esc "
+              "within %.1f s" % took, p.returncode == 1 and
+              is_(o, "refused", "interrupted") and
+              "the dialog is closed" in o.get("detail", "") and
+              [e["text"] for e in ev if e["ev"] == "tasks_close"] ==
+              ["esc"] and took <= 4, (p.returncode, o, took))
+        safe("#793 SIGTERM", ev, escs=1)
 
         # --- DCH_NO_DETECT, and the text shape -----------------------------
         n = sess("nd", {"version": V, "agents": [ag("l1", "Agent")],

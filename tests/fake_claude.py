@@ -185,13 +185,14 @@ exit_up = []         # /exit's "Background work is running" prompt, its work
 # row_cells: icon, name, facts; "meta" [] leaves the facts column out, so
 # the label shows whole), "view": the agent viewed at start, "shut": /tasks
 # opens nothing (a busy turn queues it), "hints": false leaves the list's
-# "Esc to close" hints row out}.
+# "Esc to close" hints row out, "stuck": true ignores Up and Down}.
 # /tasks (immediate: busy too) opens the list, focus on row 0, or with one row while on main that row's detail
 # pane ("<type> › <label>"). List: Up/Down move, f takes main or an agent
 # (the view switches) and closes, Enter opens a detail pane, Esc closes, x
 # logs stop. Detail: f takes the agent, Space or Enter close, Left goes
 # back, Esc closes. Outside the dialog Esc or Ctrl-C while viewing an agent
-# logs kill (it would stop the agent) and goes back to main. Every byte read
+# logs kill (it would stop the agent) and goes back to main. While viewing an
+# agent its description labels the composer's top rule (#796). Every byte read
 # is logged as byte (hex) with the view and dialog; also tasks_open, view,
 # esc, kill, stop.
 vagent = None        # the agent id the main view shows, None main
@@ -420,6 +421,8 @@ def tasks_key(k):
         elif k == b"x":
             log(ev="stop", text=r.get("label"))
         return
+    if k in ("up", "down") and (tasks() or {}).get("stuck"):
+        return      # #793: the focus never moves
     if k == "up":
         dfocus = max(dfocus - 1, 0)
     elif k == "down":
@@ -545,6 +548,12 @@ def paint(c):
         top = rule
         if c.get("name"):
             top = "─" * 50 + " %s ─" % c["name"]
+        if vagent is not None:
+            # 2.1.332 (#796): the viewed subagent's description takes the
+            # rule's label (the session title's place), "──── <desc> ─"
+            d = [a.get("desc") for a in (tasks() or {}).get("agents", [])
+                 if a.get("id") == vagent]
+            top = "─" * 50 + " %s ─" % (d[0] if d else vagent)
         if torn(c):
             n = out.write(("\033[H\033[2J" + "\r\n".join(rows)).encode())
             out.flush()

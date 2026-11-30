@@ -338,8 +338,14 @@ if mode == "fail":
     sys.exit(1)
 if mode == "hang":
     time.sleep(8)
+if mode == "slow2":		# #795: the pre-answer list, 2 s late
+    time.sleep(2)
+    mode = "2"
+t = "k" * 110 if mode == "big" else ""	# #795: over the 4 MB keep cap
+if mode == "big":
+    mode = "40000"
 for i in range(int(mode)):
-    print(json.dumps({"id": "K%%d" %% i, "title": "k %%d" %% i,
+    print(json.dumps({"id": "K%%d" %% i, "title": t or "k %%d" %% i,
                       "status": "pending"}))
 """ % (runs, MODE))
     os.chmod(kq, 0o755)
@@ -463,6 +469,42 @@ for i in range(int(mode)):
               "cached", b.returncode == 0 and nruns() == n + 1 and
               '"cached"' not in b.stdout.split("\n")[0], (nruns(), n,
                                                           b.stdout))
+        # #795: an answer while a run is in flight; that run keeps nothing
+        mode("slow2")
+        bg = subprocess.Popen([DCH, "--xray", "lqk", "--questions",
+                               "--json"], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, env=ENV,
+                              stdin=subprocess.DEVNULL)
+        time.sleep(0.8)
+        mode("1")		# the ledger after the answer
+        a = subprocess.run([DCH, "--xray", "lqk", "--answer", "K1", "-",
+                            "--json"], input="yes", capture_output=True,
+                           text=True, env=ENV, timeout=30)
+        bg.wait(timeout=30)
+        rc, h, rows, r = read()
+        check("#795: an answer beats an in-flight run: the next read runs, "
+              "1 question, not cached",
+              a.returncode == 0 and rc == 0 and "cached" not in h and
+              len(rows) == 2 and rows[0]["question"]["id"] == "K0",
+              (a.returncode, rc, r.stdout))
+        dm = os.path.join(os.path.dirname(side), ".questions.dropped")
+        st = os.lstat(dm)
+        check("#795: the drop marker, a regular 0600 file of ours",
+              st.st_uid == os.getuid() and st.st_mode & 0o777 == 0o600 and
+              (st.st_mode & 0o170000) == 0o100000, oct(st.st_mode))
+        # #795: a clean answer too big to keep drops the older one
+        check("#795: kept before the big run", os.path.exists(side))
+        age_by(11)
+        mode("big")
+        rc, h, rows, r = read()
+        check("#795: a clean run over the keep cap unlinks the kept answer",
+              rc == 0 and len(rows) == 40001 and not os.path.exists(side),
+              (rc, len(rows), r.stdout[:300]))
+        mode("fail")
+        rc, h, rows, r = read()
+        check("#795: so a failure after it serves no older list",
+              rc == 0 and h.get("source") == "none" and "stale" not in h,
+              (rc, r.stdout[:300]))
     finally:
         dch("-k", "lqk")
         dch("-k", "lqk2")
