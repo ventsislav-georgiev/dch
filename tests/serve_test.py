@@ -312,12 +312,16 @@ def main():
             chk("serve: ctl --ls-json with the lock held reads a young "
                 "cache in < 1 s", got == lsr[0] and dt < 1, (dt, got[:3]))
             os.unlink(os.path.join(lsd, ".serve-ls.json"))
+            # 1.5 s wait + one unshared list run (~3 s on CI macOS); master
+            # waits the holder out for 10 s first, so 8 s still tells them apart
+            s = conn(port)
+            s.settimeout(15)
             t0 = time.time()
-            got = ctl1(port, ["--ls-json"])
+            got = ctl1(port, ["--ls-json"], s)
             dt = time.time() - t0
             chk("serve: ctl --ls-json with the lock held and no cache runs "
-                "unshared in < 4.5 s, writing no cache",
-                got[:3] == ("ran", 0, None) and "svx" in str(got[3]) and dt < 4.5
+                "unshared in < 8 s, not the 10 s wait, writing no cache",
+                got[:3] == ("ran", 0, None) and "svx" in str(got[3]) and dt < 8
                 and not os.path.exists(os.path.join(lsd, ".serve-ls.json")),
                 (dt, got[:3]))
         finally:
