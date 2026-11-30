@@ -8,7 +8,7 @@ version and its subagents' files on disk. The fake logs every byte it reads.
 Covers: switching to the 2nd and the 3rd subagent behind a shell row (the
 second from viewing-agent, past the main row), a label cut with "…",
 ambiguous, not_listed (no such id, ended, failed, a blocking agent: no key
-at all; a label missing from the dialog: from main closed with Esc, from
+at all, its --ls-json row run_in_background false, #792; a label missing from the dialog: from main closed with Esc, from
 viewing-agent with f on main and the detail saying so), prompt_not_empty
 (no byte after the gate), not_claude, main from viewing-agent,
 already_main (Esc), one task straight into its detail pane (the target: f;
@@ -251,6 +251,21 @@ def main():
                   not [e for e in ev if e["ev"] == "byte"], (rc, o))
         rc, o, ev = view(n, "c1")
         check("ended: detail names it", "ended" in o.get("detail", ""), o)
+        # #792: the --ls-json row says the rule the refusal reads
+        rc, o, ev = view(n, "c3")
+        sub = {}
+        for r in json.loads(run("--ls-json").stdout):
+            if r.get("name") == n:
+                sub = {s["id"]: s.get("run_in_background", "-")
+                       for s in r.get("subagents") or []}
+        check("#792: blocking: detail says foreground; its row "
+              "run_in_background false, the live one's true (%s, %s)"
+              % (o.get("detail"), sub),
+              "runs in the foreground" in o.get("detail", "") and
+              sub.get("c3") is False and sub.get("c4") is True)
+        rc, o, ev = view(n, "c4")
+        check("#792: backgrounded (run_in_background true): no foreground "
+              "refusal (%s)" % o, "foreground" not in o.get("detail", ""))
 
         # --- not_listed late: the label missing from the dialog ------------
         n = sess("lm", {"version": V, "agents": [ag("d1", "Hidden agent"),

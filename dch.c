@@ -8427,6 +8427,41 @@ sub_state(char *b, ssize_t n, off_t at, const char *id, const char *tu,
 	return best ? r : 0;
 }
 
+/* How the Agent call tu was launched, from b[0, n) (#792): 1 backgrounded
+** (its tool_use's "run_in_background":true, or its "async_launched"
+** result), 0 a blocking call (its tool_use with neither), -1 unknown (no
+** tool_use in b). --ls-json's "run_in_background" and --view-agent's
+** foreground refusal both read it, through sub_collect. */
+static int
+sub_launch(char *b, ssize_t n, const char *tu)
+{
+	char nd[160], *m, *ls, *le;
+	size_t nl;
+	int r = -1;
+
+	nl = (size_t)snprintf(nd, sizeof nd, "\"tool_use_id\":\"%s\"", tu);
+	for (m = b; nl < sizeof nd && r < 1 && (m = mem_find(m, b + n, nd, nl));
+	     m++)
+	{
+		for (ls = m; ls > b && ls[-1] != '\n'; ls--)
+			;
+		le = memchr(m, '\n', (size_t)(b + n - m));
+		if (mem_find(ls, le ? le : b + n, "\"async_launched\"", 16))
+			r = 1;
+	}
+	nl = (size_t)snprintf(nd, sizeof nd, "\"id\":\"%s\"", tu);
+	for (m = b; nl < sizeof nd && r < 1 && (m = mem_find(m, b + n, nd, nl));
+	     m++)
+	{
+		for (ls = m; ls > b && ls[-1] != '\n'; ls--)
+			;
+		le = memchr(m, '\n', (size_t)(b + n - m));
+		r = mem_find(ls, le ? le : b + n, "\"run_in_background\":true",
+		             24) != NULL;
+	}
+	return r;
+}
+
 /* Whether listed agent type t (ASCII case ignored: the screen is folded)
 ** is panel row word w[wl]. */
 static int
@@ -8444,7 +8479,7 @@ sub_type_is(const char *t, const char *w, size_t wl)
 ** every running one; else (none, two, no panel, a cut one) every row -1. */
 struct sag { char id[64], type[64], tu[128], desc[201];
              long started, end; long long key; time_t mt, fin;
-             int stop, state, row, bg; };
+             int stop, state, row, bg, rb; };
 /* running, or ended but owning a live shell ("background", #758) */
 #define SAG_LIVE(s) (!(s)->state || (s)->bg)
 /* the stored desc was cut at its cap, so it matches only as a prefix */
@@ -8514,7 +8549,9 @@ sub_rows(struct sag *a, const int *ord, int no)
 ** last written before its Claude started (cstart, -1 unknown) is a dead
 ** Claude's leftover: not listed. An ended agent named in ag[0, nag) (the
 ** owners of the row's live shells) is "background" (bg), read and listed
-** whatever its age (#758). sub_collect fills a[] and ord[] (both
+** whatever its age (#758). A listed one's launch (rb, sub_launch, #792)
+** is read from that window, else, running and launched before it, from one
+** LOOK read at its start. sub_collect fills a[] and ord[] (both
 ** SUB_CAND long) and returns how many are listed; put_subagents prints. */
 #define SUB_CAND 128
 static int
@@ -8523,7 +8560,7 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 {
 	enum { SUB_WIN = 600, SUB_MAX_RUN = 86400, CAND = SUB_CAND,
 	       FWD = 4 << 20, BACK2 = 1 << 20, BUDGET = 16 << 20,
-	       CAP = FWD + BACK2 / 2 };
+	       CAP = FWD + BACK2 / 2, LOOK = 256 << 10 };
 	char dir[PATH_MAX], f[PATH_MAX + 100], *b = NULL, *b2 = NULL;
 	struct stat st;
 	struct sdir *d;
@@ -8676,6 +8713,24 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 		if (!a[i].bg && (a[i].state ? a[i].end < (long)(now - SUB_WIN)
 		                            : cstart > 0 && a[i].mt < cstart))
 			continue;
+		/* its launch (#792): in the window, else, for a running one
+		** launched before it, one LOOK-byte read from a line before its
+		** start (its tool_use and launch result land within ms of it) */
+		a[i].rb = b ? sub_launch(b, n, a[i].tu) : -1;
+		if (a[i].rb < 0 && b && !a[i].state && tx_read - r0 < BUDGET &&
+		    (b2 || (b2 = malloc(CAP + 1))) &&
+		    (at2 = ts_seek(fd, st.st_size, (time_t)a[i].started)) < at)
+		{
+			ssize_t k = pread(fd, b2, LOOK, at2);
+
+			n2 = 0;	/* b2 no longer holds [w0, w0 + n2) */
+			if (k > 0)
+			{
+				tx_read += (size_t)k;
+				b2[k] = '\0';
+				a[i].rb = sub_launch(b2, k, a[i].tu);
+			}
+		}
 		for (j = no++; j > 0 && a[ord[j - 1]].key > a[i].key; j--)
 			ord[j] = ord[j - 1];
 		ord[j] = i;
@@ -8718,6 +8773,8 @@ put_subagents(const char *tp, time_t cstart, char (*ag)[64], int nag)
 		       : s->state ? "done" : "running");
 		if (s->state)
 			printf(",\"ended\":%ld", s->end);
+		if (s->rb >= 0)	/* #792: none when its launch is unknown */
+			printf(",\"run_in_background\":%s", s->rb ? "true" : "false");
 		fputs(",\"row\":", stdout);
 		if (s->row >= 0)
 			printf("%d}", s->row);
@@ -11864,17 +11921,15 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 
 /* The last "version" a line of transcript tp carries, in v; NULL none. */
 static char *
-va_version(const char *tp, char *v, size_t vsz, const char *tu, int *bg)
+va_version(const char *tp, char *v, size_t vsz)
 {
 	enum { TAIL = 4 << 20 };
-	char *b, *m, *x, *last = NULL, nd[160];
+	char *b, *x, *last = NULL;
 	struct stat st;
 	off_t at;
 	ssize_t n;
-	size_t nl;
 	int fd;
 
-	*bg = -1;
 	v[0] = '\0';
 	if (!tp || (fd = open(tp, O_RDONLY | O_CLOEXEC | O_NONBLOCK)) < 0)
 		return NULL;
@@ -11904,33 +11959,6 @@ va_version(const char *tp, char *v, size_t vsz, const char *tu, int *bg)
 		    dch_json_string(last, "version", v, vsz) != 0)
 			v[0] = '\0';
 		*x = c;
-	}
-	/* backgrounded: its Agent call's "run_in_background":true, or its
-	** "async_launched" result; a call with neither is a blocking one */
-	if (tu && *tu)
-	{
-		char *ls, *le;
-
-		nl = (size_t)snprintf(nd, sizeof nd, "\"tool_use_id\":\"%s\"", tu);
-		for (m = b; nl < sizeof nd && *bg < 1 &&
-		     (m = mem_find(m, b + n, nd, nl)); m++)
-		{
-			for (ls = m; ls > b && ls[-1] != '\n'; ls--)
-				;
-			le = memchr(m, '\n', (size_t)(b + n - m));
-			if (mem_find(ls, le ? le : b + n, "\"async_launched\"", 16))
-				*bg = 1;
-		}
-		nl = (size_t)snprintf(nd, sizeof nd, "\"id\":\"%s\"", tu);
-		for (m = b; nl < sizeof nd && *bg < 1 &&
-		     (m = mem_find(m, b + n, nd, nl)); m++)
-		{
-			for (ls = m; ls > b && ls[-1] != '\n'; ls--)
-				;
-			le = memchr(m, '\n', (size_t)(b + n - m));
-			*bg = mem_find(ls, le ? le : b + n,
-			               "\"run_in_background\":true", 24) != NULL;
-		}
 	}
 	free(b);
 	return *v ? v : NULL;
@@ -11972,7 +12000,7 @@ do_view_agent_verb(const char *name, const char *id, int json)
 	struct cmd_info ci;
 	struct crec r;
 	long cx = 0;
-	int st, ord[SUB_CAND], no, k, bg, res;
+	int st, ord[SUB_CAND], no, k, res;
 
 	ty_arm();
 	session_sock_path(name, path, sizeof path);
@@ -11995,7 +12023,7 @@ do_view_agent_verb(const char *name, const char *id, int json)
 		return va_say(say_code[k], "%s", say_why[k]),
 		       va_print(name, -1, json);
 #ifndef HAVE_LIBGHOSTTY_VT
-	(void)a, (void)ord, (void)no, (void)bg, (void)res, (void)want;
+	(void)a, (void)ord, (void)no, (void)res, (void)want;
 	(void)tp, (void)vb, (void)ver, (void)id;
 	return va_say(say_code[SAY_NO_SCREEN], "%s", say_why[SAY_NO_SCREEN]),
 	       va_print(name, -1, json);	/* dch-lite: no mirror to gate on */
@@ -12009,8 +12037,7 @@ do_view_agent_verb(const char *name, const char *id, int json)
 	                                              a, ord, NULL, 0) : 0;
 	for (k = 0; k < no && strcmp(a[ord[k]].id, id); k++)
 		;
-	ver = va_version(*tp ? tp : NULL, vb, sizeof vb,
-	                 k < no ? a[ord[k]].tu : NULL, &bg);
+	ver = va_version(*tp ? tp : NULL, vb, sizeof vb);
 	if (strcmp(id, "main"))
 	{
 		if (k == no)
@@ -12020,7 +12047,7 @@ do_view_agent_verb(const char *name, const char *id, int json)
 			return va_say("not_listed", "subagent %s %s", id,
 			              a[ord[k]].state == 2 ? "failed" : "ended"),
 			       va_print(name, -1, json);
-		if (bg == 0)
+		if (a[ord[k]].rb == 0)	/* the row's "run_in_background":false */
 			return va_say("not_listed", "subagent %s runs in the "
 			              "foreground (not in /tasks)", id),
 			       va_print(name, -1, json);
