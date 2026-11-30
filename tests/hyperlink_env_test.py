@@ -42,7 +42,7 @@ for k in ("DCH_SESSION", "MallocStackLogging", "MallocStackLoggingNoCompact",
 failures = []
 names = []
 LINKS = ["ghostty", "Hyper", "kitty", "alacritty", "iTerm.app", "iTerm2",
-         "WarpTerminal"]
+         "rex", "WarpTerminal"]
 
 
 def check(what, ok, *extra):
@@ -113,7 +113,7 @@ def supports_hyperlinks(e, tty):
 
 
 def claude_links(e, tty):
-    """Claude Code's statusline check (2.1.318 to 2.1.322), in its order (no settings
+    """Claude Code's statusline check (2.1.318 to 2.1.332), in its order (no settings
     `hyperlinks` key)."""
     f = e.get("FORCE_HYPERLINK")
     if f:
@@ -201,9 +201,11 @@ def shipped_check():
                    rb"return!0", data)
     # The list's minified name is reused by other modules (2.1.322 has
     # three `var L=[`): take the definition nearest before the check.
+    # 2.1.332 declares it after a comma (`var _=s.FORCE_COLOR,R=[`).
     lst = None
     if lc:
-        for lst in re.finditer(rb"(?:var|let|const) " + re.escape(lc.group(1))
+        for lst in re.finditer(rb"(?:(?:var|let|const) |,)"
+                               + re.escape(lc.group(1))
                                + rb"=\[([^\]]*)\]", data[:lc.start()]):
             pass
     check("Claude Code's link check still reads LC_TERMINAL in a list with "
