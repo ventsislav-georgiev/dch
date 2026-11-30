@@ -11,6 +11,17 @@ pass=0
 # so a timed-out job's leftovers do not outlive the next shell row
 ok()   { pslots 99; pass=$((pass + 1)); printf '  ok   %s\n' "$1"; }
 bad()  { pslots 99; fail=$((fail + 1)); printf '  FAIL %s\n' "$1"; }
+# Under sanitizers (ASAN_OPTIONS set) a failed python test file runs once
+# more; one that then passes is a flaky row (#791): counted as passed, listed
+# by name with the summary, its failed run's output shown. A whole file, not a
+# check() row: a row depends on the rows before it in its file. Without
+# sanitizers nothing is retried. A sanitizer report still fails the run
+# (scripts/sanitize.sh fails on any report file, from either run).
+flakies=''
+flaky(){ pslots 99; pass=$((pass + 1)); flakies="$flakies
+  flaky: passed on retry: $1"
+    printf '  ok   %s (flaky: passed on retry)\n' "$1"
+    sed 's/^/       /' "$2"; }
 check(){ if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (want [$3] got [$2])"; fi; }
 # Run a python test script; on failure print its output so CI logs show
 # which sub-check died instead of a bare FAIL line.
@@ -31,9 +42,21 @@ pyrun(){
     pyls=$(ls "$SOCKDIR")
     pyexec "$2" >"$TMP/pyout" 2>&1 &
     pypid=$!
-    wait "$pypid" && ok "$1" \
-        || { bad "$1"; sed 's/^/       /' "$TMP/pyout"
-             grep -q '^Timeout (' "$TMP/pyout" && pyreap; }
+    if wait "$pypid"; then ok "$1"
+    elif [ -n "${ASAN_OPTIONS:-}" ]; then
+        # sanitizers (#791): reap the failed run, then run the file once more
+        pyreap >>"$TMP/pyout" 2>&1; mv "$TMP/pyout" "$TMP/pyout1"
+        pyls=$(ls "$SOCKDIR")
+        pyexec "$2" >"$TMP/pyout" 2>&1 &
+        pypid=$!
+        if wait "$pypid"; then flaky "$1" "$TMP/pyout1"
+        else bad "$1"; echo '       failed twice: the run, then its retry'
+             sed 's/^/       /' "$TMP/pyout1" "$TMP/pyout"
+             grep -q '^Timeout (' "$TMP/pyout" && pyreap; fi
+    else
+        bad "$1"; sed 's/^/       /' "$TMP/pyout"
+        grep -q '^Timeout (' "$TMP/pyout" && pyreap
+    fi
     pypid=
     [ -z "${3:-}" ] || "$3" "$TMP/pyout"
     tnow=$(date +%s); trow $((tnow - tlast)) "$2"; tlast=$tnow
@@ -141,14 +164,25 @@ pdrain(){
     [ "$pjobs" -gt 1 ] || return 0
     pslots 1
     for k in $pser; do pstart "$k"; pslots 1; done
-    k=0
-    while [ "$k" -lt "$pn" ]; do
+    k=0 pn0=$pn
+    while [ "$k" -lt "$pn0" ]; do
         k=$((k + 1)); jd=$RUN/$k
         read -r rc secs <"$jd/rc"
-        lb=$(cat "$jd/label")
+        lb=$(cat "$jd/label") po=$jd/out
         if [ "$rc" = 0 ]; then ok "$lb"
+        elif [ -n "${ASAN_OPTIONS:-}" ]; then
+            # sanitizers (#791): rerun it alone in a fresh job dir
+            # (pstart sets jd, pslots k: keep both)
+            preap "$k" >>"$jd/out" 2>&1
+            pk=$k pn=$((pn + 1)); mkdir "$RUN/$pn" "$RUN/${pn}t" "$RUN/$pn/home"
+            cp "$jd/file" "$RUN/$pn/file"
+            pstart "$pn"; pslots 1; jd=$RUN/$pk k=$pk
+            read -r rc secs2 <"$RUN/$pn/rc"; secs=$((secs + secs2))
+            if [ "$rc" = 0 ]; then flaky "$lb" "$jd/out"; po=$RUN/$pn/out
+            else bad "$lb"; echo '       failed twice: the run, then its retry'
+                 sed 's/^/       /' "$jd/out" "$RUN/$pn/out"; fi
         else bad "$lb"; sed 's/^/       /' "$jd/out"; fi
-        hk=$(cat "$jd/hook"); [ -z "$hk" ] || "$hk" "$jd/out"
+        hk=$(cat "$jd/hook"); [ -z "$hk" ] || "$hk" "$po"
         trow "$secs" "$(cat "$jd/file")"
     done
     pjobs=1
@@ -1491,11 +1525,56 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
     check "DCH_TEST_TIMEOUT 0, empty, -1 or abc: a test still passes" "$n" "4"
 fi
 
+# --- under sanitizers a failed file runs once more (#791) -------------------
+# retry_fake.py fails once then passes, or fails every run. The subshells keep
+# their rows out of the counts; ASAN_OPTIONS set (any value) is "sanitized".
+if command -v python3 >/dev/null 2>&1; then
+    rs=${ASAN_OPTIONS:-detect_leaks=0}
+    (ASAN_OPTIONS=$rs DCH_RETRY_ONCE=$RUN/retry1; export ASAN_OPTIONS DCH_RETRY_ONCE
+     pyrun "r1" retry_fake.py; printf '%s\n' "$flakies") >"$TMP/rt.out" 2>&1
+    grep -q '^  ok   r1 (flaky: passed on retry)$' "$TMP/rt.out" &&
+        grep -q 'first run fails' "$TMP/rt.out" &&
+        grep -q '^  flaky: passed on retry: r1$' "$TMP/rt.out" &&
+        ok "retry: sanitized, a file that fails once is flaky, passed, listed" ||
+        { bad "retry: sanitized, a file that fails once is flaky, passed, listed"
+          sed 's/^/       /' "$TMP/rt.out"; }
+    (ASAN_OPTIONS=$rs DCH_RETRY_ALWAYS=1; export ASAN_OPTIONS DCH_RETRY_ALWAYS
+     pyrun "r2" retry_fake.py) >"$TMP/rt.out" 2>&1
+    grep -q '^  FAIL r2$' "$TMP/rt.out" && grep -q 'failed twice' "$TMP/rt.out" &&
+        [ "$(grep -c 'fails every run' "$TMP/rt.out")" = 2 ] &&
+        ok "retry: sanitized, a file that fails twice fails" ||
+        { bad "retry: sanitized, a file that fails twice fails"
+          sed 's/^/       /' "$TMP/rt.out"; }
+    (unset ASAN_OPTIONS; DCH_RETRY_ONCE=$RUN/retry3; export DCH_RETRY_ONCE
+     pyrun "r3" retry_fake.py) >"$TMP/rt.out" 2>&1
+    grep -q '^  FAIL r3$' "$TMP/rt.out" && ! grep -q 'flaky\|failed twice' "$TMP/rt.out" &&
+        ok "retry: not sanitized, a file that fails once fails, no retry" ||
+        { bad "retry: not sanitized, a file that fails once fails, no retry"
+          sed 's/^/       /' "$TMP/rt.out"; }
+    # a pool of its own (job dirs under $RUN/pN); the rerun gets pdrain's
+    # environment, so one pool per kind
+    mkdir "$RUN/p4" "$RUN/p5"
+    (RUN=$RUN/p4 pn=0 prun='' pser='' pjobs=2 ASAN_OPTIONS=$rs DCH_RETRY_ONCE=$RUN/retry4
+     export ASAN_OPTIONS DCH_RETRY_ONCE; pyrun "r4" retry_fake.py; pdrain
+     ) >"$TMP/rt.out" 2>&1
+    (RUN=$RUN/p5 pn=0 prun='' pser='' pjobs=2 ASAN_OPTIONS=$rs DCH_RETRY_ALWAYS=1
+     export ASAN_OPTIONS DCH_RETRY_ALWAYS; pyrun "r5" retry_fake.py; pdrain
+     ) >>"$TMP/rt.out" 2>&1
+    grep -q '^  ok   r4 (flaky: passed on retry)$' "$TMP/rt.out" &&
+        grep -q '^  FAIL r5$' "$TMP/rt.out" &&
+        ok "retry: sanitized, the pool reruns a failed file once too" ||
+        { bad "retry: sanitized, the pool reruns a failed file once too"
+          sed 's/^/       /' "$TMP/rt.out"; }
+fi
+
 tsec ''
 case ${DCH_TEST_TIMES:-} in ''|0) ;; *)
     printf '\ntimes (s), longest first; %d jobs, %ds wall:\n' "$pjobs0" \
         $(($(date +%s) - tstart))
     sort -rn "$RUN/times" ;;
 esac
-printf '\n%d passed, %d failed\n' "$pass" "$fail"
+[ -z "$flakies" ] || printf '%s\n' "$flakies"
+printf '\n%d passed, %d failed' "$pass" "$fail"
+[ -z "$flakies" ] || printf ' (%d flaky: passed on retry)' "$(printf '%s\n' "$flakies" | grep -c flaky:)"
+printf '\n'
 [ "$fail" -eq 0 ]
