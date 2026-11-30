@@ -185,7 +185,7 @@ exit_up = []         # /exit's "Background work is running" prompt, its work
 # row_cells: icon, name, facts; "meta" [] leaves the facts column out, so
 # the label shows whole), "view": the agent viewed at start, "shut": /tasks
 # opens nothing (a busy turn queues it), "hints": false leaves the list's
-# "Esc to close" hints row out}.
+# "Esc to close" hints row out, "stuck": true ignores Up and Down}.
 # /tasks (immediate: busy too) opens the list, focus on row 0, or with one row while on main that row's detail
 # pane ("<type> › <label>"). List: Up/Down move, f takes main or an agent
 # (the view switches) and closes, Enter opens a detail pane, Esc closes, x
@@ -420,6 +420,8 @@ def tasks_key(k):
         elif k == b"x":
             log(ev="stop", text=r.get("label"))
         return
+    if k in ("up", "down") and (tasks() or {}).get("stuck"):
+        return      # #793: the focus never moves
     if k == "up":
         dfocus = max(dfocus - 1, 0)
     elif k == "down":

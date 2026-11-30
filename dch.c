@@ -9033,6 +9033,7 @@ proc_cwd(long pid, char *out, size_t outsz)
 ** cut dch serve ctl's reader may be gone. */
 static volatile sig_atomic_t ty_sig;	/* stop: any of them, or SIGUSR1 */
 static volatile sig_atomic_t ty_own;	/* an INT, TERM or HUP came */
+static int ty_let;	/* --view-agent's close rule: its keys pass a signal */
 static pid_t *ty_kids;		/* in a --say parent: its children */
 static int ty_nkids;
 
@@ -9599,13 +9600,14 @@ static int
 ty_push(const char *path, const char *text, int paste)
 {
 	sigset_t set, old;
-	int s, r = -4;
+	int s, r = -4, go;
 
 	ty_set(&set);
 	sigprocmask(SIG_BLOCK, &set, &old);
-	if (!ty_sig && (paste || !text))
+	go = !ty_sig || ty_let;
+	if (go && (paste || !text))
 		r = dch_pty_push(path, text) < 0 ? -1 : 0;
-	else if (!ty_sig)
+	else if (go)
 	{
 		r = (s = control_connect_path(path)) < 0 ? -1 : 0;
 		if (s >= 0)
@@ -9627,6 +9629,9 @@ ty_push(const char *path, const char *text, int paste)
 ** -4 before anything is typed; text typed waits to land, then
 ** ty_take_back's -5 or -6 instead of the next Enter; -6 too when it never
 ** landed (it may still paint). */
+/* --view-agent's navigation deadline (#793): ag_type gives up there; 0 none */
+static long long ag_cap;
+
 static int
 ag_type(const char *path, const char *text, int paste)
 {
@@ -9658,7 +9663,8 @@ ag_type(const char *path, const char *text, int paste)
 			break;
 		/* a prompt the paste raised: nothing lands until a human
 		** answers it, so stop waiting */
-		if (wall_ms() >= next + land || claude_gate(path) == CG_DIALOG)
+		if (wall_ms() >= next + land || claude_gate(path) == CG_DIALOG ||
+		    (ag_cap && wall_ms() >= ag_cap))
 			return ty_sig ? -6 : -2;	/* it may paint later */
 	}
 	for (n = 0; ; n++)
@@ -9704,6 +9710,8 @@ ag_type(const char *path, const char *text, int paste)
 				return 0;
 			if (ty_sig)
 				return ty_take_back(path, text, land);
+			if (ag_cap && wall_ms() >= ag_cap)
+				return -3;
 		}
 		if (n == AG_REENTER || h != 1)
 			return -3;
@@ -11444,6 +11452,14 @@ va_say(const char *code, const char *fmt, ...)
 }
 
 #ifdef HAVE_LIBGHOSTTY_VT
+
+/* #793: Prosper kills the verb at 15 s. Navigation ends at va_nav_at (the
+** cap less VA_CLOSE_MS), the close rule then runs to va_close_at; va_stop
+** is set when either a signal or the cap cut navigation short. */
+#define VA_CLOSE_MS 3000
+static long long va_cap_at, va_nav_at, va_close_at;
+static int va_stop;
+
 #define VA_PTR "\xe2\x9d\xaf "		/* "❯ ", the focused row's glyph */
 
 /* ag[i]: row i sits under "Local agents" (the only rows matched, #724);
@@ -11682,8 +11698,10 @@ static int
 va_until(const char *path, struct va_scr *s, int want, const struct va_scr *was,
          long ms)
 {
-	long long end = wall_ms() + ms;
+	long long end = wall_ms() + ms, cap = ty_let ? va_close_at : va_nav_at;
 
+	if (cap && end > cap)
+		end = cap;
 	for (;;)
 	{
 		if (va_read(path, s) == 0 &&
@@ -11692,7 +11710,9 @@ va_until(const char *path, struct va_scr *s, int want, const struct va_scr *was,
 		                    s->n != was->n
 		     : s->mode == want))
 			return 1;
-		if (wall_ms() >= end || ty_sig)
+		if ((ty_sig && !ty_let) || (cap && wall_ms() >= cap))
+			return va_stop = 1, 0;
+		if (wall_ms() >= end)
 			return 0;
 		poll(NULL, 0, AG_POLL_MS / 5);
 	}
@@ -11705,7 +11725,8 @@ va_key(const char *path, const char *k)
 	int t = ty_push(path, k, 0);
 
 	if (t == -4)
-		va_say("interrupted", "a signal came: no more keys sent");
+		va_stop = 1, va_say("interrupted", "a signal came: no more keys "
+		                    "sent");
 	else if (t < 0)
 		va_say("not_typed", "a key could not be sent");
 	return t;
@@ -11754,6 +11775,9 @@ va_close(const char *path, const char *ver)
 	struct va_scr s;
 	long p = env_ms("DCH_VIEW_CLOSE_PAUSE_MS", 0);	/* tests: a row may move */
 
+	/* cut short: the verb runs the rule once, under the close deadline */
+	if (!ty_let && (ty_sig || (va_nav_at && wall_ms() >= va_nav_at)))
+		return va_stop = 1, 0;
 	if (p > 0)
 		poll(NULL, 0, (int)p);
 	if (va_read(path, &s) < 0 || !s.mode)
@@ -11826,7 +11850,10 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 		return va_say(say_code[SAY_NO_SCREEN], "%s",
 		              say_why[SAY_NO_SCREEN]), -1;
 	va_floor = s.top;
-	switch (ag_type(path, "/tasks", 0))
+	t = ag_type(path, "/tasks", 0);
+	if (t && (ty_sig || wall_ms() >= va_nav_at))
+		va_stop = 1;
+	switch (t)
 	{
 	case 0:
 		break;
@@ -11919,6 +11946,45 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 	return 0;
 }
 
+/* #793: navigation was cut by a signal or the cap: the close rule once, to
+** va_close_at (at most VA_CLOSE_MS, never past the cap), its keys let
+** through a signal; refused interrupted or timeout, the outcome in detail. */
+static void
+va_cut(const char *path, const char *ver, long cap)
+{
+	const char *why = ty_own ? "interrupted" : "timeout";
+	char p[64];
+	struct va_scr s;
+	size_t l = strlen(va_detail), n;
+
+	if (ty_own)
+		snprintf(p, sizeof p, "a signal came, navigation stopped (");
+	else if (cap % 1000)
+		snprintf(p, sizeof p, "the %.1f s cap was reached (", cap / 1000.0);
+	else
+		snprintf(p, sizeof p, "the %ld s cap was reached (", cap / 1000);
+	/* the prefix before the last state seen, cut on a UTF-8 boundary */
+	n = strlen(p);
+	if (l > sizeof va_detail - n - 2)
+		for (l = sizeof va_detail - n - 2;
+		     l && ((unsigned char)va_detail[l] & 0xC0) == 0x80; l--)
+			;
+	memmove(va_detail + n, va_detail, l);
+	memcpy(va_detail, p, n);
+	memcpy(va_detail + n + l, ")", 2);
+	va_close_at = wall_ms() + VA_CLOSE_MS;
+	if (va_close_at > va_cap_at)
+		va_close_at = va_cap_at;
+	ty_let = 1;
+	l = strlen(va_detail);
+	if (va_close(path, ver) == 0)
+		snprintf(va_detail + l, sizeof va_detail - l, "; %s",
+		         va_until(path, &s, 0, NULL, 1000) ? "the dialog is closed"
+		         : "the dialog may still be open");
+	ty_let = 0;
+	va_reason = why;
+}
+
 /* The last "version" a line of transcript tp carries, in v; NULL none. */
 static char *
 va_version(const char *tp, char *v, size_t vsz)
@@ -11999,7 +12065,8 @@ do_view_agent_verb(const char *name, const char *id, int json)
 	const char *want = NULL;
 	struct cmd_info ci;
 	struct crec r;
-	long cx = 0;
+	long cx = 0, cap = env_ms("DCH_VIEW_TOTAL_MS", 12000);
+	long long t0 = wall_ms();	/* #793: the cap counts from here */
 	int st, ord[SUB_CAND], no, k, res;
 
 	ty_arm();
@@ -12024,7 +12091,7 @@ do_view_agent_verb(const char *name, const char *id, int json)
 		       va_print(name, -1, json);
 #ifndef HAVE_LIBGHOSTTY_VT
 	(void)a, (void)ord, (void)no, (void)res, (void)want;
-	(void)tp, (void)vb, (void)ver, (void)id;
+	(void)tp, (void)vb, (void)ver, (void)id, (void)cap, (void)t0;
 	return va_say(say_code[SAY_NO_SCREEN], "%s", say_why[SAY_NO_SCREEN]),
 	       va_print(name, -1, json);	/* dch-lite: no mirror to gate on */
 #else
@@ -12054,9 +12121,15 @@ do_view_agent_verb(const char *name, const char *id, int json)
 		want = a[ord[k]].desc;
 	}
 	ty_codex = 0;
+	/* everything ends by the cap; navigation VA_CLOSE_MS before it */
+	va_cap_at = t0 + cap;
+	ag_cap = va_nav_at = va_cap_at - VA_CLOSE_MS;
 	res = va_drive(path, want, ver, strcmp(r.status, "busy") == 0, a, ord,
 	               no, k);
-	return va_print(name, res, json);
+	ag_cap = 0;
+	if (res != 0 && va_stop)
+		va_cut(path, ver, cap);
+	return va_print(name, res && va_stop ? -1 : res, json);
 #endif
 }
 

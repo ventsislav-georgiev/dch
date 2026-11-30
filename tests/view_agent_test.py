@@ -707,6 +707,49 @@ def main():
                   (rc, o, views(ev)))
             safe("XI15 " + tag, ev)
 
+        # #793 (Prosper #2222): a hard total cap, and the close rule on
+        # SIGTERM. "stuck" ignores Up/Down, so each key waits out va_until.
+        stuck = {"version": V, "agents": [ag("h1", "Near one"),
+                                          ag("h2", "Far one")],
+                 "rows": [row("Near one", "h1"), row("Far one", "h2")],
+                 "stuck": True}
+        n = sess("hc", stuck)
+        t0 = time.time()
+        rc, o, ev = view(n, "h2", env={"DCH_VIEW_TOTAL_MS": "4500"})
+        took = time.time() - 0.3 - t0
+        check("#793: a stuck focus under DCH_VIEW_TOTAL_MS 4500: timeout, "
+              "the detail names the cap, the list closed by Esc, %.1f s"
+              % took, rc == 1 and is_(o, "refused", "timeout") and
+              "4.5 s cap was reached" in o.get("detail", "") and
+              "the dialog is closed" in o.get("detail", "") and
+              [e["text"] for e in ev if e["ev"] == "tasks_close"] ==
+              ["esc"] and took <= 5.5, (rc, o, took))
+        safe("#793 cap", ev, escs=1)
+        n = sess("hs", stuck)
+        k = len(events(n))
+        p = subprocess.Popen([DCH, "--view-agent", n, "h2", "--json"],
+                             stdout=subprocess.PIPE, text=True)
+        until(lambda: [e for e in events(n)[k:] if e["ev"] == "tasks_open"],
+              10)
+        time.sleep(0.5)     # Down sent, its wait running
+        t0 = time.time()
+        p.send_signal(signal.SIGTERM)
+        out = p.communicate(timeout=20)[0]
+        took = time.time() - t0
+        time.sleep(0.3)
+        ev = events(n)[k:]
+        try:
+            o = json.loads(out)
+        except ValueError:
+            o = {"raw": out}
+        check("#793: SIGTERM mid-drive: interrupted, the list closed by Esc "
+              "within %.1f s" % took, p.returncode == 1 and
+              is_(o, "refused", "interrupted") and
+              "the dialog is closed" in o.get("detail", "") and
+              [e["text"] for e in ev if e["ev"] == "tasks_close"] ==
+              ["esc"] and took <= 4, (p.returncode, o, took))
+        safe("#793 SIGTERM", ev, escs=1)
+
         # --- DCH_NO_DETECT, and the text shape -----------------------------
         n = sess("nd", {"version": V, "agents": [ag("l1", "Agent")],
                         "rows": [row("Agent", "l1")]})
