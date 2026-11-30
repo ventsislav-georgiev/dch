@@ -7,6 +7,9 @@ Covered: 2 pending + 1 done -> "questions":2; 0 pending -> 0 after the next
 tick; a failing run keeps the last count; --ls-json stays fast while a slow
 command runs; no questions_command -> no key; a --questions read updates the
 count at once (a session with a long tick, before its first run: no key);
+#789: the kept answer (<sock>.questions.json): fresh answers with no run,
+stale + a failed or timed-out run answers stale, no kept answer + a failure
+and no command keep today's answers, an answer drops it;
 3 sessions with short ticks run their questions_command one at a time
 (machine-wide lock), each still getting its count. #788: the count pass
 survives the start binary's deletion after --restart onto another copy,
@@ -126,7 +129,8 @@ def old_master():
                   (q.returncode, got))
             for d, _, fs in os.walk(T):
                 for x in fs:
-                    if x == "lqo.sock.questions":
+                    # #789: the kept answer too, so the next read runs
+                    if x in ("lqo.sock.questions", "lqo.sock.questions.json"):
                         os.unlink(os.path.join(d, x))
     finally:
         dch("-k", "lqo")
@@ -318,6 +322,136 @@ def serial():
           ok and len(iv) >= 3, ev[-12:])
 
 
+def kept():
+    """#789: a live session's last clean answer, <sock>.questions.json. A
+    fresh one answers with no run; older, a failed or timed-out run answers
+    it with "stale":true and its age, exit 0; no kept answer and a failure
+    is source none + warn as before; no command stays apart (no warn)."""
+    runs = os.path.join(T, "kruns")
+    kq = os.path.join(T, "kq.py")
+    with open(kq, "w") as f:
+        f.write("#!%s\n" % sys.executable + r"""
+import json, os, sys, time
+open(%r, "a").write("p\n" if os.environ.get("DCH_LIST_PASS") else "r\n")
+mode = open(%r).read().strip()
+if mode == "fail":
+    sys.exit(1)
+if mode == "hang":
+    time.sleep(8)
+for i in range(int(mode)):
+    print(json.dumps({"id": "K%%d" %% i, "title": "k %%d" %% i,
+                      "status": "pending"}))
+""" % (runs, MODE))
+    os.chmod(kq, 0o755)
+    ans = os.path.join(T, "ka.sh")
+    with open(ans, "w") as f:
+        f.write("#!/bin/sh\ncat >/dev/null\nexit 0\n")
+    os.chmod(ans, 0o755)
+
+    def conf(on, answer=False):
+        with open(CONFIG, "w") as f:
+            if on:
+                f.write("questions_command = %s\n" % kq)
+            if answer:
+                f.write("answer_command = %s\n" % ans)
+
+    def nruns():
+        try:
+            # a read's runs; a pass ("p") would only refresh it
+            return open(runs).read().split().count("r")
+        except OSError:
+            return 0
+
+    def read():
+        r = dch("--xray", "lqk", "--questions", "--json")
+        try:
+            ls = [json.loads(l) for l in r.stdout.splitlines()]
+        except ValueError:
+            ls = [{}]
+        return r.returncode, (ls or [{}])[0], ls[1:], r
+
+    def age_by(sec):
+        with open(side) as f:
+            k, rest = f.read().split("\n", 1)
+        w = k.split()
+        with open(side, "w") as f:
+            f.write("%s %s %d\n%s" % (w[0], w[1], int(w[2]) - sec, rest))
+
+    slow = dict(ENV, DCH_QUESTIONS_TICK_MS="600000")
+    mode("2")
+    conf(True)
+    dch("--spawn", "lqk", "sh", "-c", "sleep 120", env=slow)
+    try:
+        side = verfile("lqk")[:-4] + ".questions"
+        side += ".json"
+        rc, h, rows, r = read()
+        check("kept: a clean read runs once and keeps its answer",
+              rc == 0 and nruns() == 1 and len(rows) == 3 and
+              "cached" not in h and os.path.exists(side), (rc, nruns(), r.stdout))
+        st = os.stat(side)
+        check("kept: a regular 0600 file of ours",
+              st.st_uid == os.getuid() and st.st_mode & 0o777 == 0o600,
+              oct(st.st_mode))
+        mode("3")
+        rc, h, rows, r = read()
+        check("kept: fresh, the answer comes with no run (cached, age)",
+              rc == 0 and nruns() == 1 and h.get("cached") is True and
+              0 <= h.get("age", -1) < 5 and "stale" not in h and
+              h.get("source") == "command" and len(rows) == 3 and
+              rows[-1].get("count") == 2, (rc, nruns(), r.stdout))
+        age_by(200)
+        mode("fail")
+        rc, h, rows, r = read()
+        check("kept: stale + a failing run: the kept answer, stale, age, "
+              "the warn, exit 0",
+              rc == 0 and nruns() == 2 and h.get("stale") is True and
+              h.get("cached") is True and h.get("age", 0) >= 200 and
+              h.get("warn") == "questions_command: exit 1" and
+              len(rows) == 3 and rows[0]["question"]["id"] == "K0",
+              (rc, nruns(), r.stdout))
+        mode("hang")
+        t0 = time.time()
+        rc, h, rows, r = read()
+        check("kept: stale + a timed-out run: stale, exit 0 (%.1fs)"
+              % (time.time() - t0),
+              rc == 0 and h.get("stale") is True and
+              "stopped" in h.get("warn", "") and len(rows) == 3,
+              (rc, nruns(), r.stdout))
+        mode("3")
+        rc, h, rows, r = read()
+        check("kept: stale + a clean run: the new answer, kept again",
+              rc == 0 and "cached" not in h and len(rows) == 4 and
+              read()[1].get("cached") is True, (rc, nruns(), r.stdout))
+        os.unlink(side)
+        mode("fail")
+        rc, h, rows, r = read()
+        check("kept: none + a failing run: source none + warn, exit 0 "
+              "(as before)",
+              rc == 0 and h.get("source") == "none" and
+              h.get("warn") == "questions_command: exit 1" and
+              "stale" not in h and "cached" not in h and
+              not os.path.exists(side), (rc, nruns(), r.stdout))
+        mode("2")
+        read()
+        conf(False)
+        n = nruns()
+        rc, h, rows, r = read()
+        check("kept: not configured: source none, no warn, no kept answer",
+              rc == 0 and h.get("source") == "none" and "warn" not in h and
+              "cached" not in h and nruns() == n, (rc, nruns(), r.stdout))
+        conf(True, answer=True)
+        read()
+        a = subprocess.run([DCH, "--xray", "lqk", "--answer", "K0", "-",
+                            "--json"], input="yes", capture_output=True,
+                           text=True, env=ENV, timeout=30)
+        check("kept: an answer drops the kept answer (the list follows)",
+              a.returncode == 0 and not os.path.exists(side),
+              (a.returncode, a.stdout, a.stderr))
+    finally:
+        dch("-k", "lqk")
+    check("kept: gone with the session", not os.path.exists(side))
+
+
 def main():
     mode("2")
     config(True)
@@ -328,6 +462,8 @@ def main():
         got = until("lq", lambda x: x.get("questions") == 2)
         check("2 pending + 1 done -> \"questions\":2", got.get("questions")
               == 2, got)
+        check("#789: the pass keeps its answer in <sock>.questions.json",
+              os.path.exists(verfile("lq")[:-4] + ".questions.json"))
         mode("0")
         got = until("lq", lambda x: x.get("questions") == 0)
         check("0 pending -> \"questions\":0 after the next tick",
@@ -377,6 +513,7 @@ def main():
     finally:
         dch("-k", "lq")
         dch("-k", "lq2")
+    kept()
     old_master()
     gone_exe()
     kept_exe()

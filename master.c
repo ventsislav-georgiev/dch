@@ -342,7 +342,8 @@ unlink_socket(void)
 {
 	static const char *suffix[] = { ".act", ".state", ".ver", ".resume",
 	                                ".meta", ".killed", ".stopped",
-	                                ".allowed", ".questions", ".schedules" };
+	                                ".allowed", ".questions", ".questions.json",
+	                                ".schedules" };
 	struct stat st;
 	char side[1100];
 	size_t i;
@@ -471,7 +472,11 @@ qs_spawn(void)
 
 	if ((set <= 0 || !cmd[0]) &&
 	    sidecar_path(".questions", path, sizeof path) == 0)
+	{
 		unlink(path);
+		if (sidecar_path(".questions.json", path, sizeof path) == 0)
+			unlink(path);	/* #789: the kept answer too */
+	}
 	if (!dch_exe || snprintf(dir, sizeof dir, "%s", sockname) >=
 	    (int)sizeof dir || !strchr(dir, '/'))
 		return 0;
@@ -1823,7 +1828,8 @@ static void
 touch_sidecars(void)
 {
 	static const char *suffix[] = { ".act", ".state", ".alias", ".meta",
-	                                ".allowed", ".questions", ".schedules" };
+	                                ".allowed", ".questions", ".questions.json",
+	                                ".schedules" };
 	struct timespec times[2];
 	char path[1100];
 	size_t i;
@@ -5307,6 +5313,8 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 		char qp[1100];
 
 		if (sidecar_path(".questions", qp, sizeof qp) == 0)
+			unlink(qp);
+		if (sidecar_path(".questions.json", qp, sizeof qp) == 0)
 			unlink(qp);
 		if (sidecar_path(".schedules", qp, sizeof qp) == 0)
 			unlink(qp);

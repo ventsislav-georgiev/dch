@@ -2849,6 +2849,9 @@ end_session(const char *name, const char *mark)
 	if (snprintf(side, sizeof side, "%s/%s.sock.questions", sock_dir,
 	             name) > 0)
 		unlink(side);
+	if (snprintf(side, sizeof side, "%s/%s.sock.questions.json", sock_dir,
+	             name) > 0)
+		unlink(side);
 	if (snprintf(side, sizeof side, "%s/%s.sock.schedules", sock_dir,
 	             name) > 0)
 		unlink(side);
@@ -18232,6 +18235,8 @@ xr_tell(char *out, size_t cap)
 ** the session as questions_command sees it: one result line, the exit
 ** (0 answered; 5 not open or no such question, the command's 5 or 3, 4;
 ** 3 refused, its 2, or failed; 1 no command). Its stdout is ignored. */
+static const char *xr_qs_sock;	/* below */
+
 static int
 xr_answer(struct xcmd_ctx *c, char *cmd, size_t cap)
 {
@@ -18266,6 +18271,14 @@ xr_answer(struct xcmd_ctx *c, char *cmd, size_t cap)
 		why = "refused", detail = res.err;
 	else
 		why = "failed", detail = res.err[0] ? res.err : res.warn;
+	if (rc == 0 && xr_qs_sock)	/* #789: the list follows the answer */
+	{
+		char p[1100];
+
+		if (snprintf(p, sizeof p, "%s.questions.json", xr_qs_sock) <
+		    (int)sizeof p)
+			unlink(p);
+	}
 	if (rc == 0 && xr_ans_notify)	/* before the line: --say forks */
 		xr_tell(told, sizeof told);
 	fputs(rc ? "{\"answered\":false" : "{\"answered\":true", stdout);
@@ -18330,6 +18343,126 @@ xr_qs_store(unsigned long n)
 	    (a == 1 && b2 < 217))
 		return;
 	xr_side_store(".questions", b, snprintf(b, sizeof b, "%lu\n", n));
+}
+
+/* #789: the last clean --questions answer of a live session, whole, in
+** <sock>.questions.json: a line "K <key> <epoch>" (the key hashes the
+** session id, questions_command and answer_command, so another
+** conversation or command never gets it), then the lines as printed. The
+** master's pass (every 60 s + 0-5 s) and any clean read rewrite it. A read
+** finds it under XR_QS_FRESH_S old: the answer at once, no run; older, the
+** command runs and, failed or timed out, this answer comes back with
+** "stale":true. A regular file of ours under XR_QS_CAP only. */
+#define XR_QS_FRESH_S 90L
+#define XR_QS_CAP (4L << 20)
+
+static unsigned long long
+xr_qs_key(const char *sid, const char *cmd)
+{
+	char ac[1024] = "";
+	const char *s[3];
+	unsigned long long h = 1469598103934665603ULL;	/* FNV-1a */
+	int i;
+
+	if (dch_config_get("answer_command", ac, sizeof ac) <= 0)
+		ac[0] = '\0';
+	s[0] = sid ? sid : "";
+	s[1] = cmd;
+	s[2] = ac;
+	for (i = 0; i < 3; i++)
+	{
+		const unsigned char *p = (const unsigned char *)s[i];
+
+		do
+			h = (h ^ *p) * 1099511628211ULL;
+		while (*p++);
+	}
+	return h;
+}
+
+/* the answer kept for key: its lines in a malloc'd *b (*n bytes, the first
+** a JSON header); its age in seconds, -1 with none (*b NULL) */
+static long
+xr_qs_cached(unsigned long long key, char **b, size_t *n)
+{
+	char p[1100], *s, *e;
+	struct stat st;
+	unsigned long long k;
+	long long at, now = (long long)time(NULL);
+	size_t got = 0;
+	ssize_t r;
+	int fd;
+
+	*b = NULL;
+	if (!xr_qs_sock || snprintf(p, sizeof p, "%s.questions.json",
+	                            xr_qs_sock) >= (int)sizeof p ||
+	    (fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)) < 0)
+		return -1;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_uid != getuid() || st.st_size <= 0 || st.st_size > XR_QS_CAP ||
+	    !(s = malloc((size_t)st.st_size + 1)))
+	{
+		close(fd);
+		return -1;
+	}
+	while (got < (size_t)st.st_size &&
+	       (r = read(fd, s + got, (size_t)st.st_size - got)) > 0)
+		got += (size_t)r;
+	close(fd);
+	s[got] = '\0';
+	/* "K <key> <epoch>\n{…}\n…": the header a whole JSON line */
+	if (sscanf(s, "K %llx %lld", &k, &at) != 2 || k != key || at > now ||
+	    !(e = memchr(s, '\n', got)) || e[1] != '{' ||
+	    !(*b = memchr(e + 1, '\n', got - (size_t)(e + 1 - s))) ||
+	    (*b)[-1] != '}')
+	{
+		free(s);
+		*b = NULL;
+		return -1;
+	}
+	*n = got - (size_t)(e + 1 - s);
+	memmove(s, e + 1, *n);
+	*b = s;
+	return (long)(now - at);
+}
+
+/* the kept answer, its header given "cached":true and "age"; stale, also
+** "stale":true and the failed run's warn (unless it has one) */
+static int
+xr_qs_print(const char *b, size_t n, long age, const char *warn)
+{
+	const char *nl = memchr(b, '\n', n);
+	size_t h = (size_t)(nl - b);
+
+	fwrite(b, 1, h - 1, stdout);
+	printf(",\"cached\":true,\"age\":%ld", age);
+	if (warn)
+	{
+		fputs(",\"stale\":true", stdout);
+		if (warn[0] && !memmem(b, h, "\"warn\":", 7))
+		{
+			fputs(",\"warn\":", stdout);
+			xr_put_str(stdout, warn);
+		}
+	}
+	fwrite(nl - 1, 1, n - h + 1, stdout);
+	return xr_out_exit(fflush(stdout) == 0 && !ferror(stdout));
+}
+
+/* a clean run's lines (b, n bytes) as the kept answer for key */
+static void
+xr_qs_keep(unsigned long long key, const char *b, size_t n)
+{
+	char *s;
+	int h;
+
+	if (!xr_qs_sock || n == 0 || n > (size_t)XR_QS_CAP - 64 ||
+	    !(s = malloc(n + 64)))
+		return;
+	h = snprintf(s, 64, "K %llx %lld\n", key, (long long)time(NULL));
+	memcpy(s + h, b, n);
+	xr_side_store(".questions.json", s, h + (int)n);
+	free(s);
 }
 
 /* #766: "<n>\n", and with a key "k <key> <until>\n" for xr_sc_fresh */
@@ -18402,8 +18535,11 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 	char cmd[1024];
 	const char *what = kind == XCMD_TASK ? "tasks_command" : kind ==
 	                   XCMD_QUESTION ? "questions_command" : "memory_command";
-	char hn[600], an[600];
-	int set;
+	char hn[600], an[600], *mb = NULL, *cb = NULL;
+	size_t ml = 0, cn = 0;
+	unsigned long long key = 0;
+	long age = -1;
+	int set, clean, qs = kind == XCMD_QUESTION && xr_qs_sock;
 	/* a session cwd not known: HOME, never the querying process's (a
 	** dch serve ctl's is the peer's choice) */
 	struct xcmd_ctx c = { cmd, session, cwd[0] ? cwd : getenv("HOME"),
@@ -18422,15 +18558,46 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 	if (set <= 0 || !cmd[0])
 		return 0;
 	xr_names(session, hn, an, sizeof hn);
+	if (qs)		/* #789: a live session's kept answer */
+	{
+		key = xr_qs_key(sid, cmd);
+		age = xr_qs_cached(key, &cb, &cn);
+		/* fresh: answered at once; the master's pass is the refresh */
+		if (age >= 0 && age < XR_QS_FRESH_S && !getenv("DCH_LIST_PASS"))
+		{
+			*rc = xr_qs_print(cb, cn, age, NULL);
+			free(cb);
+			return 1;
+		}
+		/* the run's lines held until it is known clean */
+		if ((o = open_memstream(&mb, &ml)) != NULL)
+			k.o = o;
+		else
+			o = stdout, qs = 0;
+	}
 	set = xcmd_rows(kind, &c, xr_tkc_row, &k, &res) != 0;
-	if (kind == XCMD_QUESTION && res.ran && res.code == 0 && !res.stopped)
+	clean = res.ran && res.code == 0 && !res.stopped;
+	if (kind == XCMD_QUESTION && clean)
 		xr_qs_store(k.pending);
-	if (!set)
+	if (qs && !clean && cb)
+	{
+		/* failed or timed out: the last good answer, marked stale */
+		fclose(o);
+		free(mb);
+		*rc = xr_qs_print(cb, cn, age, res.warn[0] ? res.warn
+		                  : "questions_command: failed");
+		free(cb);
+		return 1;
+	}
+	free(cb);
+	if (!set && qs)	/* no row: xr_qs_none's answer, kept too */
+		(void)xr_tasks_print(o, NULL, session, sid, 0, res.warn, NULL);
+	else if (!set)
 	{
 		snprintf(warn, cap, "%s", res.warn);
 		return 0;
 	}
-	if (!ferror(o))
+	if (set && !ferror(o))
 	{
 		fprintf(o, "{\"done\":true,\"count\":%lu,\"dropped\":%lu",
 		        res.rows, res.skipped);
@@ -18440,6 +18607,17 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 			xr_put_str(o, res.warn);
 		}
 		fputs("}\n", o);
+	}
+	if (qs)
+	{
+		set = fclose(o) == 0;
+		if (set && clean)
+			xr_qs_keep(key, mb, ml);
+		if (set && ml)
+			fwrite(mb, 1, ml, stdout);
+		free(mb);
+		*rc = xr_out_exit(set && fflush(stdout) == 0 && !ferror(stdout));
+		return 1;
 	}
 	*rc = xr_out_exit(fflush(o) == 0 && !ferror(o));
 	return 1;
@@ -18516,7 +18694,7 @@ xr_list_q(const struct xr_target *t, enum xcmd_kind kind, int sch)
 	}
 	if ((qc = cmd_query(t->sock, &ci)) == -4)
 		return xr_no_session();
-	if (kind == XCMD_QUESTION || (sch && xr_sc_pass))
+	if (kind == XCMD_QUESTION || kind == XCMD_ANSWER || (sch && xr_sc_pass))
 	{
 		xr_qs_sock = t->sock;
 		xr_qs_name = t->name;
