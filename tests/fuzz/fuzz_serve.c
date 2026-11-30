@@ -129,13 +129,17 @@ parse_pieces(const uint8_t *d, size_t n, size_t room, struct sb *out)
 	memset(&ev, 0, sizeof ev);
 }
 
-/* An --xray ctl_check let through (#157, spec #832 4.4): the name right
-** after the verb; 3.1's flags only, each once, --json among them, at most
-** one of --follow, --ref, --search (#297), --chapter, --tasks (#319),
-** --memory (#322), --clear, but --follow with --tasks and --memory
-** (#446), --since (#516); --scope,
-** --full, --budget-ms, --no-github (#518) only with --ref, --scope with
-** --ref or --search (#501); each value by its rule; no timeout
+/* An --xray ctl_check let through (#157, spec #832 4.4), as ctl_xray: the
+** name right after the verb; its 20 flags only, each once, --json among
+** them; at most one of --follow, --clear, --ref, --chapter, --search,
+** --tasks, --memory, --since, --questions, --schedules, --answer,
+** --prompts, --refs, but --follow takes --tasks, --memory and --schedules
+** (#446, #686); --since with no --scope, --full, --budget-ms; --limit only
+** with --prompts or --refs (#767); --full, --budget-ms, --no-github only
+** with --ref (#518); --scope with --ref or --search (#501); --notify only
+** with --answer (#693). Values: --scope, --budget-ms, --limit, --notify
+** and --answer's qid CK_VALUE, the rest CK_TEXT; each checked by the rule
+** ctl_xray applies (--limit: none, the host's dch checks it). No timeout
 ** and no cap for --follow alone. */
 static void
 xray_inv(int ac, char **av, const unsigned char *kind, int fl)
@@ -144,7 +148,9 @@ xray_inv(int ac, char **av, const unsigned char *kind, int fl)
 	                                   "--full", "--ref", "--chapter",
 	                                   "--scope", "--budget-ms", "--search",
 	                                   "--tasks", "--memory", "--since",
-	                                   "--no-github" };
+	                                   "--no-github", "--questions",
+	                                   "--schedules", "--answer", "--notify",
+	                                   "--prompts", "--refs", "--limit" };
 	unsigned seen = 0, k, one;
 	int i;
 
@@ -152,27 +158,42 @@ xray_inv(int ac, char **av, const unsigned char *kind, int fl)
 		abort();
 	for (i = 2; i < ac; i++)
 	{
-		for (k = 0; k < 13 && strcmp(av[i], opt[k]); k++)
+		for (k = 0; k < 20 && strcmp(av[i], opt[k]); k++)
 			;
-		if (k == 13 || kind[i] != CK_FLAG || seen & 1u << k)
+		if (k == 20 || kind[i] != CK_FLAG || seen & 1u << k)
 			abort();
 		seen |= 1u << k;
-		if (k < 4 || k == 9 || k == 10 || k == 12)
+		if (k == 15)
+		{
+			if (i + 2 >= ac || kind[i + 1] != CK_VALUE ||
+			    kind[i + 2] != CK_TEXT || !xray_qid_ok(av[i + 1]) ||
+			    !xray_answer_ok(av[i + 2]))
+				abort();
+			i += 2;
 			continue;
-		if (++i >= ac || kind[i] != (k == 6 || k == 7 ? CK_VALUE : CK_TEXT) ||
+		}
+		if (!((k >= 4 && k <= 8) || k == 11 || k == 16 || k == 19))
+			continue;
+		if (++i >= ac ||
+		    kind[i] != (k == 6 || k == 7 || k >= 16 ? CK_VALUE : CK_TEXT) ||
 		    (k == 5 && !xray_anchor_ok(av[i])) ||
 		    (k == 8 && !xray_search_ok(av[i])) ||
 		    (k == 6 && !xray_scope_ok(av[i])) ||
-		    (k == 7 && xray_budget(av[i]) < 50) ||
-		    (k == 11 && xray_since(av[i], 0) < 0))
+		    (k == 7 && xray_budget(av[i]) < 0) ||
+		    (k == 11 && xray_since(av[i], 0) < 0) ||
+		    (k == 16 && !xray_notify_ok(av[i])))
 			abort();
 	}
-	one = seen & (2 | 4 | 16 | 32 | 256 | 512 | 1024 | 2048);
-	if (seen & 2)	/* --follow takes --tasks and --memory (#446) */
-		one &= ~(512u | 1024u);
-	if (!(seen & 1) || one & (one - 1) || (seen & (8 | 128 | 4096) &&
-	                                       !(seen & 16)) ||
+	one = seen & (2 | 4 | 16 | 32 | 256 | 512 | 1024 | 2048 | 8192 |
+	              16384 | 32768 | 1u << 17 | 1u << 18);
+	if (seen & 2)	/* --follow takes --tasks, --memory, --schedules */
+		one &= ~(512u | 1024u | 16384u);
+	if (!(seen & 1) || one & (one - 1) ||
+	    (seen & 2048 && seen & (8 | 64 | 128)) ||
+	    (seen & (1u << 19) && !(seen & (1u << 17 | 1u << 18))) ||
+	    (seen & (8 | 128 | 4096) && !(seen & 16)) ||
 	    (seen & 64 && !(seen & (16 | 256))) ||
+	    (seen & 65536 && !(seen & 32768)) ||
 	    fl != (seen & 2 ? CTL_FOREVER | CTL_NOCAP : 0))
 		abort();
 }
@@ -198,24 +219,43 @@ text_rt(const void *d, size_t n)
 }
 
 /* LOW-XN1: ctl_secret names the text of an --xray's --search or --ref
-** flag, the only text it names, and that text survives the pipe. */
+** flag, or --answer's text after its qid (#692), the only text it names,
+** and that text survives the pipe (--answer's through ctl_text_readn). */
 static void
 secret_inv(int ac, char **av, const unsigned char *kind)
 {
-	int s = ctl_secret(ac, av), i;
+	int s = ctl_secret(ac, av), i, ans;
 
 	for (i = 1; i + 1 < ac; i++)
 		if (kind[i] == CK_FLAG && !strcmp(av[0], "--xray") &&
-		    (!strcmp(av[i], "--search") || !strcmp(av[i], "--ref")) &&
-		    s != i + 1)
+		    (((!strcmp(av[i], "--search") || !strcmp(av[i], "--ref")) &&
+		      s != i + 1) ||
+		     (!strcmp(av[i], "--answer") && s != i + 2)))
 			abort();
+	ans = s >= 4 && !strcmp(av[s - 2], "--answer") &&
+	      kind[s - 2] == CK_FLAG;
 	if (s >= 0 && (s < 3 || s >= ac || kind[s] != CK_TEXT ||
-	               (strcmp(av[s - 1], "--search") &&
+	               (!ans && strcmp(av[s - 1], "--search") &&
 	                strcmp(av[s - 1], "--ref")) ||
-	               strlen(av[s]) > 256))
+	               strlen(av[s]) > (ans ? XRAY_ANSWER_MAX : 256)))
 		abort();
-	if (s >= 0)
+	if (s >= 0 && !ans)
 		text_rt(av[s], strlen(av[s]));
+	if (ans)
+	{
+		static char b[XRAY_ANSWER_MAX + 1];
+		size_t n = strlen(av[s]);
+		char *r;
+		int p[2];
+
+		if (pipe(p) < 0 || write(p[1], av[s], n) != (ssize_t)n)
+			abort();
+		close(p[1]);
+		r = ctl_text_readn(p[0], b, XRAY_ANSWER_MAX, 5000);
+		close(p[0]);
+		if (!r || strcmp(r, av[s]))
+			abort();
+	}
 }
 
 /* What ctl_check let through (fl >= 0) is on the allowlist. */
