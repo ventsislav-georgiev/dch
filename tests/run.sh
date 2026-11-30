@@ -21,6 +21,11 @@ flakies=''
 flaky(){ pslots 99; pass=$((pass + 1)); flakies="$flakies
   flaky: passed on retry: $1"
     printf '  ok   %s (flaky: passed on retry)\n' "$1"
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+        printf '::warning title=flaky::%s passed on retry\n' "$1"
+        [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -w "$GITHUB_STEP_SUMMARY" ] &&
+            printf -- '- flaky: %s passed on retry\n' "$1" >>"$GITHUB_STEP_SUMMARY"
+    fi
     sed 's/^/       /' "$2"; }
 check(){ if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (want [$3] got [$2])"; fi; }
 # Run a python test script; on failure print its output so CI logs show
@@ -1530,13 +1535,23 @@ fi
 # their rows out of the counts; ASAN_OPTIONS set (any value) is "sanitized".
 if command -v python3 >/dev/null 2>&1; then
     rs=${ASAN_OPTIONS:-detect_leaks=0}
-    (ASAN_OPTIONS=$rs DCH_RETRY_ONCE=$RUN/retry1; export ASAN_OPTIONS DCH_RETRY_ONCE
+    (unset GITHUB_ACTIONS GITHUB_STEP_SUMMARY   # the job's own summary: no rows
+     ASAN_OPTIONS=$rs DCH_RETRY_ONCE=$RUN/retry1; export ASAN_OPTIONS DCH_RETRY_ONCE
      pyrun "r1" retry_fake.py; printf '%s\n' "$flakies") >"$TMP/rt.out" 2>&1
     grep -q '^  ok   r1 (flaky: passed on retry)$' "$TMP/rt.out" &&
         grep -q 'first run fails' "$TMP/rt.out" &&
         grep -q '^  flaky: passed on retry: r1$' "$TMP/rt.out" &&
         ok "retry: sanitized, a file that fails once is flaky, passed, listed" ||
         { bad "retry: sanitized, a file that fails once is flaky, passed, listed"
+          sed 's/^/       /' "$TMP/rt.out"; }
+    : >"$TMP/gs.out"
+    (GITHUB_ACTIONS=true GITHUB_STEP_SUMMARY=$TMP/gs.out ASAN_OPTIONS=$rs DCH_RETRY_ONCE=$RUN/retry6
+     export GITHUB_ACTIONS GITHUB_STEP_SUMMARY ASAN_OPTIONS DCH_RETRY_ONCE
+     pyrun "r6" retry_fake.py) >"$TMP/rt.out" 2>&1
+    grep -q '^::warning title=flaky::r6 passed on retry$' "$TMP/rt.out" &&
+        [ "$(cat "$TMP/gs.out")" = '- flaky: r6 passed on retry' ] &&
+        ok "retry: GITHUB_ACTIONS, a flaky pass warns and lands in the step summary" ||
+        { bad "retry: GITHUB_ACTIONS, a flaky pass warns and lands in the step summary"
           sed 's/^/       /' "$TMP/rt.out"; }
     (ASAN_OPTIONS=$rs DCH_RETRY_ALWAYS=1; export ASAN_OPTIONS DCH_RETRY_ALWAYS
      pyrun "r2" retry_fake.py) >"$TMP/rt.out" 2>&1
@@ -1555,7 +1570,8 @@ if command -v python3 >/dev/null 2>&1; then
     # environment, so one pool per kind
     mkdir "$RUN/p4" "$RUN/p5"
     (RUN=$RUN/p4 pn=0 prun='' pser='' pjobs=2 ASAN_OPTIONS=$rs DCH_RETRY_ONCE=$RUN/retry4
-     export ASAN_OPTIONS DCH_RETRY_ONCE; pyrun "r4" retry_fake.py; pdrain
+     export ASAN_OPTIONS DCH_RETRY_ONCE; unset GITHUB_ACTIONS GITHUB_STEP_SUMMARY
+     pyrun "r4" retry_fake.py; pdrain
      ) >"$TMP/rt.out" 2>&1
     (RUN=$RUN/p5 pn=0 prun='' pser='' pjobs=2 ASAN_OPTIONS=$rs DCH_RETRY_ALWAYS=1
      export ASAN_OPTIONS DCH_RETRY_ALWAYS; pyrun "r5" retry_fake.py; pdrain
