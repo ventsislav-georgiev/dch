@@ -17,7 +17,7 @@ HOME and the runtime dir are temporary.
 
 Run:  python3 tests/agent_state_test.py        (uses ./dch)
 """
-import json, os, shutil, stat, subprocess, sys, tempfile, time
+import json, os, shutil, signal, stat, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
@@ -159,6 +159,12 @@ def main():
         # no status in the record: it does not count, the screen does
         fresh(rec, {"peer": {"status": None}})
         expect("record without status", rec, "idle", "screen")
+        # an unknown status word does not count either (#809)
+        for w in ("frobnicate", "BUSY"):
+            fresh(rec, {"peer": {"status": w}})
+            until(lambda: row(rec).get("state_source") != "claude", 5)
+            expect("record status %s" % w, rec, "idle", "screen")
+        ctl(rec, {})
 
         # no record: the screen's busy rows
         nr = {"norec": True}
@@ -172,6 +178,15 @@ def main():
                                      "… (5s)"]))
         expect("screen compacting", norec, "working", "screen",
                "compacting")
+        # reply lines that only look like a spinner row (#809): no timer
+        # after the ellipsis, or the glyph not at column 0
+        for line in ("* Reading files… (3 of 5 done)", "· Step 2… (1/3)",
+                     "✳ Note… (2 items)", "   * Loading… (12 MB)"):
+            fresh(norec, dict(nr, above=[line]))
+            expect("reply line %r" % line, norec, "idle", "screen")
+        fresh(norec, dict(nr, above=["✻ Pondering… (1m 2s · "
+                                     "↑ 1.2k tokens · esc to interrupt)"]))
+        expect("screen spinner row 1m", norec, "working", "screen")
         # a dead pid's busy record does not join
         p = subprocess.Popen(["/usr/bin/true"])
         p.wait()
@@ -186,6 +201,35 @@ def main():
         until(lambda: row(sh).get("activity_epoch"), 5)
         time.sleep(1.5)
         expect("plain program output", sh, "working", "output")
+
+        # Q8 (#809): a Claude suspended with Ctrl-Z leaves its prompt box
+        # on screen; a loop in front of the shell is what runs now
+        q8 = spawn("stq8", "bash", "--norc", "--noprofile", "-i")
+        until(lambda: "$" in screen(q8), 10)
+        run("--send", q8, "claude\r")
+        ev = os.path.join(fc, q8 + ".log")
+
+        def fpid():
+            try:
+                with open(ev) as f:
+                    return [json.loads(l)["pid"] for l in f
+                            if '"start"' in l][0]
+            except (OSError, ValueError, IndexError, KeyError):
+                return None
+        pid = until(fpid, 15)
+        until(lambda: row(q8).get("state_source") == "claude", 10)
+        expect("q8 Claude in front", q8, "idle", "claude")
+        os.killpg(os.getpgid(pid), signal.SIGTSTP)
+        until(lambda: row(q8).get("claude_foreground") is False, 10)
+        run("--send", q8, "while :; do echo tick; sleep 1; done\r")
+        time.sleep(3)
+        expect("q8 suspended, a loop in front", q8, "working", "output")
+        run("--send", q8, "\x03")
+        time.sleep(0.5)
+        run("--send", q8, "fg\r")
+        until(lambda: row(q8).get("claude_foreground") is True, 10)
+        until(lambda: row(q8).get("state_source") == "claude", 10)
+        expect("q8 fg: the record again", q8, "idle", "claude")
     finally:
         for n in names:
             run("-k", n)
