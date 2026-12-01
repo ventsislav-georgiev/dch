@@ -774,7 +774,7 @@ busy or waiting on a human.
 | State | Signal |
 | --- | --- |
 | `blocked` | Permission/confirmation prompts: "Do you want to proceed?", "Esc to cancel · Tab to amend" (Write/Edit), "Claude has written up a plan …" (plan approval), "permission required", "waiting for approval", … (Claude Code, Codex, Gemini, opencode, Cursor). Codex 0.167: a line starting "Press enter to confirm or esc to cancel" (its run-command, edit, network, permissions and MCP approvals), a line starting "enter to submit \| esc to cancel" (MCP form), "enter to submit answer" / "enter to submit all" (its questions), and lines starting "Trust this folder?", "Hooks need review" or "Working directory · Resume" (startup and resume dialogs); "Allow command?" is kept for Codex before 0.167. With Claude Code's input box on screen, only the rows below it count: a reply that quotes a prompt is not one |
-| `working` | Busy footers ("esc to interrupt", "ctrl+c to interrupt", Codex's "… to interrupt)" with a remapped key) or an animated braille spinner at the start of a line; with a Claude Code also its spinner row (`✻ Pondering… (3s ·`: a spinner glyph `*` `·` `✢` `✳` `✶` `✻` `✽` at the line's start, an ellipsis, then a `(` and a digit) and "Waiting for N background agents to finish" — only honored if the session also produced output in the last 30 s, so a frozen frame can't read as busy |
+| `working` | Busy footers ("esc to interrupt", "ctrl+c to interrupt", Codex's "… to interrupt)" with a remapped key) or an animated braille spinner at the start of a line; with a Claude Code also its spinner row (`✻ Pondering… (3s ·`: a spinner glyph `*` `·` `✢` `✳` `✶` `✻` `✽` at column 0, an ellipsis, then its timer: `(`, digits and `s` or `m`, as `(3s ·` or `(1m 2s ·`; a reply line such as `* Reading files… (3 of 5 done)` is no turn) and "Waiting for N background agents to finish" — only honored if the session also produced output in the last 30 s, so a frozen frame can't read as busy |
 | `idle` | Claude Code only (#806): its prompt box, a line starting `❯`, with none of the above and no menu hints ("enter to select", "esc to cancel", "arrow keys to navigate") on screen |
 | `idle` / `working` | Fallback output heuristic: pty output within the last 5 s = `working`, else `idle` |
 
@@ -786,7 +786,8 @@ otherwise, or `shell`, `agent` or `monitor` when idle with background work
 running. dch reads it for the session's one live interactive Claude Code
 (pid below the session's program, `procStart` matching) while it holds
 the terminal's foreground: `busy` is `working`, `waiting` is `blocked`,
-any other value `idle`. An idle Claude Code redraws on its own (a client's
+`idle`, `shell`, `agent` and `monitor` are `idle`; any other value (an
+unknown word, `BUSY`) does not count, and the screen answers (#809). An idle Claude Code redraws on its own (a client's
 focus-in repaint and caret, its status line, the "N shells still running"
 notice, the subagent panel); none of that is a turn, so for a Claude the
 5 s output heuristic is only the last resort.
@@ -804,7 +805,7 @@ Resolution order, per query:
 
 1. A **reported** `done` (see below) always wins — no screen can prove completion.
 2. A **detected** `blocked` beats any reported state except `done`: a live permission prompt on screen is ground truth, and this also rescues sessions whose harness hook died mid-turn and left a stale `working` behind.
-3. Otherwise the reported state; else, for a Claude Code in the terminal's foreground with a record that has a `status` (2.1.332 has it), that status; else, for a Codex, its rollout's last turn event; else the detected state (with a Claude Code its prompt box reads `idle`); else the output heuristic.
+3. Otherwise the reported state; else, for a Claude Code in the terminal's foreground with a record that has a `status` (2.1.332 has it), that status; else, for a Codex, its rollout's last turn event; else the detected state (with a Claude Code in the terminal's foreground, or one whose process groups cannot be read, its prompt box reads `idle`; a suspended Claude's last frame left above the shell does not count, #809); else the output heuristic.
 
 `--ls-json` names the step in `state_source` (`report`, `claude`, `codex`, `screen`, `output`) and adds `state_reason` (see `--ls-json`). Limits: a Claude Code whose record has no `status` (older versions), a Claude in the background (Ctrl-Z) or two Claudes under one session fall back to the screen, then the output heuristic. A Codex with no mapped thread (see `--xray`), no plain `.jsonl` rollout, or no turn event in the rollout's last 256 KB (a tool output line longer than that) falls back to the screen rules, then the output heuristic. Codex never writes an approval request into its rollout, so a Codex's `blocked` is the screen's (step 2). A thread whose Codex died mid-turn and was resumed has `task_started` last: it reads `working` until its next turn event. dch does not track the OSC window title, so herdr's title spinner rule is not used.
 

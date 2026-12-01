@@ -4934,8 +4934,9 @@ det_find(const char *p, const char *e, const char *s)
 }
 
 /* Claude Code's turn spinner row (#806, herdr's rule): a glyph of its
-** spinner (* \u00b7 \u2722 \u2733 \u2736 \u273b \u273d) at the line's start, a space,
-** then an ellipsis and a "(" with a digit after it: "\u273b Pondering\u2026 (3s \u00b7".
+** spinner (* \u00b7 \u2722 \u2733 \u2736 \u273b \u273d) at column 0, a space,
+** then an ellipsis and its timer, "(" digits "s" or "m" (#809):
+** "\u273b Pondering\u2026 (3s \u00b7", "(1m 2s \u00b7".
 ** The done row ("\u273b Worked for 3s") has no ellipsis. */
 static int
 det_claude_spin(const char *scr)
@@ -4950,8 +4951,6 @@ det_claude_spin(const char *scr)
 	{
 		nl = strchr(p, '\n');
 		e = nl ? nl : p + strlen(p);
-		while (p < e && (*p == ' ' || *p == '\t'))
-			p++;
 		for (g = 0; g < sizeof glyph / sizeof glyph[0]; g++)
 		{
 			n = strlen(glyph[g]);
@@ -4959,12 +4958,17 @@ det_claude_spin(const char *scr)
 			    p[n] == ' ')
 				break;
 		}
-		/* an ellipsis, then a "(" and a digit */
+		/* an ellipsis, then its timer: "(", digits, "s" or "m" */
 		if (g < sizeof glyph / sizeof glyph[0] &&
 		    (q = det_find(p, e, "\xe2\x80\xa6")) &&
 		    (q = memchr(q, '(', (size_t)(e - q))) && q + 1 < e &&
 		    q[1] >= '0' && q[1] <= '9')
-			return 1;
+		{
+			for (q++; q < e && *q >= '0' && *q <= '9'; q++)
+				;
+			if (q < e && (*q == 's' || *q == 'm'))
+				return 1;
+		}
 		if (!nl)
 			break;
 		p = nl + 1;
@@ -7211,7 +7215,12 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 		res = rep;
 	else if (cx > 0 && (ct = codex_turn(cx)))
 		res = ct, *src = "codex";
-	else if (rec && rec->status[0])
+	else if (rec && (!strcmp(rec->status, "busy") ||
+	                 !strcmp(rec->status, "waiting") ||
+	                 !strcmp(rec->status, "idle") ||
+	                 !strcmp(rec->status, "shell") ||
+	                 !strcmp(rec->status, "agent") ||
+	                 !strcmp(rec->status, "monitor")))
 	{
 		*src = "claude";
 		if (!strcmp(rec->status, "busy"))
@@ -7250,8 +7259,8 @@ state_agent(const char *name, int *claude, long *cx)
 	static struct crec c;
 	char sp[1100];
 	struct cmd_info ci;
-	long root = 0;
-	int n;
+	long root = 0, cp;
+	int n, fg;
 
 	*claude = 0;
 	*cx = 0;
@@ -7266,8 +7275,12 @@ state_agent(const char *name, int *claude, long *cx)
 		return NULL;
 	memset(&c, 0, sizeof c);
 	n = agent_front(root, &c, cx);
-	*claude = n > 0 || (n == 0 && claude_proc(root) > 0);
-	return n == 1 && proc_fg(root, c.pid) == 1 ? &c : NULL;
+	cp = n > 0 ? c.pid : n == 0 ? claude_proc(root) : 0;
+	/* its screen rules only while it holds the foreground (#809): a
+	** suspended Claude's last frame stays above the shell's program */
+	fg = cp > 0 ? proc_fg(root, cp) : 0;
+	*claude = cp > 0 && fg != 0;
+	return n == 1 && fg == 1 ? &c : NULL;
 }
 
 /* session_state_at with the session's agent looked up there (--status,
@@ -23547,6 +23560,12 @@ main_run(int argc, char **argv)
 				if (scl == 0 && cr.v && cr.v[k].root > 0 &&
 				    claude_proc(cr.v[k].root) > 0)
 					scl = 2;	/* no record: its screen */
+				/* not in front: the shell's program (#809) */
+				if (scl > 0 &&
+				    proc_fg(cr.v[k].root, scl == 2 ?
+				            claude_proc(cr.v[k].root) :
+				            cr.v[k].best.pid) == 0)
+					scl = 0;
 			}
 			sst = session_state_at(sl.v[k], scl > 0,
 			                       scl == 1 && proc_fg(cr.v[k].root,
