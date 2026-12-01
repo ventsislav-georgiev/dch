@@ -337,6 +337,8 @@ record_sock_identity(void)
 ** could heal, deleting that node -- and the sidecars, which live at the same
 ** path -- would strand the winner until ITS OWN next heal tick. So verify
 ** ownership by device+inode first and only clean up what is provably ours. */
+static void qs_queue(const char *dir, int on);
+
 static void
 unlink_socket(void)
 {
@@ -349,6 +351,13 @@ unlink_socket(void)
 	size_t i;
 	int unlink_sock = 1;	/* no identity recorded: keep the old, unconditional behavior */
 
+	/* #819: our own questions-queue file, by pid: ours whoever owns the name */
+	if (snprintf(side, sizeof side, "%s", sockname) < (int)sizeof side &&
+	    strrchr(side, '/'))
+	{
+		*strrchr(side, '/') = '\0';
+		qs_queue(side, 0);
+	}
 	if (sock_ino_valid)
 	{
 		if (stat(sockname, &st) == 0)
@@ -596,7 +605,8 @@ track_title(const unsigned char *buf, size_t len)
 ** never spawns. One run in flight; reaped by pid, never blocking. With no
 ** command the sidecar goes, and its key with it. Runs are queued
 ** machine-wide: the master takes an flock on <dir>/.questions.lock before
-** forking (busy: no fork, retry in 0.5-1.5 s) and the child holds it to its
+** forking (busy: no fork, retry in 0.5-1.5 s, or 0.1-0.25 s for the head
+** waiter, #819) and the child holds it to its
 ** exit, so many sessions run one at a time; the child is niced to 10. The
 ** first run is 3 s + 0-10 s and each period 60 s + 0-5 s, jittered per pid.
 ** DCH_QUESTIONS_TICK_MS (test-only) replaces both delays, without jitter
@@ -610,6 +620,10 @@ track_title(const unsigned char *buf, size_t len)
 ** runs go oldest-due first. A waiter whose pid is gone, or whose file was
 ** not rewritten for QS_STALE_MS (a stopped master), no longer counts and
 ** its file is removed, so a gone master holds no one up for long.
+** #819: only the head waiter (no live waiter ahead; one readdir per retry)
+** may run, so it retries in 100-250 ms and the lock does not idle between
+** queued runs; the rest keep 0.5-1.5 s. A master that exits cleanly
+** unlinks its own queue file (unlink_socket).
 ** The same run (DCH_LIST_PASS=1 in its environment) also counts the live
 ** session's pending schedules into <sock>.schedules (#766), so it runs with
 ** no questions_command too; that read skips a transcript unchanged since
@@ -621,6 +635,7 @@ static struct timespec qs_at;	/* the last run's start, or the master's */
 static long qs_ms = QS_MS, qs_wait = QS_FIRST_MS;
 static int qs_jitter = 1;	/* off under DCH_QUESTIONS_TICK_MS */
 static long long qs_due;	/* #815: wall ms this master became due, 0 = not */
+static int qs_head;		/* #819: queued with no live waiter ahead */
 #define QS_STALE_MS 10000LL
 
 static long long
@@ -750,13 +765,17 @@ qs_spawn(void)
 
 		close(lk);
 		if (busy)
+		{
 			qs_queue(dir, 1);
+			qs_head = !qs_ahead(dir);	/* one readdir */
+		}
 		return busy;
 	}
 	if (qs_ahead(dir))	/* #815: an older waiter goes first */
 	{
 		close(lk);
 		qs_queue(dir, 1);
+		qs_head = 0;
 		return 1;
 	}
 	qs_queue(dir, 0);
@@ -818,7 +837,8 @@ qs_tick(void)
 	if (!qs_pid && ms_since(&qs_at) >= qs_wait)
 	{
 		if (qs_spawn())	/* queued behind another run: qs_at stays */
-			qs_wait = ms_since(&qs_at) + 500 + qs_rand(1000);
+			qs_wait = ms_since(&qs_at) + (qs_head ?
+			    100 + qs_rand(150) : 500 + qs_rand(1000));
 		else
 		{
 			clock_gettime(CLOCK_MONOTONIC, &qs_at);

@@ -2815,7 +2815,10 @@ questions_command = ~/bin/my-questions
   the lock while an older waiter is still alive lets it go first, so with
   many sessions and slow runs each still gets its turn. A gone master's
   file is dropped (its pid is checked, and a file not renewed for 10 s
-  no longer counts). A clean run (exit 0, not
+  no longer counts). From 1.246.0 (#819) the waiter at the head of the line
+  retries within 0.1-0.25 s, so the lock does not sit idle between queued
+  runs (the others still wait 0.5-1.5 s), and a master that exits cleanly
+  removes its own queue file. A clean run (exit 0, not
   stopped by the clock or a cap) leaves its `pending` rows' count in
   `<sock>.questions`, which `--ls-json` shows as `"questions"`; a failed
   or timed-out run keeps the last count. A `--questions` read of a live

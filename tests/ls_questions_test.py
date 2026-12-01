@@ -25,6 +25,7 @@ import json, os, shutil, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
 fails = [0]
+HEAD_MIN = int(os.environ.get("HEAD_MIN", "28"))
 
 
 def check(msg, cond, detail=""):
@@ -591,6 +592,66 @@ def fair():
           ok and ev, ev[-12:])
 
 
+def head_retry():
+    """#819: 10 masters, a 1500 ms tick, 0.4 s runs: the head waiter retries
+    in 0.1-0.25 s, so the lock does not idle between queued runs. Counted
+    in 25 s: 1.244 (head retry 0.5-1.5 s) gave 23 runs here,
+    the fix 33-35; the bound is a robust one in between."""
+    log = os.path.join(T, "hruns.log")
+    sq = os.path.join(T, "hq.sh")
+    with open(sq, "w") as f:
+        f.write('#!/bin/sh\necho s >> %s\nsleep 0.4\n'
+                'echo \'{"id":"Q","title":"t","status":"pending"}\'\n' % log)
+    os.chmod(sq, 0o755)
+    with open(CONFIG, "w") as f:
+        f.write("questions_command = %s\n" % sq)
+    fast = dict(ENV, DCH_QUESTIONS_TICK_MS="1500")
+    names = ["hq%d" % i for i in range(1, 11)]
+    secs = 25
+    try:
+        for n in names:
+            dch("--spawn", n, "sh", "-c", "sleep 120", env=fast)
+        time.sleep(secs)
+    finally:
+        for n in names:
+            dch("-k", n)
+    try:
+        runs = len([l for l in open(log).read().split("\n") if l])
+    except OSError:
+        runs = 0
+    check("#819: 10 sessions on a busy lock keep it busy: >= %d runs in "
+          "%d s (got %d)" % (HEAD_MIN, secs, runs), runs >= HEAD_MIN, runs)
+
+
+def unq():
+    """#819: a master queued behind a busy lock, stopped normally, leaves no
+    file of its own pid in .questions.q."""
+    import fcntl
+    with open(CONFIG, "w") as f:
+        f.write("questions_command = %s\n" % os.path.join(T, "hq.sh"))
+    fast = dict(ENV, DCH_QUESTIONS_TICK_MS="300")
+    dch("--spawn", "uq", "sh", "-c", "sleep 120", env=fast)
+    qd = os.path.join(os.path.dirname(verfile("uq")), ".questions.q")
+    lk = open(os.path.join(os.path.dirname(verfile("uq")),
+                           ".questions.lock"), "a+")
+    fcntl.flock(lk, fcntl.LOCK_EX)
+    try:
+        end = time.time() + 15
+        while time.time() < end and not (os.path.isdir(qd) and os.listdir(qd)):
+            time.sleep(0.1)
+        queued = os.path.isdir(qd) and os.listdir(qd)
+        dch("-k", "uq")
+        time.sleep(1)
+        left = os.listdir(qd) if os.path.isdir(qd) else []
+    finally:
+        dch("-k", "uq")
+        lk.close()
+    check("#819: a queued master leaves its queue file (%s)" % queued,
+          bool(queued), queued)
+    check("#819: a stopped master unlinks its own .questions.q file",
+          not left, left)
+
+
 def main():
     mode("2")
     config(True)
@@ -658,6 +719,8 @@ def main():
     kept_exe()
     serial()
     fair()
+    head_retry()
+    unq()
     print("%s: %d failure(s)" % (os.path.basename(__file__), fails[0]))
     return 1 if fails[0] else 0
 
