@@ -1451,46 +1451,9 @@ valid_state_token(const char *tok)
 	return 0;
 }
 
-static const char *detect_state(const char *name);
-
-/* Resolve a session's state. An explicit "done" report always wins; a
-** detected on-screen blocker beats any other report (herdr's blocker-
-** override — a stale "working" from a crashed harness hook must not
-** stick until session death); then the reported state; then screen
-** detection; then the output heuristic. Sidecar content is re-validated
-** on read so a hand-mangled file never leaks into --status/--ls-json. */
-static const char *
-session_state(const char *name)
-{
-	static char st[40];
-	char p[1300];
-	const char *rep = NULL, *det;
-
-	if (state_file_path(name, p, sizeof(p)) == 0)
-	{
-		int fd = open(p, O_RDONLY);
-		if (fd >= 0)
-		{
-			int r = (int)read(fd, st, sizeof(st) - 1);
-			close(fd);
-			while (r > 0 && (st[r - 1] == '\n' || st[r - 1] == '\r'))
-				r--;
-			st[r > 0 ? r : 0] = '\0';
-			if (r > 0 && valid_state_token(st))
-				rep = st;
-		}
-	}
-	if (rep && strcmp(rep, "done") == 0)
-		return rep;
-	det = detect_state(name);
-	if (det && strcmp(det, "blocked") == 0)
-		return det;
-	if (rep)
-		return rep;
-	if (det)
-		return det;
-	return state_of(activity_epoch(name));
-}
+static const char *detect_state(const char *name, const char **cres,
+                                int *cmp);
+static const char *session_state(const char *name);
 
 /* Fill sl->alias[i] from each session's sidecar file (NULL if none). */
 static void
@@ -4958,17 +4921,88 @@ out:
 	return ok;
 }
 
+/* First s in [p, e), or NULL. */
+static const char *
+det_find(const char *p, const char *e, const char *s)
+{
+	size_t n = strlen(s);
+
+	for (; (size_t)(e - p) >= n; p++)
+		if (!memcmp(p, s, n))
+			return p;
+	return NULL;
+}
+
+/* Claude Code's turn spinner row (#806, herdr's rule): a glyph of its
+** spinner (* \u00b7 \u2722 \u2733 \u2736 \u273b \u273d) at the line's start, a space,
+** then an ellipsis and a "(" with a digit after it: "\u273b Pondering\u2026 (3s \u00b7".
+** The done row ("\u273b Worked for 3s") has no ellipsis. */
+static int
+det_claude_spin(const char *scr)
+{
+	static const char *glyph[] = { "*", "\xc2\xb7", "\xe2\x9c\xa2",
+	                               "\xe2\x9c\xb3", "\xe2\x9c\xb6",
+	                               "\xe2\x9c\xbb", "\xe2\x9c\xbd" };
+	const char *p = scr, *e, *nl, *q;
+	size_t g, n;
+
+	while (*p)
+	{
+		nl = strchr(p, '\n');
+		e = nl ? nl : p + strlen(p);
+		while (p < e && (*p == ' ' || *p == '\t'))
+			p++;
+		for (g = 0; g < sizeof glyph / sizeof glyph[0]; g++)
+		{
+			n = strlen(glyph[g]);
+			if ((size_t)(e - p) > n && !memcmp(p, glyph[g], n) &&
+			    p[n] == ' ')
+				break;
+		}
+		/* an ellipsis, then a "(" and a digit */
+		if (g < sizeof glyph / sizeof glyph[0] &&
+		    (q = det_find(p, e, "\xe2\x80\xa6")) &&
+		    (q = memchr(q, '(', (size_t)(e - q))) && q + 1 < e &&
+		    q[1] >= '0' && q[1] <= '9')
+			return 1;
+		if (!nl)
+			break;
+		p = nl + 1;
+	}
+	return 0;
+}
+
+/* Claude Code only (#806): busy beyond det_working, its idle prompt box
+** (the body line led by \u276f), and the hints that make that line a menu's. */
+static const struct det_rule det_cworking[] = {
+	{ "^waiting for ", "background agent" },
+};
+static const struct det_rule det_cidle[] = {
+	{ "^\xe2\x9d\xaf", 0 },
+};
+static const struct det_rule det_cmenu[] = {
+	{ "enter to select", 0 },
+	{ "esc to cancel", 0 },
+	{ "arrow keys to navigate", 0 },
+};
+
 /* Classify the visible screen: "blocked", "working", or NULL (no signal
 ** or no screen — caller falls back). Detected "working" additionally
 ** requires recent pty output: the covered harnesses animate their
 ** spinner/status line while working (continuous repaint = fresh .act),
-** so a frozen frame with a stale footer must read idle, not working. */
+** so a frozen frame with a stale footer must read idle, not working.
+** *cres: the same with a Claude Code's own rules too (#806), where its
+** prompt box with no busy sign reads "idle"; *cmp: the screen shows its
+** "Compacting conversation". Both rule sets read one screen fetch. */
 static const char *
-detect_state(const char *name)
+detect_state(const char *name, const char **cres, int *cmp)
 {
 	const char *res = NULL;
 	char *fold;
-	int novt;
+	int novt, busy, cbusy;
+
+	*cmp = 0;
+	*cres = NULL;
 
 	if (dch_env_on("DCH_NO_DETECT") || make_sock_path(name) < 0)
 		return NULL;
@@ -4980,15 +5014,28 @@ detect_state(const char *name)
 	              sizeof(det_suppress) / sizeof(det_suppress[0]), fold))
 		res = NULL;
 	else if (det_blocker(fold))
-		res = "blocked";
-	else if (det_match(det_working,
-	                   sizeof(det_working) / sizeof(det_working[0]),
-	                   fold) ||
-	         det_spinner(fold))
+		*cres = res = "blocked";
+	else
 	{
 		long ep = activity_epoch(name);
-		if (ep && time(NULL) - ep <= DET_WORK_ACT_SECS)
+		int fresh = ep && time(NULL) - ep <= DET_WORK_ACT_SECS;
+
+		busy = det_match(det_working, sizeof(det_working) /
+		                 sizeof(det_working[0]), fold) ||
+		       det_spinner(fold);
+		cbusy = busy || det_claude_spin(fold) ||
+		        det_match(det_cworking, sizeof det_cworking /
+		                  sizeof det_cworking[0], fold);
+		if (busy && fresh)
 			res = "working";
+		if (cbusy && fresh)
+			*cres = "working";
+		else if (det_match(det_cidle, sizeof det_cidle /
+		                   sizeof det_cidle[0], fold) &&
+		         !det_match(det_cmenu, sizeof det_cmenu /
+		                    sizeof det_cmenu[0], fold))
+			*cres = "idle";
+		*cmp = strstr(fold, "compacting conversation") != NULL;
 	}
 	free(fold);
 	return res;
@@ -6435,6 +6482,7 @@ struct crec
 	long pid, upd;		/* upd = statusUpdatedAt, epoch ms */
 	int depth;		/* generations below the scan root */
 	char sid[64], ver[64], status[32], cwd[1024], name[256];
+	char wait[256];		/* waitingFor, with status "waiting" (#806) */
 	char rec[1400];		/* the record's path */
 };
 
@@ -6634,6 +6682,8 @@ crec_visit(const char *path, const char *body, size_t len, void *arg)
 		c.name[0] = '\0';
 	if (dch_json_long(body, "statusUpdatedAt", &c.upd) < 0)
 		c.upd = 0;
+	if (dch_json_string(body, "waitingFor", c.wait, sizeof c.wait) < 0)
+		c.wait[0] = '\0';
 	if (cs->verify && len &&
 	    (dch_json_string(body, "procStart", start, sizeof start) < 0 ||
 	     dch_process_start(c.pid, actual, sizeof actual) < 0 ||
@@ -7093,6 +7143,134 @@ agent_front(long root, struct crec *r, long *cx)
 		return -1;
 	*cx = 0;
 	return n;
+}
+
+/* Resolve a session's state. An explicit "done" report always wins; a
+** detected on-screen blocker beats any other report (herdr's blocker-
+** override — a stale "working" from a crashed harness hook must not
+** stick until session death); then the reported state; then, for a
+** Claude Code holding the terminal's foreground, its own session record's
+** status (#806: busy working, waiting blocked, idle/shell/... idle); then
+** screen detection, which knows an idle Claude Code's prompt box; the
+** output heuristic last, for a program no rule knows. Sidecar content is
+** re-validated on read so a hand-mangled file never leaks into
+** --status/--ls-json. `claude`: the session's agent is a Claude Code; rec
+** its foreground record, or NULL. *src: "report", "claude", "screen" or
+** "output"; *why: the record's waitingFor, its idle-with-background status
+** (shell, agent, monitor), "compacting", or NULL. */
+static const struct crec *state_agent(const char *name, int *claude);
+
+static const char *
+session_state_at(const char *name, int claude, const struct crec *rec,
+                 const char **src, const char **why)
+{
+	static char st[40];
+	char p[1300];
+	const char *rep = NULL, *det, *cdet, *res;
+	int cmp;
+
+	*why = NULL;
+	if (state_file_path(name, p, sizeof(p)) == 0)
+	{
+		int fd = open(p, O_RDONLY);
+		if (fd >= 0)
+		{
+			int r = (int)read(fd, st, sizeof(st) - 1);
+			close(fd);
+			while (r > 0 && (st[r - 1] == '\n' || st[r - 1] == '\r'))
+				r--;
+			st[r > 0 ? r : 0] = '\0';
+			if (r > 0 && valid_state_token(st))
+				rep = st;
+		}
+	}
+	*src = "report";
+	if (rep && strcmp(rep, "done") == 0)
+		return rep;
+	scr_dead = 0;
+	det = detect_state(name, &cdet, &cmp);
+	/* claude < 0: look the agent up here, after the screen, and not when
+	** the master left the screen query unanswered (a stopped master
+	** would hold this query too, #556) */
+	if (claude < 0)
+	{
+		claude = 0;
+		rec = scr_dead ? NULL : state_agent(name, &claude);
+	}
+	if (claude)
+		det = cdet;
+	else
+		cmp = 0;
+	if (det && strcmp(det, "blocked") == 0)
+		res = det, *src = "screen";
+	else if (rep)
+		res = rep;
+	else if (rec && rec->status[0])
+	{
+		*src = "claude";
+		if (!strcmp(rec->status, "busy"))
+			res = "working";
+		else if (!strcmp(rec->status, "waiting"))
+		{
+			res = "blocked";
+			*why = rec->wait[0] ? rec->wait : NULL;
+		}
+		else
+		{
+			res = "idle";
+			if (!strcmp(rec->status, "shell") ||
+			    !strcmp(rec->status, "agent") ||
+			    !strcmp(rec->status, "monitor"))
+				*why = rec->status;
+		}
+	}
+	else if (det)
+		res = det, *src = "screen";
+	else
+		res = state_of(activity_epoch(name)), *src = "output";
+	if (cmp && !strcmp(res, "working"))
+		*why = "compacting";
+	return res;
+}
+
+/* The session's agent for session_state_at: *claude when it is a Claude
+** Code (a Codex nearer the program is not; a Claude with no record is, for
+** its screen), and its record while it is the only one and holds the
+** terminal's foreground, else NULL. The record is static: *why may point
+** into it. */
+static const struct crec *
+state_agent(const char *name, int *claude)
+{
+	static struct crec c;
+	char sp[1100];
+	struct cmd_info ci;
+	long root = 0, cx;
+	int n;
+
+	*claude = 0;
+	session_sock_path(name, sp, sizeof sp);
+	if (cmd_query(sp, &ci) == 0)
+	{
+		if (ci.pid > 0 && strcmp(ci.state, "held") != 0)
+			root = ci.pid;
+		cmd_info_free(&ci);
+	}
+	if (root <= 0)
+		return NULL;
+	memset(&c, 0, sizeof c);
+	n = agent_front(root, &c, &cx);
+	*claude = n > 0 || (n == 0 && claude_proc(root) > 0);
+	return n == 1 && proc_fg(root, c.pid) == 1 ? &c : NULL;
+}
+
+/* session_state_at with the session's agent looked up there (--status,
+** --wait, the picker). */
+static const char *
+session_state(const char *name)
+{
+	const char *src, *why;
+
+	return session_state_at(name, -1, NULL, &src, &why);
 }
 
 /* ---- --stop: pause, /exit, end the session (#046) --------------------
@@ -23243,11 +23421,34 @@ main_run(int argc, char **argv)
 				else if (tp_ok)
 					nagt = live;
 			}
+			/* "state" from the session's Claude, if it is the
+			** agent (not a Codex nearer the program): its
+			** foreground record, else its screen (#806) */
+			const char *ssrc, *swhy, *sst;
+			long scx = cxs ? cxs[k] : 0;
+			int scl = cr.v && cr.v[k].root > 0 ? cr.v[k].n : 0;
+
+			if (codex_wins(scx > 0 ? proc_depth(scx, cr.v[k].root)
+			                       : -1, scl, cr.v ? cr.v[k].best.depth
+			                                        : 0))
+				scl = 0;
+			else if (scl == 0 && cr.v && cr.v[k].root > 0 &&
+			         claude_proc(cr.v[k].root) > 0)
+				scl = 2;	/* no record: its screen */
+			sst = session_state_at(sl.v[k], scl > 0,
+			                       scl == 1 && proc_fg(cr.v[k].root,
+			                                           cr.v[k].best.pid)
+			                       == 1 ? &cr.v[k].best : NULL,
+			                       &ssrc, &swhy);
 			printf(",\"activity_epoch\":%ld,\"state\":\"%s\""
-			       ",\"version\":\"%s\",\"agents\":%d"
+			       ",\"state_source\":\"%s\",\"state_reason\":",
+			       activity_epoch(sl.v[k]), sst, ssrc);
+			if (swhy)
+				put_json_str(swhy);
+			else
+				fputs("null", stdout);
+			printf(",\"version\":\"%s\",\"agents\":%d"
 			       ",\"meta\":%s,\"meta_epoch\":%ld",
-			       activity_epoch(sl.v[k]),
-			       session_state(sl.v[k]),
 			       version_or_empty(sl.v[k]),
 			       nagt, meta ? meta : "null", mep);
 			if (*ls_viewing)	/* #796 */

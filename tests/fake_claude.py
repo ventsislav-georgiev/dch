@@ -58,7 +58,12 @@ State lives in $FAKE_CLAUDE_DIR:
                     that many characters: typed text never lands whole),
                     tasks (#713, read at start for its files: a /tasks
                     dialog laid out as Claude Code 2.1.322's "Background"
-                    list, see TASKS below)
+                    list, see TASKS below), norec (no session
+                    record, as a Claude Code before them), footer (rows
+                    painted below the footer: a status line, a shells
+                    notice), emit (raw bytes written after each paint: a
+                    caret shape, a cursor show); a peer change rewrites
+                    the record
   <session>.log     JSON lines: start (argv, cwd, sid, the CLAUDE*,
                     DCH_REVIVE* and Claude Code tool env keys, CLAUDE_CONFIG_DIR's value as
                     cfg, MCP_CONNECTION_NONBLOCKING's value as nonblocking), line (typed), turn (a message taken),
@@ -133,6 +138,12 @@ def set_status(s):
            "kind": "interactive", "entrypoint": "cli", "status": s,
            "updatedAt": stamp, "statusUpdatedAt": stamp}
     rec.update(ctl().get("peer") or {})   # a native peer's record fields
+    if ctl().get("norec"):
+        try:
+            os.unlink(REC)
+        except OSError:
+            pass
+        return
     tmp = REC + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.write(fd, json.dumps(rec).encode())
@@ -564,7 +575,9 @@ def paint(c):
     if c.get("subagents"):
         rows.append("⏺ main")
         rows += ["◯ general-purpose  digging"] * int(c["subagents"])
-    n = out.write(("\033[H\033[2J" + "\r\n".join(rows)).encode())
+    rows += c.get("footer", [])
+    n = out.write(("\033[H\033[2J" + "\r\n".join(rows) +
+                   c.get("emit", "")).encode())
     out.flush()
     return n
 
@@ -646,6 +659,7 @@ else:
         time.sleep(max(0, MCP_AT - time.time()))
     set_status("idle")
 last = None
+peer_last = json.dumps(ctl().get("peer"))
 buf = b""
 conted = False      # SIGCONT came: raw mode back and a repaint, in the loop
 cont_paints = 0     # paints after a SIGCONT still to log (#330)
@@ -798,6 +812,9 @@ while True:
         want = "shell" if c.get("shell") else "idle"
         if want != status:
             set_status(want)
+    if json.dumps(c.get("peer")) != peer_last:
+        peer_last = json.dumps(c.get("peer"))
+        set_status(status)
     view = (status, len(transcript), len(queue), draft, json.dumps(c),
             prompt_up, collapsed, dismissed, kill_dialog, len(exit_up),
             torn(c), bash, dlg, dfocus, len(drows()) if dlg else 0, vagent)
