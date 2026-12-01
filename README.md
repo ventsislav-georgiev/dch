@@ -2809,7 +2809,7 @@ questions_command = ~/bin/my-questions
   queued machine-wide: one at a time across all your sessions (a lock file,
   `.questions.lock` in the socket directory, held for the run; a master
   that finds it busy tries again 0.5-1.5 s later), each at nice 10. From
-  1.243.0 (#815) the waiters go in order, oldest-due first: a master that
+  1.244.0 (#815) the waiters go in order, oldest-due first: a master that
   finds the lock busy leaves a small file under `.questions.q/` in the
   socket directory with the time it became due, and a master that gets
   the lock while an older waiter is still alive lets it go first, so with
