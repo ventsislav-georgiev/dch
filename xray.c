@@ -17582,6 +17582,8 @@ sch_cfield(const char *s, const char *e, int lo, int hi,
 	{
 		if (!(c = memchr(s, ',', (size_t)(e - s))))
 			c = e;
+		if (s == c)	/* an empty element: Claude Code refuses it */
+			return -1;
 		st = 1;
 		if (*s == '*')
 		{
@@ -17602,9 +17604,9 @@ sch_cfield(const char *s, const char *e, int lo, int hi,
 		for (x = a; x <= b; x += st)
 			*m |= 1ULL << (dow && x == 7 ? 0 : x);
 		if (c == e)
-			break;
+			return *m ? 0 : -1;
 	}
-	return *m ? 0 : -1;
+	return -1;	/* empty, or a trailing comma */
 }
 
 /* #802: the seconds a recurring cron's next fire sits after its plain cron
@@ -17705,32 +17707,30 @@ sch_put(FILE *f, const struct xr_scheds *s, const struct sch_row *r,
 /* #801: a session re-creates its non-durable cron after each restart
 ** (CronCreate, the same cron and prompt). A pending cron carries the chain
 ** of the deleted crons of the same schedule set (one transcript) with an
-** equal cron and an equal prompt title (sch_same: a session edits the
+** equal cron and an equal prompt title (a session edits the
 ** prompt's tail when it re-creates, #804), created before it: fires summed, last_fired the latest, previous_id the
 ** most recently deleted of them. When several pending crons match the same
 ** deleted ones, only the newest pending (by created, then by row) carries;
 ** the others and the deleted rows print as they are. o[k].st is set. */
-/* #804: prompts a and b open alike: their titles (the first line, 120
-** scalars) equal, as the chain's key */
-static int
-sch_same(const char *a, const char *b)
-{
-	char ta[XR_TITLE_MAX * 4 + 1], tb[XR_TITLE_MAX * 4 + 1];
-
-	xr_title(a, strlen(a), ta, sizeof ta);
-	xr_title(b, strlen(b), tb, sizeof tb);
-	return ta[0] && !strcmp(ta, tb);
-}
-
+/* #804: rows open alike when their titles (the first line, 120 scalars)
+** equal, as the chain's key; each title is taken once per call (NIT-XI54) */
+#define SCH_TW (XR_TITLE_MAX * 4 + 1)
 static void
 sch_chain(const struct xr_scheds *s, struct sch_ord *o, size_t n)
 {
 	const struct sch_row *p, *q;
 	size_t i, j;
 	uint64_t pu;
+	char *tt = calloc(n, SCH_TW);
 
-	/* shortcut: pending x rows pairs; fine at XR_SCHEDS, hash by cron
-	** if a session ever keeps thousands of pending crons */
+	if (!tt)
+		return;		/* no chaining: the rows print as they are */
+	for (i = 0; i < n; i++)
+		if (s->v[i].kind == SCK_CRON && s->v[i].cron && s->v[i].prompt)
+			xr_title(s->v[i].prompt, strlen(s->v[i].prompt),
+			         tt + i * SCH_TW, SCH_TW);
+	/* shortcut: pending x rows pairs, each a cron and a title strcmp;
+	** hash by cron if a session ever keeps tens of thousands of crons */
 	for (i = 0; i < n; i++)
 	{
 		p = &s->v[i];
@@ -17742,7 +17742,8 @@ sch_chain(const struct xr_scheds *s, struct sch_ord *o, size_t n)
 			q = &s->v[j];
 			if (j != i && o[j].st == SCS_PENDING && q->kind == SCK_CRON &&
 			    q->cron && q->prompt && !strcmp(q->cron, p->cron) &&
-			    sch_same(q->prompt, p->prompt) &&
+			    tt[i * SCH_TW] &&
+			    !strcmp(tt + j * SCH_TW, tt + i * SCH_TW) &&
 			    (q->created > p->created ||
 			     (q->created == p->created && j > i)))
 				break;
@@ -17755,7 +17756,8 @@ sch_chain(const struct xr_scheds *s, struct sch_ord *o, size_t n)
 			q = &s->v[j];
 			if (o[j].st != SCS_DELETED || q->kind != SCK_CRON || !q->cron ||
 			    !q->prompt || q->created < 0 || q->created >= p->created ||
-			    strcmp(q->cron, p->cron) || !sch_same(q->prompt, p->prompt))
+			    strcmp(q->cron, p->cron) || !tt[i * SCH_TW] ||
+			    strcmp(tt + j * SCH_TW, tt + i * SCH_TW))
 				continue;
 			o[i].fires += q->fires;
 			if (q->last > o[i].last)
@@ -17767,6 +17769,7 @@ sch_chain(const struct xr_scheds *s, struct sch_ord *o, size_t n)
 			}
 		}
 	}
+	free(tt);
 }
 
 /* #695: the follow's block: xr_scheds_durable on a copy of the rows' four
