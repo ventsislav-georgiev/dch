@@ -249,6 +249,51 @@ def main():
         until(lambda: row(p).get("agent") == "codex", 10)
         expect("codex resume <id>: its older snapshot kept", p, "idle",
                "codex")
+
+        # LOW-XI59 (#812): 1000 other snapshots (~23 KB each, newer than
+        # every Codex, so none is skipped by its start) and 10 Codex rows:
+        # one --ls-json read each snapshot once per row (1.240.0, macOS:
+        # 0.83-1.2 s); the per-process memo reads each once (0.18-0.22 s
+        # here). Best of 3 under 0.6 s; each row still its own thread.
+        snaps = os.path.join(codex, "shell_snapshots")
+        pad = "# a shell snapshot's functions and aliases, padding\n" * 450
+        for i in range(1000):
+            with open(os.path.join(snaps, "019b0000-0000-7000-8000-%012d.1.sh"
+                                   % i), "w") as f:
+                f.write("# Snapshot file\n" + pad +
+                        "export DCH_SESSION=other%d\n" % i)
+        many = {}
+        for i in range(10):
+            tid = "019a2222-3333-7444-8555-%012d" % (900 + i)
+            rollout("task_started", *(("task_complete",) if i % 2 else ()),
+                    tid=tid)
+            n = "cxmany%d_%s" % (i, TAG)
+            names.append(n)
+            r = run("--spawn", n, "codex", "--no-daemon",
+                    extra={"FAKE_CODEX_SNAP_TID": tid, "FAKE_CODEX_TUI": ""})
+            check("cxmany%d: spawned" % i, r.returncode == 0, r.stderr)
+            many[n] = "idle" if i % 2 else "working"
+        for x in os.listdir(snaps):
+            os.utime(os.path.join(snaps, x))
+
+        def states():
+            r = run("--ls-json")
+            try:
+                return {x["name"]: (x.get("state"), x.get("state_source"))
+                        for x in json.loads(r.stdout) if x["name"] in many}
+            except ValueError:
+                return {}
+        want = {n: (s, "codex") for n, s in many.items()}
+        got = until(lambda: states() == want and want, 20) and states()
+        check("1000 snapshots, 10 Codex rows: each its own thread",
+              got == want, got)
+        took = []
+        for _ in range(3):
+            t0 = time.time()
+            run("--ls-json")
+            took.append(time.time() - t0)
+        check("1000 snapshots, 10 Codex rows: --ls-json best %.3f s < 0.6"
+              % min(took), min(took) < 0.6, took)
     finally:
         for n in names:
             run("-k", n)
