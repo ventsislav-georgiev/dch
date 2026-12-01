@@ -103,7 +103,12 @@ def main():
         ok = until(lambda: row(n).get("activity_epoch", 0) > ep0, 8)
         return ok and time.time() - row(n)["activity_epoch"] <= 3
 
+    lite = run("--build").stdout.strip() == "lite"   # no screen mirror
+
     def expect(label, n, state, src, why=None):
+        if lite and src == "screen":
+            print("  skip %s: no screen on a lite build" % label)
+            return
         s, r = status(n), row(n)
         got = (s, r.get("state"), r.get("state_source"),
                r.get("state_reason"))
