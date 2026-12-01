@@ -561,6 +561,15 @@ track_title(const unsigned char *buf, size_t len)
 ** first run is 3 s + 0-10 s and each period 60 s + 0-5 s, jittered per pid.
 ** DCH_QUESTIONS_TICK_MS (test-only) replaces both delays, without jitter
 ** (the busy retry stays jittered).
+** #815: the flock alone has no order (two masters due again as the
+** other's run ends could take it in turns for ever), so a master that
+** finds it busy queues a file <dir>/.questions.q/<pid> holding the wall
+** time (ms) it became due, rewritten on each retry. A master that gets
+** the lock first reads that directory under it, and yields (drops the lock,
+** queues itself, retries) while a live waiter became due before it: the
+** runs go oldest-due first. A waiter whose pid is gone, or whose file was
+** not rewritten for QS_STALE_MS (a stopped master), no longer counts and
+** its file is removed, so a gone master holds no one up for long.
 ** The same run (DCH_LIST_PASS=1 in its environment) also counts the live
 ** session's pending schedules into <sock>.schedules (#766), so it runs with
 ** no questions_command too; that read skips a transcript unchanged since
@@ -571,6 +580,93 @@ static pid_t qs_pid;
 static struct timespec qs_at;	/* the last run's start, or the master's */
 static long qs_ms = QS_MS, qs_wait = QS_FIRST_MS;
 static int qs_jitter = 1;	/* off under DCH_QUESTIONS_TICK_MS */
+static long long qs_due;	/* #815: wall ms this master became due, 0 = not */
+#define QS_STALE_MS 10000LL
+
+static long long
+qs_wall(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_REALTIME, &t);
+	return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* #815: queue (on 1) or drop (0) this master's file in <dir>/.questions.q */
+static void
+qs_queue(const char *dir, int on)
+{
+	char p[1200];
+	int fd;
+
+	if (snprintf(p, sizeof p, "%s/.questions.q/%ld", dir, (long)getpid())
+	    >= (int)sizeof p)
+		return;
+	if (!on)
+	{
+		unlink(p);
+		return;
+	}
+	*strrchr(p, '/') = '\0';
+	mkdir(p, 0700);
+	p[strlen(p)] = '/';
+	fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+		  0600);
+	if (fd >= 0)
+	{
+		dprintf(fd, "%lld\n", qs_due);
+		close(fd);
+	}
+}
+
+/* #815: 1 when a live waiter in <dir>/.questions.q became due before this
+** master (ties: the lower pid); called holding the lock, which also lets
+** it remove a gone or stale waiter's file */
+static int
+qs_ahead(const char *dir)
+{
+	char p[1200], b[32];
+	DIR *d;
+	struct dirent *e;
+	struct stat st;
+	long long now = qs_wall(), due;
+	long pid, me = (long)getpid();
+	int ahead = 0, fd;
+	ssize_t n;
+
+	if (snprintf(p, sizeof p, "%s/.questions.q", dir) >= (int)sizeof p ||
+	    !(d = opendir(p)))
+		return 0;
+	while (!ahead && (e = readdir(d)))
+	{
+		char *end;
+
+		pid = strtol(e->d_name, &end, 10);
+		if (pid <= 0 || *end || pid == me ||
+		    snprintf(p, sizeof p, "%s/.questions.q/%s", dir,
+			     e->d_name) >= (int)sizeof p)
+			continue;
+		fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		n = fstat(fd, &st) == 0 ? read(fd, b, sizeof b - 1) : -1;
+		close(fd);
+		if ((kill((pid_t)pid, 0) != 0 && errno == ESRCH) ||
+		    (n >= 0 && llabs(now - (long long)st.st_mtime * 1000) >
+		     QS_STALE_MS))
+		{
+			unlink(p);	/* gone, or stopped */
+			continue;
+		}
+		if (n <= 0)
+			continue;	/* being rewritten */
+		b[n] = '\0';
+		due = atoll(b);
+		ahead = due > 0 && (due < qs_due || (due == qs_due && pid < me));
+	}
+	closedir(d);
+	return ahead;
+}
 
 static long
 qs_rand(long n)
@@ -606,11 +702,24 @@ qs_spawn(void)
 	lk = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (lk < 0)
 		return 0;
+	if (!qs_due)
+		qs_due = qs_wall();
 	if (flock(lk, LOCK_EX | LOCK_NB) != 0)
 	{
+		int busy = errno == EWOULDBLOCK;
+
 		close(lk);
-		return errno == EWOULDBLOCK;
+		if (busy)
+			qs_queue(dir, 1);
+		return busy;
 	}
+	if (qs_ahead(dir))	/* #815: an older waiter goes first */
+	{
+		close(lk);
+		qs_queue(dir, 1);
+		return 1;
+	}
+	qs_queue(dir, 0);
 	if ((pid = fork()) != 0)
 	{
 		close(lk);	/* the child's copy of the description keeps the lock */
@@ -674,6 +783,7 @@ qs_tick(void)
 		{
 			clock_gettime(CLOCK_MONOTONIC, &qs_at);
 			qs_wait = qs_ms + (qs_jitter ? qs_rand(5000) : 0);
+			qs_due = 0;
 		}
 	}
 	return qs_pid > 0 ? 250 : qs_wait - ms_since(&qs_at);

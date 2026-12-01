@@ -25,6 +25,10 @@ TID2 = "019a2222-3333-7444-8555-6666777780a2"
 TID3 = "019a2222-3333-7444-8555-6666777780a3"   # a dead Codex's (#811)
 TID4 = "019a2222-3333-7444-8555-6666777780a4"
 TID5 = "019a2222-3333-7444-8555-6666777780a5"
+TID6 = "019a2222-3333-7444-8555-6666777780a6"   # #814 rows
+TID7 = "019a2222-3333-7444-8555-6666777780a7"
+TID8 = "019a2222-3333-7444-8555-6666777780a8"
+TID9 = "019a2222-3333-7444-8555-6666777780a9"
 fails = 0
 
 
@@ -280,6 +284,48 @@ def main():
         until(lambda: row(p).get("agent") == "codex", 10)
         expect("codex resume <id>: its older snapshot kept", p, "idle",
                "codex")
+
+        # #814: `codex resume --last` names no id: before its first turn
+        # the newest snapshot of the session older than its start is its
+        # thread; two ids at the same newest mtime are ambiguous; the
+        # picker (`codex resume`) gets no guess
+        def snap(n, tid, ns):
+            sp = os.path.join(codex, "shell_snapshots", tid + ".1.sh")
+            with open(sp, "w") as f:
+                f.write("# Snapshot file\nexport DCH_SESSION=%s\n" % n)
+            os.utime(sp, ns=(ns, ns))
+
+        def not_codex(label, n):
+            until(lambda: row(n).get("agent") == "codex", 10)
+            r = row(n)
+            check(label, r.get("state_source") != "codex" and
+                  run("--status", n).stdout.strip() in ("idle", "working"),
+                  (r.get("state"), r.get("state_source")))
+        ons = int(old * 1e9)
+        rollout("task_started", tid=TID6)
+        rollout("task_started", "task_complete", tid=TID7)
+        q, qd = sess("cxlast", "stream", None,
+                     ("sh", "-c", "codex resume --last; :"))
+        snap(q, TID6, ons - 60 * 10**9)
+        snap(q, TID7, ons)
+        until(lambda: row(q).get("agent") == "codex", 10)
+        expect("codex resume --last: the newest older snapshot", q, "idle",
+               "codex")
+        rollout("task_started", tid=TID9)
+        snap(q, TID9, time.time_ns())
+        expect("codex resume --last: its own snapshot wins", q, "working",
+               "codex")
+        t, td = sess("cxlasttie", "stream", None,
+                     ("sh", "-c", "codex resume --last; :"))
+        snap(t, TID6, ons)
+        snap(t, TID7, ons)
+        not_codex("codex resume --last: two ids at the newest mtime are "
+                  "ambiguous", t)
+        rollout("task_started", "task_complete", tid=TID8)
+        u, ud = sess("cxpick", "stream", None,
+                     ("sh", "-c", "codex resume; :"))
+        snap(u, TID8, ons)
+        not_codex("codex resume (the picker): no guess", u)
 
         # LOW-XI59 (#812): 1000 other snapshots (~23 KB each, newer than
         # every Codex, so none is skipped by its start) and 10 Codex rows:

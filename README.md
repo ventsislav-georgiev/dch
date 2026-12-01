@@ -2808,7 +2808,14 @@ questions_command = ~/bin/my-questions
   config is read again each time), never in the master's own loop. Runs are
   queued machine-wide: one at a time across all your sessions (a lock file,
   `.questions.lock` in the socket directory, held for the run; a master
-  that finds it busy tries again 0.5-1.5 s later), each at nice 10. A clean run (exit 0, not
+  that finds it busy tries again 0.5-1.5 s later), each at nice 10. From
+  1.244.0 (#815) the waiters go in order, oldest-due first: a master that
+  finds the lock busy leaves a small file under `.questions.q/` in the
+  socket directory with the time it became due, and a master that gets
+  the lock while an older waiter is still alive lets it go first, so with
+  many sessions and slow runs each still gets its turn. A gone master's
+  file is dropped (its pid is checked, and a file not renewed for 10 s
+  no longer counts). A clean run (exit 0, not
   stopped by the clock or a cap) leaves its `pending` rows' count in
   `<sock>.questions`, which `--ls-json` shows as `"questions"`; a failed
   or timed-out run keeps the last count. A `--questions` read of a live
