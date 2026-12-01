@@ -242,6 +242,74 @@ def main():
         until(lambda: title(norec) == "✳ abc".encode(), 5)
         check("control bytes dropped from the title",
               title(norec) == "✳ abc".encode(), title(norec))
+        # #818: several titles in one pty read: the last is in the file
+        fresh(norec, dict(nr, emit="\033]0;first\007\033]0;second\007"
+                          "\033]2;✳ last\033\\"))
+        until(lambda: title(norec) == "✳ last".encode(), 5)
+        check("several titles in one chunk: the final one",
+              title(norec) == "✳ last".encode(), title(norec))
+
+        def tfile():
+            for d, _, fs in os.walk(tmp):
+                if norec + ".sock.title" in fs:
+                    return os.path.join(d, norec + ".sock.title")
+
+        # trailing spinner frames (Codex) leave the file alone
+        fresh(norec, dict(nr, emit="\033]0;proj ⠋\007"))
+        until(lambda: title(norec) == "proj ⠋".encode(), 5)
+        check("trailing spinner title written", title(norec) ==
+              "proj ⠋".encode(), title(norec))
+        m0 = os.stat(tfile()).st_mtime_ns
+        for g in ("⠙", "⠹", "◐"):
+            fresh(norec, dict(nr, emit="\033]0;proj %s\007" % g))
+        check("trailing spinner frames: file not rewritten",
+              os.stat(tfile()).st_mtime_ns == m0 and
+              title(norec) == "proj ⠋".encode(),
+              (os.stat(tfile()).st_mtime_ns - m0, title(norec)))
+        # a spinner title to one without (and back) is a change
+        fresh(norec, dict(nr, emit="\033]0;proj\007"))
+        until(lambda: title(norec) == b"proj", 5)
+        check("spinner to no spinner: written", title(norec) == b"proj",
+              title(norec))
+        fresh(norec, dict(nr, emit="\033]0;proj ⠙\007"))
+        until(lambda: title(norec) == "proj ⠙".encode(), 5)
+        check("no spinner to spinner: written",
+              title(norec) == "proj ⠙".encode(), title(norec))
+        # strict UTF-8: overlong, surrogate, above U+10FFFF dropped
+        fresh(norec, dict(nr, emit="\033]0;a\udce0\udc80\udc80b\udced"
+                          "\udca0\udc80c\udcf4\udc90\udc80\udc80d"
+                          "\udcf0\udc80\udc80\udc80e\udce2\udc82"
+                          "\udcacf\007"))
+        until(lambda: title(norec) == "abcde€f".encode(), 5)
+        check("overlong, surrogate and >U+10FFFF dropped from the title",
+              title(norec) == "abcde€f".encode(), title(norec))
+
+        # #818: -k after a SIGKILLed master leaves no .title/.ver/.allowed
+        kn = spawn("stkl", "claude", c={"norec": True,
+                                        "emit": "\033]0;✳ x\007"})
+        until(lambda: title(kn), 10)
+        mp = [int(l.split(None, 1)[0]) for l in subprocess.run(
+            ["ps", "-axo", "pid=,args="], capture_output=True, text=True,
+            errors="replace").stdout.splitlines()
+            if " --master-of " in l and "/" + kn + ".sock " in l]
+        check("kill row: one master found", len(mp) == 1, mp)
+        kd = None
+        for d, _, fs in os.walk(tmp):
+            if kn + ".sock.title" in fs:
+                kd = d
+        if kd and mp:
+            with open(os.path.join(kd, kn + ".sock.allowed"), "w") as f:
+                f.write("x")
+            check("kill row: .ver written",
+                  os.path.exists(os.path.join(kd, kn + ".sock.ver")))
+            os.kill(mp[0], signal.SIGKILL)
+            time.sleep(0.5)
+            run("-k", kn)
+            left = [x for x in os.listdir(kd)
+                    if x.startswith(kn + ".sock.") and
+                    x.split(".sock.")[1] in ("title", "ver", "allowed")]
+            check("-k after kill -9: no .title/.ver/.allowed left",
+                  not left, left)
         # a screen blocker still wins over a working title
         fresh(norec, dict(nr, emit=spin, dialog=True))
         expect("dialog on screen beats a spinner title", norec, "blocked",

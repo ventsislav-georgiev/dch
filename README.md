@@ -807,7 +807,7 @@ Resolution order, per query:
 2. A **detected** `blocked` beats any reported state except `done`: a live permission prompt on screen is ground truth, and this also rescues sessions whose harness hook died mid-turn and left a stale `working` behind.
 3. Otherwise the reported state; else, for a Claude Code in the terminal's foreground with a record that has a `status` (2.1.332 has it), that status; else, for a Codex, its rollout's last turn event; else the detected state (with a Claude Code in the terminal's foreground, or one whose process groups cannot be read, its prompt box reads `idle`; with several Claudes under one shell, any one in front counts, and only a single one uses its record; a suspended Claude's last frame left above the shell does not count, #809, #813); else the output heuristic.
 
-`--ls-json` names the step in `state_source` (`report`, `claude`, `codex`, `screen`, `output`) and adds `state_reason` (see `--ls-json`). Limits: a Claude Code whose record has no `status` (older versions), a Claude in the background (Ctrl-Z) or two Claudes under one session fall back to the screen, then the output heuristic. A Codex with no mapped thread (see `--xray`), no plain `.jsonl` rollout, or no turn event in the rollout's last 256 KB (a tool output line longer than that) falls back to the screen rules, then the output heuristic. Codex never writes an approval request into its rollout, so a Codex's `blocked` is the screen's (step 2). A thread whose Codex died mid-turn and was resumed has `task_started` last: it reads `working` until its next turn event. dch does not track the OSC window title, so herdr's title spinner rule is not used.
+`--ls-json` names the step in `state_source` (`report`, `claude`, `codex`, `screen`, `output`) and adds `state_reason` (see `--ls-json`). Limits: a Claude Code whose record has no `status` (older versions), a Claude in the background (Ctrl-Z) or two Claudes under one session fall back to the screen, then the output heuristic. A Codex with no mapped thread (see `--xray`), no plain `.jsonl` rollout, or no turn event in the rollout's last 256 KB (a tool output line longer than that) falls back to the screen rules, then the output heuristic. Codex never writes an approval request into its rollout, so a Codex's `blocked` is the screen's (step 2). A thread whose Codex died mid-turn and was resumed has `task_started` last: it reads `working` until its next turn event. Since 1.243.0 (#808) the master mirrors the program's last OSC 0/2 window title to `<sock>.title`, and a Claude's or Codex's title spinner (herdr's rule) is a step (`state_source` `title`). 1.246.0 (#818): the file is written once per pty read and not for a spinner frame alone (leading or trailing), a title keeps only well-formed UTF-8, and `-k` removes `.title`, `.ver` and `.allowed` too.
 
 Honest limits: detection reads the terminal body text, not window titles,
 so a harness that shows its busy indicator only in the title falls back to
@@ -2815,7 +2815,10 @@ questions_command = ~/bin/my-questions
   the lock while an older waiter is still alive lets it go first, so with
   many sessions and slow runs each still gets its turn. A gone master's
   file is dropped (its pid is checked, and a file not renewed for 10 s
-  no longer counts). A clean run (exit 0, not
+  no longer counts). From 1.246.0 (#819) the waiter at the head of the line
+  retries within 0.1-0.25 s, so the lock does not sit idle between queued
+  runs (the others still wait 0.5-1.5 s), and a master that exits cleanly
+  removes its own queue file. A clean run (exit 0, not
   stopped by the clock or a cap) leaves its `pending` rows' count in
   `<sock>.questions`, which `--ls-json` shows as `"questions"`; a failed
   or timed-out run keeps the last count. A `--questions` read of a live
