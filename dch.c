@@ -3122,6 +3122,14 @@ end_session(const char *name, const char *mark)
 	if (snprintf(side, sizeof side, "%s/%s.sock.schedules", sock_dir,
 	             name) > 0)
 		unlink(side);
+	/* #818: the title, version and auto-allow sidecars too; the master
+	** is gone, nothing reads them (a gone .ver is how --send tells an
+	** ended session). */
+	static const char *const more[] = { ".title", ".ver", ".allowed" };
+	for (size_t mi = 0; mi < sizeof more / sizeof more[0]; mi++)
+		if (snprintf(side, sizeof side, "%s/%s.sock%s", sock_dir, name,
+		             more[mi]) > 0)
+			unlink(side);
 	return 0;
 }
 

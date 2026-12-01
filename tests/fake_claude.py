@@ -579,11 +579,11 @@ def paint(c):
         rows += ["◯ general-purpose  digging"] * int(c["subagents"])
     rows += c.get("footer", [])
     n = out.write(("\033[H\033[2J" + "\r\n".join(rows) +
-                   c.get("emit", "")).encode())
+                   c.get("emit", "")).encode("utf-8", "surrogateescape"))
     out.flush()
     for part in c.get("emit_split", []):    # #808: one write each, apart
         time.sleep(0.3)
-        n += out.write(part.encode())
+        n += out.write(part.encode("utf-8", "surrogateescape"))
         out.flush()
     return n
 
