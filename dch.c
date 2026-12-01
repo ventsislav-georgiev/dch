@@ -2010,20 +2010,236 @@ codex_detached(long pid, void *arg)
 /* 1 when a detached Codex (above) carries sess/marker: its snapshots would
 ** bind or name a thread this session's TUI may not be running, so callers
 ** refuse instead (#083). Sticky per marker, since the snapshots it wrote
-** outlive it; one-shot callers (--ls) pass no marker or exit anyway. */
+** outlive it; one-shot callers (--ls) pass no marker or exit anyway.
+** #812: proc_exe on every process (~9 ms on a busy Mac) per Codex row of
+** an --ls-json was most of its cost. Each call still lists every pid and
+** fully checks every Codex; whether a pid is a Codex is kept from the last
+** walk for CODEX_PIDS_TTL s, a pid new since it checked at once.
+** shortcut: a process that execs into codex under its pid is missed for
+** up to that second; walk every call if a check must see it at once. */
+#define CODEX_PIDS_TTL 1
+struct pid_list
+{
+	long *pid;
+	size_t n, cap;
+};
+
+static int
+pid_list_add(long pid, void *arg)
+{
+	struct pid_list *l = arg;
+	long *g;
+
+	if (l->n == l->cap)
+	{
+		if (!(g = realloc(l->pid, (l->cap ? l->cap * 2 : 1024) *
+		                          sizeof *g)))
+			return 1;
+		l->pid = g;
+		l->cap = l->cap ? l->cap * 2 : 1024;
+	}
+	l->pid[l->n++] = pid;
+	return 0;
+}
+
+static int
+pid_cmp(const void *a, const void *b)
+{
+	long x = *(const long *)a, y = *(const long *)b;
+
+	return (x > y) - (x < y);
+}
+
 int
 dch_codex_shared(const char *sess, const char *marker)
 {
 	static char seen[700];
+	/* the last walk's pids, sorted, and which of them ran codex */
+	static struct pid_list known;
+	static char *isc;
+	static time_t at;
+	struct pid_list now_l = {0};
 	struct codex_carrier c = { sess, marker };
+	time_t now = time(NULL);
+	int r = 0, fresh;
+	size_t i;
 
 	if (marker && strcmp(seen, marker) == 0)
 		return 1;
-	if (!each_pid(codex_detached, &c))
+	if (each_pid(pid_list_add, &now_l))
+	{
+		free(now_l.pid);	/* out of memory: the plain walk */
+		r = each_pid(codex_detached, &c);
+		goto done;
+	}
+	fresh = !known.pid || !isc || now < at || now - at >= CODEX_PIDS_TTL;
+	if (fresh)
+	{
+		char *g = realloc(isc, now_l.n + 1);
+
+		if (!g)
+		{
+			free(now_l.pid);
+			r = each_pid(codex_detached, &c);
+			goto done;
+		}
+		isc = g;
+		free(known.pid);
+		known = now_l;
+		qsort(known.pid, known.n, sizeof *known.pid, pid_cmp);
+		for (i = 0; i < known.n; i++)
+			isc[i] = (char)proc_is_codex(known.pid[i]);
+		at = now;
+		for (i = 0; !r && i < known.n; i++)
+			r = isc[i] && codex_detached(known.pid[i], &c);
+		goto done;
+	}
+	for (i = 0; !r && i < now_l.n; i++)
+	{
+		long *k = bsearch(&now_l.pid[i], known.pid, known.n,
+		                  sizeof *known.pid, pid_cmp);
+
+		if (!k || isc[k - known.pid])
+			r = codex_detached(now_l.pid[i], &c);
+	}
+	free(now_l.pid);
+done:
+	if (!r)
 		return 0;
 	if (marker)
 		snprintf(seen, sizeof seen, "%s", marker);
 	return 1;
+}
+
+/* #812: a strict scan opens and reads every snapshot (~60 ms per 1000 on
+** macOS, open() most of it), once per Codex row of an --ls-json. Each
+** read snapshot's "export DCH_SESSION=" and "export DCH_NATIVE_BRIDGE_ID="
+** lines are kept, "\n"-joined, so strstr on them matches as on the whole
+** file; reused while an lstat shows the same file (dev, inode, size, mode,
+** owner, mtime, ctime: any write or replace changes one), else read again.
+** One dir at a time; a name gone from the dir is dropped at the scan's
+** end; at most SNAP_MEMO_MAX files. Nothing runs in the background. */
+#define SNAP_MEMO_MAX 4096
+struct snap_memo
+{
+	char name[256];
+	struct stat st;
+	char *lines;
+	int seen;
+};
+static struct snap_memo *smemo;
+static size_t nsmemo, smemo_at;
+static char smemo_dir[1200];
+
+static int
+snap_same(const struct stat *a, const struct stat *b)
+{
+#ifdef __APPLE__
+	const struct timespec *am = &a->st_mtimespec, *bm = &b->st_mtimespec,
+	                      *ac = &a->st_ctimespec, *bc = &b->st_ctimespec;
+#else
+	const struct timespec *am = &a->st_mtim, *bm = &b->st_mtim,
+	                      *ac = &a->st_ctim, *bc = &b->st_ctim;
+#endif
+	return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+	       a->st_size == b->st_size && a->st_mode == b->st_mode &&
+	       a->st_uid == b->st_uid && am->tv_sec == bm->tv_sec &&
+	       am->tv_nsec == bm->tv_nsec && ac->tv_sec == bc->tv_sec &&
+	       ac->tv_nsec == bc->tv_nsec;
+}
+
+/* the memo entry for name in dir (a new dir drops the old one's), from
+** where the last hit left off: readdir's order holds between scans */
+static struct snap_memo *
+snap_memo_find(const char *dir, const char *name)
+{
+	size_t k, i;
+
+	if (strcmp(smemo_dir, dir) != 0)
+	{
+		for (k = 0; k < nsmemo; k++)
+			free(smemo[k].lines);
+		nsmemo = smemo_at = 0;
+		snprintf(smemo_dir, sizeof smemo_dir, "%s", dir);
+	}
+	for (k = 0; k < nsmemo; k++)
+	{
+		i = (smemo_at + k) % nsmemo;
+		if (strcmp(smemo[i].name, name) == 0)
+		{
+			smemo_at = i + 1;
+			smemo[i].seen = 1;
+			return &smemo[i];
+		}
+	}
+	return NULL;
+}
+
+/* keep buf's (a whole strict read, no NUL) matchable lines for name */
+static void
+snap_memo_put(struct snap_memo *e, const char *name, const struct stat *st,
+              const char *buf)
+{
+	static const char *const pre[] = {"export DCH_SESSION=",
+	                                  "export DCH_NATIVE_BRIDGE_ID="};
+	const char *p, *q;
+	char *l;
+	size_t n = 1, k;
+
+	if (strlen(name) >= sizeof e->name)
+		return;
+	if (!e)
+	{
+		struct snap_memo *g;
+
+		if (nsmemo >= SNAP_MEMO_MAX ||
+		    !(g = realloc(smemo, (nsmemo + 1) * sizeof *smemo)))
+			return;
+		smemo = g;
+		e = &smemo[nsmemo++];
+		memset(e, 0, sizeof *e);
+		snprintf(e->name, sizeof e->name, "%s", name);
+		e->seen = 1;
+	}
+	free(e->lines);
+	e->lines = NULL;
+	/* a line counts only after a "\n" and up to one, as in strstr */
+	for (p = strchr(buf, '\n'); p && (q = strchr(p + 1, '\n')); p = q)
+		for (k = 0; k < 2; k++)
+			if (!strncmp(p + 1, pre[k], strlen(pre[k])))
+				n += (size_t)(q - p);
+	if (!(l = malloc(n + 1)))
+		return;
+	n = 0;
+	for (p = strchr(buf, '\n'); p && (q = strchr(p + 1, '\n')); p = q)
+		for (k = 0; k < 2; k++)
+			if (!strncmp(p + 1, pre[k], strlen(pre[k])))
+			{
+				memcpy(l + n, p, (size_t)(q - p));
+				n += (size_t)(q - p);
+			}
+	l[n++] = '\n';
+	l[n] = '\0';
+	e->lines = l;
+	e->st = *st;
+}
+
+/* drop the entries of names the scan of smemo_dir did not see */
+static void
+snap_memo_prune(void)
+{
+	size_t k, j = 0;
+
+	for (k = 0; k < nsmemo; k++)
+		if (smemo[k].seen)
+		{
+			smemo[k].seen = 0;
+			smemo[j++] = smemo[k];
+		}
+		else
+			free(smemo[k].lines);
+	nsmemo = j;
+	smemo_at = 0;
 }
 
 /* Current Codex releases no longer export the thread ID to the long-lived
@@ -2045,6 +2261,9 @@ codex_snapshot_since(const char *home, const char *sess, const char *marker,
 	DIR *d;
 	int ambiguous = 0;
 	char strict_id[128] = "";
+	/* a "\n" in sess or marker could match across kept lines */
+	int memo = strict && !strchr(sess, '\n') &&
+	           !(marker && strchr(marker, '\n'));
 
 	if (snprintf(dir, sizeof(dir), "%s/shell_snapshots", home) >=
 	    (int)sizeof(dir))
@@ -2059,6 +2278,8 @@ codex_snapshot_since(const char *home, const char *sess, const char *marker,
 	while ((de = readdir(d)))
 	{
 		char path[1500], buf[262144], *dot;
+		const char *text = buf;
+		struct snap_memo *e = NULL;
 		struct stat st;
 		int fd, r;
 		size_t n = strlen(de->d_name);
@@ -2079,6 +2300,22 @@ codex_snapshot_since(const char *home, const char *sess, const char *marker,
 				continue;
 		}
 		snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+		/* the memo's lstat applies the open path's checks first */
+		if (memo &&
+		    (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
+		     st.st_uid != getuid() || (st.st_mode & 022) ||
+		     st.st_size <= 0 || st.st_size >= (off_t)sizeof(buf)))
+			continue;
+		if (memo && (e = snap_memo_find(dir, de->d_name)) && e->lines &&
+		    snap_same(&st, &e->st))
+		{
+			if (since > 0 && st.st_mtime + 2 < since &&
+			    !(keep && strlen(keep) == (size_t)(dot - de->d_name) &&
+			      !strncmp(keep, de->d_name, strlen(keep))))
+				continue;
+			text = e->lines;
+			goto match;
+		}
 		fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 		if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
 		    st.st_uid != getuid() || (strict && (st.st_mode & 022)) ||
@@ -2118,7 +2355,10 @@ codex_snapshot_since(const char *home, const char *sess, const char *marker,
 		if (r <= 0)
 			continue;
 		buf[r] = '\0';
-		if (!strstr(buf, want) || (marker && !strstr(buf, mark)))
+		if (memo && r > 0)
+			snap_memo_put(e, de->d_name, &st, buf);
+	match:
+		if (!strstr(text, want) || (marker && !strstr(text, mark)))
 			continue;
 		if (strict)
 		{
@@ -2160,6 +2400,8 @@ codex_snapshot_since(const char *home, const char *sess, const char *marker,
 		best = st;
 	}
 	closedir(d);
+	if (memo)
+		snap_memo_prune();
 	return best.st_mtime && !(strict && ambiguous) &&
 	       !dch_codex_shared(sess, marker) ? 0 : -1;
 }
@@ -17013,18 +17255,21 @@ xr_live_codex(const struct cmd_info *ci, struct xr_cx *x)
 ** "idle"; NULL with no mapped thread, no plain .jsonl rollout or no turn
 ** event there. Approval requests are never persisted in a rollout
 ** (codex-rs rollout/src/policy.rs), so blocked stays the screen's. The
-** rollout's path is kept per pid for CODEX_TURN_TTL s: the thread lookup
-** reads every shell snapshot. A snapshot an earlier Codex left (dead
+** rollout's path is kept per pid and its start (a reused pid misses) for
+** CODEX_TURN_TTL s, CODEX_TURN_SLOTS of them, a picker's worth (#812):
+** the thread lookup stats every shell snapshot. A snapshot an earlier Codex left (dead
 ** mid-turn, the same session name) is not this one's (#811: xr_codex_at).
 ** shortcut: a thread resumed (`codex resume <id>`) after its Codex died
 ** mid-turn has task_started last, working until its next turn event; a
 ** line past the tail's size hides the event before it (screen then). */
 #define CODEX_TURN_TAIL (256 * 1024)
 #define CODEX_TURN_TTL 5
+#define CODEX_TURN_SLOTS 32
 static const char *
 codex_turn(long pid)
 {
-	static struct { long pid; time_t at; char path[2048]; } c[8];
+	static struct { long pid; time_t at, start; char path[2048]; }
+	    c[CODEX_TURN_SLOTS];
 	static const char *const ev[][2] = {
 		{"task_started", "working"}, {"turn_started", "working"},
 		{"task_complete", "idle"}, {"turn_complete", "idle"},
@@ -17032,7 +17277,7 @@ codex_turn(long pid)
 	};
 	/* a rollout line's own event (#811), not a payload nested deeper */
 	const char key[] = "\"type\":\"event_msg\",\"payload\":{\"type\":\"";
-	time_t now = time(NULL);
+	time_t now = time(NULL), start = proc_started(pid);
 	struct xr_cx x;
 	struct stat st;
 	char *buf, *q;
@@ -17042,16 +17287,18 @@ codex_turn(long pid)
 	size_t n = 0, k;
 	int i, slot = 0, fd;
 
-	for (i = 0; i < 8 && c[i].pid != pid; i++)
+	for (i = 0; i < CODEX_TURN_SLOTS && c[i].pid != pid; i++)
 		if (c[i].at < c[slot].at)
 			slot = i;
-	if (i < 8 && now - c[i].at <= CODEX_TURN_TTL)
+	if (i < CODEX_TURN_SLOTS && now - c[i].at <= CODEX_TURN_TTL &&
+	    c[i].start == start)
 		slot = i;
 	else
 	{
-		slot = i < 8 ? i : slot;
+		slot = i < CODEX_TURN_SLOTS ? i : slot;
 		c[slot].pid = pid;
 		c[slot].at = now;
+		c[slot].start = start;
 		c[slot].path[0] = '\0';
 		if (xr_codex_at(pid, &x) <= 0 ||
 		    xr_codex_lookup(x.home, x.tid, c[slot].path,

@@ -283,26 +283,47 @@ def serial():
     log = os.path.join(T, "runs.log")
     sq = os.path.join(T, "sq.sh")
     with open(sq, "w") as f:
-        f.write('#!/bin/sh\nperl -MTime::HiRes=time -e \'printf "start %%.4f\\n", time\' >> %s\n'
+        f.write('#!/bin/sh\nperl -MTime::HiRes=time -e \'printf "start %%.4f %%s\\n", time, $ENV{DCH_SESSION}\' >> %s\n'
                 'sleep 0.5\necho \'{"id":"Q","title":"t","status":"pending"}\'\n'
-                'perl -MTime::HiRes=time -e \'printf "end %%.4f\\n", time\' >> %s\n'
+                'perl -MTime::HiRes=time -e \'printf "end %%.4f %%s\\n", time, $ENV{DCH_SESSION}\' >> %s\n'
                 % (log, log))
     os.chmod(sq, 0o755)
     with open(CONFIG, "w") as f:
         f.write("questions_command = %s\n" % sq)
-    fast = dict(ENV, DCH_QUESTIONS_TICK_MS="1500")  # all due at once; a run is 0.5 s
+    # #785: all due at once (no jitter under the test tick), a run is 0.5 s
+    # + a dch start. The tick must outlast the 3 runs with room: at 1500 ms
+    # the lock was busy all the time, so two masters, each due again just
+    # as the other's run ended, took it in turns and the third's busy
+    # retry (0.5-1.5 s) never found it free (seen: 5.6 s locally, over
+    # 15 s on CI). 4000 ms leaves CI room for runs twice as slow.
+    fast = dict(ENV, DCH_QUESTIONS_TICK_MS="4000")
     names = ["sq1", "sq2", "sq3"]
     try:
         for n in names:
             dch("--spawn", n, "sh", "-c", "sleep 120", env=fast)
-        end = time.time() + 15
-        while time.time() < end:
+        t0 = time.time()
+        end = t0 + 30
+        hist = {n: [] for n in names}	# (secs, count) each time it changed
+        while True:
             rows = [row(n) for n in names]
-            if all(x.get("questions") == 1 for x in rows):
+            for n, x in zip(names, rows):
+                q = x.get("questions")
+                if not hist[n] or hist[n][-1][1] != q:
+                    hist[n].append((round(time.time() - t0, 2), q))
+            if all(x.get("questions") == 1 for x in rows) or \
+               time.time() > end:
                 break
             time.sleep(0.2)
-        check("3 contending sessions each get their count",
-              all(x.get("questions") == 1 for x in rows), rows)
+        try:
+            order = [(round(float(w[1]) - t0, 2), w[0][0], w[2:])
+                     for w in (l.split() for l in open(log)) if len(w) > 1]
+        except OSError:
+            order = []
+        ok = all(x.get("questions") == 1 for x in rows)
+        check("3 contending sessions each get their count", ok, rows)
+        if not ok:
+            print("       count history (s, questions): %s" % hist)
+            print("       runs (s, start/end, session): %s" % order)
         time.sleep(1.5)
     finally:
         for n in names:
@@ -310,7 +331,7 @@ def serial():
     time.sleep(1)		# a run still in flight finishes its end line
     ev = [l.split() for l in open(log).read().split("\n") if l]
     iv, cur, ok = [], None, True
-    for k, t in ev:
+    for k, t, *_ in ev:
         if k == "start":
             ok = ok and cur is None
             cur = float(t)
