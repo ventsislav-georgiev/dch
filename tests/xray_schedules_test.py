@@ -730,6 +730,56 @@ def test_jitter():
     check("#802 a one-shot cron: jitter_s null", "jitter_s" in b and
           b["jitter_s"] is None and b.get("next") == iso(p), out)
 
+    # NIT-XI55: Claude Code refuses an empty list element, trailing included
+    ok = "1 * * * *"
+    bad = ["1, * * * *", ",1 * * * *", "1,,2 * * * *", "* 1, * * *",
+           "* * * 1, *"]
+    sid2 = "11111111-2222-4333-8444-5555555555dd"
+    lines = [ask(B, "empty elements", cwd)]
+    for i, cr in enumerate([ok] + bad):
+        lines += [use(B + 60, "e%d" % i, "CronCreate",
+                      {"cron": cr, "prompt": "e%d" % i, "recurring": True,
+                       "durable": True}),
+                  res(B + 60, "e%d" % i,
+                      {"id": "8000%04x" % i, "humanSchedule": "x",
+                       "recurring": True, "durable": True,
+                       "nextFireAt": ms})]
+    write(os.path.join(pdir, sid2 + ".jsonl"), lines)
+    history("xs-jit2", sid2, cfg, cwd)
+    rc, h, rows, done, err, out = scheds("xs-jit2")
+    check("#802 an empty list element (trailing comma too): jitter_s null",
+          rc == 0 and len(rows) == 6 and
+          all(r.get("jitter_s") is None for r in rows
+              if r.get("cron") != ok) and
+          [r for r in rows if r.get("cron") == ok] != [] and
+          all("jitter_s" in r for r in rows), out)
+
+
+def test_chain_many():
+    """NIT-XI54: XR_SCHEDS pending crons with one cron and distinct 120-char
+    titles: the chain takes each title once, not per pair"""
+    cfg = os.path.join(HOME, ".claude")
+    cwd = os.path.join(T, "bproj")
+    sid = "11111111-2222-4333-8444-5555555555de"
+    pdir = os.path.join(cfg, "projects", key(cwd))
+    os.makedirs(pdir, exist_ok=True)
+    lines = [ask(B, "many crons", cwd)]
+    for i in range(5000):
+        tu, cid = "m%d" % i, "%08x" % (0x70000000 + i)
+        lines += [use(B + 60, tu, "CronCreate",
+                      {"cron": "*/10 * * * *", "recurring": True,
+                       "prompt": "%05d " % i + "z" * 140, "durable": True}),
+                  res(B + 60, tu, {"id": cid, "humanSchedule": "x",
+                                   "recurring": True, "durable": True})]
+    write(os.path.join(pdir, sid + ".jsonl"), lines)
+    history("xs-many", sid, cfg, cwd)
+    t0 = time.time()
+    rc, h, rows, done, err, out = scheds("xs-many")
+    el = time.time() - t0
+    check("NIT-XI54 5000 pending crons, one cron, distinct titles: %.1f s"
+          % el, rc == 0 and len(rows) == 5000 and el < 5, "%d rows" %
+          len(rows))
+
 
 def main():
     print("xray_schedules_test: %s" % DCH)
@@ -743,6 +793,7 @@ def main():
         test_durable()
         test_chain()
         test_jitter()
+        test_chain_many()
     finally:
         kill_all()
         shutil.rmtree(T, ignore_errors=True)
