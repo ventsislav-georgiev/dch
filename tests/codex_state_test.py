@@ -1,0 +1,195 @@
+"""--status and --ls-json "state" for a Codex from its rollout (#807).
+
+Codex hides its busy row while an answer streams, and an idle Codex
+repaints on its own (focus, caret, resize): fresh pty output either way, so
+the screen and the 5 s output heuristic cannot tell. The rollout can: its
+last turn event_msg, task_started (turn_started) working, task_complete
+(turn_complete) or turn_aborted idle, state_source "codex". An approval is
+never in a rollout: the screen's blocked still wins. No rollout (or no
+turn event in it): the old screen rules and output heuristic, unchanged.
+
+A native `codex` (tests/fake_codex.c) runs tests/fake_codex_tui.py; the
+rollout is written here. No real Codex runs; HOME is temporary.
+
+Run:  python3 tests/codex_state_test.py        (uses ./dch)
+"""
+import json, os, shutil, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
+TAG = str(os.getpid())
+TID = "019a2222-3333-7444-8555-6666777780a1"
+TID2 = "019a2222-3333-7444-8555-6666777780a2"
+fails = 0
+
+
+def check(msg, cond, extra=""):
+    global fails
+    print("  %s %s%s" % ("ok  " if cond else "FAIL", msg,
+                         "" if cond else " (%s)" % (extra,)))
+    if not cond:
+        fails += 1
+
+
+def until(fn, timeout=15.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        v = fn()
+        if v:
+            return v
+        time.sleep(0.1)
+    return fn()
+
+
+def line(typ, payload):
+    return json.dumps({"timestamp": "2026-12-01T08:00:00.000Z", "type": typ,
+                       "payload": payload}, separators=(",", ":")) + "\n"
+
+
+def ev(t):
+    return line("event_msg", {"type": t, "turn_id": "t1"})
+
+
+def main():
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dchcxs"))
+    home, bindir = os.path.join(tmp, "home"), os.path.join(tmp, "bin")
+    codex = os.path.join(home, ".codex")
+    day = os.path.join(codex, "sessions", "2026", "12", "01")
+    os.makedirs(bindir)
+    os.makedirs(day, mode=0o700)
+    for d in (home, codex, os.path.join(codex, "sessions")):
+        os.chmod(d, 0o700)
+    b = subprocess.run(["cc", "-o", os.path.join(bindir, "codex"),
+                        os.path.join(HERE, "fake_codex.c")],
+                       capture_output=True, text=True, timeout=60)
+    if b.returncode:
+        print("FAIL: the fake codex does not build:", b.stderr)
+        return 1
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("DCH_", "CLAUDE", "CODEX", "Malloc",
+                                "FAKE_"))}
+    env.update(HOME=home, XDG_RUNTIME_DIR=tmp,
+               XDG_STATE_HOME=os.path.join(tmp, "state"),
+               DCH_CONFIG=os.path.join(tmp, "config"), DCH_LOGIN_ENV="0",
+               DCH_NO_REMOTE="1", DCH_NO_GITHUB="1", CODEX_HOME=codex,
+               FAKE_CODEX_TUI=os.path.join(HERE, "fake_codex_tui.py"),
+               PATH=bindir + os.pathsep + env.get("PATH", "/usr/bin:/bin"))
+    names = []
+    rpath = os.path.join(day, "rollout-2026-12-01T08-00-00-%s.jsonl" % TID)
+
+    def run(*args, extra=None):
+        return subprocess.run([DCH] + list(args), capture_output=True,
+                              text=True, timeout=60, cwd=tmp,
+                              env=dict(env, **(extra or {})))
+
+    def setmode(d, m):
+        with open(os.path.join(d, "mode.tmp"), "w") as f:
+            f.write(m)
+        os.rename(os.path.join(d, "mode.tmp"), os.path.join(d, "mode"))
+
+    def sess(base, mode, tid):
+        n = base + TAG
+        d = os.path.join(tmp, n)
+        os.mkdir(d)
+        setmode(d, mode)
+        names.append(n)
+        r = run("--spawn", n, "--size", "100x30", "codex", "--no-daemon",
+                extra={"FAKE_CODEX_DIR": d, "FAKE_CODEX_SNAP_TID": tid})
+        check("%s: spawned" % base, r.returncode == 0, r.stderr)
+        until(lambda: "Ask Codex" in run("--read", n).stdout)
+        return n, d
+
+    def rollout(*events):
+        with open(rpath + ".tmp", "w") as f:
+            f.write(line("session_meta", {"id": TID, "cwd": tmp,
+                                          "cli_version": "0.167.0"}))
+            f.write(line("response_item", {
+                "type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text":
+                     'quoted \\"payload\\":{\\"type\\":\\"task_started\\"'}]}))
+            for e in events:
+                f.write(ev(e))
+        os.chmod(rpath + ".tmp", 0o600)
+        os.rename(rpath + ".tmp", rpath)
+
+    def row(n):
+        r = run("--ls-json")
+        try:
+            return [x for x in json.loads(r.stdout) if x["name"] == n][0]
+        except (ValueError, IndexError):
+            return {}
+
+    def expect(label, n, state, src, why=None):
+        s, r = run("--status", n).stdout.strip(), row(n)
+        got = (s, r.get("state"), r.get("state_source"),
+               r.get("state_reason"))
+        check("%s: %s/%s/%s" % (label, state, src, why),
+              got == (state, state, src, why), got)
+
+    def fresh(n):
+        r = row(n)
+        return r.get("activity_epoch", 0) and \
+            time.time() - r["activity_epoch"] <= 3
+
+    try:
+        # an idle Codex repainting (stream mode: fresh output, no busy row)
+        rollout("task_started", "task_complete")
+        n, d = sess("cxidle", "stream", TID)
+        until(lambda: row(n).get("agent") == "codex", 10)
+        check("idle redraw: output in the last 5 s", until(lambda: fresh(n),
+                                                            5))
+        expect("idle (task_complete) through redraws", n, "idle", "codex")
+        # streaming an answer: no busy row, the rollout's open turn
+        rollout("task_started", "task_complete", "task_started")
+        expect("streaming (task_started, no busy row)", n, "working",
+               "codex")
+        setmode(d, "idle")
+        until(lambda: "esc to interrupt" not in run("--read", n).stdout)
+        expect("open turn, quiet idle-looking screen", n, "working",
+               "codex")
+        rollout("task_started", "turn_aborted")
+        setmode(d, "stream")
+        expect("interrupted (turn_aborted)", n, "idle", "codex")
+        rollout("task_complete", "turn_started")
+        expect("v2 alias turn_started", n, "working", "codex")
+        rollout("turn_started", "turn_complete")
+        expect("v2 alias turn_complete", n, "idle", "codex")
+        # an approval is never persisted: the screen's blocked wins
+        rollout("task_started")
+        setmode(d, "dialog")
+        until(lambda: "Press enter" in run("--read", n).stdout)
+        expect("approval dialog on screen", n, "blocked", "screen")
+        # a long tail: the event before 256 KB of output is out of reach
+        setmode(d, "stream")
+        until(lambda: "Press enter" not in run("--read", n).stdout)
+        rollout("task_complete")
+        with open(rpath, "a") as f:
+            f.write(line("response_item", {"type": "message",
+                                           "role": "assistant",
+                                           "content": "x" * 300000}))
+        expect("turn event past the tail: the old path", n, "working",
+               "output")
+        # no turn event yet: the old path
+        rollout()
+        expect("rollout with no turn event: output", n, "working", "output")
+
+        # no rollout for the thread: the old screen rules and heuristic
+        m, e = sess("cxnone", "busy", TID2)
+        until(lambda: "to interrupt)" in run("--read", m).stdout)
+        expect("no rollout, busy row", m, "working", "screen")
+        setmode(e, "stream")
+        time.sleep(0.5)
+        expect("no rollout, streaming: output", m, "working", "output")
+        setmode(e, "dialog")
+        until(lambda: "Press enter" in run("--read", m).stdout)
+        expect("no rollout, dialog", m, "blocked", "screen")
+    finally:
+        for n in names:
+            run("-k", n)
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("FAIL" if fails else "OK", "codex_state_test: %d failure(s)" % fails)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
