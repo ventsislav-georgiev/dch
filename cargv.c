@@ -244,7 +244,8 @@ dch_claude_strip_nm(char **in, int argc, char **out, int agent, int *nm,
 				if (!(o = copt_find(sh, 2)) || o->kind != 'b')
 					break;
 			}
-			if (o && p[1] && isname(o))
+			/* *p: an all-flags cluster ends on its NUL (#821) */
+			if (o && *p && p[1] && isname(o))
 				*nm = n - 1, *off = (size_t)(p + 1 - a);
 			if (o && (o->kind == 'b' || p[1]))
 				continue;	/* all flags, or the value is the rest */
