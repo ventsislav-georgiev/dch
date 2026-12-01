@@ -11,7 +11,8 @@ count at once (a session with a long tick, before its first run: no key);
 stale + a failed or timed-out run answers stale, no kept answer + a failure
 and no command keep today's answers, an answer drops it;
 3 sessions with short ticks run their questions_command one at a time
-(machine-wide lock), each still getting its count. #788: the count pass
+(machine-wide lock), each still getting its count; #815: 5 sessions on a
+tick shorter than their runs' total each run again within a bound. #788: the count pass
 survives the start binary's deletion after --restart onto another copy,
 after a PATH-style symlink is retargeted, and with a dead argv[0].
 DCH_QUESTIONS_TICK_MS (test-only) shortens the tick. Temp HOME, DCH_CONFIG,
@@ -532,6 +533,64 @@ for i in range(int(mode)):
     check("kept: gone with the session", not os.path.exists(side))
 
 
+def fair():
+    """#815: 5 masters on a tick shorter than their runs' total: the lock is
+    always wanted, so without an order two masters could take it in turns.
+    The runs go oldest-due first: every session runs again within a bound,
+    and runs never overlap."""
+    log = os.path.join(T, "fruns.log")
+    sq = os.path.join(T, "fq.sh")
+    with open(sq, "w") as f:
+        f.write('#!/bin/sh\nperl -MTime::HiRes=time -e \'printf "start %%.4f %%s\\n", time, $ENV{DCH_SESSION}\' >> %s\n'
+                'sleep 0.5\necho \'{"id":"Q","title":"t","status":"pending"}\'\n'
+                'perl -MTime::HiRes=time -e \'printf "end %%.4f %%s\\n", time, $ENV{DCH_SESSION}\' >> %s\n'
+                % (log, log))
+    os.chmod(sq, 0o755)
+    with open(CONFIG, "w") as f:
+        f.write("questions_command = %s\n" % sq)
+    fast = dict(ENV, DCH_QUESTIONS_TICK_MS="1500")
+    names = ["fq%d" % i for i in range(1, 6)]
+    secs = 30
+    try:
+        for n in names:
+            dch("--spawn", n, "sh", "-c", "sleep 120", env=fast)
+        t0 = time.time()
+        time.sleep(secs)
+    finally:
+        for n in names:
+            dch("-k", n)
+    t1 = time.time()
+    time.sleep(1)		# a run still in flight finishes its end line
+    try:
+        ev = [l.split() for l in open(log).read().split("\n") if l]
+    except OSError:
+        ev = []
+    starts = {n: [t0] for n in names}
+    cur, ok = None, True
+    for w in ev:
+        if w[0] == "start":
+            ok = ok and cur is None
+            cur = float(w[1])
+            if len(w) > 2 and w[2] in starts and cur < t1:
+                starts[w[2]].append(cur)
+        else:
+            ok = ok and cur is not None
+            cur = None
+    gap = {n: round(max(b - a for a, b in zip(v, v[1:] + [t1])), 1)
+           for n, v in starts.items()}
+    runs = {n: len(v) - 1 for n, v in starts.items()}
+    # in turn, oldest-due first: their run counts differ by at most 1 (seen
+    # 5-6 each, worst gap 6-7.4 s); with no order, 1 to 12 and 21 s
+    check("#815: 5 sessions on a busy lock take turns: runs differ by <= 1, "
+          "each runs again within 15 s (worst gaps %s, runs %s)"
+          % (gap, runs),
+          all(g <= 15 for g in gap.values()) and min(runs.values()) >= 2
+          and max(runs.values()) - min(runs.values()) <= 1,
+          [(round(float(w[1]) - t0, 2), w[0][0], w[2:]) for w in ev][-40:])
+    check("#815: their runs never overlap (%d runs)" % sum(runs.values()),
+          ok and ev, ev[-12:])
+
+
 def main():
     mode("2")
     config(True)
@@ -598,6 +657,7 @@ def main():
     gone_exe()
     kept_exe()
     serial()
+    fair()
     print("%s: %d failure(s)" % (os.path.basename(__file__), fails[0]))
     return 1 if fails[0] else 0
 
