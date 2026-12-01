@@ -679,8 +679,10 @@ qs_queue(const char *dir, int on)
 }
 
 /* #815: 1 when a live waiter in <dir>/.questions.q became due before this
-** master (ties: the lower pid); called holding the lock, which also lets
-** it remove a gone or stale waiter's file */
+** master (ties: the lower pid). It also removes a gone or stale waiter's
+** file. Called holding the lock, and since #819 also in the busy path
+** without it: an unlocked unlink of a dead or stale file is harmless, and
+** a racing rewrite is redone on that waiter's next retry (#822). */
 static int
 qs_ahead(const char *dir)
 {
