@@ -62,7 +62,9 @@ State lives in $FAKE_CLAUDE_DIR:
                     record, as a Claude Code before them), footer (rows
                     painted below the footer: a status line, a shells
                     notice), emit (raw bytes written after each paint: a
-                    caret shape, a cursor show); a peer change rewrites
+                    caret shape, a cursor show), emit_split (strings
+                    written after it one by one, 0.3 s apart: a sequence
+                    split across pty reads); a peer change rewrites
                     the record
   <session>.log     JSON lines: start (argv, cwd, sid, the CLAUDE*,
                     DCH_REVIVE* and Claude Code tool env keys, CLAUDE_CONFIG_DIR's value as
@@ -579,6 +581,10 @@ def paint(c):
     n = out.write(("\033[H\033[2J" + "\r\n".join(rows) +
                    c.get("emit", "")).encode())
     out.flush()
+    for part in c.get("emit_split", []):    # #808: one write each, apart
+        time.sleep(0.3)
+        n += out.write(part.encode())
+        out.flush()
     return n
 
 

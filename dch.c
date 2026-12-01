@@ -7438,12 +7438,59 @@ agent_front(long root, struct crec *r, long *cx)
 	return n;
 }
 
+/* The title signs (#808; herdr's distribution/agent-detection claude.toml
+** and codex.toml) in the master's <sock>.title, the program's last OSC 0/2
+** title: a Claude Code's leading spinner glyph and a space (U+2800-28FF to
+** 2.1.227, U+25D0-25D3 since) working, "✳ " idle; a Codex's "Action
+** Required" blocked, one of its spinner glyphs standing alone working.
+** herdr's Codex idle, any other title, is not taken: a shell's stale title
+** reads the same. NULL: no sign. Only for the agent in front (`claude`, or
+** the Codex cx holding its terminal): an exited or suspended agent's last
+** title stays until another program sets one. */
+static const char *
+title_state(const char *name, int claude, long cx)
+{
+	static const char *const spin[] = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴",
+	                                    "⠦", "⠧", "⠇", "⠏" };
+	char p[1300], t[260], cb[256];
+	const unsigned char *u = (const unsigned char *)t;
+	const char *h;
+	size_t i;
+	ssize_t r;
+	int fd, n;
+
+	if (!claude && !(cx > 0 && proc_fg(cx, cx) == 1))
+		return NULL;
+	n = snprintf(p, sizeof p, "%s/%s.sock.title", sock_dir,
+	             canon_name(name, cb, sizeof cb));
+	if (n < 0 || (size_t)n >= sizeof p ||
+	    (fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0)
+		return NULL;
+	r = read(fd, t, sizeof t - 1);
+	close(fd);
+	t[r > 0 ? r : 0] = '\0';
+	if (claude)
+		return u[0] == 0xe2 && ((u[1] >= 0xa0 && u[1] <= 0xa3 &&
+		                         u[2] >= 0x80 && u[2] <= 0xbf) ||
+		                        (u[1] == 0x97 && u[2] >= 0x90 &&
+		                         u[2] <= 0x93)) && t[3] == ' '
+		       ? "working" : !strncmp(t, "✳ ", 4) ? "idle" : NULL;
+	if (strstr(t, "Action Required"))
+		return "blocked";
+	for (i = 0; i < sizeof spin / sizeof spin[0]; i++)
+		for (h = t; (h = strstr(h, spin[i])); h += 3)
+			if ((h == t || h[-1] == ' ') && (!h[3] || h[3] == ' '))
+				return "working";
+	return NULL;
+}
+
 /* Resolve a session's state. An explicit "done" report always wins; a
 ** detected on-screen blocker beats any other report (herdr's blocker-
 ** override — a stale "working" from a crashed harness hook must not
 ** stick until session death); then the reported state; then, for a
 ** Claude Code holding the terminal's foreground, its own session record's
 ** status (#806: busy working, waiting blocked, idle/shell/... idle); then
+** the agent's window title signs (#808, title_state); then
 ** screen detection, which knows an idle Claude Code's prompt box; the
 ** output heuristic last, for a program no rule knows. A Codex (cx its
 ** pid, #807) has its rollout's last turn event in the record's place.
@@ -7451,7 +7498,7 @@ agent_front(long root, struct crec *r, long *cx)
 ** re-validated on read so a hand-mangled file never leaks into
 ** --status/--ls-json. `claude`: the session's agent is a Claude Code; rec
 ** its foreground record, or NULL; cx the session's Codex when it is the
-** agent, else 0. *src: "report", "claude", "codex", "screen" or "output"; *why: the record's waitingFor, its idle-with-background status
+** agent, else 0. *src: "report", "claude", "codex", "title", "screen" or "output"; *why: the record's waitingFor, its idle-with-background status
 ** (shell, agent, monitor), "compacting", or NULL. */
 static const struct crec *state_agent(const char *name, int *claude,
                                       long *cx);
@@ -7463,7 +7510,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 {
 	static char st[40];
 	char p[1300];
-	const char *rep = NULL, *det, *cdet, *res, *ct = NULL;
+	const char *rep = NULL, *det, *cdet, *res, *ct = NULL, *tt;
 	int cmp;
 
 	*why = NULL;
@@ -7528,6 +7575,8 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 				*why = rec->status;
 		}
 	}
+	else if ((tt = title_state(name, claude, cx)))
+		res = tt, *src = "title";
 	else if (det)
 		res = det, *src = "screen";
 	else
