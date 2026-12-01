@@ -7,6 +7,7 @@
  * tests/run.sh builds and runs it.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "cargv.h"
 
@@ -28,6 +29,11 @@ check(const char *name, const char *words, const char *want)
 		for (w = v[k]; *w; w++)
 			if (*w == '_')
 				*w = ' ';
+	/* each token in its own exact-size block, so a read past its NUL
+	** is a sanitizer error, not the next token's byte (#821) */
+	for (k = 0; k < n; k++)
+		if (!(v[k] = strdup(v[k])))
+			abort();
 	v[n] = NULL;
 	memset(out, 0xa5, sizeof out);	/* a missing NULL would show */
 	keep = dch_claude_strip(v, n, out, agent);
@@ -36,6 +42,8 @@ check(const char *name, const char *words, const char *want)
 		         k ? " " : "", out[k]);
 	if (out[keep] != NULL)
 		snprintf(got, sizeof got, "(out not NULL-terminated)");
+	for (k = 0; k < n; k++)
+		free(v[k]);
 	if (strcmp(got, want) == 0)
 		printf("  ok   %s\n", name);
 	else
