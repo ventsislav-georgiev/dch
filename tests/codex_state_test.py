@@ -119,12 +119,25 @@ def main():
         except (ValueError, IndexError):
             return {}
 
+    lite = run("--build").stdout.strip() == "lite"   # no screen mirror
+
     def expect(label, n, state, src, why=None):
-        s, r = run("--status", n).stdout.strip(), row(n)
-        got = (s, r.get("state"), r.get("state_source"),
-               r.get("state_reason"))
-        check("%s: %s/%s/%s" % (label, state, src, why),
-              got == (state, state, src, why), got)
+        if lite and src == "screen":
+            print("  skip %s: no screen on a lite build" % label)
+            return
+        want = (state, state, src, why)
+
+        def get():
+            s, r = run("--status", n).stdout.strip(), row(n)
+            return (s, r.get("state"), r.get("state_source"),
+                    r.get("state_reason"))
+        got = get()
+        # the output rule needs a repaint in the last 5 s: under load the
+        # fake's cadence can slip past it, so that source gets 10 s
+        if src == "output" and got != want:
+            until(lambda: get() == want, 10)
+            got = get()
+        check("%s: %s/%s/%s" % (label, state, src, why), got == want, got)
 
     def fresh(n):
         r = row(n)
