@@ -7152,21 +7152,25 @@ agent_front(long root, struct crec *r, long *cx)
 ** Claude Code holding the terminal's foreground, its own session record's
 ** status (#806: busy working, waiting blocked, idle/shell/... idle); then
 ** screen detection, which knows an idle Claude Code's prompt box; the
-** output heuristic last, for a program no rule knows. Sidecar content is
+** output heuristic last, for a program no rule knows. A Codex (cx its
+** pid, #807) has its rollout's last turn event in the record's place.
+** Sidecar content is
 ** re-validated on read so a hand-mangled file never leaks into
 ** --status/--ls-json. `claude`: the session's agent is a Claude Code; rec
-** its foreground record, or NULL. *src: "report", "claude", "screen" or
-** "output"; *why: the record's waitingFor, its idle-with-background status
+** its foreground record, or NULL; cx the session's Codex when it is the
+** agent, else 0. *src: "report", "claude", "codex", "screen" or "output"; *why: the record's waitingFor, its idle-with-background status
 ** (shell, agent, monitor), "compacting", or NULL. */
-static const struct crec *state_agent(const char *name, int *claude);
+static const struct crec *state_agent(const char *name, int *claude,
+                                      long *cx);
+static const char *codex_turn(long pid);
 
 static const char *
 session_state_at(const char *name, int claude, const struct crec *rec,
-                 const char **src, const char **why)
+                 long cx, const char **src, const char **why)
 {
 	static char st[40];
 	char p[1300];
-	const char *rep = NULL, *det, *cdet, *res;
+	const char *rep = NULL, *det, *cdet, *res, *ct = NULL;
 	int cmp;
 
 	*why = NULL;
@@ -7195,7 +7199,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 	if (claude < 0)
 	{
 		claude = 0;
-		rec = scr_dead ? NULL : state_agent(name, &claude);
+		rec = scr_dead ? NULL : state_agent(name, &claude, &cx);
 	}
 	if (claude)
 		det = cdet;
@@ -7205,6 +7209,8 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 		res = det, *src = "screen";
 	else if (rep)
 		res = rep;
+	else if (cx > 0 && (ct = codex_turn(cx)))
+		res = ct, *src = "codex";
 	else if (rec && rec->status[0])
 	{
 		*src = "claude";
@@ -7236,18 +7242,19 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 /* The session's agent for session_state_at: *claude when it is a Claude
 ** Code (a Codex nearer the program is not; a Claude with no record is, for
 ** its screen), and its record while it is the only one and holds the
-** terminal's foreground, else NULL. The record is static: *why may point
-** into it. */
+** terminal's foreground, else NULL; *cx that nearer Codex, else 0. The
+** record is static: *why may point into it. */
 static const struct crec *
-state_agent(const char *name, int *claude)
+state_agent(const char *name, int *claude, long *cx)
 {
 	static struct crec c;
 	char sp[1100];
 	struct cmd_info ci;
-	long root = 0, cx;
+	long root = 0;
 	int n;
 
 	*claude = 0;
+	*cx = 0;
 	session_sock_path(name, sp, sizeof sp);
 	if (cmd_query(sp, &ci) == 0)
 	{
@@ -7258,7 +7265,7 @@ state_agent(const char *name, int *claude)
 	if (root <= 0)
 		return NULL;
 	memset(&c, 0, sizeof c);
-	n = agent_front(root, &c, &cx);
+	n = agent_front(root, &c, cx);
 	*claude = n > 0 || (n == 0 && claude_proc(root) > 0);
 	return n == 1 && proc_fg(root, c.pid) == 1 ? &c : NULL;
 }
@@ -7270,7 +7277,7 @@ session_state(const char *name)
 {
 	const char *src, *why;
 
-	return session_state_at(name, -1, NULL, &src, &why);
+	return session_state_at(name, -1, NULL, 0, &src, &why);
 }
 
 /* ---- --stop: pause, /exit, end the session (#046) --------------------
@@ -16887,15 +16894,15 @@ xr_ended_codex(const struct hrec *h, struct xr_cx *x)
 	return 1;
 }
 
+/* xr_live_codex for the Codex at pid (#807: session_state_at's) */
 static int
-xr_live_codex(const struct cmd_info *ci, struct xr_cx *x)
+xr_codex_at(long pid, struct xr_cx *x)
 {
 	char sess[600], mk[700], h[1200];
 	const char *e;
 
 	memset(x, 0, sizeof *x);
-	if (ci->pid <= 0 || strcmp(ci->state, "held") == 0 ||
-	    (x->pid = dch_codex_below(ci->pid)) <= 0)
+	if ((x->pid = pid) <= 0)
 		return 0;
 	(void)proc_cwd(x->pid, x->cwd, sizeof x->cwd);
 	/* its own CODEX_HOME, else its HOME's .codex, as codex itself reads */
@@ -16920,6 +16927,108 @@ xr_live_codex(const struct cmd_info *ci, struct xr_cx *x)
 		return -1;
 	}
 	return 1;
+}
+
+static int
+xr_live_codex(const struct cmd_info *ci, struct xr_cx *x)
+{
+	memset(x, 0, sizeof *x);
+	if (ci->pid <= 0 || strcmp(ci->state, "held") == 0)
+		return 0;
+	return xr_codex_at(dch_codex_below(ci->pid), x);
+}
+
+/* The Codex at pid's turn state from its rollout (#807): the last turn
+** event_msg in the rollout's newest CODEX_TURN_TAIL bytes, task_started
+** (turn_started) "working", task_complete (turn_complete) or turn_aborted
+** "idle"; NULL with no mapped thread, no plain .jsonl rollout or no turn
+** event there. Approval requests are never persisted in a rollout
+** (codex-rs rollout/src/policy.rs), so blocked stays the screen's. The
+** rollout's path is kept per pid for CODEX_TURN_TTL s: the thread lookup
+** reads every shell snapshot. shortcut: a thread resumed after its Codex
+** died mid-turn has task_started last, working until its next turn
+** event; a line past the tail's size hides the event before it (screen
+** then). */
+#define CODEX_TURN_TAIL (256 * 1024)
+#define CODEX_TURN_TTL 5
+static const char *
+codex_turn(long pid)
+{
+	static struct { long pid; time_t at; char path[2048]; } c[8];
+	static const char *const ev[][2] = {
+		{"task_started", "working"}, {"turn_started", "working"},
+		{"task_complete", "idle"}, {"turn_complete", "idle"},
+		{"turn_aborted", "idle"},
+	};
+	const char key[] = "\"payload\":{\"type\":\"";
+	time_t now = time(NULL);
+	struct xr_cx x;
+	struct stat st;
+	char *buf, *q;
+	const char *res = NULL;
+	off_t off;
+	ssize_t got;
+	size_t n = 0, k;
+	int i, slot = 0, fd;
+
+	for (i = 0; i < 8 && c[i].pid != pid; i++)
+		if (c[i].at < c[slot].at)
+			slot = i;
+	if (i < 8 && now - c[i].at <= CODEX_TURN_TTL)
+		slot = i;
+	else
+	{
+		slot = i < 8 ? i : slot;
+		c[slot].pid = pid;
+		c[slot].at = now;
+		c[slot].path[0] = '\0';
+		if (xr_codex_at(pid, &x) <= 0 ||
+		    xr_codex_lookup(x.home, x.tid, c[slot].path,
+		                    sizeof c[slot].path, &st) != 0)
+			c[slot].path[0] = '\0';
+		n = strlen(c[slot].path);
+		if (n > 4 && !strcmp(c[slot].path + n - 4, ".zst"))
+			c[slot].path[0] = '\0';	/* archived, never live */
+	}
+	if (!c[slot].path[0] ||
+	    (fd = open(c[slot].path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0)
+		return NULL;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    !(buf = malloc(CODEX_TURN_TAIL + 1)))
+	{
+		close(fd);
+		return NULL;
+	}
+	off = st.st_size > CODEX_TURN_TAIL ? st.st_size - CODEX_TURN_TAIL : 0;
+	n = 0;
+	while (n < CODEX_TURN_TAIL &&
+	       (got = pread(fd, buf + n, CODEX_TURN_TAIL - n, off + (off_t)n))
+	       != 0)
+	{
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got < 0)
+			break;
+		n += (size_t)got;
+	}
+	close(fd);
+	buf[n] = '\0';
+	/* a JSON string escapes its quotes: the key is a real payload's;
+	** the first line of a cut tail is skipped */
+	q = off > 0 ? strchr(buf, '\n') : buf;
+	while (q && (q = strstr(q, key)))
+	{
+		q += sizeof key - 1;
+		for (k = 0; k < sizeof ev / sizeof ev[0]; k++)
+		{
+			size_t l = strlen(ev[k][0]);
+
+			if (!strncmp(q, ev[k][0], l) && q[l] == '"')
+				res = ev[k][1];
+		}
+	}
+	free(buf);
+	return res;
 }
 
 enum { XR_NONE, XR_LIVE, XR_ENDED };
@@ -23431,15 +23540,19 @@ main_run(int argc, char **argv)
 			if (codex_wins(scx > 0 ? proc_depth(scx, cr.v[k].root)
 			                       : -1, scl, cr.v ? cr.v[k].best.depth
 			                                        : 0))
-				scl = 0;
-			else if (scl == 0 && cr.v && cr.v[k].root > 0 &&
-			         claude_proc(cr.v[k].root) > 0)
-				scl = 2;	/* no record: its screen */
+				scl = 0;	/* the Codex: its rollout (#807) */
+			else
+			{
+				scx = 0;
+				if (scl == 0 && cr.v && cr.v[k].root > 0 &&
+				    claude_proc(cr.v[k].root) > 0)
+					scl = 2;	/* no record: its screen */
+			}
 			sst = session_state_at(sl.v[k], scl > 0,
 			                       scl == 1 && proc_fg(cr.v[k].root,
 			                                           cr.v[k].best.pid)
 			                       == 1 ? &cr.v[k].best : NULL,
-			                       &ssrc, &swhy);
+			                       scx, &ssrc, &swhy);
 			printf(",\"activity_epoch\":%ld,\"state\":\"%s\""
 			       ",\"state_source\":\"%s\",\"state_reason\":",
 			       activity_epoch(sl.v[k]), sst, ssrc);
