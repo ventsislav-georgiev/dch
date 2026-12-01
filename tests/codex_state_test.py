@@ -6,7 +6,9 @@ the screen and the 5 s output heuristic cannot tell. The rollout can: its
 last turn event_msg, task_started (turn_started) working, task_complete
 (turn_complete) or turn_aborted idle, state_source "codex". An approval is
 never in a rollout: the screen's blocked still wins. No rollout (or no
-turn event in it): the old screen rules and output heuristic, unchanged.
+turn event in it): the old screen rules and output heuristic, unchanged,
+but for the window title's signs (#808, state_source "title"): "Action
+Required" blocked, a spinner glyph standing alone working.
 
 A native `codex` (tests/fake_codex.c) runs tests/fake_codex_tui.py; the
 rollout is written here. No real Codex runs; HOME is temporary.
@@ -204,6 +206,30 @@ def main():
         until(lambda: "Press enter" in run("--read", m).stdout)
         expect("no rollout, dialog", m, "blocked", "screen")
 
+        # #808: the title's signs (herdr's codex.toml), with no rollout:
+        # "Action Required" blocked, a spinner glyph alone working; its
+        # idle (any other title) is not taken
+        def ctitle(d, t):
+            with open(os.path.join(d, "title.tmp"), "w") as f:
+                f.write(t)
+            os.rename(os.path.join(d, "title.tmp"), os.path.join(d, "title"))
+        ctitle(e, "⠋ my-project")
+        setmode(e, "stream")
+        until(lambda: row(m).get("state_source") == "title", 5)
+        expect("no rollout, spinner title", m, "working", "title")
+        ctitle(e, "Action Required - my-project")
+        until(lambda: row(m).get("state") == "blocked", 5)
+        expect("no rollout, Action Required title", m, "blocked", "title")
+        ctitle(e, "my-project ⠋x")
+        until(lambda: row(m).get("state_source") != "title", 5)
+        expect("no rollout, a title with no sign: output", m, "working",
+               "output")
+        ctitle(e, "my-project ⠋")
+        setmode(e, "dialog")
+        until(lambda: "Press enter" in run("--read", m).stdout)
+        expect("dialog on screen beats a spinner title", m, "blocked",
+               "screen")
+
         # NIT-XI60 (#811): a turn event nested in a payload (an MCP
         # tool's structured result) is no turn event of the rollout's
         rollout("task_started")
@@ -213,6 +239,11 @@ def main():
                 "result": {"structuredContent": {
                     "payload": {"type": "task_complete"}}}}))
         expect("nested payload task_complete mid-turn", n, "working",
+               "codex")
+        # the rollout wins over the title (#808)
+        ctitle(d, "Action Required")
+        time.sleep(1)
+        expect("rollout beats an Action Required title", n, "working",
                "codex")
 
         # LOW-XI58 (#811): a Codex typed into a shell (no bridge marker)

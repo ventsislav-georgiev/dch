@@ -343,7 +343,7 @@ unlink_socket(void)
 	static const char *suffix[] = { ".act", ".state", ".ver", ".resume",
 	                                ".meta", ".killed", ".stopped",
 	                                ".allowed", ".questions", ".questions.json",
-	                                ".schedules" };
+	                                ".schedules", ".title" };
 	struct stat st;
 	char side[1100];
 	size_t i;
@@ -425,6 +425,124 @@ touch_activity(void)
 		return;
 	futimens(fd, NULL);		/* NULL => set atime+mtime to now */
 	close(fd);
+}
+
+/* ---- the window title (#808) ------------------------------------------
+** The program's last OSC 0 / OSC 2 title, mirrored to <sockname>.title for
+** --status/--ls-json's title signs (Claude Code's spinner or "✳ " prefix,
+** Codex's spinner or "Action Required"). Here, not in the vt mirror, so a
+** lite build has it too. A byte-state scanner: a sequence split across pty
+** reads is stitched. At most TITLE_MAX bytes, cut on a UTF-8 boundary,
+** control bytes and malformed UTF-8 dropped. The sidecar is rewritten only
+** when the title changes, a new spinner frame alone not counting (Claude
+** Code animates it). */
+#define TITLE_MAX 256
+
+static unsigned char osc_buf[TITLE_MAX + 2];	/* "0;" or "2;" + title */
+static size_t osc_len;
+static int osc_st;		/* 0 text, 1 ESC, 2 in an OSC, 3 ESC in one */
+static char title_cur[TITLE_MAX + 1];
+
+/* Bytes of a leading spinner glyph (U+2800-28FF braille, U+25D0-25D3
+** half circles), else 0. */
+static size_t
+title_spin(const char *t)
+{
+	const unsigned char *u = (const unsigned char *)t;
+
+	return u[0] == 0xe2 && ((u[1] >= 0xa0 && u[1] <= 0xa3 &&
+	                         u[2] >= 0x80 && u[2] <= 0xbf) ||
+	                        (u[1] == 0x97 && u[2] >= 0x90 &&
+	                         u[2] <= 0x93)) ? 3 : 0;
+}
+
+/* A finished OSC in osc_buf: a title (0 or 2) goes to the sidecar. */
+static void
+title_done(void)
+{
+	char t[TITLE_MAX + 1], path[1100];
+	size_t i = 2, n = 0, l, k, a, b;
+	int fd;
+
+	if (osc_len < 2 || (osc_buf[0] != '0' && osc_buf[0] != '2') ||
+	    osc_buf[1] != ';')
+		return;
+	while (i < osc_len)
+	{
+		unsigned char c = osc_buf[i];
+
+		l = c < 0x80 ? 1 : (c >= 0xc2 && c <= 0xdf) ? 2
+		  : (c & 0xf0) == 0xe0 ? 3 : (c >= 0xf0 && c <= 0xf4) ? 4 : 0;
+		for (k = 1; l && k < l; k++)
+			if (i + k >= osc_len || (osc_buf[i + k] & 0xc0) != 0x80)
+				l = 0;
+		/* a control byte (C0, DEL, C1), or a broken or cut sequence */
+		if (!l || c < 0x20 || c == 0x7f ||
+		    (c == 0xc2 && osc_buf[i + 1] < 0xa0))
+		{
+			i++;
+			continue;
+		}
+		memcpy(t + n, osc_buf + i, l);
+		n += l;
+		i += l;
+	}
+	t[n] = '\0';
+	a = title_spin(t);
+	b = title_spin(title_cur);
+	if (!strcmp(t, title_cur) || (a && b && !strcmp(t + a, title_cur + b)))
+		return;
+	memcpy(title_cur, t, n + 1);
+	if (sidecar_path(".title", path, sizeof path) < 0)
+		return;
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+	          0600);
+	if (fd < 0)
+		return;		/* best-effort, as .act */
+	{
+		ssize_t w = write(fd, t, n);
+		(void)w;
+	}
+	close(fd);
+}
+
+/* Scan pty output for OSC sequences (ESC ] ... BEL or ESC \). */
+static void
+track_title(const unsigned char *buf, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++)
+	{
+		unsigned char c = buf[i];
+
+		if (osc_st >= 2 && (c == 0x18 || c == 0x1a))
+			osc_st = 0;		/* CAN, SUB: cancelled */
+		else if (osc_st == 2 && c == 0x07)
+		{
+			title_done();
+			osc_st = 0;
+		}
+		else if (osc_st == 2 && c == 0x1b)
+			osc_st = 3;
+		else if (osc_st == 2)
+		{
+			if (osc_len < sizeof osc_buf)
+				osc_buf[osc_len++] = c;
+		}
+		else if (osc_st == 3 && c == '\\')
+		{
+			title_done();
+			osc_st = 0;
+		}
+		else if ((osc_st == 1 || osc_st == 3) && c == ']')
+		{
+			osc_len = 0;
+			osc_st = 2;
+		}
+		else
+			osc_st = c == 0x1b;	/* ESC (also one ending an OSC) */
+	}
 }
 
 /* ---- the open-questions count (#755) ---------------------------------
@@ -1829,7 +1947,7 @@ touch_sidecars(void)
 {
 	static const char *suffix[] = { ".act", ".state", ".alias", ".meta",
 	                                ".allowed", ".questions", ".questions.json",
-	                                ".schedules" };
+	                                ".schedules", ".title" };
 	struct timespec times[2];
 	char path[1100];
 	size_t i;
@@ -2392,6 +2510,7 @@ process_pty_buf(const unsigned char *buf, size_t len)
 	/* Real output happened — refresh the activity stamp (throttled). */
 	touch_activity();
 	aa_output();
+	track_title(buf, len);
 
 #ifdef BROKEN_MASTER
 	/* Get the current terminal settings. */

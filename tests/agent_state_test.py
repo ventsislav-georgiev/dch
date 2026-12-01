@@ -10,7 +10,10 @@ working, waiting is blocked with its waitingFor as state_reason, "shell" is
 idle with reason "shell"; a busy footer or spinner row with no record is
 working from the screen, a compaction its reason; a dead pid's record and a
 record with no status fall through to the screen; a program no rule knows
-still reads working from its output.
+still reads working from its output. With no record, the window title's
+signs (#808): a spinner glyph working, "✳ " idle, state_source "title",
+only while that Claude holds the foreground; the record and a screen
+blocker win over it.
 
 The fake Claude (tests/fake_claude.py as `claude`) only; no real Claude runs.
 HOME and the runtime dir are temporary.
@@ -201,6 +204,55 @@ def main():
         fresh(norec, dict(nr, footer=["  dead"]))
         expect("dead pid record", norec, "idle", "screen")
 
+        # #808: the window title's signs (herdr's claude.toml), for a
+        # Claude with no record: a spinner glyph working, "✳ " idle
+        spin = "\033]0;⠂ Fix the bug\007"
+
+        def title(n):
+            for d, _, fs in os.walk(tmp):
+                if n + ".sock.title" in fs:
+                    with open(os.path.join(d, n + ".sock.title"), "rb") as f:
+                        return f.read()
+            return None
+        fresh(norec, dict(nr, emit=spin))
+        expect("title braille spinner, no record", norec, "working",
+               "title")
+        fresh(norec, dict(nr, emit="\033]2;◐ Fix the bug\033\\"))
+        expect("title half-circle spinner (ESC \\)", norec, "working",
+               "title")
+        fresh(norec, dict(nr, emit="\033]0;✳ Claude Code\007"))
+        expect("title ✳, no record", norec, "idle", "title")
+        # split across two pty reads
+        fresh(norec, dict(nr, emit=spin))
+        fresh(norec, dict(nr, emit_split=["\033]0;✳ Cl", "aude Code\007"]))
+        until(lambda: title(norec) == "✳ Claude Code".encode(), 5)
+        check("title split across reads: stitched",
+              title(norec) == "✳ Claude Code".encode(), title(norec))
+        expect("title split across reads", norec, "idle", "title")
+        # over-long: capped at 256 bytes; control bytes (C0, DEL, C1) out
+        fresh(norec, dict(nr, emit="\033]0;✳ " + "é" * 400 + "\007"))
+        t = until(lambda: (title(norec) or b"").startswith("✳ é".encode())
+                  and title(norec), 5) or b""
+        check("over-long title capped at 256 bytes, whole UTF-8",
+              len(t) <= 256 and len(t) >= 250 and
+              t.decode("utf-8", "strict") == "✳ " + "é" * ((len(t) - 4) // 2),
+              (len(t), t[-4:]))
+        expect("over-long title", norec, "idle", "title")
+        fresh(norec, dict(nr, emit="\033]0;✳ a\001b\177c\x9d\033\\"))
+        until(lambda: title(norec) == "✳ abc".encode(), 5)
+        check("control bytes dropped from the title",
+              title(norec) == "✳ abc".encode(), title(norec))
+        # a screen blocker still wins over a working title
+        fresh(norec, dict(nr, emit=spin, dialog=True))
+        expect("dialog on screen beats a spinner title", norec, "blocked",
+               "screen")
+        # the record wins over the title
+        fresh(rec, {"emit": spin})
+        expect("record beats a spinner title", rec, "idle", "claude")
+        ctl(rec, {})
+        fresh(norec, dict(nr, emit="\033]0;plain\007"))
+        expect("a title with no sign: the screen", norec, "idle", "screen")
+
         # a program no rule knows: its output
         sh = spawn("stsh", "sh", "-c", "while :; do echo tick; sleep 1; done")
         until(lambda: row(sh).get("activity_epoch"), 5)
@@ -235,6 +287,33 @@ def main():
         until(lambda: row(q8).get("claude_foreground") is True, 10)
         until(lambda: row(q8).get("state_source") == "claude", 10)
         expect("q8 fg: the record again", q8, "idle", "claude")
+
+        # #808: an exited or suspended Claude's last title stays; it
+        # counts only while the Claude holds the foreground
+        tl = spawn("sttl", "bash", "--norc", "--noprofile", "-i",
+                   c={"norec": True, "emit": "\033]0;✳ Claude Code\007"})
+        until(lambda: "$" in screen(tl), 10)
+        run("--send", tl, "claude\r")
+        tev = os.path.join(fc, tl + ".log")
+
+        def tpid():
+            try:
+                with open(tev) as f:
+                    return [json.loads(l)["pid"] for l in f
+                            if '"start"' in l][0]
+            except (OSError, ValueError, IndexError, KeyError):
+                return None
+        tp = until(tpid, 15)
+        extra.append(tp)
+        until(lambda: row(tl).get("state_source") == "title", 10)
+        expect("title: Claude in front", tl, "idle", "title")
+        os.killpg(os.getpgid(tp), signal.SIGTSTP)
+        until(lambda: row(tl).get("claude_foreground") is False, 10)
+        run("--send", tl, "while :; do echo tick; sleep 1; done\r")
+        time.sleep(3)
+        expect("title: Claude suspended, a loop in front", tl, "working",
+               "output")
+        run("--send", tl, "\x03")
 
         # #813: several Claudes under one shell. Any of them in front reads
         # by the Claude rules (no single record: its screen), not only the

@@ -4,7 +4,9 @@ tests/fake_codex.c under FAKE_CODEX_TUI. Strings from the parity spec, A1-A5.
 $FAKE_CODEX_DIR/mode holds the screen: idle (the empty composer), busy (the
 same plus the Working row), dialog (an exec approval), none (no composer),
 side (the side conversation's composer), stream (an answer streaming: no
-busy row, the plain composer, fresh output; Tab queues there). Every read from the terminal is
+busy row, the plain composer, fresh output; Tab queues there).
+$FAKE_CODEX_DIR/title, when there, is written as an OSC 0 title after
+each paint (#808). Every read from the terminal is
 appended to $FAKE_CODEX_DIR/keys.log as one JSON string per line. A paste
 fills the composer; Enter submits it (shown as history), Tab queues it while
 busy (shown under "Queued follow-up inputs"); a dialog takes no input. Back to
@@ -50,6 +52,11 @@ def paint(m, draft, hist, queued):
         rows += ["  " + " " * 40 + "100% context left" if draft else
                  "  ? for shortcuts" + " " * 30 + "100% context left"]
     sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(rows))
+    try:        # $FAKE_CODEX_DIR/title (#808): an OSC 0 title per paint
+        with open(os.path.join(D, "title")) as f:
+            sys.stdout.write("\x1b]0;%s\x07" % f.read())
+    except OSError:
+        pass
     sys.stdout.flush()
 
 
