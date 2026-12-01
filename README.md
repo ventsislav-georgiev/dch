@@ -1538,7 +1538,11 @@ The corpus:
     `<CODEX_HOME>/shell_snapshots/<id>.<n>.sh`. Exactly one UUID-named
     snapshot must export the session's `DCH_SESSION` (and its bridge marker,
     when the Codex has one). It must be yours and not group- or
-    world-writable. No snapshot, two thread ids, or a Codex outside the
+    world-writable. A snapshot last written more than 2 s before the Codex
+    started is an earlier Codex's (one that died mid-turn, or an earlier
+    session of the same name; Codex writes its own at its first turn) and
+    is skipped, unless the Codex was started as `codex resume <that id>`
+    (#811). No snapshot, two thread ids, or a Codex outside the
     session's master that carries the session (the shared app-server daemon)
     answer `corpus: "none"` with `session_id: ""`, never the newest rollout.
   - `CODEX_HOME` is the Codex process's own, else its `HOME`'s `.codex`. It

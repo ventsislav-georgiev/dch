@@ -20,6 +20,9 @@ DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
 TAG = str(os.getpid())
 TID = "019a2222-3333-7444-8555-6666777780a1"
 TID2 = "019a2222-3333-7444-8555-6666777780a2"
+TID3 = "019a2222-3333-7444-8555-6666777780a3"   # a dead Codex's (#811)
+TID4 = "019a2222-3333-7444-8555-6666777780a4"
+TID5 = "019a2222-3333-7444-8555-6666777780a5"
 fails = 0
 
 
@@ -87,21 +90,25 @@ def main():
             f.write(m)
         os.rename(os.path.join(d, "mode.tmp"), os.path.join(d, "mode"))
 
-    def sess(base, mode, tid):
+    def sess(base, mode, tid, cmd=("codex", "--no-daemon")):
         n = base + TAG
         d = os.path.join(tmp, n)
         os.mkdir(d)
         setmode(d, mode)
         names.append(n)
-        r = run("--spawn", n, "--size", "100x30", "codex", "--no-daemon",
-                extra={"FAKE_CODEX_DIR": d, "FAKE_CODEX_SNAP_TID": tid})
+        extra = {"FAKE_CODEX_DIR": d}
+        if tid:
+            extra["FAKE_CODEX_SNAP_TID"] = tid
+        r = run("--spawn", n, "--size", "100x30", *cmd, extra=extra)
         check("%s: spawned" % base, r.returncode == 0, r.stderr)
         until(lambda: "Ask Codex" in run("--read", n).stdout)
         return n, d
 
-    def rollout(*events):
+    def rollout(*events, tid=TID):
+        rpath = os.path.join(day, "rollout-2026-12-01T08-00-00-%s.jsonl"
+                             % tid)
         with open(rpath + ".tmp", "w") as f:
-            f.write(line("session_meta", {"id": TID, "cwd": tmp,
+            f.write(line("session_meta", {"id": tid, "cwd": tmp,
                                           "cli_version": "0.167.0"}))
             f.write(line("response_item", {
                 "type": "message", "role": "user", "content": [
@@ -196,6 +203,52 @@ def main():
         setmode(e, "dialog")
         until(lambda: "Press enter" in run("--read", m).stdout)
         expect("no rollout, dialog", m, "blocked", "screen")
+
+        # NIT-XI60 (#811): a turn event nested in a payload (an MCP
+        # tool's structured result) is no turn event of the rollout's
+        rollout("task_started")
+        with open(rpath, "a") as f:
+            f.write(line("event_msg", {
+                "type": "mcp_tool_call_end", "call_id": "m1",
+                "result": {"structuredContent": {
+                    "payload": {"type": "task_complete"}}}}))
+        expect("nested payload task_complete mid-turn", n, "working",
+               "codex")
+
+        # LOW-XI58 (#811): a Codex typed into a shell (no bridge marker)
+        # after an earlier Codex of the session died mid-turn: that one's
+        # snapshot, written before this Codex started, is not this one's
+        s3 = os.path.join(codex, "shell_snapshots", TID3 + ".1.sh")
+        rollout("task_started", tid=TID3)
+        o, od = sess("cxdead", "stream", None, ("sh", "-c", "codex; :"))
+        with open(s3, "w") as f:
+            f.write("# Snapshot file\nexport DCH_SESSION=%s\n" % o)
+        old = time.time() - 60
+        os.utime(s3, (old, old))
+        until(lambda: row(o).get("agent") == "codex", 10)
+        r = row(o)
+        check("dead Codex's snapshot: not its thread (not working/codex)",
+              r.get("state_source") != "codex" and
+              run("--status", o).stdout.strip() in ("idle", "working"),
+              (r.get("state"), r.get("state_source")))
+        # its first turn: its own snapshot beside the dead one, not
+        # ambiguous
+        rollout("task_started", "task_complete", tid=TID4)
+        with open(os.path.join(codex, "shell_snapshots", TID4 + ".1.sh"),
+                  "w") as f:
+            f.write("# Snapshot file\nexport DCH_SESSION=%s\n" % o)
+        expect("its own snapshot beside the dead one", o, "idle", "codex")
+        # `codex resume <id>`: the thread's older snapshot is still its
+        rollout("task_started", "task_complete", tid=TID5)
+        p, pd = sess("cxres", "stream", None,
+                     ("sh", "-c", "codex resume %s; :" % TID5))
+        s5 = os.path.join(codex, "shell_snapshots", TID5 + ".1.sh")
+        with open(s5, "w") as f:
+            f.write("# Snapshot file\nexport DCH_SESSION=%s\n" % p)
+        os.utime(s5, (old, old))
+        until(lambda: row(p).get("agent") == "codex", 10)
+        expect("codex resume <id>: its older snapshot kept", p, "idle",
+               "codex")
     finally:
         for n in names:
             run("-k", n)
