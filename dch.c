@@ -2249,7 +2249,22 @@ snap_memo_prune(void)
 ** session: then a match may be another TUI's thread. since > 0 (#811):
 ** a snapshot last written more than 2 s before since (the Codex's start)
 ** is an earlier Codex's (one writes its own at its first turn), skipped
-** unless its id is keep (the thread this Codex was started to resume). */
+** unless its id is keep (the thread this Codex was started to resume).
+** keep "" (#814: a `codex resume --last`, strict only): with no match
+** written since, the newest older one's id, ambiguous on an mtime tie of
+** two ids. shortcut: the newest snapshot of the session is its last
+** Codex's thread, not always the one --last picks (the newest updated in
+** the cwd, any session's); its own snapshot at its first turn corrects
+** it. A picker (`codex resume`, no id) gets no guess: nothing is picked
+** yet and the user picks any thread. */
+static int
+snap_older(const struct stat *st, const char *name, size_t idlen,
+           time_t since, const char *keep)
+{
+	return since > 0 && st->st_mtime + 2 < since &&
+	       !(keep && strlen(keep) == idlen && !strncmp(keep, name, idlen));
+}
+
 static int
 codex_snapshot_since(const char *home, const char *sess, const char *marker,
                      char *out, size_t outsz, int strict, time_t since,
@@ -2260,7 +2275,9 @@ codex_snapshot_since(const char *home, const char *sess, const char *marker,
 	struct stat best = {0};
 	DIR *d;
 	int ambiguous = 0;
-	char strict_id[128] = "";
+	char strict_id[128] = "", old_id[128] = "";
+	struct stat old_st = {0};
+	int old_amb = 0, last = strict && keep && !*keep;
 	/* a "\n" in sess or marker could match across kept lines */
 	int memo = strict && !strchr(sess, '\n') &&
 	           !(marker && strchr(marker, '\n'));
@@ -2281,7 +2298,7 @@ codex_snapshot_since(const char *home, const char *sess, const char *marker,
 		const char *text = buf;
 		struct snap_memo *e = NULL;
 		struct stat st;
-		int fd, r;
+		int fd, r, older;
 		size_t n = strlen(de->d_name);
 
 		dot = strchr(de->d_name, '.');
@@ -2309,9 +2326,9 @@ codex_snapshot_since(const char *home, const char *sess, const char *marker,
 		if (memo && (e = snap_memo_find(dir, de->d_name)) && e->lines &&
 		    snap_same(&st, &e->st))
 		{
-			if (since > 0 && st.st_mtime + 2 < since &&
-			    !(keep && strlen(keep) == (size_t)(dot - de->d_name) &&
-			      !strncmp(keep, de->d_name, strlen(keep))))
+			if ((older = snap_older(&st, de->d_name,
+			                        (size_t)(dot - de->d_name), since,
+			                        keep)) && !last)
 				continue;
 			text = e->lines;
 			goto match;
@@ -2324,9 +2341,8 @@ codex_snapshot_since(const char *home, const char *sess, const char *marker,
 			if (fd >= 0) close(fd);
 			continue;
 		}
-		if (since > 0 && st.st_mtime + 2 < since &&
-		    !(keep && strlen(keep) == (size_t)(dot - de->d_name) &&
-		      !strncmp(keep, de->d_name, strlen(keep))))
+		if ((older = snap_older(&st, de->d_name, (size_t)(dot - de->d_name),
+		                        since, keep)) && !last)
 		{
 			close(fd);
 			continue;
@@ -2360,6 +2376,28 @@ codex_snapshot_since(const char *home, const char *sess, const char *marker,
 	match:
 		if (!strstr(text, want) || (marker && !strstr(text, mark)))
 			continue;
+		if (strict && older)	/* last: the newest older */
+		{
+			size_t idlen = (size_t)(dot - de->d_name);
+#ifdef __APPLE__
+			struct timespec a = st.st_mtimespec, b = old_st.st_mtimespec;
+#else
+			struct timespec a = st.st_mtim, b = old_st.st_mtim;
+#endif
+			if (old_id[0] && (a.tv_sec < b.tv_sec ||
+			    (a.tv_sec == b.tv_sec && a.tv_nsec < b.tv_nsec)))
+				continue;
+			if (old_id[0] && a.tv_sec == b.tv_sec &&
+			    a.tv_nsec == b.tv_nsec)
+				old_amb |= strlen(old_id) != idlen ||
+				           strncmp(old_id, de->d_name, idlen) != 0;
+			else
+				old_amb = 0;
+			memcpy(old_id, de->d_name, idlen);
+			old_id[idlen] = '\0';
+			old_st = st;
+			continue;
+		}
 		if (strict)
 		{
 			size_t idlen = (size_t)(dot - de->d_name);
@@ -2402,6 +2440,11 @@ codex_snapshot_since(const char *home, const char *sess, const char *marker,
 	closedir(d);
 	if (memo)
 		snap_memo_prune();
+	if (!strict_id[0] && old_id[0] && !old_amb)
+	{
+		memcpy(out, old_id, strlen(old_id) + 1);
+		best = old_st;
+	}
 	return best.st_mtime && !(strict && ambiguous) &&
 	       !dch_codex_shared(sess, marker) ? 0 : -1;
 }
@@ -17265,13 +17308,17 @@ xr_codex_at(long pid, struct xr_cx *x)
 		    >= (int)sizeof x->home)
 			x->home[0] = '\0';
 	}
-	/* a `codex resume <id>` keeps that thread's older snapshot */
+	/* a `codex resume <id>` keeps that thread's older snapshot, a
+	** `codex resume --last` takes the newest older one (#814) */
 	v = proc_argv(x->pid);
 	for (k = 1; v && v[k] && !keep; k++)
 		if (resume && xr_uuid_shaped(v[k]))
 			keep = v[k];
 		else
 			resume |= !strcmp(v[k], "resume");
+	for (k = 1; resume && !keep && v && v[k]; k++)
+		if (!strcmp(v[k], "--last"))
+			keep = "";
 	r = !xr_config_ok(x->home) ||
 	    proc_dch_session(x->pid, sess, sizeof sess) != 0 ||
 	    codex_snapshot_since(x->home, sess,
