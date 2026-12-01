@@ -619,6 +619,9 @@ def head_retry():
         runs = len([l for l in open(log).read().split("\n") if l])
     except OSError:
         runs = 0
+    if os.environ.get("DCH_TEST_NO_BUDGET"):  # sanitizer build
+        print("  skip #819 run-count budget (sanitizer build, got %d)" % runs)
+        return
     check("#819: 10 sessions on a busy lock keep it busy: >= %d runs in "
           "%d s (got %d)" % (HEAD_MIN, secs, runs), runs >= HEAD_MIN, runs)
 
