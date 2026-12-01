@@ -62,6 +62,7 @@ def main():
                DCH_NO_REMOTE="1", DCH_NO_GITHUB="1", FAKE_CLAUDE_DIR=fc,
                PATH=bindir + os.pathsep + env.get("PATH", "/usr/bin:/bin"))
     names = []
+    extra = []      # fake Claude pids to kill at the end (#813)
 
     def run(*args):
         return subprocess.run([DCH] + list(args), capture_output=True,
@@ -187,6 +188,10 @@ def main():
         fresh(norec, dict(nr, above=["✻ Pondering… (1m 2s · "
                                      "↑ 1.2k tokens · esc to interrupt)"]))
         expect("screen spinner row 1m", norec, "working", "screen")
+        # past an hour (#813): "(1h", with no "esc to interrupt" on the row
+        fresh(norec, dict(nr, above=["✻ Pondering… (1h 2m 3s · "
+                                     "↑ 3k tokens)"]))
+        expect("screen spinner row 1h", norec, "working", "screen")
         # a dead pid's busy record does not join
         p = subprocess.Popen(["/usr/bin/true"])
         p.wait()
@@ -230,7 +235,68 @@ def main():
         until(lambda: row(q8).get("claude_foreground") is True, 10)
         until(lambda: row(q8).get("state_source") == "claude", 10)
         expect("q8 fg: the record again", q8, "idle", "claude")
+
+        # #813: several Claudes under one shell. Any of them in front reads
+        # by the Claude rules (no single record: its screen), not only the
+        # shallowest, which ties and can be a suspended one; none in front,
+        # the shell's program. --status and --ls-json agree.
+        mc = spawn("stmc", "bash", "--norc", "--noprofile", "-i")
+        until(lambda: "$" in screen(mc), 10)
+        mev = os.path.join(fc, mc + ".log")
+
+        def fpids():
+            try:
+                with open(mev) as f:
+                    return [json.loads(l)["pid"] for l in f
+                            if '"start"' in l]
+            except (OSError, ValueError, KeyError):
+                return []
+
+        def start_claude(k):
+            run("--send", mc, "claude\r")
+            ps = until(lambda: len(fpids()) >= k and fpids(), 15)
+            time.sleep(1.5)
+            return ps[k - 1]
+
+        def tstp(pid):
+            os.killpg(os.getpgid(pid), signal.SIGTSTP)
+            time.sleep(1.5)
+
+        a = start_claude(1)
+        extra.append(a)
+        tstp(a)
+        b = start_claude(2)
+        extra.append(b)
+        for i in (1, 2):
+            check("2 Claudes, B in front: redraw %d" % i,
+                  fresh(mc, {"footer": ["  Opus · ctx 4%d%%" % i]}))
+            expect("2 Claudes, A suspended, B in front %d" % i, mc,
+                   "idle", "screen")
+        tstp(b)
+        run("--send", mc, "fg %1\r")
+        time.sleep(1.5)
+        check("2 Claudes, A in front: redraw",
+              fresh(mc, {"footer": ["  Opus · ctx 43%"]}))
+        expect("2 Claudes, B suspended, A in front", mc, "idle", "screen")
+        tstp(a)
+        run("--send", mc, "while :; do echo tick; sleep 1; done\r")
+        time.sleep(3)
+        expect("2 Claudes suspended, a loop in front", mc, "working",
+               "output")
+        run("--send", mc, "\x03")
+        time.sleep(0.5)
+        c3 = start_claude(3)
+        extra.append(c3)
+        check("3 Claudes, C in front: redraw",
+              fresh(mc, {"footer": ["  Opus · ctx 44%"]}))
+        expect("3 Claudes, A and B suspended, C in front", mc, "idle",
+               "screen")
     finally:
+        for p in extra:     # the fakes this test stopped
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
         for n in names:
             run("-k", n)
         shutil.rmtree(tmp, ignore_errors=True)
