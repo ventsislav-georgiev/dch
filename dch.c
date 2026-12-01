@@ -2030,10 +2030,14 @@ dch_codex_shared(const char *sess, const char *marker)
 ** process. Its shell snapshot still joins that ID (the filename prefix) to
 ** the inherited DCH_SESSION. Prefer the newest exact match. None at all
 ** while a detached Codex (the shared app-server daemon) carries the same
-** session: then a match may be another TUI's thread. */
-int
-dch_codex_snapshot_id(const char *home, const char *sess, const char *marker,
-                      char *out, size_t outsz, int strict)
+** session: then a match may be another TUI's thread. since > 0 (#811):
+** a snapshot last written more than 2 s before since (the Codex's start)
+** is an earlier Codex's (one writes its own at its first turn), skipped
+** unless its id is keep (the thread this Codex was started to resume). */
+static int
+codex_snapshot_since(const char *home, const char *sess, const char *marker,
+                     char *out, size_t outsz, int strict, time_t since,
+                     const char *keep)
 {
 	char dir[1200], want[700], mark[700];
 	struct dirent *de;
@@ -2081,6 +2085,13 @@ dch_codex_snapshot_id(const char *home, const char *sess, const char *marker,
 		    st.st_size <= 0 || st.st_size >= (off_t)sizeof(buf))
 		{
 			if (fd >= 0) close(fd);
+			continue;
+		}
+		if (since > 0 && st.st_mtime + 2 < since &&
+		    !(keep && strlen(keep) == (size_t)(dot - de->d_name) &&
+		      !strncmp(keep, de->d_name, strlen(keep))))
+		{
+			close(fd);
 			continue;
 		}
 		if (strict)
@@ -2151,6 +2162,14 @@ dch_codex_snapshot_id(const char *home, const char *sess, const char *marker,
 	closedir(d);
 	return best.st_mtime && !(strict && ambiguous) &&
 	       !dch_codex_shared(sess, marker) ? 0 : -1;
+}
+
+int
+dch_codex_snapshot_id(const char *home, const char *sess, const char *marker,
+                      char *out, size_t outsz, int strict)
+{
+	return codex_snapshot_since(home, sess, marker, out, outsz, strict, 0,
+	                            NULL);
 }
 
 /* The thread the Codex at pid runs, and the CODEX_HOME it runs under (its
@@ -16911,8 +16930,9 @@ xr_ended_codex(const struct hrec *h, struct xr_cx *x)
 static int
 xr_codex_at(long pid, struct xr_cx *x)
 {
-	char sess[600], mk[700], h[1200];
-	const char *e;
+	char sess[600], mk[700], h[1200], **v;
+	const char *e, *keep = NULL;
+	int k, r, resume = 0;
 
 	memset(x, 0, sizeof *x);
 	if ((x->pid = pid) <= 0)
@@ -16928,13 +16948,23 @@ xr_codex_at(long pid, struct xr_cx *x)
 		    >= (int)sizeof x->home)
 			x->home[0] = '\0';
 	}
-	if (!xr_config_ok(x->home) ||
+	/* a `codex resume <id>` keeps that thread's older snapshot */
+	v = proc_argv(x->pid);
+	for (k = 1; v && v[k] && !keep; k++)
+		if (resume && xr_uuid_shaped(v[k]))
+			keep = v[k];
+		else
+			resume |= !strcmp(v[k], "resume");
+	r = !xr_config_ok(x->home) ||
 	    proc_dch_session(x->pid, sess, sizeof sess) != 0 ||
-	    dch_codex_snapshot_id(x->home, sess,
-	                          proc_env_value(x->pid, "DCH_NATIVE_BRIDGE_ID",
-	                                         mk, sizeof mk) == 0 && mk[0]
-	                          ? mk : NULL, x->tid, sizeof x->tid, 1) != 0 ||
-	    !xr_uuid_shaped(x->tid))
+	    codex_snapshot_since(x->home, sess,
+	                         proc_env_value(x->pid, "DCH_NATIVE_BRIDGE_ID",
+	                                        mk, sizeof mk) == 0 && mk[0]
+	                         ? mk : NULL, x->tid, sizeof x->tid, 1,
+	                         proc_started(x->pid), keep) != 0 ||
+	    !xr_uuid_shaped(x->tid);
+	free(v);
+	if (r)
 	{
 		x->tid[0] = '\0';
 		return -1;
@@ -16958,10 +16988,11 @@ xr_live_codex(const struct cmd_info *ci, struct xr_cx *x)
 ** event there. Approval requests are never persisted in a rollout
 ** (codex-rs rollout/src/policy.rs), so blocked stays the screen's. The
 ** rollout's path is kept per pid for CODEX_TURN_TTL s: the thread lookup
-** reads every shell snapshot. shortcut: a thread resumed after its Codex
-** died mid-turn has task_started last, working until its next turn
-** event; a line past the tail's size hides the event before it (screen
-** then). */
+** reads every shell snapshot. A snapshot an earlier Codex left (dead
+** mid-turn, the same session name) is not this one's (#811: xr_codex_at).
+** shortcut: a thread resumed (`codex resume <id>`) after its Codex died
+** mid-turn has task_started last, working until its next turn event; a
+** line past the tail's size hides the event before it (screen then). */
 #define CODEX_TURN_TAIL (256 * 1024)
 #define CODEX_TURN_TTL 5
 static const char *
@@ -16973,7 +17004,8 @@ codex_turn(long pid)
 		{"task_complete", "idle"}, {"turn_complete", "idle"},
 		{"turn_aborted", "idle"},
 	};
-	const char key[] = "\"payload\":{\"type\":\"";
+	/* a rollout line's own event (#811), not a payload nested deeper */
+	const char key[] = "\"type\":\"event_msg\",\"payload\":{\"type\":\"";
 	time_t now = time(NULL);
 	struct xr_cx x;
 	struct stat st;
