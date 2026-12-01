@@ -1,0 +1,198 @@
+"""--status and --ls-json "state" for a Claude Code (#806, Prosper #2260).
+
+An idle Claude Code redraws on its own (a client's focus-in repaint and caret
+shape, its status line, the "N shells still running" notice, a subagent
+panel tick): fresh pty output that the 5 s output heuristic read as
+"working". Each such source, with output in the last 5 s, must read idle:
+from the session record's status (state_source "claude") and, with no
+record, from the screen's prompt box ("screen"). Positives: record busy is
+working, waiting is blocked with its waitingFor as state_reason, "shell" is
+idle with reason "shell"; a busy footer or spinner row with no record is
+working from the screen, a compaction its reason; a dead pid's record and a
+record with no status fall through to the screen; a program no rule knows
+still reads working from its output.
+
+The fake Claude (tests/fake_claude.py as `claude`) only; no real Claude runs.
+HOME and the runtime dir are temporary.
+
+Run:  python3 tests/agent_state_test.py        (uses ./dch)
+"""
+import json, os, shutil, stat, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
+TAG = str(os.getpid())
+fails = 0
+
+
+def check(msg, cond, extra=""):
+    global fails
+    print("  %s %s%s" % ("ok  " if cond else "FAIL", msg,
+                         "" if cond else " (%s)" % (extra,)))
+    if not cond:
+        fails += 1
+
+
+def until(fn, timeout=15.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        v = fn()
+        if v:
+            return v
+        time.sleep(0.1)
+    return fn()
+
+
+def main():
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dchst"))
+    home, bindir, fc = (os.path.join(tmp, d) for d in ("home", "bin", "fc"))
+    for d in (home, bindir, fc):
+        os.makedirs(d)
+    sdir = os.path.join(home, ".claude", "sessions")
+    os.makedirs(sdir, mode=0o700)
+    fake = os.path.join(bindir, "claude")
+    shutil.copy(os.path.join(HERE, "fake_claude.py"), fake)
+    os.chmod(fake, os.stat(fake).st_mode | stat.S_IXUSR)
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("DCH_", "CLAUDE", "CODEX", "Malloc",
+                                "FAKE_"))}
+    env.update(HOME=home, XDG_RUNTIME_DIR=tmp,
+               XDG_STATE_HOME=os.path.join(tmp, "state"),
+               DCH_CONFIG=os.path.join(tmp, "config"), DCH_LOGIN_ENV="0",
+               DCH_NO_REMOTE="1", DCH_NO_GITHUB="1", FAKE_CLAUDE_DIR=fc,
+               PATH=bindir + os.pathsep + env.get("PATH", "/usr/bin:/bin"))
+    names = []
+
+    def run(*args):
+        return subprocess.run([DCH] + list(args), capture_output=True,
+                              text=True, timeout=60, cwd=tmp, env=env)
+
+    def ctl(n, c):
+        with open(os.path.join(fc, n + ".ctl.tmp"), "w") as f:
+            json.dump(c, f)
+        os.rename(os.path.join(fc, n + ".ctl.tmp"),
+                  os.path.join(fc, n + ".ctl"))
+
+    def row(n):
+        r = run("--ls-json")
+        try:
+            return [x for x in json.loads(r.stdout) if x["name"] == n][0]
+        except (ValueError, IndexError):
+            return {}
+
+    def status(n):
+        return run("--status", n).stdout.strip()
+
+    def spawn(base, *cmd, c=None):
+        n = base + TAG
+        names.append(n)
+        if c is not None:
+            ctl(n, c)
+        r = run("--spawn", n, "--size", "100x30", *cmd)
+        check("%s: spawned" % base, r.returncode == 0, r.stderr)
+        return n
+
+    def screen(n):
+        return run("--read", n).stdout
+
+    def fresh(n, c):
+        """Flip the knobs, wait for the repaint's activity stamp."""
+        ep0 = row(n).get("activity_epoch", 0)
+        time.sleep(1.1)             # the master stamps at most 1/s
+        ctl(n, c)
+        ok = until(lambda: row(n).get("activity_epoch", 0) > ep0, 8)
+        return ok and time.time() - row(n)["activity_epoch"] <= 3
+
+    lite = run("--build").stdout.strip() == "lite"   # no screen mirror
+
+    def expect(label, n, state, src, why=None):
+        if lite and src == "screen":
+            print("  skip %s: no screen on a lite build" % label)
+            return
+        s, r = status(n), row(n)
+        got = (s, r.get("state"), r.get("state_source"),
+               r.get("state_reason"))
+        check("%s: %s/%s/%s" % (label, state, src, why),
+              got == (state, state, src, why), got)
+
+    try:
+        rec = spawn("strec", "claude", c={})
+        norec = spawn("stnorec", "claude", c={"norec": True})
+        for n in (rec, norec):
+            until(lambda n=n: "Try" in screen(n))
+        check("a record for the one, none for the other",
+              len(os.listdir(sdir)) == 1, os.listdir(sdir))
+
+        # every redraw of an idle Claude: output fresh, state idle
+        sources = [
+            ("caret/focus", [{"emit": "\033[2 q\033[?25l\033[?25h"},
+                             {"emit": "\033[I\033[5 q\033[?12h\033[?25h"}]),
+            ("status line", [{"footer": ["  Opus · ctx 41% · 08:01:03"]},
+                             {"footer": ["  Opus · ctx 41% · 08:01:04"]}]),
+            ("shells notice", [{"footer": ["  2 shells still running"]},
+                               {"footer": ["  3 shells still running"]}]),
+            ("subagent tick", [{"subagents": 1, "footer": ["  4s"]},
+                               {"subagents": 2, "footer": ["  5s"]}]),
+        ]
+        for n, base, src in ((rec, {}, "claude"),
+                             (norec, {"norec": True}, "screen")):
+            for label, steps in sources:
+                for i, c in enumerate(steps):
+                    ok = fresh(n, dict(base, **c))
+                    check("%s %s %d: output in the last 5 s" %
+                          (label, src, i), ok)
+                    expect("%s %s %d" % (label, src, i), n, "idle", src)
+
+        # the record says so
+        fresh(rec, {"shell": True})
+        until(lambda: row(rec).get("state_reason") == "shell", 5)
+        expect("record shell", rec, "idle", "claude", "shell")
+        fresh(rec, {"peer": {"status": "waiting",
+                             "waitingFor": "dialog open"}})
+        until(lambda: row(rec).get("state") == "blocked", 5)
+        expect("record waiting", rec, "blocked", "claude", "dialog open")
+        ctl(rec, {"busy": True})
+        until(lambda: row(rec).get("state") == "working", 5)
+        expect("record busy", rec, "working", "claude")
+        ctl(rec, {})
+        until(lambda: row(rec).get("state") == "idle", 8)
+        # no status in the record: it does not count, the screen does
+        fresh(rec, {"peer": {"status": None}})
+        expect("record without status", rec, "idle", "screen")
+
+        # no record: the screen's busy rows
+        nr = {"norec": True}
+        fresh(norec, dict(nr, above=["✻ Pondering… (3s · "
+                                     "esc to interrupt)"]))
+        expect("screen busy footer", norec, "working", "screen")
+        fresh(norec, dict(nr, above=["✻ Pondering… (4s · "
+                                     "↓ 1.2k tokens)"]))
+        expect("screen spinner row", norec, "working", "screen")
+        fresh(norec, dict(nr, above=["✻ Compacting conversation"
+                                     "… (5s)"]))
+        expect("screen compacting", norec, "working", "screen",
+               "compacting")
+        # a dead pid's busy record does not join
+        p = subprocess.Popen(["/usr/bin/true"])
+        p.wait()
+        with open(os.path.join(sdir, "%d.json" % p.pid), "w") as f:
+            json.dump({"pid": p.pid, "sessionId": "x", "kind": "interactive",
+                       "version": "2.1.332", "status": "busy"}, f)
+        fresh(norec, dict(nr, footer=["  dead"]))
+        expect("dead pid record", norec, "idle", "screen")
+
+        # a program no rule knows: its output
+        sh = spawn("stsh", "sh", "-c", "while :; do echo tick; sleep 1; done")
+        until(lambda: row(sh).get("activity_epoch"), 5)
+        time.sleep(1.5)
+        expect("plain program output", sh, "working", "output")
+    finally:
+        for n in names:
+            run("-k", n)
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("FAIL" if fails else "OK", "agent_state_test: %d failure(s)" % fails)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
