@@ -4954,8 +4954,8 @@ det_find(const char *p, const char *e, const char *s)
 
 /* Claude Code's turn spinner row (#806, herdr's rule): a glyph of its
 ** spinner (* \u00b7 \u2722 \u2733 \u2736 \u273b \u273d) at column 0, a space,
-** then an ellipsis and its timer, "(" digits "s" or "m" (#809):
-** "\u273b Pondering\u2026 (3s \u00b7", "(1m 2s \u00b7".
+** then an ellipsis and its timer, "(" digits "s", "m" or "h" (#809,
+** #813): "\u273b Pondering\u2026 (3s \u00b7", "(1m 2s \u00b7", "(1h 2m 3s".
 ** The done row ("\u273b Worked for 3s") has no ellipsis. */
 static int
 det_claude_spin(const char *scr)
@@ -4977,7 +4977,7 @@ det_claude_spin(const char *scr)
 			    p[n] == ' ')
 				break;
 		}
-		/* an ellipsis, then its timer: "(", digits, "s" or "m" */
+		/* an ellipsis, then its timer: "(", digits, "s", "m" or "h" */
 		if (g < sizeof glyph / sizeof glyph[0] &&
 		    (q = det_find(p, e, "\xe2\x80\xa6")) &&
 		    (q = memchr(q, '(', (size_t)(e - q))) && q + 1 < e &&
@@ -4985,7 +4985,7 @@ det_claude_spin(const char *scr)
 		{
 			for (q++; q < e && *q >= '0' && *q <= '9'; q++)
 				;
-			if (q < e && (*q == 's' || *q == 'm'))
+			if (q < e && (*q == 's' || *q == 'm' || *q == 'h'))
 				return 1;
 		}
 		if (!nl)
@@ -6967,6 +6967,34 @@ claude_proc(long root)
 	return 0;
 }
 
+/* Whether a Claude at or below `root` holds the foreground (proc_fg): 1
+** when any one does, the record's `rec` (0 none) or one claude_proc's
+** rule names; -1 when none does and one's chain cannot be read; 0 when
+** none does or none runs there. One rule for --status and --ls-json
+** (#813): with several Claudes under one shell the shallowest can be a
+** suspended one while another is in front. */
+static int
+claude_any_fg(long root, long rec)
+{
+	long tree[PROC_TREE_MAX];
+	int n = proc_tree(root, tree, PROC_TREE_MAX), i, r = 0, f, hit;
+
+	if (rec > 0 && (r = proc_fg(root, rec)) == 1)
+		return 1;
+	for (i = 0; i < n; i++)
+	{
+		char **v = tree[i] == rec ? NULL : proc_argv(tree[i]);
+
+		hit = v && dch_claude_tok(v, 1) == 0 && !claude_batch(v + 1);
+		free(v);
+		if (hit && (f = proc_fg(root, tree[i])) == 1)
+			return 1;
+		if (hit && f < 0)
+			r = -1;
+	}
+	return r;
+}
+
 /* argv for the relaunch: up to the claude token, then --resume <id>, then
 ** the rest minus any earlier session choice (--resume/-r [id], --resume=,
 ** --session-id, --continue/-c, --fork-session) and minus the one-shot
@@ -7278,8 +7306,8 @@ state_agent(const char *name, int *claude, long *cx)
 	static struct crec c;
 	char sp[1100];
 	struct cmd_info ci;
-	long root = 0, cp;
-	int n, fg;
+	long root = 0;
+	int n;
 
 	*claude = 0;
 	*cx = 0;
@@ -7294,12 +7322,10 @@ state_agent(const char *name, int *claude, long *cx)
 		return NULL;
 	memset(&c, 0, sizeof c);
 	n = agent_front(root, &c, cx);
-	cp = n > 0 ? c.pid : n == 0 ? claude_proc(root) : 0;
-	/* its screen rules only while it holds the foreground (#809): a
-	** suspended Claude's last frame stays above the shell's program */
-	fg = cp > 0 ? proc_fg(root, cp) : 0;
-	*claude = cp > 0 && fg != 0;
-	return n == 1 && fg == 1 ? &c : NULL;
+	/* its screen rules only while one holds the foreground (#809, #813):
+	** a suspended Claude's last frame stays above the shell's program */
+	*claude = n >= 0 && claude_any_fg(root, n > 0 ? c.pid : 0) != 0;
+	return *claude && n == 1 && proc_fg(root, c.pid) == 1 ? &c : NULL;
 }
 
 /* session_state_at with the session's agent looked up there (--status,
@@ -23581,6 +23607,7 @@ main_run(int argc, char **argv)
 			const char *ssrc, *swhy, *sst;
 			long scx = cxs ? cxs[k] : 0;
 			int scl = cr.v && cr.v[k].root > 0 ? cr.v[k].n : 0;
+			int sfg = 0;	/* a Claude in front (#813) */
 
 			if (codex_wins(scx > 0 ? proc_depth(scx, cr.v[k].root)
 			                       : -1, scl, cr.v ? cr.v[k].best.depth
@@ -23589,19 +23616,16 @@ main_run(int argc, char **argv)
 			else
 			{
 				scx = 0;
-				if (scl == 0 && cr.v && cr.v[k].root > 0 &&
-				    claude_proc(cr.v[k].root) > 0)
-					scl = 2;	/* no record: its screen */
-				/* not in front: the shell's program (#809) */
-				if (scl > 0 &&
-				    proc_fg(cr.v[k].root, scl == 2 ?
-				            claude_proc(cr.v[k].root) :
-				            cr.v[k].best.pid) == 0)
-					scl = 0;
+				/* state_agent's rule: none in front, the shell's
+				** program (#809); no record or several, its screen */
+				sfg = cr.v && cr.v[k].root > 0 &&
+				      claude_any_fg(cr.v[k].root, scl > 0 ?
+				                    cr.v[k].best.pid : 0) != 0;
 			}
-			sst = session_state_at(sl.v[k], scl > 0,
-			                       scl == 1 && proc_fg(cr.v[k].root,
-			                                           cr.v[k].best.pid)
+			sst = session_state_at(sl.v[k], sfg,
+			                       sfg && scl == 1 &&
+			                       proc_fg(cr.v[k].root,
+			                               cr.v[k].best.pid)
 			                       == 1 ? &cr.v[k].best : NULL,
 			                       scx, &ssrc, &swhy);
 			printf(",\"activity_epoch\":%ld,\"state\":\"%s\""
