@@ -265,22 +265,128 @@ sb_key(struct sb *b, size_t base, const char *key)
 	sb_s(b, "\":");
 }
 
+/* Field `key` of `obj` is the JSON literal true. */
+static int
+jtrue(const struct json_parser *jp, int obj, const char *key)
+{
+	int t = dch_json_field(jp, obj, key);
+
+	return t >= 0 && jp->tok[t].kind == JSON_PRIMITIVE &&
+	       jp->tok[t].end - jp->tok[t].start == 4 &&
+	       !strncmp(jp->text + jp->tok[t].start, "true", 4);
+}
+
+/* A GitHub login as the kit's statusOf takes it: ^[A-Za-z0-9-]{1,39}$. */
+static int
+login_ok(const char *s)
+{
+	size_t n = strlen(s);
+
+	return n >= 1 && n <= 39 &&
+	       s[strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	                   "0123456789-")] == '\0';
+}
+
+/* Key `key` of item `i` as a non-negative integer, as statusOf. */
+static void
+key_count(struct sb *o, size_t base, const struct json_parser *jp, int i,
+          const char *key)
+{
+	long long v;
+
+	if (jint(jp, i, key, &v) == 1 && v >= 0)
+	{
+		sb_key(o, base, key);
+		sb_ll(o, v);
+	}
+}
+
+/* Key `key` of item `i` when its string is `a`, `b` or `c` (NULL: none). */
+static void
+key_enum(struct sb *o, size_t base, const struct json_parser *jp, int i,
+         const char *key, const char *a, const char *b, const char *c)
+{
+	char s[32];
+
+	if (jstr(jp, i, key, s, sizeof s) == 1 &&
+	    (!strcmp(s, a) || (b && !strcmp(s, b)) || (c && !strcmp(s, c))))
+	{
+		sb_key(o, base, key);
+		sb_q(o, s);
+	}
+}
+
+/* One open PR of the phone's meta, `{...}` appended to o, keys sorted: the
+** kit's statusOf keys (dch-bridge/prs.mjs, each validated as it does,
+** the rest dropped) among num, repo, title and url. */
+static void
+pr_item(struct sb *o, const struct json_parser *jp, int i, const char *repo,
+        long long num, const char *title, const char *url)
+{
+	char s[64];
+	int a = jcont(jp, i, "approvers", JSON_ARRAY), j, kept = 0;
+	size_t base;
+
+	sb_s(o, "{");
+	base = o->n;
+	key_count(o, base, jp, i, "approvals");
+	for (j = a + 1; a >= 0 && j < jp->tok[a].next && kept < 20;
+	     j = jp->tok[j].next)
+		if (jp->tok[j].kind == JSON_STRING &&
+		    dch_json_decode(jp, j, s, sizeof s) == 0 && login_ok(s))
+		{
+			if (!kept++)
+				sb_key(o, base, "approvers"), sb_s(o, "[");
+			else
+				sb_s(o, ",");
+			sb_q(o, s);
+		}
+	if (kept)
+		sb_s(o, "]");
+	if (jtrue(jp, i, "autoMerge"))
+		sb_key(o, base, "autoMerge"), sb_s(o, "true");
+	key_enum(o, base, jp, i, "ci", "pass", "fail", "pending");
+	key_count(o, base, jp, i, "comments");
+	if (jtrue(jp, i, "draft"))
+		sb_key(o, base, "draft"), sb_s(o, "true");
+	key_enum(o, base, jp, i, "mergeable", "conflict", NULL, NULL);
+	sb_key(o, base, "num");
+	sb_ll(o, num);
+	sb_key(o, base, "repo");
+	sb_q(o, repo);
+	key_enum(o, base, jp, i, "review", "approved", "changes_requested",
+	         "required");
+	key_count(o, base, jp, i, "threads");
+	key_count(o, base, jp, i, "threads_total");
+	sb_key(o, base, "title");
+	sb_q(o, title);
+	sb_key(o, base, "url");
+	sb_q(o, url);
+	sb_s(o, "}");
+}
+
 /* A row's "meta" for the phone, re-encoded from the decoded fields (never
-** dch's raw JSON): only allowlisted pull urls, repo and title cut, at most
-** 50 considered, as Prosper's DchListRow.metaWire. Nothing when nothing
-** survives; meta_epoch only beside a meta. */
+** dch's raw JSON): only allowlisted pull urls, repo and title cut, the PR
+** status keys, at most 50 considered, as Prosper's DchListRow.metaWire;
+** prs.checked and open_total beside them. Nothing when no open pull and
+** no merged count survive (checked or open_total alone do not count);
+** meta_epoch only beside a meta. */
 static void
 meta_wire(struct sb *b, size_t base, const struct json_parser *jp, int meta,
           long long ep)
 {
 	int prs = jcont(jp, meta, "prs", JSON_OBJECT), open, i, seen = 0;
-	long long merged = -1, v;
+	long long merged = -1, checked = -1, total = -1, v;
 	struct sb o = {0};
 
 	if (prs < 0)
 		return;
 	if (jint(jp, prs, "merged", &v) == 1)
 		merged = v < 0 ? 0 : v;
+	if (jint(jp, prs, "checked", &v) == 1 && v > 0)
+		checked = v;
+	if (jint(jp, prs, "open_total", &v) == 1 && v >= 0)
+		total = v;
 	open = jcont(jp, prs, "open", JSON_ARRAY);
 	sb_s(&o, "[");
 	for (i = open + 1; open >= 0 && i < jp->tok[open].next && seen < 50;
@@ -296,21 +402,20 @@ meta_wire(struct sb *b, size_t base, const struct json_parser *jp, int meta,
 		if (jstr(jp, i, "title", title, sizeof title) != 1)
 			title[0] = '\0';
 		cut_scalars(title, 200);
-		sb_s(&o, o.n > 1 ? ",{\"num\":" : "{\"num\":");
-		sb_ll(&o, num);
-		sb_s(&o, ",\"repo\":");
-		sb_q(&o, repo);
-		sb_s(&o, ",\"title\":");
-		sb_q(&o, title);
-		sb_s(&o, ",\"url\":");
-		sb_q(&o, url);
-		sb_s(&o, "}");
+		sb_s(&o, o.n > 1 ? "," : "");
+		pr_item(&o, jp, i, repo, num, title, url);
 	}
 	sb_s(&o, "]");
 	if (!o.bad && (o.n > 2 || merged >= 0))
 	{
 		sb_key(b, base, "meta");
 		sb_s(b, "{\"prs\":{");
+		if (checked >= 0)
+		{
+			sb_s(b, "\"checked\":");
+			sb_ll(b, checked);
+			sb_s(b, ",");
+		}
 		if (merged >= 0)
 		{
 			sb_s(b, "\"merged\":");
@@ -319,6 +424,11 @@ meta_wire(struct sb *b, size_t base, const struct json_parser *jp, int meta,
 		}
 		sb_s(b, "\"open\":");
 		sb_add(b, o.p, o.n);
+		if (total >= 0)
+		{
+			sb_s(b, ",\"open_total\":");
+			sb_ll(b, total);
+		}
 		sb_s(b, "}}");
 		if (ep > 0)
 		{

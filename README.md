@@ -4170,7 +4170,7 @@ at once, and a reset may then lose its frame.
 
 **What the phone gets.** The session list (`dch --ls-json`, re-encoded: name,
 alias, state, agent count, `shells` (count of live background shells, omitted when 0, the same set `--ls-json`'s `shells` lists; #722), `agent` (`claude` or `codex`) when one runs, `cwd` when known, and only GitHub pull-request
-links from `--meta`),
+links from `--meta`; from 1.249.0 (#825) each open pull request also carries the status keys `--ls-json` has, validated as the kit's producer does and dropped when invalid: `approvals`, `approvers` (logins only, at most 20), `autoMerge` (`true` only), `ci` (`pass`, `fail`, `pending`), `comments`, `draft` (`true` only), `mergeable` (`conflict` only), `review` (`approved`, `changes_requested`, `required`), `threads`, `threads_total`, and `prs` carries `checked` and `open_total`),
 a live list for its home screen (polled every 2 s; from 1.221.0 the watch streams share one list run per poll, not one each), attach with resize and
 redraw, kill, rename, and a screen snapshot from the terminal mirror (empty in
 a dch-lite build). An attached connection runs a real `dch -E -f -n <name>`
