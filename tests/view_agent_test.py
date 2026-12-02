@@ -400,6 +400,68 @@ def main():
               ["space"] and views(ev) == [], (rc, o, ev[-3:]))
         safe("detail non-target", ev)
 
+        # --- #833: a footer (a rule, then text) below the dialog -------------
+        # must not retitle it: the list is still the list, the detail pane
+        # still the pane
+        for i, ft in enumerate([["\u2500" * 12, "my status"],
+                                ["\u2500" * 40, "cpu 3%"],
+                                ["\u2594" * 12, "x"]]):
+            n = sess("fl%d" % i, {"version": V, "agents": [
+                ag("l1", "Alpha"), ag("l2", "Beta")],
+                "rows": [SHELL, row("Alpha", "l1"), row("Beta", "l2")]},
+                footer=ft)
+            rc, o, ev = view(n, "l2")
+            check("#833: footer %d below the list: l2, switched" % i,
+                  rc == 0 and is_(o, "switched") and views(ev) == ["l2"],
+                  (rc, o, views(ev)))
+            safe("footer list %d" % i, ev)
+        n = sess("fd", {"version": V, "agents": [ag("l3", "Only agent")],
+                        "rows": [row("Only agent", "l3")]},
+                 footer=["\u2500" * 40, "cpu 3%"])
+        rc, o, ev = view(n, "l3")
+        check("#833: footer below a detail pane, the target: switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["l3"], (rc, o))
+        safe("footer detail target", ev)
+        n = sess("fe", {"version": V, "agents": [ag("l4", "Not shown")],
+                        "rows": [SHELL]}, footer=["\u2500" * 40, "cpu 3%"])
+        rc, o, ev = view(n, "l4")
+        check("#833: footer below a detail pane, not the target: not_listed",
+              rc == 1 and is_(o, "refused", "not_listed") and views(ev) == [],
+              (rc, o, ev[-3:]))
+        safe("footer detail non-target", ev)
+        # a decoy pane streamed above the real one: the last complete pane
+        # wins, whatever the decoy is titled
+        dp = ["\u2594" * 40, "Not shown", "", " Esc to close"]
+        n = sess("fp", {"version": V, "agents": [ag("l5", "Not shown")],
+                        "rows": [SHELL]}, above=dp)
+        rc, o, ev = view(n, "l5")
+        check("#833: a decoy pane above the real one, titled the target: "
+              "not_listed, closed with Space",
+              rc == 1 and is_(o, "refused", "not_listed") and views(ev) == []
+              and [e["text"] for e in ev if e["ev"] == "tasks_close"] ==
+              ["space"], (rc, o, ev[-3:]))
+        safe("decoy pane non-target", ev)
+        n = sess("fq", {"version": V, "agents": [ag("l6", "Only agent")],
+                        "rows": [row("Only agent", "l6")]},
+                 above=["\u2594" * 40, "Other task", "", " Esc to close"],
+                 footer=["\u2500" * 40, "cpu 3%"])
+        rc, o, ev = view(n, "l6")
+        check("#833: a decoy pane above, the real pane, a footer below: "
+              "the real pane wins, switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["l6"],
+              (rc, o, views(ev)))
+        safe("decoy above, footer below", ev)
+        # a rule and text streamed above with no hints row (not a pane) must
+        # not hide the real pane below it
+        n = sess("fr", {"version": V, "agents": [ag("l7", "Only agent")],
+                        "rows": [row("Only agent", "l7")]},
+                 above=["\u2500" * 40, "some output"])
+        rc, o, ev = view(n, "l7")
+        check("#833: a rule and text above the real pane: switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["l7"],
+              (rc, o, views(ev)))
+        safe("rule text above pane", ev)
+
         # --- #832: 2.1.332's sections ----------------------------------------
         # only rows under "Background agents" are agents': the unheaded
         # "Earlier in this session (N)" row past a blank (its text less the
