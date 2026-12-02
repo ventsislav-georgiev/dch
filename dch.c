@@ -3618,7 +3618,8 @@ dch_memdir_undo(char **v, const char *dir)
 
 static char memdir_warn[512];	/* the last memdir_get's warning, "" none */
 
-/* memory_dir_command is set */
+#ifdef HAVE_LIBGHOSTTY_VT
+/* memory_dir_command is set (the agent hold, a full build only) */
 static int
 memdir_on(void)
 {
@@ -3627,6 +3628,7 @@ memdir_on(void)
 	return dch_config_get("memory_dir_command", cmd, sizeof cmd) > 0 &&
 	       cmd[0];
 }
+#endif
 
 /* #823: memory_dir_command's folder for a launch of claude argv v[0..n) as
 ** dch session dname in cwd, into dir[cap]. The Claude name is v's
