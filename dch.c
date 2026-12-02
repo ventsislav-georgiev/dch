@@ -24683,7 +24683,7 @@ main_run(int argc, char **argv)
 		    (!meta_bytes_ok(js, n) || !dch_json_is_object(js)))
 		{
 			fprintf(stderr, "dch: --meta needs one single-line JSON "
-			        "object (at most %d bytes, 1024 tokens), or "
+			        "object (at most %d bytes), or "
 			        "`clear`\n", DCH_META_MAX);
 			return 1;
 		}
