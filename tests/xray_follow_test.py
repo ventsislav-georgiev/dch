@@ -1267,13 +1267,23 @@ def test_follow_slow_cmd():
         j = next((j for j, o in enumerate(ob) if "task" in o and
                   o["task"]["id"] == "r2"), -1)
         # #532: its header the same, as its row deltas (r2 in the reset's
-        # block already when a cadence run landed first)
+        # block already when a cadence run landed first). A run killed at
+        # xcmd's 5 s wall (a loaded box) answers with only a "stopped early"
+        # warn, the tasks block out is that warn's (built-in, source tasks, no r1
+        # row): the next answer's header moved, so it comes whole. The memory
+        # block's own warn (the same wall) is not that (#810)
+        stopped = any(hdr_of(o) == "task" and
+                      "stopped early" in str(o.get("warn", ""))
+                      for o in ob[i + 1:j])
         check("slow command (#468): the new answer comes later as its row "
               "deltas", r6 and j > i + 1 and
               (hdr_of(ob[j - 1]) == "task" and "done" in ob[j + 1]
                if pre[-1:] == ["r2"] else
+               hdr_of(ob[j - 1]) == "task" and "done" in ob[j + 1]
+               if stopped else
                ob[j + 1:j + 2] == [{"task": {"id": "r1", "gone": True}}]),
-              ob[j - 1:j + 2])
+              (stopped, [next((k for k in o if k != "schema"), "?")
+                         for o in ob[j - 2:j + 4]]))
         fl.stop()
 
         # 7. SIGTERM, then SIGKILL, of the follow mid-run: the run's job,
