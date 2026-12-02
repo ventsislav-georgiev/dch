@@ -185,7 +185,8 @@ def main():
                "picker_sort = activity", "detach_key = detach",
                "remote_hosts = ", "focus_resize = true",
                "xray_ring = 2M", "tasks_command = ",
-               "memory_command = ", "define_command = ",
+               "memory_command = ", "memory_dir_command = ",
+               "define_command = ",
                "questions_command = ", "answer_command = ",
                "xray_github = true"])
         r = run("--config", "auto_allow")

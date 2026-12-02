@@ -36,8 +36,11 @@
 #define XCMD_DEF_BODY    2048		/* a definition's body: bytes, */
 #define XCMD_DEF_LINES   20		/* and lines */
 
+/* XCMD_MEMDIR (#823): memory_dir_command, ctx->args after its words, its
+** stdout's first line raw in res->line (no rows); DCH_MEMDIR_WALL_MS
+** (test-only) replaces its wall */
 enum xcmd_kind { XCMD_TASK, XCMD_MEMORY, XCMD_DEFINE, XCMD_QUESTION,
-                 XCMD_ANSWER };
+                 XCMD_ANSWER, XCMD_MEMDIR };
 
 /* What the query knows about the session; NULL reads as "". command is the
 ** config value (dch_config_get("tasks_command", ...)), unsplit. XCMD_DEFINE:
@@ -55,6 +58,8 @@ struct xcmd_ctx
 	const char *harness, *alias;	/* DCH_SESSION_HARNESS / _ALIAS: the
 				** --ls-json values; NULL reads as "" */
 	const char *input;		/* XCMD_ANSWER: stdin's text; else NULL */
+	char *const *args;		/* XCMD_MEMDIR: words after the command's,
+				** NULL-terminated; else NULL */
 };
 
 struct xcmd_result
@@ -68,6 +73,8 @@ struct xcmd_result
 	char err[XCMD_ERR_MAX];		/* stderr's first line, one line */
 	char title[XR_TITLE_MAX * 4 + 1];	/* the {"title":...} line */
 	char warn[XCMD_WARN_MAX];	/* one line for the header, or "" */
+	char line[1025];	/* XCMD_MEMDIR: stdout's first line, as written
+				** (cut at 1024 bytes); else "" */
 };
 
 /* Called with each canonical row line (no newline) as it is read; nonzero
