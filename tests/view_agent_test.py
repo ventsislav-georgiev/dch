@@ -2,7 +2,7 @@
 Claude Code's main view to a subagent (or main) through the /tasks dialog.
 
 Drives tests/fake_claude.py as `claude` with its tasks knob: a "Background"
-list in Claude Code 2.1.322's row layout (shell rows, local agents, the
+list in Claude Code 2.1.332's layout (#832) (shell rows, local agents, the
 "main" leader row while viewing an agent), its transcript stamped with a
 version and its subagents' files on disk. The fake logs every byte it reads.
 Covers: switching to the 2nd and the 3rd subagent behind a shell row (the
@@ -11,10 +11,10 @@ ambiguous, not_listed (no such id, ended, failed, a blocking agent: no key
 at all, its --ls-json row run_in_background false, #792; a label missing from the dialog: from main closed with Esc, from
 viewing-agent with f on main and the detail saying so), prompt_not_empty
 (no byte after the gate), not_claude, main from viewing-agent,
-already_main (Esc), one task straight into its detail pane (the target: f;
-another: Space), a busy Claude, another Claude Code version (no Esc: the
-dialog stays open, detail dialog_open; for main while on main the refusal
-dialog_open), a main row that appears between
+already_main (Esc), rows outside "Background agents" (a Completed row, the
+"Earlier in this session" row; #832), one task straight into its detail pane (the target: f;
+another: Space), a busy Claude, another Claude Code version (refused
+unverified before /tasks, no key at all; #832), a main row that appears between
 the reads (f on it, not Esc), DCH_NO_DETECT, and the text-mode shape.
 #724 (QA 1.200.0): rows painted as icon + name column + facts (and a name
 column cut at 50), a reply's "Background" line above a busy line, only a
@@ -33,7 +33,7 @@ import json, os, re, shutil, signal, stat, subprocess, sys, tempfile, threading,
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
 TAG = str(os.getpid())
-V = "2.1.322"
+V = "2.1.332"
 
 
 def run(*args, timeout=120, env=None):
@@ -400,6 +400,34 @@ def main():
               ["space"] and views(ev) == [], (rc, o, ev[-3:]))
         safe("detail non-target", ev)
 
+        # --- #832: 2.1.332's sections ----------------------------------------
+        # only rows under "Background agents" are agents': the unheaded
+        # "Earlier in this session (N)" row past a blank (its text less the
+        # first word reads as an agent's description) and a "Completed" row
+        # equal to it are not; closed with Esc (no main row)
+        n = sess("sx", {"version": V, "agents": [
+            ag("q1", "Explore"), ag("q2", "in this session (2)")],
+            "rows": [SHELL, row("Explore", "q1"),
+                     row("Earlier in this session (2)", kind="history")]})
+        m = sess("sy", {"version": V, "agents": [
+            ag("q4", "Explore"), ag("q3", "Ship it")],
+            "rows": [row("Explore", "q4"),
+                     row("Ship it", "q3", kind="completed")]})
+        for s_, tgt in ((n, "q2"), (m, "q3")):
+            rc, o, ev = view(s_, tgt)
+            check("#832 %s: a row outside 'Background agents' reading the "
+                  "description: not_listed, closed with Esc" % tgt,
+                  rc == 1 and is_(o, "refused", "not_listed") and
+                  views(ev) == [] and
+                  [e["text"] for e in ev if e["ev"] == "tasks_close"] ==
+                  ["esc"], (rc, o, views(ev)))
+            safe("#832 " + tgt, ev, escs=1)
+        rc, o, ev = view(n, "q1")
+        check("#832: the agent past a shell, above the history row: "
+              "switched", rc == 0 and is_(o, "switched") and
+              views(ev) == ["q1"], (rc, o, views(ev)))
+        safe("#832 q1", ev)
+
         # X9a (#741): one-task detail pane of e2, target e1, same description
         n = sess("xd", {"version": V, "agents": [ag("e1", "Explore"),
                                                   ag("e2", "Explore")],
@@ -485,28 +513,19 @@ def main():
         check("busy Claude: refused busy before /tasks, no key sent",
               rc == 1 and busy_refused(o) and no_keys(ev), (rc, o, ev))
 
-        # --- another version: no Esc, the dialog left open -----------------
+        # --- #832: another version: refused unverified, no key at all ------
+        def unverified(o, v):
+            return is_(o, "refused", "unverified") and \
+                o["detail"] == "Claude Code %s is not %s, the version " \
+                "--view-agent was verified on; no key sent" % (v, V)
         n = sess("vm", {"version": "2.1.300",
                         "agents": [ag("j1", "Hidden"), ag("j2", "Shown")],
                         "rows": [SHELL, row("Shown", "j2")]})
-        rc, o, ev = view(n, "j1")
-        check("version 2.1.300, late refusal: not_listed, detail "
-              "dialog_open (Esc not verified on 2.1.300)",
-              rc == 1 and is_(o, "refused", "not_listed") and
-              "dialog_open (Esc not verified on 2.1.300)" in
-              o.get("detail", ""), (rc, o))
-        check("version mismatch: the dialog left open",
-              not [e for e in ev if e["ev"] == "tasks_close"], ev[-3:])
-        safe("version mismatch", ev, escs=0)
-        n = sess("vm2", {"version": "2.1.300", "agents": [ag("j3", "One")],
-                         "rows": [SHELL, row("One", "j3")]})
-        rc, o, ev = view(n, "main")
-        check("version 2.1.300, main while on main: refused dialog_open, "
-              "the list left open", rc == 1 and
-              is_(o, "refused", "dialog_open") and
-              "Esc not verified on 2.1.300" in o.get("detail", "") and
-              not [e for e in ev if e["ev"] == "tasks_close"], (rc, o))
-        safe("version mismatch on main", ev, escs=0)
+        for tgt in ("j2", "main"):
+            rc, o, ev = view(n, tgt)
+            check("version 2.1.300, %s: refused unverified before /tasks, "
+                  "no key sent" % tgt, rc == 1 and unverified(o, "2.1.300")
+                  and no_keys(ev), (rc, o, [e["ev"] for e in ev][-6:]))
 
         # --- a main row appears between the reads: f, not Esc --------------
         n = sess("ma", {"version": V, "main_after_ms": 3000,
@@ -530,7 +549,7 @@ def main():
         seen = []
         th = threading.Thread(target=lambda: seen.append(until(
             lambda: [x for x in [run("--read", n).stdout]
-                     if "Local agents" in x], 8)))
+                     if "Background agents" in x], 8)))
         th.start()
         rc, o, ev = view(n, "x51", env={"DCH_VIEW_CLOSE_PAUSE_MS": "3000"})
         th.join()
@@ -593,19 +612,19 @@ def main():
               'another agent too', o)
         safe("XI16", ev, escs=1)
 
-        # XI27 (#752): a 124-emoji no-facts row quoted whole, on an
-        # unverified Claude the dialog_open suffix survives, valid UTF-8
+        # XI27 (#752): a 124-emoji no-facts row quoted whole, the close's
+        # "view moved to main" suffix survives (viewing an agent: the main
+        # row), valid UTF-8
         big = "Fix   the bug " + "\U0001F600" * 124
-        n = sess("x27", {"version": "2.1.999", "agents": [
+        n = sess("x27", {"version": V, "main_after_ms": 0, "agents": [
             ag("w1", "Fix"), ag("w2", big)],
             "rows": [dict(row(big, "w2"), meta=[]), SHELL]}, size="300x30")
         rc, o, ev = view(n, "w1")
         dt = o.get("detail", "") if isinstance(o, dict) else ""
-        check("XI27: long row quote whole, dialog_open suffix kept",
-              rc == 1 and big in dt and
+        check("XI27: long row quote whole, 'view moved to main' suffix "
+              "kept", rc == 1 and big in dt and
               "reads as another agent too" in dt and
-              "dialog_open (Esc not verified on 2.1.999)" in dt,
-              (rc, dt[-120:]))
+              dt.endswith("; view moved to main"), (rc, dt[-120:]))
 
         # XI2: a reply heading "Background" above a busy line
         n = sess("x2", {"version": V, "agents": [ag("x21", "Explore"),
@@ -623,7 +642,7 @@ def main():
 
         # XI7: the dialog's shape (rule, title, a row, hints) in output
         # above the composer is not the dialog dch opened
-        decoy = ["─" * 40, "Background", "", "   Local agents (1)",
+        decoy = ["\u2594" * 40, "Background", "", "   Background agents",
                  " ❯ ● Decoy   running", "", " Esc to close"]
 
         def lone_esc(ev):
@@ -720,10 +739,8 @@ def main():
                          "input": {"version": V}}]}})
         rc, o, ev = view(n, "main")
         check("XI3 C2: on 2.1.999 a tool input's version %s does not "
-              "enable Esc: dialog_open" % V, rc == 1 and
-              is_(o, "refused", "dialog_open") and
-              "2.1.999" in o.get("detail", ""), (rc, o))
-        safe("XI3 C2", ev, escs=0)
+              "count: refused unverified, no key" % V, rc == 1 and
+              unverified(o, "2.1.999") and no_keys(ev), (rc, o))
 
         # XI4: a description over the meta's 200-byte cap, shown whole
         asc = "Investigate " + "the flaky login test " * 11

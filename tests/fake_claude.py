@@ -57,7 +57,7 @@ State lives in $FAKE_CLAUDE_DIR:
                     human left it), key_cap (a draft stops growing at
                     that many characters: typed text never lands whole),
                     tasks (#713, read at start for its files: a /tasks
-                    dialog laid out as Claude Code 2.1.322's "Background"
+                    dialog laid out as Claude Code 2.1.332's "Background"
                     list, see TASKS below), norec (no session
                     record, as a Claude Code before them), footer (rows
                     painted below the footer: a status line, a shells
@@ -192,15 +192,18 @@ exit_up = []         # /exit's "Background work is running" prompt, its work
 # the installed one), "agents": [{"id","type","desc","state":"running|done|
 # failed","bg"}] written as <transcript>/subagents files and Agent calls in
 # its transcript ($CONFIG/projects/-fake/<sid>.jsonl), "rows": [{"label",
-# "kind":"shell|agent|completed","id","state","meta"}] the dialog's rows
+# "kind":"shell|agent|completed|history","id","state","meta"}] the dialog's rows
 # below the "main" leader row, which shows while viewing an agent or, with
 # "main_after_ms", that long after the dialog opened (agent rows painted as
 # row_cells: icon, name, facts; "meta" [] leaves the facts column out, so
 # the label shows whole), "view": the agent viewed at start, "shut": /tasks
 # opens nothing (a busy turn queues it), "hints": false leaves the list's
 # "Esc to close" hints row out, "stuck": true ignores Up and Down}.
+# 2.1.332's list: sections apart by a blank line, bare headings ("Shells" only
+# beside other kinds, "Background agents", "Completed"; none for main and for
+# a "history" row, "Earlier in this session (N)").
 # /tasks (immediate: busy too) opens the list, focus on row 0, or with one row while on main that row's detail
-# pane ("<type> › <label>"). List: Up/Down move, f takes main or an agent
+# pane (the frame titled with the label). List: Up/Down move, f takes main or an agent
 # (the view switches) and closes, Enter opens a detail pane, Esc closes, x
 # logs stop. Detail: f takes the agent, Space or Enter close, Left goes
 # back, Esc closes. Outside the dialog Esc or Ctrl-C while viewing an agent
@@ -302,9 +305,9 @@ def facts(meta, w):
 
 
 def row_cells(rows, width):
-    """2.1.322's _o rows (zn's widths): an icon box iconWidth wide and a
+    """2.1.332's yn rows (Wt's widths, as 2.1.322's _o): an icon box iconWidth wide and a
     blank, the label in a name column nameWidth wide (truncate-end) and 3
-    blanks, then the meta joined " · " in a facts column. A Local agents row
+    blanks, then the meta joined " · " in a facts column. A Background agents row
     is {label: description, icon: rk(status), meta: [status, model/effort]}.
     A label that already starts with an icon is painted as given (QA probes
     lay rows out themselves)."""
@@ -348,37 +351,47 @@ def row_cells(rows, width):
 
 
 def tasks_paint():
-    """The dialog in place of the composer: 2.1.322's row layout, a
-    two-column glyph (the focused row's "❯", else blank) and a gap, then the
-    row (row_cells); section headings "<Label> (<n>)" in the same column."""
+    """The dialog in place of the composer: 2.1.332's overlay pane (its "▔"
+    rule) holding the Ye frame, which draws no rule of its own there (the
+    title, its subtitle, a blank), a two-column glyph (the focused row's
+    "❯", else blank) and a gap, then the row (row_cells); sections apart by
+    a blank line, their bare headings in the same column. A detail pane is
+    the same frame titled with the task's label."""
     rows = drows()
+    hints = (tasks() or {}).get("hints", True)
     if dlg == "detail":
         r = rows[ddet] if ddet is not None and ddet < len(rows) else {}
-        return ["─" * 60, " %s \u203a %s" % (
-            "shell" if r.get("kind") == "shell" else "general-purpose",
-            r.get("label", "?")), "  Running", "",
-            " \u2190 to go back \u00b7 Space to close \u00b7 f to foreground"]
+        ag = r.get("kind", "agent") == "agent"
+        return ["\u2594" * 60, " " + r.get("label", "?"),
+                " general-purpose \u00b7 3s" if ag else " running", "",
+                " Prompt", "  p", ""] + ([
+                " \u2190 to go back \u00b7 x to stop \u00b7 " +
+                ("f to foreground \u00b7 " if ag else "") +
+                "Enter/Space to close \u00b7 Esc to close"] if hints else [])
     try:
         width = os.get_terminal_size(0).columns - 2 - 3
     except OSError:
         width = 75
     cells = row_cells(rows, width)
-    out = ["─" * 60, " Background", " %d active" % len(rows), ""]
-    heads = {"shell": "Shells", "agent": "Local agents",
-             "completed": "Completed"}
+    out = ["\u2594" * 60, " Background", " %d active" % len(rows), ""]
+    kinds = set(r.get("kind", "agent") for r in rows) - {"main", "history"}
+    heads = {"shell": "Shells" if len(kinds) > 1 else None,
+             "agent": "Background agents", "completed": "Completed"}
     last = None
     for i, r in enumerate(rows):
         k = r.get("kind", "agent")
-        if k in heads and k != last:
-            n = sum(1 for x in rows if x.get("kind", "agent") == k)
+        if k != last:
             if last is not None:
                 out.append("")
-            out.append("   %s (%d)" % (heads[k], n))
+            if heads.get(k):
+                out.append("   %s" % heads[k])
         last = k
         out.append(" %s %s" % ("\u276f" if i == dfocus else " ", cells[i]))
-    if (tasks() or {}).get("hints", True):
-        out += ["", " \u2191/\u2193 to select \u00b7 Enter to vagent \u00b7 f to "
-                "foreground \u00b7 x to stop \u00b7 Esc to close"]
+    if hints:
+        f = rows[dfocus].get("kind", "agent") == "agent" if rows else False
+        out += ["", " \u2191/\u2193 to navigate \u00b7 x to stop \u00b7 " +
+                ("f to foreground \u00b7 " if f else "") +
+                "Enter to view \u00b7 Esc to close"]
     return out
 
 
@@ -449,7 +462,9 @@ def tasks_key(k):
         tasks_take(rows[dfocus])
     elif k == b"\r" and dfocus < len(rows):
         r = rows[dfocus]
-        if r.get("kind") in ("main", "completed"):
+        if r.get("kind") == "history":
+            log(ev="history", text=r["label"])     # it would expand
+        elif r.get("kind") in ("main", "completed"):
             tasks_take(r)
         else:
             dlg, ddet = "detail", dfocus

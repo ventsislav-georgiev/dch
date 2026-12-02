@@ -12407,18 +12407,19 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 **
 ** `--view-agent <name> <id|main>` makes the Claude Code in a session show
 ** one subagent (or main again) in its main view, by driving the /tasks
-** dialog (2.1.322: immediate, but refused on a busy turn). --say's gate
-** first, the id looked up in the session's subagents (sub_collect) before
-** any key, then "/tasks" and one key at a time, the screen re-read after
-** each: Down/Up to the row whose label is the agent's description (a
+** dialog (2.1.332, #832: immediate, but refused on a busy turn). --say's
+** gate first, the id looked up in the session's subagents (sub_collect)
+** before any key, then "/tasks" and one key at a time, the screen re-read
+** after each: Down/Up to the row whose label is the agent's description (a
 ** label cut with "…" matches as a prefix), then f, which switches the view
-** and closes the dialog. Never Ctrl-C or x (both stop an agent). Esc kills
+** and closes the dialog (Enter only opens the detail pane, f there switches
+** too). Never Ctrl-C or x (both stop an agent). Esc kills
 ** a viewed running agent outside the dialog, so it is sent only to a list
 ** with no "main" leader row (main is the view then), re-read right before
 ** it, and only on the Claude Code version the keys were read from. */
 
 /* bump only after tests/claude_tasks_contract.py passes on the new one */
-#define VA_VERIFIED "2.1.322"
+#define VA_VERIFIED "2.1.332"
 #define VA_ROWS 64
 
 static const char *va_reason;	/* the refusal's code */
@@ -12473,25 +12474,35 @@ va_cpy(char *out, const char *s, size_t n)
 	out[n] = '\0';
 }
 
-/* The /tasks dialog on screen txt: mode 1 its list (the "Background"
-** title on the line under the dialog's "─" rule, the last such on screen
-** and below va_floor, then rows under section headings like "Shells (1)",
-** the focused one led by VA_PTR, down to the hints row, which must read
-** "Esc to close", and no composer on screen), 2 one task's detail pane
-** ("<type> › <description>" with no composer on screen; det = the
-** description), 0 neither. A Local agents row (2.1.322's _o) is the icon
-** box, a blank, the name column padded to its width, 3 blanks, then the
-** facts ("running · opus/medium"); lab keeps all of it (va_match finds
-** where the name ends, a name may hold 3 blanks). */
+/* The /tasks dialog on screen txt (2.1.332's Ye frame): mode 1 its list
+** (the "Background" title on the line under the overlay pane's "▔" rule
+** (2.1.322: the dialog's "─"), the last such on screen and below va_floor, its subtitle down to a blank
+** line, then the rows, sections apart by a blank line and led by bare
+** headings like "Shells", the focused row led by VA_PTR, down to the hints
+** row, which must read "Esc to close", and no composer on screen), 2 one
+** task's detail pane (the same frame titled with the task's description,
+** below va_floor, its hints row read "Esc to close", no composer; det = the
+** title), 0 neither. Only rows under "Background agents" (2.1.322: "Local
+** agents (N)") are agents' (ag); the "Earlier in this session (N)" row and
+** the other unheaded sections come after a blank, so never one. Such a row
+** (2.1.322's _o, 2.1.332's yn) is the icon box, a blank, the name column
+** padded to its width, 3 blanks, then the facts ("running · opus/medium");
+** lab keeps all of it (va_match finds where the name ends, a name may hold
+** 3 blanks). shortcut: a "─" rule inside a detail pane's body would retitle
+** it (va_title then fails: not_listed, closed with Space); a title wrapped
+** past one line reads as cut, so it never matches either. */
 static void
 va_parse(char *txt, struct va_scr *s)
 {
 	static const char *const heads[] = { "Shells", "Monitors", "MCP tasks",
-		"Cloud agents", "Local agents", "Completed", "Dynamic workflows" };
-	char *l, *nx, *e, *end, *det = NULL;
+		"Cloud agents", "Background agents", "Local agents", "Completed",
+		"Dynamic workflows", "Scheduled", "Goal", "Forks", "System tasks" };
+	char *l, *nx, *e, *end;
 	const char *p, *q;
-	size_t w, k, h;
-	int in = 0, rows = 0, rule = 0, sec = 0, at = -1;
+	size_t w, k, h, hl;
+	/* in: 1 the list, 2 it ended, 3 a detail pane, 4 it ended; hd: still
+	** in the list's title block (title, subtitle) */
+	int in = 0, hd = 0, rule = 0, sec = 0, at = -1;
 
 	s->mode = s->n = 0;
 	s->focus = s->top = -1;
@@ -12521,49 +12532,60 @@ va_parse(char *txt, struct va_scr *s)
 			else
 				break;
 		if (!w)
+		{
+			if (in == 1 && hd)
+				hd = 0;		/* the title block is over */
+			else if (in == 1)
+				sec = 0;	/* a gap: the section is over */
 			continue;
+		}
 		/* a reply's "Background" heading has no rule right above it */
 		if (rule && w == 10 && !strncmp(l, "Background", 10))
 		{
 			rule = 0;
 			if ((s->top = at) <= va_floor)
 				continue;	/* there before /tasks: not ours */
-			in = 1, rows = sec = 0;
+			in = hd = 1, sec = 0;
 			s->n = 0;
 			s->focus = -1;
 			continue;
 		}
-		for (k = 0; k + 3 <= w && !strncmp(l + k, "\xe2\x94\x80", 3); k += 3)
-			;
-		rule = k == w && w >= 30;
-		if (in != 1)
+		/* any other title under a rule: maybe one task's detail pane */
+		if (rule && in != 1 && at > va_floor)
 		{
-			if (!in && !det && w > 5 &&
-			    (det = mem_find(l, l + w, " \xe2\x80\xba ", 5)))
-				va_cpy(s->det, det + 5, (size_t)(l + w - det - 5));
+			rule = 0;
+			in = 3;
+			va_cpy(s->det, l, w);
 			continue;
 		}
+		/* the overlay pane's "▔" rule (2.1.332), or the frame's "─" */
+		for (k = 0; k + 3 <= w && (!strncmp(l + k, "\xe2\x94\x80", 3) ||
+		     !strncmp(l + k, "\xe2\x96\x94", 3)); k += 3)
+			;
+		if ((rule = k == w && w >= 30))
+			continue;
+		if (in == 3 && mem_find(l, l + w, "Esc to close", 12))
+			in = 4;		/* the detail pane's hints row */
+		if (in != 1 || hd)
+			continue;
 		if (mem_find(l, l + w, "Esc to close", 12))
 		{
 			in = 2;	/* the hints row: the list is over */
 			continue;
 		}
+		/* a heading: bare (2.1.332) or "<head> (<n>)" (2.1.322) */
 		for (h = 0; h < sizeof heads / sizeof heads[0]; h++)
-			if (!strncmp(l, heads[h], strlen(heads[h])) &&
-			    l[strlen(heads[h])] == ' ' &&
-			    l[strlen(heads[h]) + 1] == '(' && l[w - 1] == ')')
+			if (!strncmp(l, heads[h], hl = strlen(heads[h])) &&
+			    (w == hl || (l[hl] == ' ' && l[hl + 1] == '(' &&
+			                 l[w - 1] == ')')))
 				break;
 		if (h < sizeof heads / sizeof heads[0])
 		{
-			rows = 1;
-			sec = !strcmp(heads[h], "Local agents");
+			sec = !strcmp(heads[h], "Background agents") ||
+			      !strcmp(heads[h], "Local agents");
 			continue;
 		}
 		k = w >= 4 && !strncmp(l, VA_PTR, 4) ? 4 : 0;
-		/* above the first heading only the focused row or "main" */
-		if (!rows && !k && !(w == 4 && !strncmp(l, "main", 4)))
-			continue;
-		rows = 1;
 		if (s->n == VA_ROWS)
 			continue;
 		if (k)
@@ -12583,7 +12605,7 @@ va_parse(char *txt, struct va_scr *s)
 	/* idle turn: the real dialog hides the composer, a decoy streams above it */
 	if (in == 2 && !composer_find(txt, &end))
 		s->mode = 1;
-	else if (det && !composer_find(txt, &end))
+	else if (in == 4 && !composer_find(txt, &end))
 		s->mode = 2;
 }
 
@@ -12837,6 +12859,12 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 	** be told from it, and the Esc it draws would interrupt the turn */
 	if (busy)
 		return va_say("busy", "Claude is mid-turn; try when idle"), -1;
+	/* #832: on another version the close rule may have no Esc, so a list
+	** opened there could be left open: refused before any key */
+	if (!ver || strcmp(ver, VA_VERIFIED))
+		return va_say("unverified", "Claude Code %s is not %s, the version "
+		              "--view-agent was verified on; no key sent",
+		              ver ? ver : "(version unknown)", VA_VERIFIED), -1;
 	va_floor = -1;
 	if (va_read(path, &s) < 0)
 		return va_say(say_code[SAY_NO_SCREEN], "%s",
