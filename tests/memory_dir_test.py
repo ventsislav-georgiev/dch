@@ -372,6 +372,59 @@ def main():
               (fin, got), fin and "exit 1" in fin[-1].get("memory_warn", "")
               and got and got[-1] == ["--resume", rsid])
         run("-k", "rv", timeout=30)
+        # --- #827: a Claude typed into a revived shell: its folder goes
+        # with it when it exits (the shell stays) ---------------------------
+        tsid = str(uuid.uuid4())
+        rec = dict(name="ty", sock_dir=sockdir, alias="", cwd=proj,
+                   argv=["/bin/sh"], started=now - 900, updated=now - 30,
+                   end="", agent=dict(kind="claude", session_id=tsid,
+                                      name="named", name_source="user",
+                                      cwd=proj, launch=[claude]))
+        with open(os.path.join(recdir, "ty.json"), "w") as f:
+            f.write(json.dumps(rec) + "\n")
+        mode("ok")
+        r = run("--revive", "ty", "--no-message", "--json")
+        got = until(lambda: starts("ty"), 20)
+        rcheck("typed into a shell: the flag typed, memory_dir shown "
+               "[got=%r out=%r]" % (got, r.stdout),
+               lambda: got and "--settings" in got[-1] and
+               until(lambda: row("ty").get("memory_dir") == mem, 10))
+        def updated():
+            try:
+                with open(os.path.join(recdir, "ty.json")) as fh:
+                    return json.loads(fh.read()).get("updated", 0)
+            except (OSError, ValueError):
+                return 0
+
+        painted = seen = None
+        if got and not lite:
+            painted = until(lambda: "auto mode on" in
+                            run("--read", "ty").stdout, 15)
+            # the master clears only a Claude its record tick has seen
+            # (rec_probe): /exit right after the paint can beat the tick
+            # (every CI run on Linux did), so wait for a record written
+            # in a later second than the paint, after its probe
+            t = int(time.time()) + 1
+            seen = until(lambda: updated() >= t, 10)
+            run("--send", "ty", "\x15/exit\r")
+
+        def ty_gone():
+            if until(lambda: "memory_dir" not in row("ty") and
+                     row("ty").get("name") == "ty", 20):
+                return True
+            try:
+                with open(os.path.join(fc, "ty.log")) as fh:
+                    evs = [json.loads(l).get("ev") for l in fh]
+            except (OSError, ValueError):
+                evs = []
+            scr = run("--read", "ty").stdout.replace(tmp, "<tmp>")
+            print("    painted=%r tick_after=%r fake_exit=%r row=%r\n"
+                  "    screen tail=%r" % (bool(painted), bool(seen),
+                                          "exit" in evs, row("ty"),
+                                          scr.rstrip()[-400:]))
+            return False
+        rcheck("typed Claude exited: no memory_dir left", ty_gone)
+        run("-k", "ty", timeout=30)
     except Exception:
         traceback.print_exc()
         fails[0] += 1

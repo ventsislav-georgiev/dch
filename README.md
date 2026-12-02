@@ -2778,7 +2778,8 @@ memory_dir_command = ~/bin/my-memory session-dir
   each launch recomputes it from the current name and two relaunches
   never add it twice.
 - **`--ls-json`.** `memory_dir` (after `harness`): the folder given to
-  the session's Claude, left out when none was.
+  the session's Claude, left out when none was. It clears when a Claude
+  typed into a shell (a History resume) exits (1.251.0, #827).
 
 #### Your own open questions (`questions_command`)
 
