@@ -400,6 +400,36 @@ def main():
               ["space"] and views(ev) == [], (rc, o, ev[-3:]))
         safe("detail non-target", ev)
 
+        # --- #833: a footer (a rule, then text) below the dialog -------------
+        # must not retitle it: the list is still the list, the detail pane
+        # still the pane
+        for i, ft in enumerate([["\u2500" * 12, "my status"],
+                                ["\u2500" * 40, "cpu 3%"],
+                                ["\u2594" * 12, "x"]]):
+            n = sess("fl%d" % i, {"version": V, "agents": [
+                ag("l1", "Alpha"), ag("l2", "Beta")],
+                "rows": [SHELL, row("Alpha", "l1"), row("Beta", "l2")]},
+                footer=ft)
+            rc, o, ev = view(n, "l2")
+            check("#833: footer %d below the list: l2, switched" % i,
+                  rc == 0 and is_(o, "switched") and views(ev) == ["l2"],
+                  (rc, o, views(ev)))
+            safe("footer list %d" % i, ev)
+        n = sess("fd", {"version": V, "agents": [ag("l3", "Only agent")],
+                        "rows": [row("Only agent", "l3")]},
+                 footer=["\u2500" * 40, "cpu 3%"])
+        rc, o, ev = view(n, "l3")
+        check("#833: footer below a detail pane, the target: switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["l3"], (rc, o))
+        safe("footer detail target", ev)
+        n = sess("fe", {"version": V, "agents": [ag("l4", "Not shown")],
+                        "rows": [SHELL]}, footer=["\u2500" * 40, "cpu 3%"])
+        rc, o, ev = view(n, "l4")
+        check("#833: footer below a detail pane, not the target: not_listed",
+              rc == 1 and is_(o, "refused", "not_listed") and views(ev) == [],
+              (rc, o, ev[-3:]))
+        safe("footer detail non-target", ev)
+
         # --- #832: 2.1.332's sections ----------------------------------------
         # only rows under "Background agents" are agents': the unheaded
         # "Earlier in this session (N)" row past a blank (its text less the

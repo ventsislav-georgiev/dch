@@ -12550,8 +12550,10 @@ va_parse(char *txt, struct va_scr *s)
 			s->focus = -1;
 			continue;
 		}
-		/* any other title under a rule: maybe one task's detail pane */
-		if (rule && in != 1 && at > va_floor)
+		/* any other title under a rule, before any hints row: maybe one
+		** task's detail pane (a footer's rule and text below the dialog
+		** must not retitle) */
+		if (rule && !in && at > va_floor)
 		{
 			rule = 0;
 			in = 3;
