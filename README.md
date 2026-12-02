@@ -2780,7 +2780,8 @@ memory_dir_command = ~/bin/my-memory session-dir
   never add it twice.
 - **`--ls-json`.** `memory_dir` (after `harness`): the folder given to
   the session's Claude, left out when none was. It clears when a Claude
-  typed into a shell (a History resume) exits (1.251.0, #827), also after a live master restart (1.253.0, #830).
+  typed into a shell (a History resume) exits (1.251.0, #827), also
+  after a live master restart (1.253.0, #830).
 
 #### Your own open questions (`questions_command`)
 
