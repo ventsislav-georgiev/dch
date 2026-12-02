@@ -1144,7 +1144,27 @@ def main():
         meta = {"prs": {"merged": 2, "open": [
             {"url": "https://github.com/o/r/pull/5", "title": "T"},
             {"url": "https://evil.example/o/r/pull/6", "title": "X"},
-            {"url": "https://github.com/o/r/pull/7/files", "title": "Y"}]}}
+            {"url": "https://github.com/o/r/pull/7/files", "title": "Y"},
+            # #825: every status key valid
+            {"url": "https://github.com/o/r/pull/8", "title": "S",
+             "ci": "fail", "review": "changes_requested", "threads": 2,
+             "threads_total": 5, "approvals": 1, "comments": 7,
+             "approvers": ["al-1", "bad login!", "bo"], "draft": True,
+             "mergeable": "conflict", "autoMerge": True, "extra": 1},
+            # #825: every status key invalid
+            {"url": "https://github.com/o/r/pull/9", "title": "N",
+             "ci": "green", "review": "ok", "threads": -1,
+             "threads_total": -2, "approvals": 1.5, "comments": "3",
+             "approvers": [], "draft": False, "mergeable": "clean",
+             "autoMerge": "yes"},
+            {"url": "https://github.com/o/r/pull/10", "title": "M",
+             "ci": "pass", "review": "required", "threads": 0,
+             "approvers": ["u%d" % k for k in range(25)] + [7, "x" * 40],
+             "mergeable": None, "autoMerge": False},
+            {"url": "https://github.com/o/r/pull/11", "title": "E",
+             "approvers": ["", "bad_login", 5], "ci": "pending",
+             "review": "approved"}],
+            "checked": 1700000000, "open_total": 6}}
         r = subprocess.run([DCH, "--meta", "svc-ret", json.dumps(meta)],
                            env=env, capture_output=True, timeout=10)
         # #714: group and group_manual on every row, null when none
@@ -1159,10 +1179,28 @@ def main():
         rows = {x.get("name"): x for x in json.loads(pl)}
         row = rows.get("svc-ret", {})
         check("0x11 rows: meta keeps only github pull urls",
-              r.returncode == 0 and row.get("meta") == {"prs": {
-                  "merged": 2, "open": [{"num": 5, "repo": "o/r",
-                                         "title": "T", "url":
-                                         "https://github.com/o/r/pull/5"}]}})
+              r.returncode == 0 and row.get("meta", {}).get("prs", {}).get(
+                  "open", [{}])[0] == {"num": 5, "repo": "o/r", "title": "T",
+                                       "url": "https://github.com/o/r/pull/5"})
+        want = {"prs": {"checked": 1700000000, "merged": 2, "open": [
+            {"num": 5, "repo": "o/r", "title": "T",
+             "url": "https://github.com/o/r/pull/5"},
+            {"approvals": 1, "approvers": ["al-1", "bo"], "autoMerge": True,
+             "ci": "fail", "comments": 7, "draft": True,
+             "mergeable": "conflict", "num": 8, "repo": "o/r",
+             "review": "changes_requested", "threads": 2, "threads_total": 5,
+             "title": "S", "url": "https://github.com/o/r/pull/8"},
+            {"num": 9, "repo": "o/r", "title": "N",
+             "url": "https://github.com/o/r/pull/9"},
+            {"approvers": ["u%d" % k for k in range(20)], "ci": "pass",
+             "num": 10, "repo": "o/r", "review": "required", "threads": 0,
+             "title": "M", "url": "https://github.com/o/r/pull/10"},
+            {"ci": "pending", "num": 11, "repo": "o/r",
+             "review": "approved", "title": "E",
+             "url": "https://github.com/o/r/pull/11"}],
+            "open_total": 6}}
+        check("#825: 0x11 rows: meta keeps the PR status keys, validated",
+              row.get("meta") == want, row.get("meta"))
         check("#714: 0x11 rows: group and group_manual, the manual Ops",
               rg.returncode == 0 and row.get("group") == "Ops" and
               row.get("group_manual") == "Ops", row)
@@ -1187,6 +1225,25 @@ def main():
               pl == json.dumps(json.loads(pl), sort_keys=True,
                                separators=(",", ":"),
                                ensure_ascii=False).encode())
+        # #825: invalid checked / open_total are dropped; alone they keep
+        # no meta (no open pull, no merged count)
+        for bad, wantm in (
+                ({"checked": 0, "open_total": -1, "merged": 1, "open": []},
+                 {"prs": {"merged": 1, "open": []}}),
+                ({"checked": 1.5, "open_total": "2", "merged": 0},
+                 {"prs": {"merged": 0, "open": []}}),
+                ({"checked": 5, "open_total": 3, "open": []}, None)):
+            subprocess.run([DCH, "--meta", "svc-ret",
+                            json.dumps({"prs": bad})], env=env,
+                           capture_output=True, timeout=10)
+            c = conn(port)
+            send(c, 0x03)
+            t, pl = frame(c)
+            c.close()
+            got = {x.get("name"): x for x in json.loads(pl)}.get(
+                "svc-ret", {}).get("meta")
+            check("#825: 0x11 rows: meta of %r is %r" % (bad, wantm),
+                  got == wantm, got)
 
         # --- #722: "shells", the live background shells' count ------------
         # A "Claude" (a python the sessions record names) with 2 shells
