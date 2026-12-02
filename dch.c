@@ -3684,6 +3684,10 @@ memdir_get(char **v, int n, const char *hint, const char *dname,
 		         "did not run");
 	else if (!res->line[0])
 		;	/* an empty answer: Claude's own folder */
+	else if (!dch_utf8_ok((const unsigned char *)res->line,
+	                      strlen(res->line)))
+		snprintf(memdir_warn, sizeof memdir_warn, "memory_dir_command: "
+		         "not valid UTF-8: %.300s", res->line);
 	else if (res->line[0] != '/' || lstat(res->line, &st) != 0 ||
 	         !S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
 	         strlen(res->line) >= cap)
@@ -11068,7 +11072,8 @@ ag_relaunch(struct agent *a)
 			snprintf(a->mwarn, sizeof a->mwarn, "memory_dir_command: "
 			         "the master did not take the folder");
 	}
-	else if ((m = strdup(a->rmsg)) &&
+	/* a Claude whose resume_argv fails (no memory) stays nv = NULL (#826) */
+	else if (a->codex && (m = strdup(a->rmsg)) &&
 	         (nv = calloc((size_t)a->argc + 7 + 2 * (size_t)cx_ncfg,
 		                     sizeof *nv)))
 		nc = dch_codex_resume(a->argv, a->argc, a->tok, a->id, a->cwd, m,

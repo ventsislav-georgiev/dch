@@ -936,7 +936,9 @@ xc_one(struct xc_run *r, const char *s, size_t n)
 	if (r->kind == XCMD_MEMDIR)
 	{
 		/* #823: the first line only, raw; the caller checks it */
-		if (r->first)
+		if (r->first && memchr(s, '\0', n))	/* #826: not cut at the NUL */
+			snprintf(r->res->line, sizeof r->res->line, "(NUL byte)");
+		else if (r->first)
 			snprintf(r->res->line, sizeof r->res->line, "%.*s",
 			         (int)(n < sizeof r->res->line ? n
 			               : sizeof r->res->line - 1), s);
