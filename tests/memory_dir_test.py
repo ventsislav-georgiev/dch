@@ -432,6 +432,63 @@ def main():
             return False
         rcheck("typed Claude exited: no memory_dir left", ty_gone)
         run("-k", "ty", timeout=30)
+        # --- #830: the same across a live master restart (the new master
+        # re-reads the folder from .memdir and must still clear it) ---------
+        tsid = str(uuid.uuid4())
+        rec["name"] = "tr"
+        rec["agent"]["session_id"] = tsid
+        with open(os.path.join(recdir, "tr.json"), "w") as f:
+            f.write(json.dumps(rec) + "\n")
+        r = run("--revive", "tr", "--no-message", "--json")
+        got = until(lambda: starts("tr"), 20)
+        rcheck("typed, then a live restart: memory_dir shown [got=%r]" % got,
+               lambda: got and until(
+                   lambda: row("tr").get("memory_dir") == mem, 10))
+        v0 = row("tr").get("version")
+        rr = run("--restart", "tr", timeout=60)
+        up = until(lambda: row("tr").get("memory_dir") == mem, 20)
+        rcheck("live restart keeps memory_dir [rc=%r err=%r row=%r]" %
+               (rr.returncode, rr.stderr, row("tr")), lambda: up)
+
+        def updated_tr():
+            try:
+                with open(os.path.join(recdir, "tr.json")) as fh:
+                    return json.loads(fh.read()).get("updated", 0)
+            except (OSError, ValueError):
+                return 0
+
+        seen = None
+        if got and up and not lite:
+            until(lambda: "auto mode on" in run("--read", "tr").stdout, 15)
+            t = int(time.time()) + 1
+            seen = until(lambda: updated_tr() >= t, 10)
+            run("--send", "tr", "\x15/exit\r")
+
+        def tr_gone():
+            if until(lambda: "memory_dir" not in row("tr") and
+                     row("tr").get("name") == "tr", 20):
+                return True
+            print("    tick_after=%r row=%r ver0=%r screen tail=%r" %
+                  (bool(seen), row("tr"), v0,
+                   run("--read", "tr").stdout.replace(tmp, "<tmp>")
+                   .rstrip()[-400:]))
+            return False
+        rcheck("typed Claude exited after a live restart: no memory_dir "
+               "left", tr_gone)
+        run("-k", "tr", timeout=30)
+        # a spawned Claude (the child IS the Claude) is never cleared by
+        # a live restart, however many record ticks follow
+        r, got = spawn("sp", "--name", "x")
+        rcheck("spawned Claude: memory_dir shown [got=%r]" % got,
+               lambda: until(lambda: row("sp").get("memory_dir") == mem, 10))
+        run("--restart", "sp", timeout=60)
+        t = int(time.time()) + 1
+        until(lambda: recorded("sp").get("updated", 0) >= t, 10)
+        time.sleep(1.5)
+        rcheck("spawned Claude: memory_dir kept across a live restart "
+               "[row=%r]" % row("sp"),
+               lambda: row("sp").get("memory_dir") == mem)
+        run("-k", "sp", timeout=30)
     except Exception:
         traceback.print_exc()
         fails[0] += 1

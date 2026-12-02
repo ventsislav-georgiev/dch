@@ -1155,7 +1155,7 @@ rec_probe(void)
 		rec_ag = a;
 		if (mem_dir[0])	/* #823: dch's own flag is never recorded */
 			dch_memdir_undo(rec_ag.launch, mem_dir);
-		if (mem_typed)
+		if (mem_typed && a.pid != the_pty.pid)	/* #830: under a shell */
 			mem_typed = 2;
 		free(rec_seed);
 		rec_seed = NULL;
@@ -5703,6 +5703,8 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 		mem_dir[r > 0 ? r : 0] = '\0';
 		if (fd >= 0)
 			close(fd);
+		/* #830: unknown whether typed; rec_probe settles it */
+		mem_typed = mem_dir[0] != '\0';
 	}
 	dch_bridge_start(argv, resume.valid, the_pty.fd, s, statusfd);
 	rec_init(resume.valid);
