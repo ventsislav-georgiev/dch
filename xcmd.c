@@ -938,10 +938,12 @@ xc_one(struct xc_run *r, const char *s, size_t n)
 		/* #823: the first line only, raw; the caller checks it */
 		if (r->first && memchr(s, '\0', n))	/* #826: not cut at the NUL */
 			snprintf(r->res->line, sizeof r->res->line, "(NUL byte)");
+		/* #829: never cut, a cut could name its parent folder */
+		else if (r->first && n >= sizeof r->res->line)
+			snprintf(r->res->line, sizeof r->res->line,
+			         "(too long: %zu bytes)", n);
 		else if (r->first)
-			snprintf(r->res->line, sizeof r->res->line, "%.*s",
-			         (int)(n < sizeof r->res->line ? n
-			               : sizeof r->res->line - 1), s);
+			snprintf(r->res->line, sizeof r->res->line, "%.*s", (int)n, s);
 		r->first = 0;
 		return;
 	}
