@@ -35,6 +35,12 @@ if mode == "sleep":
 if mode == "nul":
     sys.stdout.buffer.write(os.fsencode(os.path.join(d, "mem")) + b"\0junk\n")
     sys.exit(0)
+if mode == "long":      # #829: past xcmd's 1024 bytes, a dir at the cut
+    sys.stdout.write(os.path.join(d, "mem") + "/" * 1100 + "x\n")
+    sys.exit(0)
+if mode == "huge":      # #829: a first line past XCMD_LINE_MAX, then a dir
+    sys.stdout.write("x" * 70000 + "\n" + os.path.join(d, "mem") + "\n")
+    sys.exit(0)
 if mode == "badutf8":
     sys.stdout.buffer.write(os.path.join(os.fsencode(d), b"bad\xff") + b"\n")
     sys.exit(0)
@@ -310,7 +316,8 @@ def main():
                 ("rel", "not an absolute path"),
                 ("link", "not an absolute path"),
                 ("file", "not an absolute path"),
-                ("nul", "not an absolute path")]   # #826 NIT-XI69
+                ("nul", "not an absolute path"),   # #826 NIT-XI69
+                ("long", "(too long"), ("huge", "lines skipped")]  # #829
         try:    # #826 LOW-XI67: a folder name that is not UTF-8
             os.mkdir(os.path.join(os.fsencode(hk), b"bad\xff"))
             rows.append(("badutf8", "not valid UTF-8"))
