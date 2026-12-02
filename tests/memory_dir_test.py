@@ -98,6 +98,15 @@ def main():
         if not cond:
             fails[0] += 1
 
+    lite = run("--build").stdout.strip() == "lite"   # no agent relaunch
+
+    def rcheck(msg, fn):
+        """A row that needs an agent relaunch: dch-lite has none."""
+        if lite:
+            print("  skip %s (dch-lite: no agent relaunch)" % msg)
+        else:
+            check(msg, fn())
+
     def config(on):
         with open(cfg, "w") as f:
             f.write("memory_dir_command = %s\n" % hook if on else "")
@@ -134,6 +143,8 @@ def main():
                            text=True, timeout=30)
         got = until(lambda: starts(name), 15)
         until(lambda: sid_of(name), 15)
+        # the relaunch types /exit only into a painted composer
+        until(lambda: lite or "auto mode on" in run("--read", name).stdout, 15)
         return r, (got[-1] if got else None)
 
     def sid_of(name):
@@ -155,6 +166,8 @@ def main():
     ver = [1]
 
     def restart(name):
+        if lite:
+            return subprocess.CompletedProcess([], 0, "", ""), [], {}
         # a new claude version: --include-agents relaunches only then
         ver[0] += 1
         with open(os.path.join(fc, "version"), "w") as f:
@@ -209,27 +222,27 @@ def main():
         sid = sid_of("s1")
         r, got, fin = restart("s1")
         c = calls()
-        check("relaunch: one --settings, after the token [got=%r out=%r "
+        rcheck("relaunch: one --settings, after the token [got=%r out=%r "
               "err=%r]" % (got, r.stdout, r.stderr),
-              got == ["--settings", J, "--resume", sid, "--name", "x"])
-        check("relaunch: recomputed (one call) [%r]" % c,
-              c == [["--session", "x", "--dch", "s1", "--cwd", proj]])
+              lambda: (got == ["--settings", J, "--resume", sid, "--name", "x"]))
+        rcheck("relaunch: recomputed (one call) [%r]" % c,
+              lambda: (c == [["--session", "x", "--dch", "s1", "--cwd", proj]]))
         r, got, fin = restart("s1")
         calls()
-        check("second relaunch: still one --settings [got=%r]" % got,
-              got is not None and got.count("--settings") == 1)
+        rcheck("second relaunch: still one --settings [got=%r]" % got,
+              lambda: (got is not None and got.count("--settings") == 1))
         ci = json.loads(run("--cmd", "s1").stdout or "{}")
         time.sleep(1)
         rec = recorded("s1")
-        check("relaunch: --cmd, History argv and launch clean [%r %r]" %
+        rcheck("relaunch: --cmd, History argv and launch clean [%r %r]" %
               (ci.get("argv"), rec.get("agent")),
-              rec and "autoMemoryDirectory" not in flat(ci.get("argv")) and
+              lambda: (rec and "autoMemoryDirectory" not in flat(ci.get("argv")) and
               "autoMemoryDirectory" not in flat(rec.get("argv")) and
               "autoMemoryDirectory" not in flat(
                   (rec.get("agent") or {}).get("launch")) and
-              (rec.get("agent") or {}).get("launch"))
-        check("relaunch: --ls-json memory_dir kept",
-              row("s1").get("memory_dir") == mem)
+              (rec.get("agent") or {}).get("launch")))
+        rcheck("relaunch: --ls-json memory_dir kept",
+              lambda: (row("s1").get("memory_dir") == mem))
 
         # --- a rename between launches: the new name ------------------------
         with open(os.path.join(fc, "u1.ctl"), "w") as f:
@@ -238,17 +251,17 @@ def main():
         time.sleep(1)
         r, got, fin = restart("u1")
         c = calls()
-        check("rename: the relaunch takes the new name [%r got=%r]" %
-              (c, got), c == [["--session", "renamed", "--dch", "u1",
+        rcheck("rename: the relaunch takes the new name [%r got=%r]" %
+              (c, got), lambda: (c == [["--session", "renamed", "--dch", "u1",
                                "--cwd", proj]] and
-              got == ["--settings", J, "--resume", sid])
+              got == ["--settings", J, "--resume", sid]))
         with open(os.path.join(fc, "u1.ctl"), "w") as f:
             json.dump({"peer": {"name": "auto", "nameSource": "derived"}}, f)
         time.sleep(1)
         r, got, fin = restart("u1")
-        check("derived name: no call, no flag [got=%r]" % got,
-              calls() == [] and got == ["--resume", sid] and
-              "memory_dir" not in row("u1"))
+        rcheck("derived name: no call, no flag [got=%r]" % got,
+              lambda: (calls() == [] and got == ["--resume", sid] and
+              "memory_dir" not in row("u1")))
         run("-k", "u1", timeout=30)
 
         # --- inline JSON merged, the user's key wins, a file skipped --------
@@ -276,13 +289,13 @@ def main():
               got == ["--settings", sf, "--name", "j"] and
               "memory_dir" not in row("j4"))
         r, got, fin = restart("j4")
-        check("a file --settings: memory_warn on the relaunch [%r]" % fin,
-              "not injected" in fin.get("memory_warn", "") and
-              got.count("--settings") == 1)
+        rcheck("a file --settings: memory_warn on the relaunch [%r]" % fin,
+              lambda: ("not injected" in fin.get("memory_warn", "") and
+              got.count("--settings") == 1))
         r, got, fin = restart("j1")
-        check("merged relaunch: one key, History clean [got=%r]" % got,
-              flat(got).count("autoMemoryDirectory") == 1 and
-              "autoMemoryDirectory" not in flat(recorded("j1").get("argv")))
+        rcheck("merged relaunch: one key, History clean [got=%r]" % got,
+              lambda: (flat(got).count("autoMemoryDirectory") == 1 and
+              "autoMemoryDirectory" not in flat(recorded("j1").get("argv"))))
         for n in ("j1", "j2", "j3", "j4"):
             run("-k", n, timeout=30)
 
@@ -299,18 +312,18 @@ def main():
                   (m, got, r.returncode, dt), got == ["--name", "f"] and
                   r.returncode == 0 and "memory_dir" not in row("f" + m))
             r, got, fin = restart("f" + m)
-            check("%s: the relaunch goes on, memory_warn [%r]" % (m, fin),
-                  fin.get("result") == "ok" and
+            rcheck("%s: the relaunch goes on, memory_warn [%r]" % (m, fin),
+                  lambda: (fin.get("result") == "ok" and
                   want in fin.get("memory_warn", "") and
-                  "--settings" not in got)
+                  "--settings" not in got))
             run("-k", "f" + m, timeout=30)
         mode("empty")
         r, got = spawn("fe", "--name", "f")
         check("an empty answer: no flag, no warning [got=%r]" % got,
               got == ["--name", "f"])
         r, got, fin = restart("fe")
-        check("an empty answer: no memory_warn [%r]" % fin,
-              fin.get("result") == "ok" and "memory_warn" not in fin)
+        rcheck("an empty answer: no memory_warn [%r]" % fin,
+              lambda: (fin.get("result") == "ok" and "memory_warn" not in fin))
         run("-k", "fe", timeout=30)
         mode("ok")
         calls()
