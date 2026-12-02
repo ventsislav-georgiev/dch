@@ -12502,7 +12502,8 @@ va_parse(char *txt, struct va_scr *s)
 	size_t w, k, h, hl;
 	/* in: 1 the list, 2 it ended, 3 a detail pane, 4 it ended; hd: still
 	** in the list's title block (title, subtitle) */
-	int in = 0, hd = 0, rule = 0, sec = 0, at = -1;
+	int in = 0, hd = 0, rule = 0, sec = 0, at = -1, pv = 0;
+	char pdet[VA_LAB];	/* the last complete pane's title, while pv */
 
 	s->mode = s->n = 0;
 	s->focus = s->top = -1;
@@ -12553,9 +12554,11 @@ va_parse(char *txt, struct va_scr *s)
 		/* any other title under a rule, before any hints row: maybe one
 		** task's detail pane (a footer's rule and text below the dialog
 		** must not retitle) */
-		if (rule && !in && at > va_floor)
+		if (rule && (!in || in == 4 || (in == 3 && pv)) && at > va_floor)
 		{
 			rule = 0;
+			if (in == 4)	/* keep the complete pane until this one is */
+				memcpy(pdet, s->det, sizeof pdet), pv = 1;
 			in = 3;
 			va_cpy(s->det, l, w);
 			continue;
@@ -12567,7 +12570,7 @@ va_parse(char *txt, struct va_scr *s)
 		if ((rule = k == w && w >= 30))
 			continue;
 		if (in == 3 && mem_find(l, l + w, "Esc to close", 12))
-			in = 4;		/* the detail pane's hints row */
+			in = 4, pv = 0;	/* the detail pane's hints row */
 		if (in != 1 || hd)
 			continue;
 		if (mem_find(l, l + w, "Esc to close", 12))
@@ -12604,6 +12607,8 @@ va_parse(char *txt, struct va_scr *s)
 		}
 		va_cpy(s->lab[s->n++], p, (size_t)(q - p));
 	}
+	if (in == 3 && pv)	/* a retitle with no hints row: not a pane */
+		memcpy(s->det, pdet, sizeof pdet), in = 4;
 	/* idle turn: the real dialog hides the composer, a decoy streams above it */
 	if (in == 2 && !composer_find(txt, &end))
 		s->mode = 1;

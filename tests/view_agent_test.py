@@ -429,6 +429,28 @@ def main():
               rc == 1 and is_(o, "refused", "not_listed") and views(ev) == [],
               (rc, o, ev[-3:]))
         safe("footer detail non-target", ev)
+        # a decoy pane streamed above the real one: the last complete pane
+        # wins, whatever the decoy is titled
+        dp = ["\u2594" * 40, "Not shown", "", " Esc to close"]
+        n = sess("fp", {"version": V, "agents": [ag("l5", "Not shown")],
+                        "rows": [SHELL]}, above=dp)
+        rc, o, ev = view(n, "l5")
+        check("#833: a decoy pane above the real one, titled the target: "
+              "not_listed, closed with Space",
+              rc == 1 and is_(o, "refused", "not_listed") and views(ev) == []
+              and [e["text"] for e in ev if e["ev"] == "tasks_close"] ==
+              ["space"], (rc, o, ev[-3:]))
+        safe("decoy pane non-target", ev)
+        n = sess("fq", {"version": V, "agents": [ag("l6", "Only agent")],
+                        "rows": [row("Only agent", "l6")]},
+                 above=["\u2594" * 40, "Other task", "", " Esc to close"],
+                 footer=["\u2500" * 40, "cpu 3%"])
+        rc, o, ev = view(n, "l6")
+        check("#833: a decoy pane above, the real pane, a footer below: "
+              "the real pane wins, switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["l6"],
+              (rc, o, views(ev)))
+        safe("decoy above, footer below", ev)
 
         # --- #832: 2.1.332's sections ----------------------------------------
         # only rows under "Background agents" are agents': the unheaded
