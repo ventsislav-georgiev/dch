@@ -372,6 +372,30 @@ def main():
               (fin, got), fin and "exit 1" in fin[-1].get("memory_warn", "")
               and got and got[-1] == ["--resume", rsid])
         run("-k", "rv", timeout=30)
+        # --- #827: a Claude typed into a revived shell: its folder goes
+        # with it when it exits (the shell stays) ---------------------------
+        tsid = str(uuid.uuid4())
+        rec = dict(name="ty", sock_dir=sockdir, alias="", cwd=proj,
+                   argv=["/bin/sh"], started=now - 900, updated=now - 30,
+                   end="", agent=dict(kind="claude", session_id=tsid,
+                                      name="named", name_source="user",
+                                      cwd=proj, launch=[claude]))
+        with open(os.path.join(recdir, "ty.json"), "w") as f:
+            f.write(json.dumps(rec) + "\n")
+        mode("ok")
+        r = run("--revive", "ty", "--no-message", "--json")
+        got = until(lambda: starts("ty"), 20)
+        rcheck("typed into a shell: the flag typed, memory_dir shown "
+               "[got=%r out=%r]" % (got, r.stdout),
+               lambda: got and "--settings" in got[-1] and
+               until(lambda: row("ty").get("memory_dir") == mem, 10))
+        if got and not lite:
+            until(lambda: "auto mode on" in run("--read", "ty").stdout, 15)
+            run("--send", "ty", "\x15/exit\r")
+        rcheck("typed Claude exited: no memory_dir left",
+               lambda: until(lambda: "memory_dir" not in row("ty") and
+                             row("ty").get("name") == "ty", 20))
+        run("-k", "ty", timeout=30)
     except Exception:
         traceback.print_exc()
         fails[0] += 1

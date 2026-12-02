@@ -262,6 +262,8 @@ static char **cur_argv;
 ** client's DCH_MEMDIR, a relaunch's MSG_RESPAWN 'm'), in the child's argv
 ** only; "" none. Also what the record's launch argv is cleaned of. */
 static char mem_dir[PATH_MAX];
+static void memdir_side(char **argv, int force);
+static int mem_typed;	/* mem_dir was typed into a shell: 1 until its agent is seen, 2 seen (#827) */
 static int cur_argv_owned, dch_argv_owned;
 /* dch_argv[0..argv_prefix) is "<exe> --master-of <sock> --": the part a
 ** respawn keeps when it rewrites the inner command for the next live
@@ -1153,6 +1155,8 @@ rec_probe(void)
 		rec_ag = a;
 		if (mem_dir[0])	/* #823: dch's own flag is never recorded */
 			dch_memdir_undo(rec_ag.launch, mem_dir);
+		if (mem_typed)
+			mem_typed = 2;
 		free(rec_seed);
 		rec_seed = NULL;
 	}
@@ -1160,6 +1164,12 @@ rec_probe(void)
 	{
 		free(rec_ag.launch);
 		memset(&rec_ag, 0, sizeof rec_ag);
+		if (mem_typed == 2)	/* #827: the typed Claude quit */
+		{
+			mem_typed = 0;
+			mem_dir[0] = '\0';
+			memdir_side(NULL, 0);
+		}
 	}
 	/* a stopped or gone agent no longer holds the ring's pause; a Codex
 	** holds it too (its corpus is its rollout: X-ray 7.4) */
@@ -4622,8 +4632,12 @@ do_respawn(struct client *p, const unsigned char *req, unsigned int len)
 		if (len < 2 || req[len - 1] != '\0' || len - 1 > sizeof mem_dir)
 			return queue_status(p, MSG_ACK, DCH_ST_ERR);
 		memcpy(mem_dir, req + 1, len - 1);
+		mem_typed = 0;
 		if (the_pty.fd >= 0 && !respawn_armed)
+		{
+			mem_typed = mem_dir[0] != '\0';
 			memdir_side(NULL, 1);
+		}
 		return queue_status(p, MSG_ACK, DCH_ST_OK);
 	}
 	else if ((op != 'h' && op != 'c') || len != 1)
