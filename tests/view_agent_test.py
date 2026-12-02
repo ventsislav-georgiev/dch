@@ -451,6 +451,16 @@ def main():
               rc == 0 and is_(o, "switched") and views(ev) == ["l6"],
               (rc, o, views(ev)))
         safe("decoy above, footer below", ev)
+        # a rule and text streamed above with no hints row (not a pane) must
+        # not hide the real pane below it
+        n = sess("fr", {"version": V, "agents": [ag("l7", "Only agent")],
+                        "rows": [row("Only agent", "l7")]},
+                 above=["\u2500" * 40, "some output"])
+        rc, o, ev = view(n, "l7")
+        check("#833: a rule and text above the real pane: switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["l7"],
+              (rc, o, views(ev)))
+        safe("rule text above pane", ev)
 
         # --- #832: 2.1.332's sections ----------------------------------------
         # only rows under "Background agents" are agents': the unheaded
