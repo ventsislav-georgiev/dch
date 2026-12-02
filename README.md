@@ -2760,7 +2760,8 @@ memory_dir_command = ~/bin/my-memory session-dir
   shell), in its own process group, 5 s at most, then SIGTERM and
   SIGKILL. Its first output line is the folder: taken only as an
   absolute path to an existing directory you own, not a symlink. An
-  empty line: no folder.
+  empty line: no folder. An answer that is not valid UTF-8 or whose first
+  line holds a NUL byte is not taken (1.250.0, #826).
 - **Never blocking.** A failure (an exit other than 0, a timeout, a
   signal, a path not taken) launches without the folder and is traced;
   `--restart --json` and `--revive --json` say it in the result line's

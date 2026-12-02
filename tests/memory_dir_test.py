@@ -31,7 +31,13 @@ if mode == "fail":
     sys.stderr.write("no folder\n")
     sys.exit(1)
 if mode == "sleep":
-    time.sleep(3)
+    time.sleep(8)
+if mode == "nul":
+    sys.stdout.buffer.write(os.fsencode(os.path.join(d, "mem")) + b"\0junk\n")
+    sys.exit(0)
+if mode == "badutf8":
+    sys.stdout.buffer.write(os.path.join(os.fsencode(d), b"bad\xff") + b"\n")
+    sys.exit(0)
 print({"ok": os.path.join(d, "mem"), "empty": "", "rel": "rel/mem",
        "link": os.path.join(d, "link"), "file": os.path.join(d, "afile")
        }.get(mode, ""))
@@ -83,7 +89,7 @@ def main():
     cfg = os.path.join(tmp, "config")
     os.environ.update(HOME=home, XDG_RUNTIME_DIR=tmp, XDG_STATE_HOME=state,
                       FAKE_CLAUDE_DIR=fc, DCH_RECORD_MS="300",
-                      DCH_CONFIG=cfg, DCH_MEMDIR_WALL_MS="1000",
+                      DCH_CONFIG=cfg, DCH_MEMDIR_WALL_MS="4000",
                       PATH=bindir + os.pathsep + os.environ["PATH"],
                       DCH_AGENT_STEP_MS="20000", DCH_LOGIN_ENV="0",
                       DCH_NO_GITHUB="1")
@@ -300,10 +306,17 @@ def main():
             run("-k", n, timeout=30)
 
         # --- failures: the launch goes on without it, the warning said -----
-        for m, want in (("fail", "exit 1"), ("sleep", "stopped early"),
-                        ("rel", "not an absolute path"),
-                        ("link", "not an absolute path"),
-                        ("file", "not an absolute path")):
+        rows = [("fail", "exit 1"), ("sleep", "stopped early"),
+                ("rel", "not an absolute path"),
+                ("link", "not an absolute path"),
+                ("file", "not an absolute path"),
+                ("nul", "not an absolute path")]   # #826 NIT-XI69
+        try:    # #826 LOW-XI67: a folder name that is not UTF-8
+            os.mkdir(os.path.join(os.fsencode(hk), b"bad\xff"))
+            rows.append(("badutf8", "not valid UTF-8"))
+        except OSError as e:    # macOS APFS: EILSEQ
+            print("  skip badutf8 (cannot make the folder: %s)" % e)
+        for m, want in rows:
             mode(m)
             t0 = time.time()
             r, got = spawn("f" + m, "--name", "f")
