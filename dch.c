@@ -322,6 +322,9 @@ const struct dch_conf config_keys[] = {
 	  "X-ray's task list from a command; empty: the agent's own" },
 	{ "memory_command", 0, "", NULL,
 	  "X-ray's memory list from a command; empty: the agent's own" },
+	/* #823: each named Claude launch's auto-memory folder */
+	{ "memory_dir_command", 0, "", NULL,
+	  "A named Claude's memory folder from a command; empty: Claude's own" },
 	/* #405: a ref the transcripts do not define, from a command */
 	{ "define_command", 0, "", NULL,
 	  "X-ray's definition of a ref from a command; empty: none" },
@@ -3125,7 +3128,8 @@ end_session(const char *name, const char *mark)
 	/* #818: the title, version and auto-allow sidecars too; the master
 	** is gone, nothing reads them (a gone .ver is how --send tells an
 	** ended session). */
-	static const char *const more[] = { ".title", ".ver", ".allowed" };
+	static const char *const more[] = { ".title", ".ver", ".allowed",
+	                                    ".memdir" };
 	for (size_t mi = 0; mi < sizeof more / sizeof more[0]; mi++)
 		if (snprintf(side, sizeof side, "%s/%s.sock%s", sock_dir, name,
 		             more[mi]) > 0)
@@ -3493,18 +3497,249 @@ wall_ms(void)
 	return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
 }
 
+/* ---- per-session memory folder (#823) ---------------------------------- */
+
+/* The index of the entry holding the value of claude's last --settings
+** after tok, before a bare --; *eq 1 for --settings=<value>. -1: none.
+** shortcut: an option value that reads "--settings" counts as one, as
+** dch_claude_strip's table does not know every option; upgrade when one
+** turns up. */
+static int
+memdir_settings(char **v, int n, int tok, int *eq)
+{
+	int k, at = -1;
+
+	for (k = tok + 1; k < n && strcmp(v[k], "--") != 0; k++)
+		if (strcmp(v[k], "--settings") == 0 && k + 1 < n)
+			at = ++k, *eq = 0;
+		else if (strncmp(v[k], "--settings=", 11) == 0)
+			at = k, *eq = 1;
+	return at;
+}
+
+/* "\"autoMemoryDirectory\":<dir as a JSON string>", malloc'd; NULL */
+static char *
+memdir_pair(const char *dir)
+{
+	size_t ql = strlen(dir) * 6 + 3;
+	char *q = malloc(ql), *o = NULL;
+
+	if (q && dch_json_quote(q, ql, dir) != (size_t)-1 &&
+	    asprintf(&o, "\"autoMemoryDirectory\":%s", q) < 0)
+		o = NULL;
+	free(q);
+	return o;
+}
+
+int
+dch_memdir_argv(char **v, int n, const char *dir, char **out, char **heap,
+                const char **why)
+{
+	int tok = dch_claude_tok(v, n), at, eq = 0, k, m = 0;
+	struct json_parser p;
+	char *kv, *c, *s = NULL;
+	const char *val;
+
+	*heap = NULL;
+	*why = NULL;
+	memcpy(out, v, (size_t)n * sizeof *out);
+	out[n] = NULL;
+	if (tok >= n || !*dir)
+		return n;
+	if (!(kv = memdir_pair(dir)))
+	{
+		*why = "out of memory";
+		return n;
+	}
+	if ((at = memdir_settings(v, n, tok, &eq)) < 0)
+	{
+		/* after the token: a trailing `-- <prompt>` would swallow it */
+		if (asprintf(&s, "{%s}", kv) < 0)
+			s = NULL, *why = "out of memory";
+		else
+		{
+			for (k = 0; k <= tok; k++)
+				out[m++] = v[k];
+			out[m++] = "--settings";
+			out[m++] = s;
+			for (; k < n; k++)
+				out[m++] = v[k];
+			out[m] = NULL;
+			n = m;
+		}
+		free(kv);
+		*heap = s;
+		return n;
+	}
+	val = v[at] + (eq ? 11 : 0);
+	if (dch_json_parse(&p, val) != 0 || p.tok[0].kind != JSON_OBJECT)
+		*why = "claude's --settings is no inline JSON object (a file?)";
+	/* the user's own key wins: left alone */
+	else if (dch_json_field(&p, 0, "autoMemoryDirectory") == -1 &&
+	         (c = strrchr(v[at], '}')) &&
+	         asprintf(&s, "%.*s%s%s%s", (int)(c - v[at]), v[at],
+	                  p.ntok > 1 ? "," : "", kv, c) < 0)
+		s = NULL, *why = "out of memory";
+	dch_json_free(&p);
+	free(kv);
+	if (s)
+		out[at] = s;
+	*heap = s;
+	return n;
+}
+
+void
+dch_memdir_undo(char **v, const char *dir)
+{
+	int n, tok, at, eq = 0;
+	char *kv, *pl = NULL, *c, *b;
+	size_t kl;
+
+	for (n = 0; v && v[n]; n++)
+		;
+	if (!v || (tok = dch_claude_tok(v, n)) >= n || !(kv = memdir_pair(dir)))
+		return;
+	kl = strlen(kv);
+	if (asprintf(&pl, "{%s}", kv) >= 0 && tok + 2 < n &&
+	    strcmp(v[tok + 1], "--settings") == 0 && strcmp(v[tok + 2], pl) == 0)
+		memmove(v + tok + 1, v + tok + 3,
+		        (size_t)(n - tok - 2) * sizeof *v);
+	else if ((at = memdir_settings(v, n, tok, &eq)) >= 0 &&
+	         (c = strrchr(v[at], '}')) && (size_t)(c - v[at]) > kl &&
+	         memcmp((b = c - kl), kv, kl) == 0)
+	{
+		if (b[-1] == ',')
+			b--;
+		memmove(b, c, strlen(c) + 1);
+	}
+	free(pl);
+	free(kv);
+}
+
+static char memdir_warn[512];	/* the last memdir_get's warning, "" none */
+
+#ifdef HAVE_LIBGHOSTTY_VT
+/* memory_dir_command is set (the agent hold, a full build only) */
+static int
+memdir_on(void)
+{
+	char cmd[1024];
+
+	return dch_config_get("memory_dir_command", cmd, sizeof cmd) > 0 &&
+	       cmd[0];
+}
+#endif
+
+/* #823: memory_dir_command's folder for a launch of claude argv v[0..n) as
+** dch session dname in cwd, into dir[cap]. The Claude name is v's
+** -n/--name, else hint (a live or recorded explicit harness name); none:
+** no call. 1: dir is set and v takes it; 0: none (no command, no claude, no
+** name, an empty answer), memdir_warn set (and traced) on a failure. Never
+** blocks a launch: 5 s at most (xcmd's wall), then without it. */
+static int
+memdir_get(char **v, int n, const char *hint, const char *dname,
+           const char *cwd, char *dir, size_t cap)
+{
+	char cmd[1024], cname[1024] = "", **s, *h;
+	const char *why = NULL;
+	struct xcmd_result *res;
+	struct xcmd_ctx c;
+	struct stat st;
+	int nm = -1;
+	size_t off = 0;
+
+	memdir_warn[0] = dir[0] = '\0';
+	if (dch_config_get("memory_dir_command", cmd, sizeof cmd) <= 0 ||
+	    !cmd[0] || dch_claude_tok(v, n) >= n)
+		return 0;
+	if ((s = calloc((size_t)n + 3, sizeof *s)))
+	{
+		dch_claude_strip_nm(v, n, s, 1, &nm, &off);
+		if (nm >= 0)
+			snprintf(cname, sizeof cname, "%s", s[nm] + off);
+	}
+	if (!cname[0] && hint)
+		snprintf(cname, sizeof cname, "%s", hint);
+	if (!cname[0] || !s || !(res = malloc(sizeof *res)))
+	{
+		free(s);
+		return 0;
+	}
+	{
+		char *args[] = { "--session", cname, "--dch", (char *)(uintptr_t)dname,
+		                 "--cwd", (char *)(uintptr_t)cwd, NULL };
+
+		memset(&c, 0, sizeof c);
+		c.command = cmd;
+		c.session = dname;
+		c.cwd = cwd;
+		c.agent = "claude";
+		c.args = args;
+		(void)xcmd_rows(XCMD_MEMDIR, &c, NULL, NULL, res);
+	}
+	if (res->warn[0])
+		snprintf(memdir_warn, sizeof memdir_warn, "%s", res->warn);
+	else if (!res->ran)
+		snprintf(memdir_warn, sizeof memdir_warn, "memory_dir_command: "
+		         "did not run");
+	else if (!res->line[0])
+		;	/* an empty answer: Claude's own folder */
+	else if (res->line[0] != '/' || lstat(res->line, &st) != 0 ||
+	         !S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
+	         strlen(res->line) >= cap)
+		snprintf(memdir_warn, sizeof memdir_warn, "memory_dir_command: "
+		         "not an absolute path to a directory of yours (no "
+		         "symlink): %.300s", res->line);
+	else
+	{
+		snprintf(dir, cap, "%s", res->line);
+		(void)dch_memdir_argv(v, n, dir, s, &h, &why);
+		if (!h)
+			dir[0] = '\0';
+		if (why)
+			snprintf(memdir_warn, sizeof memdir_warn, "memory_dir_command:"
+			         " not injected: %s", why);
+		free(h);
+	}
+	free(res);
+	free(s);
+	if (memdir_warn[0])
+		dch_trace("%s", memdir_warn);
+	return dir[0] != '\0';
+}
+
+/* The hint memdir_get takes from a Claude record: its name unless Claude
+** derived it; rec: a dch record, whose name_source must be there */
+static const char *
+memdir_hint(const char *name, const char *nsrc, int rec)
+{
+	return name[0] && (!rec || nsrc[0]) && strcmp(nsrc, "derived") != 0
+	       ? name : NULL;
+}
+
+/* spawn_master's memdir_get hint (--revive's recorded name), and where its
+** warning goes ("" none) */
+static const char *spawn_mhint;
+
 static void strip_caller_agent(void);
 
 static int
 spawn_master(char *exe, const char *name, char *sockp,
              char **inner_argv)
 {
-	char msg[1024];
+	char msg[1024], md[PATH_MAX], cwd[PATH_MAX];
 	size_t n = 0;
 	ssize_t got;
-	int fd[2];
+	int fd[2], ic;
 	pid_t pid;
 
+	/* #823: the auto-memory folder, before the fork: the master takes it
+	** from its env and gives it to its claude child only */
+	for (ic = 0; inner_argv[ic]; ic++)
+		;
+	if (!getcwd(cwd, sizeof cwd) ||
+	    !memdir_get(inner_argv, ic, spawn_mhint, name, cwd, md, sizeof md))
+		md[0] = '\0';
 	if (pipe(fd) < 0)
 	{
 		fprintf(stderr, "dch: pipe: %s\n", strerror(errno));
@@ -3548,10 +3783,11 @@ spawn_master(char *exe, const char *name, char *sockp,
 			for (cfd = 3; cfd < cmax; cfd++)
 				close((int)cfd);
 		}
+		if (md[0])
+			setenv("DCH_MEMDIR", md, 1);
+		else
+			unsetenv("DCH_MEMDIR");
 		/* Build argv: exe --master-of <sock> -- inner_argv... */
-		int ic = 0;
-		while (inner_argv[ic])
-			ic++;
 		char **av = malloc(sizeof(char *) * (ic + 5));
 		int j = 0;
 		av[j++] = exe;
@@ -6798,6 +7034,7 @@ struct crec
 	long pid, upd;		/* upd = statusUpdatedAt, epoch ms */
 	int depth;		/* generations below the scan root */
 	char sid[64], ver[64], status[32], cwd[1024], name[256];
+	char nsrc[32];		/* nameSource, "" none (#823) */
 	char wait[256];		/* waitingFor, with status "waiting" (#806) */
 	char rec[1400];		/* the record's path */
 };
@@ -6996,6 +7233,8 @@ crec_visit(const char *path, const char *body, size_t len, void *arg)
 		c.cwd[0] = '\0';
 	if (dch_json_string(body, "name", c.name, sizeof c.name) < 0)
 		c.name[0] = '\0';
+	if (dch_json_string(body, "nameSource", c.nsrc, sizeof c.nsrc) < 0)
+		c.nsrc[0] = '\0';
 	if (dch_json_long(body, "statusUpdatedAt", &c.upd) < 0)
 		c.upd = 0;
 	if (dch_json_string(body, "waitingFor", c.wait, sizeof c.wait) < 0)
@@ -7432,6 +7671,7 @@ dch_agent_probe(long child, struct dch_agent *a)
 	a->pid = r.pid;
 	snprintf(a->sid, sizeof a->sid, "%s", r.sid);
 	snprintf(a->name, sizeof a->name, "%s", r.name);
+	snprintf(a->nsrc, sizeof a->nsrc, "%s", r.nsrc);
 	snprintf(a->cwd, sizeof a->cwd, "%s", r.cwd);
 	snprintf(a->rec, sizeof a->rec, "%s", r.rec);
 	/* Its config dir is the record's <dir>/sessions/<pid>.json less two
@@ -9550,6 +9790,9 @@ cx_ignored_json(const char *ag)
 /* --json's result object; xk/xv (when xk) one more string field after
 ** "name": --revive's "as", the master pass's "phase":"master". Left open
 ** for a caller that appends keys (--revive's "running"). */
+/* #823: the launch's memory_dir_command warning for the line being written */
+static const char *json_mwarn;
+
 static void
 json_final_open(const char *name, const char *xk, const char *xv,
                 const char *res, const char *code, const char *detail,
@@ -9566,6 +9809,11 @@ json_final_open(const char *name, const char *xk, const char *xv,
 	put_json_str(detail);
 	fputs(",\"session_id\":", stdout);
 	put_json_str(sid);
+	if (json_mwarn && *json_mwarn)	/* #823 */
+	{
+		fputs(",\"memory_warn\":", stdout);
+		put_json_str(json_mwarn);
+	}
 }
 
 static void
@@ -9862,6 +10110,7 @@ struct agent
 	unsigned long scr;
 	char cwd[PATH_MAX];
 	const char *rmsg;	/* the resume message: a Codex's PROMPT */
+	char mwarn[512];	/* #823: memory_dir_command's warning, "" none */
 };
 #define AG_WHO(a)  ((a)->codex ? "codex" : "claude")
 #define AG_QUIT(a) ((a)->codex ? "/quit" : "/exit")
@@ -10671,6 +10920,7 @@ ag_say(struct agent *a, int failed, const char *fmt, ...)
 	if (a->codex)
 		ag_codex_words(d, sizeof d);
 	stop_who = stop_ag = AG_WHO(a);
+	json_mwarn = a->mwarn;	/* #823 */
 	if (a->stop && strcmp(res, "ok") == 0 &&
 	    stop_ok_norec(a->name, a->id[0] ? a->id : a->sid, a->json))
 		;
@@ -10687,6 +10937,7 @@ ag_say(struct agent *a, int failed, const char *fmt, ...)
 	}
 	stop_who = "claude";
 	stop_ag = NULL;
+	json_mwarn = NULL;
 	a->step = AG_DONE;
 }
 
@@ -10800,8 +11051,23 @@ ag_relaunch(struct agent *a)
 	int nc = 0, st;
 
 	/* Codex: the resume message goes as its PROMPT, nothing typed */
-	if (!a->codex)
-		nv = resume_argv(a->argv, a->argc, a->tok, a->id, &nc);
+	if (!a->codex && (nv = resume_argv(a->argv, a->argc, a->tok, a->id,
+	                                   &nc)))
+	{
+		/* #823: the folder for this launch, recomputed: the master gives
+		** it to the child only; "" clears an earlier one */
+		char md[PATH_MAX], cw[PATH_MAX], *mv[1] = { md };
+
+		/* the master's: the relaunched claude's own */
+		if (a->mpid <= 1 || proc_cwd(a->mpid, cw, sizeof cw) < 0)
+			snprintf(cw, sizeof cw, "%s", a->ag.cwd);
+		(void)memdir_get(nv, nc, memdir_hint(a->ag.name, a->ag.nsrc, 0),
+		                 a->name, cw, md, sizeof md);
+		snprintf(a->mwarn, sizeof a->mwarn, "%s", memdir_warn);
+		if (respawn_req(a->path, 'm', mv, 1) != DCH_ST_OK && md[0])
+			snprintf(a->mwarn, sizeof a->mwarn, "memory_dir_command: "
+			         "the master did not take the folder");
+	}
 	else if ((m = strdup(a->rmsg)) &&
 	         (nv = calloc((size_t)a->argc + 7 + 2 * (size_t)cx_ncfg,
 		                     sizeof *nv)))
@@ -11324,6 +11590,13 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 			ag_say(a, 1, "could not read claude's launch command; "
 			       "resume message %s", ag_resume(a, resume));
 			return 1;
+		}
+		/* #823: a relaunch's Claude name and cwd, read while it runs */
+		if (!a->stop && !a->codex && memdir_on() &&
+		    dch_agent_probe(a->ci.pid, &a->ag) == 0)
+		{
+			free(a->ag.launch);
+			a->ag.launch = NULL;
 		}
 		/* Taken now, not at pause time: /clear rotates it. A Codex's
 		** thread seen live (#655), the fallback to its exit line's; the
@@ -13129,6 +13402,8 @@ struct hrec
 	char *body;		/* as stored, one line */
 	char name[512], alias[600], cwd[PATH_MAX], end[192];
 	char sid[64], aname[256], acwd[PATH_MAX];
+	char ansrc[32];		/* the agent's name_source, "" none (#823) */
+	char mwarn[512];	/* --revive: memory_dir_command's warning */
 	char acfg[1400];	/* agent's config_dir, "" = the default (#065) */
 	char cx[40], cxhome[1200];	/* a Codex's thread and home (#655) */
 	long started, updated, ended;
@@ -13304,6 +13579,8 @@ hrec_load(int dfd, const char *fn, struct hrec *r)
 	{
 		(void)dch_json_nested_string(r->body, "agent", "name", r->aname,
 		                             sizeof r->aname);
+		(void)dch_json_nested_string(r->body, "agent", "name_source",
+		                             r->ansrc, sizeof r->ansrc);
 		(void)dch_json_nested_string(r->body, "agent", "cwd", r->acwd,
 		                             sizeof r->acwd);
 		if (dch_json_nested_string(r->body, "agent", "config_dir",
@@ -15493,12 +15770,14 @@ rv_say(const struct hrec *r, int json, const char *res, const char *code,
 	va_start(ap, fmt);
 	vsnprintf(d, sizeof d, fmt, ap);
 	va_end(ap);
+	json_mwarn = r->mwarn;
 	if (json)
 		rv_json_final(r->name, r->as, res, code, d,
 		              r->sid[0] ? r->sid : r->cx, r->mode == RV_ARGV ||
 		              r->mode == RV_CODEX, rv_agent(r), 1);
 	else
 		printf("%s: %s\n", r->name, d);
+	json_mwarn = NULL;
 	fflush(stdout);
 }
 
@@ -15669,7 +15948,14 @@ revive_spawn(char *exe, struct hrec *r, int cols, int rows, int json,
 		if (av)
 		{
 			memcpy(av, v, (size_t)nc * sizeof *av);
+			/* #823: the recorded explicit Claude name, when its argv
+			** has none */
+			memdir_warn[0] = '\0';
+			if (r->mode == RV_ARGV)
+				spawn_mhint = memdir_hint(r->aname, r->ansrc, 1);
 			rc = do_spawn_verb(exe, r->as, cols, rows, av, nc, 1);
+			spawn_mhint = NULL;
+			snprintf(r->mwarn, sizeof r->mwarn, "%s", memdir_warn);
 			free(av);
 		}
 	}
@@ -15707,9 +15993,9 @@ revive_spawn(char *exe, struct hrec *r, int cols, int rows, int json,
 ** -1. */
 static int
 shell_type_launch(const char *name, char **launch, char *id, const char *cd,
-                  const char *cfg)
+                  const char *cfg, struct hrec *r)
 {
-	char **nv, *line, *cmd[1], *ev = NULL;
+	char **nv, *line, *cmd[1], *ev = NULL, *mh = NULL, md[PATH_MAX];
 	int n, tok, nc, rc;
 
 	for (n = 0; launch && launch[n]; n++)
@@ -15719,6 +16005,34 @@ shell_type_launch(const char *name, char **launch, char *id, const char *cd,
 		tok = n - 1;	/* no claude token: --resume goes last */
 	if (!(nv = resume_argv(launch, n, tok, id, &nc)))
 		return -1;
+	/* #823: the folder goes into the typed line; the master is told, so
+	** its record's launch argv is cleaned of it and --ls-json shows it */
+	if (memdir_get(nv, nc, memdir_hint(r->aname, r->ansrc, 1), name,
+	               r->acwd[0] ? r->acwd : r->cwd, md, sizeof md))
+	{
+		char **mv = calloc((size_t)nc + 3, sizeof *mv), *pv[1] = { md };
+		const char *why;
+
+		if (mv && (nc = dch_memdir_argv(nv, nc, md, mv, &mh, &why), mh) &&
+		    make_sock_path(name) == 0 &&
+		    respawn_req(sock_path, 'm', pv, 1) == DCH_ST_OK)
+		{
+			free(nv);
+			nv = mv;
+		}
+		else
+		{
+			snprintf(r->mwarn, sizeof r->mwarn, "memory_dir_command: "
+			         "the session did not take the folder");
+			free(mv);
+			free(mh);
+			mh = NULL;
+			for (nc = 0; nv[nc]; nc++)
+				;
+		}
+	}
+	else
+		snprintf(r->mwarn, sizeof r->mwarn, "%s", memdir_warn);
 	if ((cfg = rv_cfg(cfg, launch, tok)))
 	{
 		/* two slots ahead of the relaunch for `env <ev>` */
@@ -15742,6 +16056,7 @@ shell_type_launch(const char *name, char **launch, char *id, const char *cd,
 	line = shell_line(cd, nv, nc);
 	free(nv);
 	free(ev);
+	free(mh);
 	if (!line)
 		return -1;
 	cmd[0] = line;
@@ -15765,7 +16080,7 @@ revive_type_launch(struct hrec *r)
 		return -2;	/* #126: nothing typed */
 	return shell_type_launch(r->as, r->launch, r->sid,
 	                         r->acwd[0] && strcmp(r->acwd, r->cwd)
-	                         ? r->acwd : NULL, r->acfg);
+	                         ? r->acwd : NULL, r->acfg, r);
 }
 
 #ifdef HAVE_LIBGHOSTTY_VT
@@ -18152,7 +18467,7 @@ xr_define(struct xr_scan *sc, const struct xr_span *sp, const char *text,
 	                      stat(label, &st) == 0 && S_ISDIR(st.st_mode)
 	                      ? label : getenv("HOME"), agent, asid,
 	                      ref, xr_shape_name[sp->shape], xr_span_text(sp),
-	                      hn, an, NULL };
+	                      hn, an, NULL, NULL };
 	int set, d0 = xr_scan_defs(sc);
 
 	if (xr_scan_cancelled(sc))
@@ -19589,7 +19904,7 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 	/* a session cwd not known: HOME, never the querying process's (a
 	** dch serve ctl's is the peer's choice) */
 	struct xcmd_ctx c = { cmd, session, cwd[0] ? cwd : getenv("HOME"),
-	                      agent, asid, NULL, NULL, NULL, hn, an, NULL };
+	                      agent, asid, NULL, NULL, NULL, hn, an, NULL, NULL };
 
 	warn[0] = '\0';
 	if (kind == XCMD_ANSWER)
@@ -23914,6 +24229,25 @@ main_run(int argc, char **argv)
 			put_json_str(sl.alias[k] ? sl.alias[k] : "");
 			fputs(",\"harness\":", stdout);
 			put_json_str(sl.harness[k] ? sl.harness[k] : "");
+			{
+				/* #823: the folder its Claude was given */
+				char mp[1300], md[PATH_MAX], cb[256];
+				int mfd = snprintf(mp, sizeof mp, "%s/%s.sock.memdir",
+				                   sock_dir, canon_name(sl.v[k], cb,
+				                   sizeof cb)) < (int)sizeof mp
+				          ? open(mp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+				          : -1;
+				ssize_t ml = mfd < 0 ? -1 : read(mfd, md, sizeof md - 1);
+
+				if (mfd >= 0)
+					close(mfd);
+				if (ml > 0)
+				{
+					md[ml] = '\0';
+					fputs(",\"memory_dir\":", stdout);
+					put_json_str(md);
+				}
+			}
 			/* version is "" when the master predates the sidecar —
 			** i.e. definitely older than us, which is exactly what
 			** a caller deciding whether to --restart needs. */

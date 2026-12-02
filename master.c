@@ -258,6 +258,10 @@ static int exit_code = -1, exit_signal;	/* how the last reaped child ended */
 /* argv of the current (or, while held, the last) child, for MSG_CMD. Starts
 ** as the master's own argv; after a respawn it is a malloc'd block. */
 static char **cur_argv;
+/* #823: the auto-memory folder the next claude child is given (the spawning
+** client's DCH_MEMDIR, a relaunch's MSG_RESPAWN 'm'), in the child's argv
+** only; "" none. Also what the record's launch argv is cleaned of. */
+static char mem_dir[PATH_MAX];
 static int cur_argv_owned, dch_argv_owned;
 /* dch_argv[0..argv_prefix) is "<exe> --master-of <sock> --": the part a
 ** respawn keeps when it rewrites the inner command for the next live
@@ -345,7 +349,7 @@ unlink_socket(void)
 	static const char *suffix[] = { ".act", ".state", ".ver", ".resume",
 	                                ".meta", ".killed", ".stopped",
 	                                ".allowed", ".questions", ".questions.json",
-	                                ".schedules", ".title" };
+	                                ".schedules", ".title", ".memdir" };
 	struct stat st;
 	char side[1100];
 	size_t i;
@@ -675,8 +679,10 @@ qs_queue(const char *dir, int on)
 }
 
 /* #815: 1 when a live waiter in <dir>/.questions.q became due before this
-** master (ties: the lower pid); called holding the lock, which also lets
-** it remove a gone or stale waiter's file */
+** master (ties: the lower pid). It also removes a gone or stale waiter's
+** file. Called holding the lock, and since #819 also in the busy path
+** without it: an unlocked unlink of a dead or stale file is harmless, and
+** a racing rewrite is redone on that waiter's next retry (#822). */
 static int
 qs_ahead(const char *dir)
 {
@@ -1091,6 +1097,11 @@ dch_agent_json(FILE *f, const struct dch_agent *a)
 	rec_str(f, a->name);
 	fputs(",\"cwd\":", f);
 	rec_str(f, a->cwd);
+	if (a->nsrc[0])	/* #823: Claude's nameSource, "derived" the auto */
+	{
+		fputs(",\"name_source\":", f);
+		rec_str(f, a->nsrc);
+	}
 	fputs(",\"launch\":", f);
 	rec_strv(f, a->launch, NULL, 1);
 	fputs(",\"config_dir\":", f);
@@ -1140,6 +1151,8 @@ rec_probe(void)
 		rec_claude = 1;
 		free(rec_ag.launch);
 		rec_ag = a;
+		if (mem_dir[0])	/* #823: dch's own flag is never recorded */
+			dch_memdir_undo(rec_ag.launch, mem_dir);
 		free(rec_seed);
 		rec_seed = NULL;
 	}
@@ -1806,6 +1819,40 @@ setnonblocking(int fd)
 }
 
 static int revive_mcp;	/* --revive: its claude gets MCP_CONNECTION_NONBLOCKING */
+
+/* <sock>.memdir: the folder the child was given (force: the client typed
+** it into a shell), gone when none; --ls-json's "memory_dir" */
+static void
+memdir_side(char **argv, int force)
+{
+	char p[1100], *h = NULL, **mv;
+	const char *why;
+	int n, fd;
+
+	if (sidecar_path(".memdir", p, sizeof p) < 0)
+		return;
+	for (n = 0; argv && argv[n]; n++)
+		;
+	if (mem_dir[0] && !force &&
+	    (mv = malloc(((size_t)n + 3) * sizeof *mv)))
+	{
+		(void)dch_memdir_argv(argv, n, mem_dir, mv, &h, &why);
+		free(mv);
+	}
+	if (!h && !(force && mem_dir[0]))
+	{
+		unlink(p);
+		return;
+	}
+	free(h);
+	fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+	          0600);
+	if (fd < 0)
+		return;
+	if (write(fd, mem_dir, strlen(mem_dir)) != (ssize_t)strlen(mem_dir))
+		dch_trace("memdir: short write");
+	close(fd);
+}
 static int respawn_child;	/* init_pty: this child is an agent relaunch */
 
 /* Initialize the pty structure. */
@@ -1876,6 +1923,23 @@ init_pty(char **argv, int statusfd)
 		/* An interactive Codex gets --no-daemon (#083), in the
 		** child only: the recorded argv stays as typed. */
 		argv = dch_codex_argv(argv);
+		/* #823: the auto-memory folder, in the child only: the
+		** recorded argv stays as typed */
+		if (mem_dir[0])
+		{
+			int n = 0;
+			char **mv, *h;
+			const char *why;
+
+			while (argv[n])
+				n++;
+			if (n && (mv = malloc(((size_t)n + 3) * sizeof *mv)))
+			{
+				(void)dch_memdir_argv(argv, n, mem_dir, mv, &h, &why);
+				if (mv[0])
+					argv = mv;	/* exec'd: nothing to free */
+			}
+		}
 		/* A Codex thread id in our env is inherited (dch run from a
 		** Codex's tool shell): never the child's own (#662). */
 		unsetenv("CODEX_THREAD_ID");
@@ -1895,6 +1959,8 @@ init_pty(char **argv, int statusfd)
 		/* the master's core_off() is not the child's to keep */
 		if (core_saved)
 			setrlimit(RLIMIT_CORE, &core_orig);
+		if (!*argv)
+			_exit(127);
 		execvp(*argv, argv);
 
 		/* Hand the errno to the master, or (a respawn: nobody waits)
@@ -2117,7 +2183,7 @@ touch_sidecars(void)
 {
 	static const char *suffix[] = { ".act", ".state", ".alias", ".meta",
 	                                ".allowed", ".questions", ".questions.json",
-	                                ".schedules", ".title" };
+	                                ".schedules", ".title", ".memdir" };
 	struct timespec times[2];
 	char path[1100];
 	size_t i;
@@ -4465,6 +4531,7 @@ respawn_start(char **v)
 	}
 	respawn_child = 0;
 	dch_trace("respawn child=%d fd=%d", (int)the_pty.pid, the_pty.fd);
+	memdir_side(v, 0);
 	reset_child_modes();
 
 	if (cur_argv_owned)
@@ -4547,6 +4614,17 @@ do_respawn(struct client *p, const unsigned char *req, unsigned int len)
 		v = argv_from_wire(req + 1, len - 1);
 		if (!v)
 			return queue_status(p, MSG_ACK, DCH_ST_ERR);
+	}
+	else if (op == 'm')
+	{
+		/* #823: the folder for the next child, "" none; a live child
+		** with nothing armed is a shell the client typed claude into */
+		if (len < 2 || req[len - 1] != '\0' || len - 1 > sizeof mem_dir)
+			return queue_status(p, MSG_ACK, DCH_ST_ERR);
+		memcpy(mem_dir, req + 1, len - 1);
+		if (the_pty.fd >= 0 && !respawn_armed)
+			memdir_side(NULL, 1);
+		return queue_status(p, MSG_ACK, DCH_ST_OK);
 	}
 	else if ((op != 'h' && op != 'c') || len != 1)
 		return queue_status(p, MSG_ACK, DCH_ST_ERR);
@@ -5554,6 +5632,15 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 			unsetenv("DCH_REVIVE_MCP");
 		}
 
+		/* #823: the spawning client's folder, out of the env */
+		{
+			const char *md = getenv("DCH_MEMDIR");
+
+			if (md && md[0] == '/')
+				snprintf(mem_dir, sizeof mem_dir, "%s", md);
+			unsetenv("DCH_MEMDIR");
+		}
+
 		/* Create a pty in which the process is running. */
 		if (init_pty(argv, statusfd) < 0)
 		{
@@ -5589,6 +5676,19 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 		xray_check();
 		if (xring.cap)
 			core_off();
+	}
+	if (!resume.valid)
+		memdir_side(argv, 0);
+	else	/* a live restart: the child's folder, for the record's undo */
+	{
+		char mp[1100];
+		int fd = sidecar_path(".memdir", mp, sizeof mp) < 0 ? -1
+		         : open(mp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		ssize_t r = fd < 0 ? -1 : read(fd, mem_dir, sizeof mem_dir - 1);
+
+		mem_dir[r > 0 ? r : 0] = '\0';
+		if (fd >= 0)
+			close(fd);
 	}
 	dch_bridge_start(argv, resume.valid, the_pty.fd, s, statusfd);
 	rec_init(resume.valid);

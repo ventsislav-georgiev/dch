@@ -933,6 +933,16 @@ xc_one(struct xc_run *r, const char *s, size_t n)
 		}
 		return;
 	}
+	if (r->kind == XCMD_MEMDIR)
+	{
+		/* #823: the first line only, raw; the caller checks it */
+		if (r->first)
+			snprintf(r->res->line, sizeof r->res->line, "%.*s",
+			         (int)(n < sizeof r->res->line ? n
+			               : sizeof r->res->line - 1), s);
+		r->first = 0;
+		return;
+	}
 	if (r->plain)
 		return;		/* after a plain-text title: the rest ignored */
 	k = xcmd_line(r->kind, s, n, r->first, r->res->rows + 1, r->row,
@@ -1053,7 +1063,8 @@ xcmd_rows(enum xcmd_kind kind, const struct xcmd_ctx *ctx, xcmd_row_fn fn,
 	const char *what = kind == XCMD_TASK ? "tasks_command" : kind ==
 	                   XCMD_MEMORY ? "memory_command" : kind ==
 	                   XCMD_QUESTION ? "questions_command" : kind ==
-	                   XCMD_ANSWER ? "answer_command" : "define_command";
+	                   XCMD_ANSWER ? "answer_command" : kind ==
+	                   XCMD_MEMDIR ? "memory_dir_command" : "define_command";
 	int wall = kind == XCMD_DEFINE ? XCMD_DEF_WALL_MS : XCMD_WALL_MS;
 	size_t omax = kind == XCMD_DEFINE ? XCMD_DEF_OUT_MAX : XCMD_OUT_MAX;
 	char buf[4096], *argv[XCMD_ARGS_MAX + 1], *mine[XC_NAMES] = {0}, **envp;
@@ -1095,6 +1106,18 @@ xcmd_rows(enum xcmd_kind kind, const struct xcmd_ctx *ctx, xcmd_row_fn fn,
 		argv[k++] = (char *)(uintptr_t)ctx->ref;	/* never written */
 		argv[k] = NULL;
 	}
+	for (st = 0; ctx->args && ctx->args[st]; st++)
+		if (k < XCMD_ARGS_MAX)
+			argv[k++] = ctx->args[st];
+		else
+		{
+			xc_warn(res, what, "not a command line (too many words)");
+			return 0;
+		}
+	argv[k] = NULL;
+	if (kind == XCMD_MEMDIR && getenv("DCH_MEMDIR_WALL_MS") &&
+	    atoi(getenv("DCH_MEMDIR_WALL_MS")) > 0)	/* test-only */
+		wall = atoi(getenv("DCH_MEMDIR_WALL_MS"));
 	xr_title(argv[0], strlen(argv[0]), prog, sizeof prog);
 	memset(&r, 0, sizeof r);
 	r.kind = kind;

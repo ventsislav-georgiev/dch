@@ -425,6 +425,7 @@ struct dch_agent
 {
 	long pid;		/* claude's pid */
 	char sid[64], name[256], cwd[PATH_MAX];	/* = hrec.acwd: no cut */
+	char nsrc[32];		/* its record's nameSource, "" none (#823) */
 	char rec[1400];		/* its Claude session record's path */
 	char cfg[1400];		/* its config dir, "" = our ~/.claude (#065) */
 	char **launch;		/* malloc'd block, NULL-terminated; may be NULL */
@@ -442,6 +443,17 @@ long dch_codex_below(long child);
 int dch_codex_thread(long pid, char *id, size_t idsz, char *home,
                      size_t homesz);
 int dch_agent_probe(long child, struct dch_agent *a);
+/* #823: v[0..n), a claude argv, with dir as its auto-memory folder into out
+** (n + 3 entries, NULL-terminated, v's pointers): `--settings
+** {"autoMemoryDirectory":<dir>}` right after the claude token, or the key
+** merged last into the inline JSON object of the claude argv's own
+** --settings, whose own key wins. *heap: the new string to free, NULL when
+** nothing was injected; *why then says why when worth a warning. The count.
+** dch_memdir_undo: NULL-terminated v (writable strings) without what
+** dch_memdir_argv put in for dir, in place. */
+int dch_memdir_argv(char **v, int n, const char *dir, char **out, char **heap,
+                    const char **why);
+void dch_memdir_undo(char **v, const char *dir);
 /* 1: the Claude at pid is in front of its terminal, through any wrapper
 ** pty up to the session child root (#282, #312); 0 not; -1 unreadable. */
 int proc_fg(long root, long pid);
