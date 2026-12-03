@@ -12502,8 +12502,10 @@ va_parse(char *txt, struct va_scr *s)
 	size_t w, k, h, hl;
 	/* in: 1 the list, 2 it ended, 3 a detail pane, 4 it ended; hd: still
 	** in the list's title block (title, subtitle) */
-	int in = 0, hd = 0, rule = 0, sec = 0, at = -1, pv = 0;
-	char pdet[VA_LAB];	/* the last complete pane's title, while pv */
+	int in = 0, hd = 0, rule = 0, sec = 0, at = -1, pv = 0, pl = 0;
+	/* the last complete pane's title, while pv (a retitle) or pl (a list
+	** after it) has not completed */
+	char pdet[VA_LAB];
 
 	s->mode = s->n = 0;
 	s->focus = s->top = -1;
@@ -12544,10 +12546,15 @@ va_parse(char *txt, struct va_scr *s)
 		if (rule && w == 10 && !strncmp(l, "Background", 10))
 		{
 			rule = 0;
-			if (in == 2 || in == 4)
-				continue;	/* XI78/XI80: the list ended; a footer */
+			if (in == 2)
+				continue;	/* XI78: the list ended; a footer */
 			if ((s->top = at) <= va_floor)
 				continue;	/* there before /tasks: not ours */
+			/* XI80/XI82: after a complete pane, a list counts only if
+			** it reaches its own hints row (a real list below output
+			** shaped like a pane); else the pane is restored below */
+			if (in == 4)
+				memcpy(pdet, s->det, sizeof pdet), pl = 1;
 			in = hd = 1, sec = 0;
 			s->n = 0;
 			s->focus = -1;
@@ -12610,7 +12617,7 @@ va_parse(char *txt, struct va_scr *s)
 		}
 		va_cpy(s->lab[s->n++], p, (size_t)(q - p));
 	}
-	if (in == 3 && pv)	/* a retitle with no hints row: not a pane */
+	if ((in == 3 && pv) || (in == 1 && pl))	/* never completed: undone */
 		memcpy(s->det, pdet, sizeof pdet), in = 4;
 	/* idle turn: the real dialog hides the composer, a decoy streams above it */
 	if (in == 2 && !composer_find(txt, &end))
@@ -12853,7 +12860,7 @@ va_confirm(const char *path, const struct sag *sa, const int *ord, int no,
            int tk)
 {
 	long long end = wall_ms() + 1500;
-	char *txt, *dim;
+	char *txt, *dim, *p;
 	int err, v, o = no;
 
 	/* a frame drawn before the switch landed still shows the old view:
@@ -12863,11 +12870,13 @@ va_confirm(const char *path, const struct sag *sa, const int *ord, int no,
 		v = -1;
 		if ((txt = screen_faint(path, &dim, &err)))
 		{
-			char *fold = tail_fold(txt, strlen(txt));
-
-			if (fold)
-				det_view_read(fold), v = det_view;
-			free(fold);
+			/* XI83: the whole screen, folded as tail_fold does (its
+			** last DET_LINES can miss the rule under a tall panel) */
+			for (p = txt; *p; p++)
+				if (*p >= 'A' && *p <= 'Z')
+					*p += 32;
+			det_view_read(txt);
+			v = det_view;
 			free(txt);
 			free(dim);
 		}
