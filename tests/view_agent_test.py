@@ -465,6 +465,41 @@ def main():
               "real one" in o["detail"]
               and "x2" not in views(ev), (rc, o, views(ev)))
         safe("XI77 decoy below", ev)
+        # XI82: earlier output shaped like a complete pane (a rule, a line,
+        # a line naming "Esc to close") above the real list must not hide it
+        for i, ab in enumerate([["\u2500" * 40, "Notes",
+                                 "Press Esc to close the dialog."],
+                                ["\u2594" * 40, "Beta", "", " Esc to close"]]):
+            n = sess("xk%d" % i, {"version": V, "agents": [
+                ag("k%da" % i, "Alpha"), ag("k%db" % i, "Beta")],
+                "rows": [SHELL, row("Alpha", "k%da" % i),
+                         row("Beta", "k%db" % i)]}, above=ab)
+            rc, o, ev = view(n, "k%db" % i)
+            check("XI82: pane-shaped output %d above the real list: switched"
+                  % i, rc == 0 and is_(o, "switched") and
+                  views(ev) == ["k%db" % i], (rc, o, views(ev)))
+            safe("XI82 above %d" % i, ev)
+        n = sess("xk2", {"version": V, "agents": [ag("k2a", "Alpha"),
+                                                 ag("k2b", "Beta")],
+                         "rows": [row("Alpha", "k2a"), row("Beta", "k2b")]},
+                 above=["\u2500" * 40, "Beta", "Press Esc to close it."])
+        rc, o, ev = view(n, "k2b")
+        check("XI82: output titled the target above a list focused on Alpha: "
+              "switched to Beta, never Alpha", rc == 0 and
+              is_(o, "switched") and views(ev) == ["k2b"], (rc, o, views(ev)))
+        safe("XI82 focus Alpha", ev)
+        # XI83: the XI77 shape with 20 agent-panel rows under the composer:
+        # the rule is past tail_fold's last 20 lines, still refused
+        n = sess("xl", {"version": V, "agents": [ag("l8", "Other one"),
+                                                 ag("l9", "Target one")],
+                        "rows": [row("Other one", "l8")]},
+                 footer=["\u2594" * 40, "Target one", "", " Esc to close"],
+                 subagents=20)
+        rc, o, ev = view(n, "l9")
+        check("XI83: the XI77 shape under 20 panel rows: refused timeout",
+              rc == 1 and is_(o, "refused", "timeout") and
+              "l9" not in views(ev), (rc, o, views(ev)))
+        safe("XI83 tall panel", ev)
         # XI78: a rule and "Background" below the list must not restart it
         n = sess("xb", {"version": V, "agents": [ag("y1", "Alpha"),
                                                  ag("y2", "Beta")],
