@@ -12555,6 +12555,8 @@ va_parse(char *txt, struct va_scr *s)
 			** shaped like a pane); else the pane is restored below */
 			if (in == 4)
 				memcpy(pdet, s->det, sizeof pdet), pl = 1;
+			else if (in == 3 && pv)
+				pl = 1;	/* XI84: pdet already holds the pane */
 			in = hd = 1, sec = 0;
 			s->n = 0;
 			s->focus = -1;
@@ -12617,7 +12619,9 @@ va_parse(char *txt, struct va_scr *s)
 		}
 		va_cpy(s->lab[s->n++], p, (size_t)(q - p));
 	}
-	if ((in == 3 && pv) || (in == 1 && pl))	/* never completed: undone */
+	/* never completed: undone; a real list without its hints row still
+	** has a focused row, so it is not taken for a footer (XI85) */
+	if ((in == 3 && pv) || (in == 1 && pl && s->focus < 0))
 		memcpy(s->det, pdet, sizeof pdet), in = 4;
 	/* idle turn: the real dialog hides the composer, a decoy streams above it */
 	if (in == 2 && !composer_find(txt, &end))
@@ -12896,6 +12900,27 @@ va_confirm(const char *path, const struct sag *sa, const int *ord, int no,
 		return va_say("timeout", "after f the view is main, not the "
 		              "agent asked for"), -1;
 	return 0;
+}
+
+/* Claude Code's record reads busy while a background agent runs, its own
+** turn idle (the /tasks dialog then hides the composer as on any idle
+** turn): busy only when its turn spinner row is on screen. An unreadable
+** screen stays busy. */
+static int
+va_turn_runs(const char *path)
+{
+	char *txt, *dim, *p;
+	int err, on;
+
+	if (!(txt = screen_faint(path, &dim, &err)))
+		return 1;
+	for (p = txt; *p; p++)
+		if (*p >= 'A' && *p <= 'Z')
+			*p += 32;
+	on = det_claude_spin(txt);
+	free(txt);
+	free(dim);
+	return on;
 }
 
 /* Drive /tasks to description want (NULL: main): 0 switched, 1 already on
@@ -13210,7 +13235,8 @@ do_view_agent_verb(const char *name, const char *id, int json)
 	/* everything ends by the cap; navigation VA_CLOSE_MS before it */
 	va_cap_at = t0 + cap;
 	ag_cap = va_nav_at = va_cap_at - VA_CLOSE_MS;
-	res = va_drive(path, want, ver, strcmp(r.status, "busy") == 0, a, ord,
+	res = va_drive(path, want, ver, strcmp(r.status, "busy") == 0 &&
+	               va_turn_runs(path), a, ord,
 	               no, k);
 	ag_cap = 0;
 	if (res != 0 && va_stop)
