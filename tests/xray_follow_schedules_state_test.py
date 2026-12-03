@@ -100,6 +100,8 @@ def main_test():
               order_ok(fl.objs()), fl.objs())
         fl.stop()
         fl = None
+        check("no state: a one-shot from the follow's state is the "
+              "unfiltered rows", oneshot(n, CAPS) == ref, ref)
 
         # the state: whole from the first block
         if os.path.lexists(sp):
