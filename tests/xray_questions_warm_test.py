@@ -5,6 +5,9 @@ process walk: no xr_names (every process) and no claude_find (the session's
 tree and every record). The DCH_DEBUG trace shows each walk; a cold read
 shows both (the control). A new conversation (/clear: the record's sid
 changes) or a second Claude beside the first never gets the kept answer.
+#856: past 10 s the same warm path answers "refreshing" (one background
+refresh), or exact at any age while the questions_watch files' stamp holds
+(a written file, a created missing one, a changed line: refreshing again).
 
 Run:  python3 tests/xray_questions_warm_test.py   (uses ./dch; run.sh isolates)
 """
@@ -70,7 +73,7 @@ Q = os.path.join(T, "q.py")
 with open(Q, "w") as f:
     f.write("#!%s\n" % sys.executable + r'''
 import json, os
-open(%r, "a").write("r\n")
+open(%r, "a").write("b\n" if os.environ.get("DCH_QS_REFRESH") else "r\n")
 for i in range(2):
     print(json.dumps({"id": "W%%d" %% i, "title": "w %%d" %% i,
                       "status": "pending"}))
@@ -114,6 +117,57 @@ def read(name):
     walks = [w for w in ("xr_names", "claude_find")
              if any(w + " " in l for l in own)]
     return p.returncode, (ls or [{}])[0], ls[1:], walks, out
+
+
+def nbg():
+    try:
+        return open(RUNS).read().split().count("b")
+    except OSError:
+        return 0
+
+
+def side():
+    for d, _, fs in os.walk(T):
+        if "xqw.sock.questions.json" in fs:
+            return os.path.join(d, "xqw.sock.questions.json")
+    return os.path.join(T, "none")
+
+
+def age_by(sec):
+    """the kept answer sec older (its epoch and its run's start in us)"""
+    with open(side()) as f:
+        k, rest = f.read().split("\n", 1)
+    w = k.split(" ")
+    w[2] = str(int(w[2]) - sec)
+    w[3] = str(int(w[3]) - sec * 1000000)
+    with open(side(), "w") as f:
+        f.write("%s\n%s" % (" ".join(w), rest))
+
+
+def wait_bg(secs=20.0):
+    """#856: until no background refresh holds <sock>.questions.refresh"""
+    import fcntl
+    end = time.time() + secs
+    while time.time() < end:
+        try:
+            with open(side()[:-5] + ".refresh", "a") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+        except BlockingIOError:
+            time.sleep(0.05)
+    return False
+
+
+def unlimit():
+    with open(side()[:-5] + ".refresh", "w") as f:
+        f.write("1\n")
+
+
+def watch_conf(*files):
+    with open(CONFIG, "w") as f:
+        f.write("questions_command = %s\n" % Q)
+        if files:
+            f.write("questions_watch = %s\n" % " ".join(files))
 
 
 def recs():
@@ -169,6 +223,60 @@ def main():
         check("/clear: then warm again with no walk",
               rc == 0 and nruns() == 2 and h.get("cached") is True and
               h.get("session_id") == SID2 and walks == [], (nruns(), walks))
+
+        # #856: past 10 s, the kept answer at once on the warm path:
+        # refreshing (one background run), or exact by questions_watch
+        led = os.path.join(T, "ledger.sqlite3")
+        wal = os.path.join(T, "ledger.sqlite3-wal")
+        with open(led, "w") as f:
+            f.write("v1")
+        watch_conf(led, wal)	# the wal missing: a stamp too
+        age_by(11)
+        t0 = time.time()
+        rc, h, rows, walks, out = read("xqw")
+        dt = time.time() - t0
+        check("#856 warm: 11 s old, no watch stamp kept: refreshing, no "
+              "run in the read, no walk (%.3fs)" % dt,
+              rc == 0 and h.get("cached") is True and
+              h.get("refreshing") is True and "stale" not in h and
+              nruns() == 2 and walks == [] and len(rows) == 3,
+              (rc, nruns(), walks, out[:300]))
+        check("#856 warm: exactly one background refresh",
+              wait_bg() and nbg() == 1, nbg())
+        rc, h, rows, walks, out = read("xqw")
+        check("#856 warm: after it, cached, not refreshing, its W stamp",
+              rc == 0 and h.get("cached") is True and
+              "refreshing" not in h and nbg() == 1 and walks == [] and
+              "\nW " in open(side()).read(), (nbg(), walks, out[:300]))
+        age_by(100)
+        rc, h, rows, walks, out = read("xqw")
+        check("#856 warm: 100 s old, watched files unchanged: exact, no "
+              "refreshing, no run",
+              rc == 0 and h.get("cached") is True and h.get("age", 0) >= 100
+              and "refreshing" not in h and nbg() == 1 and nruns() == 2 and
+              walks == [], (nbg(), walks, out[:300]))
+        n = 1
+        for what, change in (
+                ("a watched file written",
+                 lambda: open(led, "a").write("x")),
+                ("a missing watched file created",
+                 lambda: open(wal, "w").write("w")),
+                ("the questions_watch line changed",
+                 lambda: watch_conf(led))):
+            change()
+            unlimit()
+            rc, h, rows, walks, out = read("xqw")
+            ok = wait_bg()
+            n += 1
+            check("#856 warm: %s: refreshing, one refresh" % what,
+                  rc == 0 and h.get("refreshing") is True and ok and
+                  nbg() == n and walks == [], (nbg(), n, out[:300]))
+            age_by(100)
+            rc, h, rows, walks, out = read("xqw")
+            check("#856 warm: %s: then exact again at 100 s" % what,
+                  rc == 0 and "refreshing" not in h and nbg() == n,
+                  (nbg(), out[:300]))
+        watch_conf()
 
         # a second Claude beside the first: claude_find counts two, so the
         # first one's kept answer is not this session's
