@@ -12920,15 +12920,22 @@ static const char *const va_turn_marks[] = {
 };
 
 static int
-va_turn_runs(const char *path)
+va_turn_runs(const char *path, const char *title)
 {
 	char *txt, *dim, *p, *q, *ln[512], *from, ind[512];
-	int err, on, bol = 1, n = 0, r, b, k, foot = 0;
+	int err, on, bol = 1, n = 0, r, b, k, foot = 0, vag;
 	size_t i;
 
 	if (!(txt = screen_faint(path, &dim, &err)))
 		return 1;
-	for (p = q = txt; *p; p++)	/* lowercase, each line's indent cut */
+	for (p = txt; *p; p++)
+		if (*p >= 'A' && *p <= 'Z')
+			*p += 32;
+	/* #845: the mode row's esc may follow the viewed agent's turn, so it
+	** counts only while main is the view (a bare rule or the title) */
+	det_view_read(txt);
+	vag = det_view == 1 && !view_is_title(det_vlab, title);
+	for (p = q = txt; *p; p++)	/* each line's indent cut */
 	{
 		if (bol && (*p == ' ' || *p == '\t'))
 		{
@@ -12939,7 +12946,7 @@ va_turn_runs(const char *path)
 		if (bol && n < 512 && (n == 0 || ln[n - 1] != q))
 			ind[n] = 0, ln[n++] = q;
 		bol = *p == '\n';
-		*q++ = *p >= 'A' && *p <= 'Z' ? *p + 32 : *p;
+		*q++ = *p;
 	}
 	*q = '\0';
 	/* the composer's top rule: a \u2500 rule right above a \u276f line */
@@ -12953,9 +12960,10 @@ va_turn_runs(const char *path)
 		** interrupt" exactly while the turn runs (2.1.332, seen live) */
 		for (b = r + 2; b < n && strncmp(ln[b], "\xe2\x94\x80", 3); b++)
 			;
-		for (k = b + 1; !foot && k < n && k <= b + 4 && *ln[k] != '\n'; k++)
-			foot = strncmp(ln[k], "esc to interrupt", 16) == 0 ||
-			       strstr(ln[k], " esc to interrupt") != NULL;
+		for (k = b + 1; !vag && !foot && k < n && k <= b + 4 &&
+		     *ln[k] != '\n'; k++)	/* NIT-XI91: within row k only */
+			foot = det_find(ln[k], ln[k] + strcspn(ln[k], "\n"),
+			                "esc to interrupt") != NULL;
 		*ln[r] = '\0';	/* the window ends at the rule */
 		while (r > 0 && (ind[--r] || *ln[r] == '\n' ||
 		       !strncmp(ln[r], "\xe2\x9d\xaf", 3)))	/* queued */
@@ -13287,7 +13295,7 @@ do_view_agent_verb(const char *name, const char *id, int json)
 	va_cap_at = t0 + cap;
 	ag_cap = va_nav_at = va_cap_at - VA_CLOSE_MS;
 	res = va_drive(path, want, ver, strcmp(r.status, "busy") == 0 &&
-	               va_turn_runs(path), a, ord,
+	               va_turn_runs(path, r.name), a, ord,
 	               no, k);
 	ag_cap = 0;
 	if (res != 0 && va_stop)

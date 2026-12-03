@@ -769,6 +769,28 @@ def main():
         check("busy turn, spinner hidden by an unindented row, mode row "
               "'esc to interrupt': refused busy, no key",
               rc == 1 and busy_refused(o) and no_keys(ev), (rc, o, ev))
+        # #845 (NIT-XI91): the words in a panel row under a blank, not the
+        # mode row, do not read busy
+        n = sess("hp", {"version": V, "agents": [ag("i2", "Bg four")],
+                        "rows": [SHELL, row("Bg four", "i2")]},
+                 bgbusy=True, footer=["", "◯ worker-x  fix the esc to "
+                                      "interrupt bug"])
+        rc, o, ev = view(n, "i2")
+        check("record busy, idle turn, 'esc to interrupt' in a panel row "
+              "under a blank: switched", rc == 0 and is_(o, "switched") and
+              views(ev) == ["i2"], (rc, o, views(ev)))
+        safe("panel esc", ev)
+        # #845: viewing a running agent, the mode row may offer esc for its
+        # turn; main idle, the switch back to main is not refused busy
+        n = sess("hv", {"version": V, "view": "i1",
+                        "agents": [ag("i1", "Viewed one")],
+                        "rows": [SHELL, row("Viewed one", "i1")]},
+                 bgbusy=True, mode_esc=True)
+        rc, o, ev = view(n, "main")
+        check("viewing a running agent, mode row 'esc to interrupt', main "
+              "idle: back to main switched", rc == 0 and
+              is_(o, "switched") and views(ev) == ["main"],
+              (rc, o, views(ev)))
 
         # --- #832: another version: refused unverified, no key at all ------
         def unverified(o, v):
