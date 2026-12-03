@@ -17242,8 +17242,9 @@ do_group_rename_verb(const char *old, const char *nw, int json)
 }
 
 /* The master pass's word on one session: rc is do_restart_verb's, or -1
-** for one --all leaves alone (already current), -2 for a master newer than
-** this dch (skipped by --all, refused by a named restart; stderr in text). Text says only a restart,
+** for one --all leaves alone (already current), -2 for a master newer
+** than this dch (skipped by --all, refused by a named restart; a stderr
+** note in text). Text says only a restart,
 ** as it always has (the failures are on stderr); --json says every one,
 ** as {"name","phase":"master","result","reason","detail","session_id":""}.
 ** all: --all, where a missing sidecar is skipped, not failed. */
@@ -17256,8 +17257,10 @@ master_print(const char *name, int rc, int all, int json)
 	{
 		/* Text: a one-line stderr note, stdout stays silent as for a
 		** current one. */
+		const char *v = session_version(name);
+
 		snprintf(d, sizeof d, "on dch %s, newer than this dch %s; -f "
-		         "moves it down", session_version(name), DCH_VERSION);
+		         "moves it down", v ? v : "?", DCH_VERSION);
 		if (!json)
 			fprintf(stderr, "dch: %s: %s\n", name, d);
 		else
@@ -24407,7 +24410,7 @@ main_run(int argc, char **argv)
 	case A_RESTART:
 	{
 		struct slist sl = {0};
-		int k, rc, bad = 0, did = 0, old = 0;
+		int k, rc, bad = 0, did = 0, old = 0, newer = 0;
 
 		if (!opt_all)
 		{
@@ -24439,6 +24442,7 @@ main_run(int argc, char **argv)
 			if (!force && master_newer(v))
 			{
 				master_print(sl.v[k], -2, 1, opt_json);
+				newer++;
 				continue;
 			}
 			if (!force && v && strcmp(v, DCH_VERSION) == 0)
@@ -24466,8 +24470,11 @@ main_run(int argc, char **argv)
 				bad++;
 		}
 		slist_free(&sl);
-		if (!did && !old && !opt_json)
+		if (!did && !old && !newer && !opt_json)
 			printf("all sessions already on dch %s\n", DCH_VERSION);
+		else if (!did && !old && !opt_json)
+			printf("nothing to restart: %d session%s on a newer dch\n",
+			       newer, newer == 1 ? " is" : "s are");
 		else if (!did && !opt_json)
 			printf("nothing to restart: %d session%s too old\n",
 			       old, old == 1 ? " is" : "s are");

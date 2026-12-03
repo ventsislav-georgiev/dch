@@ -101,6 +101,8 @@ def main():
         r = run("--restart", "--all")
         check("text --all: stdout silent, stderr says newer (%r %r)" % (r.stdout, r.stderr),
               "newer" in r.stderr and SESS not in r.stdout)
+        check("text --all: the summary does not claim all current (%r)" % r.stdout,
+              "already on" not in r.stdout)
 
         r = run("--restart", SESS, "--json")
         j = mine(r)
