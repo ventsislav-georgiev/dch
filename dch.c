@@ -12907,22 +12907,22 @@ va_confirm(const char *path, const struct sag *sa, const int *ord, int no,
 ** turn), so a busy record reads idle only on proof the turn is not running:
 ** no spinner row (leading blanks ignored) and none of the rows 2.1.332
 ** draws in its place while a turn waits on the API (LOW-XI86), read in the
-** status rows right above the composer's top rule (the last VA_TURN_ROWS
-** non-blank ones), so the same words in output or prose higher up do not
-** count (NIT-XI87). No composer found: the whole screen. An unreadable
-** screen stays busy. */
+** status rows right above the composer's top rule: from the last unindented
+** row over it (queued \u276f rows skipped) down, so the same words in output
+** or prose higher up do not count (NIT-XI87), and a spinner with its todo
+** list under it, all indented, still does (#843). No composer found: the
+** whole screen. An unreadable screen stays busy. */
 static const char *const va_turn_marks[] = {
 	"esc to interrupt", "waiting for api response", "will retry in",
 	"next try in", "no response from the api", "retrying in ",
 	"retrying, waiting up to",
 };
-#define VA_TURN_ROWS 4
 
 static int
 va_turn_runs(const char *path)
 {
-	char *txt, *dim, *p, *q, *ln[512], *from;
-	int err, on, bol = 1, n = 0, r, k;
+	char *txt, *dim, *p, *q, *ln[512], *from, ind[512];
+	int err, on, bol = 1, n = 0, r;
 	size_t i;
 
 	if (!(txt = screen_faint(path, &dim, &err)))
@@ -12930,9 +12930,13 @@ va_turn_runs(const char *path)
 	for (p = q = txt; *p; p++)	/* lowercase, each line's indent cut */
 	{
 		if (bol && (*p == ' ' || *p == '\t'))
+		{
+			if (n < 512 && (n == 0 || ln[n - 1] != q))
+				ind[n] = 1, ln[n++] = q;
 			continue;
-		if (bol && n < 512)
-			ln[n++] = q;
+		}
+		if (bol && n < 512 && (n == 0 || ln[n - 1] != q))
+			ind[n] = 0, ln[n++] = q;
 		bol = *p == '\n';
 		*q++ = *p >= 'A' && *p <= 'Z' ? *p + 32 : *p;
 	}
@@ -12944,12 +12948,11 @@ va_turn_runs(const char *path)
 	from = txt;
 	if (r >= 0 && n < 512)
 	{
-		*(from = ln[r]) = '\0';	/* the window ends at the rule */
-		for (k = 0; r > 0 && k < VA_TURN_ROWS; )
-			if (*(from = ln[--r]) != '\n' &&	/* queued ones skipped */
-			    strncmp(from, "\xe2\x9d\xaf", 3) &&
-			    strncmp(from, "ctrl+enter to send now", 22))
-				k++;
+		*ln[r] = '\0';	/* the window ends at the rule */
+		while (r > 0 && (ind[--r] || *ln[r] == '\n' ||
+		       !strncmp(ln[r], "\xe2\x9d\xaf", 3)))	/* queued */
+			;
+		from = ln[r];
 	}
 	on = det_claude_spin(from);
 	for (i = 0; !on && i < sizeof va_turn_marks / sizeof *va_turn_marks; i++)
