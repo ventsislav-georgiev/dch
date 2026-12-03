@@ -12948,7 +12948,7 @@ va_turn_runs(const char *path)
 	from = txt;
 	if (r >= 0 && n < 512)
 	{
-		*(from = ln[r]) = '\0';	/* the window ends at the rule */
+		*ln[r] = '\0';	/* the window ends at the rule */
 		while (r > 0 && (ind[--r] || *ln[r] == '\n' ||
 		       !strncmp(ln[r], "\xe2\x9d\xaf", 3)))	/* queued */
 			;
