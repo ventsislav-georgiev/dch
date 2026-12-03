@@ -13238,9 +13238,13 @@ do_view_agent_verb(const char *name, const char *id, int json)
 		if (k == no)
 			return va_say("not_listed", "no subagent %s", id),
 			       va_print(name, -1, json);
+		/* #841: an ended agent is gone from /tasks, even one whose shells
+		** still run (--ls-json "background"); /tasks lists those shells */
 		if (a[ord[k]].state)
-			return va_say("not_listed", "subagent %s %s", id,
-			              a[ord[k]].state == 2 ? "failed" : "ended"),
+			return va_say("not_listed", "subagent %s %s; an agent whose "
+			              "turn ended is not in /tasks, even while its "
+			              "shells run", id, a[ord[k]].state == 2 ?
+			              "failed" : "ended its turn"),
 			       va_print(name, -1, json);
 		if (a[ord[k]].rb == 0)	/* the row's "run_in_background":false */
 			return va_say("not_listed", "subagent %s runs in the "

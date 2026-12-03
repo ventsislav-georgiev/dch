@@ -262,7 +262,9 @@ def main():
                   rc == 1 and is_(o, "refused", "not_listed") and
                   not [e for e in ev if e["ev"] == "byte"], (rc, o))
         rc, o, ev = view(n, "c1")
-        check("ended: detail names it", "ended" in o.get("detail", ""), o)
+        check("ended: detail names it and says why it is not in /tasks",
+              o.get("detail") == "subagent c1 ended its turn; an agent whose "
+              "turn ended is not in /tasks, even while its shells run", o)
         # #792: the --ls-json row says the rule the refusal reads
         rc, o, ev = view(n, "c3")
         sub = {}
