@@ -727,6 +727,28 @@ def main():
               rc == 0 and is_(o, "switched") and views(ev) == ["i7"],
               (rc, o, views(ev)))
         safe("crunched", ev)
+        # NIT-XI87: the marks in output higher up than the status rows over
+        # the composer do not make an idle turn busy
+        n = sess("hi", {"version": V, "agents": [ag("i6", "Bg three")],
+                        "rows": [SHELL, row("Bg three", "i6")]},
+                 bgbusy=True, above=[
+                     "  ⎿  gh: HTTP 502, retrying in 5s", "Hit esc to "
+                     "interrupt it", "  ✻ Working… (3s · esc to interrupt)",
+                     "Waiting for API response · will retry in 5s", "",
+                     "⏺ one", "⏺ two", "", "⏺ three", "⏺ four"])
+        rc, o, ev = view(n, "i6")
+        check("record busy, idle turn, marks 5+ rows above the composer: "
+              "switched", rc == 0 and is_(o, "switched") and
+              views(ev) == ["i6"], (rc, o, views(ev)))
+        safe("marks above", ev)
+        # ... but a spinner with three status rows under it still is busy
+        n = sess("hb", {"version": V, "agents": [ag("i5", "Spin four")],
+                        "rows": [SHELL, row("Spin four", "i5")]},
+                 busy=True, spin="✻ Working… (3s · esc to interrupt)\r\n"
+                 "  ⎿  Tip: one\r\n  ⎿  two\r\n  ⎿  three")
+        rc, o, ev = view(n, "i5")
+        check("busy turn, spinner 4th status row up: refused busy, no key",
+              rc == 1 and busy_refused(o) and no_keys(ev), (rc, o, ev))
 
         # --- #832: another version: refused unverified, no key at all ------
         def unverified(o, v):

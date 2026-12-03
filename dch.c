@@ -12906,19 +12906,23 @@ va_confirm(const char *path, const struct sag *sa, const int *ord, int no,
 ** turn idle (the /tasks dialog then hides the composer as on any idle
 ** turn), so a busy record reads idle only on proof the turn is not running:
 ** no spinner row (leading blanks ignored) and none of the rows 2.1.332
-** draws in its place while a turn waits on the API (LOW-XI86). An
-** unreadable screen stays busy. */
+** draws in its place while a turn waits on the API (LOW-XI86), read in the
+** status rows right above the composer's top rule (the last VA_TURN_ROWS
+** non-blank ones), so the same words in output or prose higher up do not
+** count (NIT-XI87). No composer found: the whole screen. An unreadable
+** screen stays busy. */
 static const char *const va_turn_marks[] = {
 	"esc to interrupt", "waiting for api response", "will retry in",
 	"next try in", "no response from the api", "retrying in ",
 	"retrying, waiting up to",
 };
+#define VA_TURN_ROWS 4
 
 static int
 va_turn_runs(const char *path)
 {
-	char *txt, *dim, *p, *q;
-	int err, on, bol = 1;
+	char *txt, *dim, *p, *q, *ln[512], *from;
+	int err, on, bol = 1, n = 0, r, k;
 	size_t i;
 
 	if (!(txt = screen_faint(path, &dim, &err)))
@@ -12927,14 +12931,29 @@ va_turn_runs(const char *path)
 	{
 		if (bol && (*p == ' ' || *p == '\t'))
 			continue;
+		if (bol && n < 512)
+			ln[n++] = q;
 		bol = *p == '\n';
 		*q++ = *p >= 'A' && *p <= 'Z' ? *p + 32 : *p;
 	}
 	*q = '\0';
-	on = det_claude_spin(txt) || det_match(det_cworking,
-	     sizeof det_cworking / sizeof det_cworking[0], txt);
+	/* the composer's top rule: a \u2500 rule right above a \u276f line */
+	for (r = n - 2; r >= 0 && (strncmp(ln[r], "\xe2\x94\x80", 3) ||
+	     strncmp(ln[r + 1], "\xe2\x9d\xaf", 3)); r--)
+		;
+	from = txt;
+	if (r >= 0 && n < 512)
+	{
+		*(from = ln[r]) = '\0';	/* the window ends at the rule */
+		for (k = 0; r > 0 && k < VA_TURN_ROWS; )
+			if (*(from = ln[--r]) != '\n' &&	/* queued ones skipped */
+			    strncmp(from, "\xe2\x9d\xaf", 3) &&
+			    strncmp(from, "ctrl+enter to send now", 22))
+				k++;
+	}
+	on = det_claude_spin(from);
 	for (i = 0; !on && i < sizeof va_turn_marks / sizeof *va_turn_marks; i++)
-		on = strstr(txt, va_turn_marks[i]) != NULL;
+		on = strstr(from, va_turn_marks[i]) != NULL;
 	free(txt);
 	free(dim);
 	return on;
