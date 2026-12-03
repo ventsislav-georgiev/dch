@@ -500,6 +500,28 @@ def main():
               rc == 1 and is_(o, "refused", "timeout") and
               "l9" not in views(ev), (rc, o, views(ev)))
         safe("XI83 tall panel", ev)
+        # XI84: a pane, then a footer rule+text, then a footer
+        # rule+"Background": the pane still counts
+        n = sess("xm", {"version": V, "agents": [ag("m1", "Only agent")],
+                        "rows": [row("Only agent", "m1")],
+                        "below": ["\u2500" * 40, "x", "\u2500" * 40,
+                                  "Background"]})
+        rc, o, ev = view(n, "m1")
+        check("XI84: a pane, two footers, the second 'Background': switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["m1"],
+              (rc, o, views(ev)))
+        safe("XI84 two footers", ev)
+        # XI85: pane-shaped output titled the target above a real list with
+        # no hints row, focus on Alpha: never a key that moves the view
+        n = sess("xn", {"version": V, "hints": False,
+                        "agents": [ag("n1", "Alpha"), ag("n2", "Beta")],
+                        "rows": [row("Alpha", "n1"), row("Beta", "n2")]},
+                 above=["\u2500" * 40, "Beta", "Press Esc to close it."])
+        rc, o, ev = view(n, "n2")
+        check("XI85: pane-shaped output above a list with no hints row: "
+              "refused, the view never moves to Alpha",
+              rc == 1 and "n1" not in views(ev), (rc, o, views(ev)))
+        safe("XI85 no hints", ev)
         # XI78: a rule and "Background" below the list must not restart it
         n = sess("xb", {"version": V, "agents": [ag("y1", "Alpha"),
                                                  ag("y2", "Beta")],
@@ -664,6 +686,16 @@ def main():
                 o["detail"] == "Claude is mid-turn; try when idle"
         check("busy Claude: refused busy before /tasks, no key sent",
               rc == 1 and busy_refused(o) and no_keys(ev), (rc, o, ev))
+        # a background agent running, Claude's own turn idle: its record
+        # reads busy, the screen shows no turn spinner (civ2, 2026-12-03)
+        n = sess("bg", {"version": V, "agents": [ag("i9", "Bg worker")],
+                        "rows": [SHELL, row("Bg worker", "i9")]},
+                 bgbusy=True)
+        rc, o, ev = view(n, "i9")
+        check("record busy, turn idle (a background agent runs): switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["i9"],
+              (rc, o, views(ev)))
+        safe("bg busy", ev)
 
         # --- #832: another version: refused unverified, no key at all ------
         def unverified(o, v):

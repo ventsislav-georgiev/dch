@@ -137,7 +137,11 @@ def set_status(s):
     status, stamp = s, int(time.time() * 1000)
     rec = {"pid": PID, "sessionId": SID, "cwd": os.getcwd(),
            "startedAt": stamp, "procStart": PROC_START, "version": VERSION,
-           "kind": "interactive", "entrypoint": "cli", "status": s,
+           "kind": "interactive", "entrypoint": "cli",
+           # bgbusy: a background agent runs, so Claude Code's record says
+           # busy while its own turn is idle (the screen shows no spinner)
+           "status": "busy" if ctl().get("bgbusy") and
+           s in ("idle", "shell") else s,
            "updatedAt": stamp, "statusUpdatedAt": stamp}
     rec.update(ctl().get("peer") or {})   # a native peer's record fields
     if ctl().get("norec"):
@@ -527,7 +531,7 @@ def paint(c):
     if c.get("pasted_decoy"):
         rows.append("❯ [Pasted text #1 +3 lines]")
     if status == "busy":
-        rows.append("✻ Working…")
+        rows.append("✻ Working… (3s · esc to interrupt)")
     for q in queue:
         rows += ["❯ " + q, "  ctrl+enter to send now"]
     rule = "─" * 60
