@@ -20206,7 +20206,7 @@ xr_qs_refresh(void)
 	if (ftruncate(fd, 0) != 0 || pwrite(fd, b, (size_t)r, 0) != r ||
 	    (pid = fork()) < 0)
 	{
-		(void)ftruncate(fd, 0);
+		(void)!ftruncate(fd, 0);
 		close(fd);
 		return 0;
 	}
