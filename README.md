@@ -3122,7 +3122,9 @@ every 250 ms:
   - `"full"`: a wider read replaces a narrower one. A transcript over 32 MB
     first sends a fast snapshot of its newest 32 MB alone (`complete:
     false`, `why: "range"`, about 0.1-0.2 s at any size), then `reset`
-    `full` and the snapshot of the usual range. A transcript past the
+    `full` and the snapshot of the usual range, read in slices between
+    events (1.269.0, #849), so block command answers and wakes are sent
+    while it reads. A transcript past the
     per-file range (272 MB) then sends one more: its capped snapshot is
     followed by the whole-file one, read in the background. Lines written
     meanwhile come as deltas after the last snapshot of each pair; none
@@ -3146,9 +3148,12 @@ client needs no `--tasks` or `--memory` polls and the transcript is read
 once. A dch before this exits 2 with `dch: bad usage: --tasks and --follow`,
 which a client can use as its version probe.
 - After every snapshot (the first, the 32 MB fast one included, and each
-  one after a `reset`): the
-  `--tasks` lines, then the `--memory` lines, each block whole from its
-  header to its `done` line, in the one-shot shapes. A tasks header has
+  one after a `reset`): the blocks cheapest first (1.269.0, #849; before
+  it tasks, memory, schedules): the `--schedules` lines, the `--tasks`
+  lines, then the `--memory` lines, each block whole from its header to
+  its `done` line, in the one-shot shapes; blocks never interleave, and
+  a command's answer is sent whole when it lands (its own block, after
+  the one being written). A tasks header has
   `session`; a memory header does not. A session with no corpus gives a
   `source: "none"` block. Each header's `block` (`"tasks"`, `"memory"`)
   says which block it opens.
@@ -3205,8 +3210,9 @@ which a client can use as its version probe.
 alone or with `--tasks` and `--memory`. A dch before this exits 2 with
 `dch: bad usage: --schedules and --follow …`, which a client can use as
 its version probe.
-- After every snapshot, after the tasks and memory blocks: the
-  `--schedules` lines, the block whole, in the one-shot shape
+- After every snapshot, first, before the tasks and memory blocks
+  (1.269.0, #849; after them before): the `--schedules` lines, the block
+  whole, in the one-shot shape
   (`"block":"schedules"`). Then, in the same batches, the rows that move,
   by the tasks rules above: `{"schedule":{…}}` a new or changed row,
   `{"schedule":{"id":…,"gone":true}}` one that left (only past the 5000

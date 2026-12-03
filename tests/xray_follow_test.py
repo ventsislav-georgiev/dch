@@ -1521,6 +1521,75 @@ def test_follow_fast():
               and s2 < len(objs) and objs[s2]["snapshot"] == one and
               objs[s2 + 1:s2 + 1 + nb] == tk1 + mm1,
               (ks, tk1, mm1))
+        fl.stop()
+
+        # #849: a tasks_command (0.2 s) and the three blocks: the full
+        # read runs in slices between events, so the command's block
+        # comes before its reset; each snapshot's blocks cheapest first.
+        # The range cut to 1 MB + 200 MB (DCH_XRAY_CAPS, tests only): the
+        # load is capped, so the whole-file pass follows it
+        sh = os.path.join(T, "ff-tasks.sh")
+        rows = os.path.join(T, "ff-rows")
+        with open(rows, "w") as f:
+            f.write(json.dumps({"id": "c1", "title": "From cmd"}) + "\n")
+        with open(sh, "w") as f:
+            f.write("#!/bin/sh\nsleep 0.2; cat %s\n" % rows)
+        os.chmod(sh, 0o755)
+        cp = os.path.join(T, "config-ff")
+        with open(cp, "w") as f:
+            f.write("tasks_command = %s\n" % sh)
+        fl = Follow(n, dict(ENV, DCH_CONFIG=cp,
+                            DCH_XRAY_CAPS="0:0:0:1048576:209715200:0"),
+                    ["--tasks", "--memory", "--schedules"])
+        fl.wait(lambda o: o.get("snapshot", {}).get("complete") is True,
+                60)
+        fl.wait(lambda o: "done" in o and
+                sum("done" in x for x in fl.objs()) >= 10, 10)
+        objs = fl.objs()
+        ks = fl.kinds()
+        rs = ks.index("reset") if "reset" in ks else len(objs)
+        cmd = [i for i, o in enumerate(objs) if o.get("block") == "tasks"
+               and o.get("source") == "command"]
+        check("fast: a tasks_command's block comes during the full read, "
+              "before its reset (#849)", cmd and cmd[0] < rs, (ks, cmd, rs))
+        runs, cur = [], None
+        for o in objs:
+            if "snapshot" in o:
+                cur = []
+                runs.append(cur)
+            elif o.get("block") and "source" in o and cur is not None:
+                cur.append(o["block"])
+            elif "reset" in o or "ref" in o:
+                cur = None
+        snaps = [o["snapshot"] for o in objs if "snapshot" in o]
+        check("fast: capped, the window's snapshot, the range's, then the "
+              "whole file's, each after a reset full (#849)",
+              [s.get("complete") for s in snaps] == [False, False, True] and
+              [o["reset"] for o in objs if "reset" in o] ==
+              [{"why": "full"}] * 2, (ks, [s.get("why") for s in snaps]))
+        check("fast: each snapshot's blocks cheapest first: schedules, "
+              "tasks, memory (#849)", len(runs) == 3 and
+              all(r[:3] == ["schedules", "tasks", "memory"] for r in runs),
+              runs)
+        inb, bad, snap, held = False, [], False, False
+        for i, o in enumerate(objs):
+            hdr = bool(o.get("block")) and "source" in o
+            if inb and (hdr or "snapshot" in o or "reset" in o or "ref" in o):
+                bad.append(i)	# a block left open
+            if hdr:
+                inb = True
+                held = held or not snap
+            elif "done" in o:
+                inb = False
+            elif "snapshot" in o:
+                snap, held = True, False
+            elif "reset" in o:
+                if held:
+                    bad.append(i)	# a held block, cleared unseen
+                snap = False
+        check("fast: blocks never interleave, and none is held before a "
+              "snapshot and then reset (Prosper's reader)", not bad,
+              (bad, ks))
     finally:
         if fl:
             fl.stop()

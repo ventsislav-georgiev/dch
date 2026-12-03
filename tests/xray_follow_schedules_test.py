@@ -7,7 +7,8 @@ as the stream's block [2], over fake transcripts and a fake Claude only.
     CronDelete: the row deleted (row lines by id, as the tasks block)
   - the fake Claude exiting in its shell: reset rotated, the shell's
     snapshot, then the block again, live false, its pending row "ended"
-  - --follow --tasks --memory --schedules: each block once, in that order;
+  - --follow --tasks --memory --schedules: each block once, cheapest first
+    (#849: schedules, tasks, memory);
     the session's end: the block once more, live false, then exit 0
 
 Run:  python3 tests/xray_follow_schedules_test.py   (uses ./dch; run.sh
@@ -221,10 +222,10 @@ def test_all_blocks():
         time.sleep(0.5)
         got = fl.objs()
         heads = [o.get("block") for o in got if "block" in o]
-        check("all: the snapshot, then tasks, memory and schedules, each "
-              "block once, in that order", fl.p.poll() is None and
+        check("all: the snapshot, then schedules, tasks and memory, each "
+              "block once, cheapest first (#849)", fl.p.poll() is None and
               "snapshot" in got[0] and
-              heads == ["tasks", "memory", "schedules"] and
+              heads == ["schedules", "tasks", "memory"] and
               sum("done" in o for o in got) == 3 and
               rows(sched_blocks(got)[0])["cccc0003"]["status"] == "pending",
               got)
