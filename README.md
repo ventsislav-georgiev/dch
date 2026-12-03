@@ -2558,8 +2558,23 @@ the host's dch does not know --tasks` (exit 1).
   and the header's `warn`, "Codex CLI has no session scheduler; Codex app
   automations show when they fire".
 - **`source`** is `claude`, `codex`, or `none` for a shell (no row).
-- **Caps.** Read as `--tasks` reads (`partial` likewise); 5000 rows, the
-  newest kept, `dropped` counting the rest.
+- **Caps.** A Claude transcript up to 16 times the `--tasks` read range
+  (about 4.25 GiB) is read whole, so `partial` is `false` (#850); a
+  longer one, and a Codex rollout, are read as `--tasks` reads (`partial`
+  likewise). 5000 rows, the newest kept, `dropped` counting the rest.
+- **Saved state** (#850). A live Claude session's read is saved in
+  `<sock>.schedules.state` (0600, written through a temp file and rename,
+  only while the socket exists): the rows, the open calls and where the
+  read stopped, keyed on the transcript's inode and a hash of its first
+  4 KB. The next `--schedules` reads only the bytes past that point (about
+  15-20 ms on a 1.4 GB transcript instead of a whole read, about 2.5 s on a
+  loaded machine), and rewrites the file. A file of another inode, head or
+  format version, one past the transcript's end, short or corrupt, or a
+  symlink or not yours is ignored and the transcript read again. The whole
+  read skips, unparsed, lines that cannot change a schedule row or its
+  chapter (no `Cron`, `ScheduleWakeup`, `scheduled_task_fire`,
+  `session_cron_carry`, no prompt, in raw or `\u00XX`-escaped form), with
+  the same answer as a full decode.
 
 `--schedules` takes no other flag but `--json` (`dch: bad usage:
 --schedules and --ref`, also `--search`, `--chapter`, `--clear`, `--tasks`,

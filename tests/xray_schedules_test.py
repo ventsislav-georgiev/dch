@@ -327,7 +327,12 @@ def test_history():
                anchors("xs-hist"))
     # the read range cut: partial, as --tasks
     caps = dict(ENV, DCH_XRAY_CAPS="0:0:0:%d:%d" % (200, 600))
+    # #850: --schedules reads a file up to 16 times head + tail whole
     rc, h, rows, done, err, out = scheds("xs-hist", env=caps)
+    check("history: --schedules reads a file up to 16x the range whole",
+          rc == 0 and h.get("partial") is False and done.get("done"), out)
+    tiny = dict(ENV, DCH_XRAY_CAPS="0:0:0:%d:%d" % (10, 20))
+    rc, h, rows, done, err, out = scheds("xs-hist", env=tiny)
     check("history: a read range that skipped bytes is partial",
           rc == 0 and h.get("partial") is True and done.get("done"), out)
     r = dch("--xray", "xs-hist", "--tasks", "--json", env=caps)

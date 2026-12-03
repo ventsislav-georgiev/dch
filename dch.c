@@ -19468,6 +19468,99 @@ static int xr_sc_kept;
 static int xr_sc_fresh(const struct stat *st, const char *cwd, int live,
                        char *k, size_t cap);
 static void xr_sc_store(size_t n, const char *k, long long until);
+static void xr_side_put(const char *sock, const char *suf, const char *b,
+                        int len);
+
+/* #850: a live Claude session's socket: its schedules decode is saved in
+** <sock>.schedules.state and the next read resumes it; NULL none */
+static const char *xr_st_sock;
+#define XR_SST_MAX	(64 << 20)	/* the state file's bytes, at most */
+/* shortcut: a schedules read past 16 times the head + tail range (4.25
+** GiB) keeps that range (partial); the prefiltered whole read is ~1 s per
+** 1.4 GB */
+#define XR_SCH_WHOLE	((uint64_t)16 * (xr_lim.head + xr_lim.tail))
+
+/* the FNV-1a of fd's first min(upto, 4096) bytes; -1 a short read */
+static int
+xr_sst_head(int fd, uint64_t upto, uint64_t *hl, uint64_t *hh)
+{
+	char b[4096];
+	size_t n = upto < sizeof b ? (size_t)upto : sizeof b, i;
+	uint64_t h = 0xcbf29ce484222325ULL;
+	ssize_t got;
+
+	while ((got = pread(fd, b, n, 0)) < 0 && errno == EINTR)
+		;
+	if (got != (ssize_t)n)
+		return -1;
+	for (i = 0; i < n; i++)
+		h = (h ^ (unsigned char)b[i]) * 0x100000001b3ULL;
+	*hl = n;
+	*hh = h;
+	return 0;
+}
+
+/* the saved decode of the transcript fd (st), when <sock>.schedules.state
+** holds one of this file (its inode, its head, no longer than it is) */
+static struct xr_scheds *
+xr_sst_load(int fd, const struct stat *st, struct xr_sch_state *ss)
+{
+	char p[1100], *b;
+	struct xr_scheds *s = NULL;
+	struct stat fs;
+	uint64_t hl, hh;
+	size_t got = 0;
+	ssize_t r;
+	int sf;
+
+	if (!xr_st_sock ||
+	    snprintf(p, sizeof p, "%s.schedules.state", xr_st_sock) >=
+	    (int)sizeof p ||
+	    (sf = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) < 0)
+		return NULL;
+	if (fstat(sf, &fs) == 0 && S_ISREG(fs.st_mode) &&
+	    fs.st_uid == geteuid() && fs.st_size > 0 &&
+	    fs.st_size <= XR_SST_MAX && (b = malloc((size_t)fs.st_size)))
+	{
+		while (got < (size_t)fs.st_size &&
+		       ((r = read(sf, b + got, (size_t)fs.st_size - got)) > 0 ||
+		        (r < 0 && errno == EINTR)))
+			got += r > 0 ? (size_t)r : 0;
+		if (got == (size_t)fs.st_size)
+			s = xr_scheds_unpack(b, got, ss);
+		free(b);
+	}
+	close(sf);
+	if (s && (ss->ino != (uint64_t)st->st_ino ||
+	          ss->scanned_to > (uint64_t)st->st_size ||
+	          xr_sst_head(fd, ss->scanned_to, &hl, &hh) ||
+	          hl != ss->hlen || hh != ss->hhash))
+	{
+		xr_scheds_free(s);
+		s = NULL;
+	}
+	return s;
+}
+
+/* d's read of fd (st) from byte 0, saved for the next read */
+static void
+xr_sst_save(int fd, const struct stat *st, struct xr_claude *d,
+            const struct xr_scheds *sc)
+{
+	struct xr_sch_state ss;
+	size_t n;
+	char *b;
+
+	memset(&ss, 0, sizeof ss);
+	xr_claude_mark(d, &ss);
+	ss.ino = (uint64_t)st->st_ino;
+	if (!xr_st_sock || xr_sst_head(fd, ss.scanned_to, &ss.hlen, &ss.hhash) ||
+	    !(b = xr_scheds_pack(sc, &ss, &n)))
+		return;
+	if (n <= XR_SST_MAX)
+		xr_side_put(xr_st_sock, ".schedules.state", b, (int)n);
+	free(b);
+}
 
 /* A looked-up transcript (codex: a rollout), read as --json reads it, its
 ** task records gathered on the way; live >= 0: its schedules instead
@@ -19481,7 +19574,8 @@ xr_tasks_file(const char *path, const struct stat *st, int codex,
 	struct xr_tasks *tk = NULL;
 	struct xr_scheds *sc = NULL;
 	struct xr_claude *d = NULL;
-	int fd, capped = 0, rc = -1;
+	struct xr_sch_state ss;
+	int fd, capped = 0, rc = -1, hit = 0, whole, pf;
 	char dw[128] = "", key[200] = "";
 
 	if (live >= 0 && xr_sc_pass &&
@@ -19493,7 +19587,15 @@ xr_tasks_file(const char *path, const struct stat *st, int codex,
 	if ((fd = xr_seam_open(path, st)) < 0)	/* there but unreadable: 3 */
 		return errno == EACCES || errno == EPERM || errno == EIO
 		       ? xr_failed() : xr_tasks_none(session, sid, warn);
-	if ((live < 0 ? !!(tk = xr_tasks_new()) : !!(sc = xr_scheds_new())) &&
+	/* #850: a Claude transcript's schedules: the saved decode and the
+	** bytes past it, else the whole file, prefiltered; saved after */
+	whole = live >= 0 && !codex && (uint64_t)st->st_size <= XR_SCH_WHOLE;
+	/* the tests' unfiltered decode to compare with: no prefilter, no state */
+	pf = whole && !getenv("DCH_XRAY_NOPF");
+	if (pf)
+		hit = !!(sc = xr_sst_load(fd, st, &ss));
+	if ((live < 0 ? !!(tk = xr_tasks_new())
+	     : !!(sc || (sc = xr_scheds_new()))) &&
 	    (d = xr_claude_new()))
 	{
 		if (codex)
@@ -19502,7 +19604,22 @@ xr_tasks_file(const char *path, const struct stat *st, int codex,
 			xr_claude_tasks(d, tk, (uint64_t)st->st_ino);
 		else
 			xr_claude_scheds(d, sc, (uint64_t)st->st_ino);
-		rc = xr_claude_read(d, fd, (uint64_t)st->st_size, &capped);
+		if (whole)
+		{
+			if (pf)
+				xr_claude_sched_pf(d);
+			if (hit)
+				xr_claude_resume(d, &ss);
+			rc = xr_claude_tail(d, fd, hit ? ss.scanned_to : 0,
+			                    (uint64_t)st->st_size);
+			if (rc == 1)	/* shrank under the read */
+				capped = 1, rc = 0;
+			else if (rc == 0 && pf && (!hit ||
+			                     xr_claude_next(d) != ss.scanned_to))
+				xr_sst_save(fd, st, d, sc);
+		}
+		else
+			rc = xr_claude_read(d, fd, (uint64_t)st->st_size, &capped);
 	}
 	close(fd);
 	xr_claude_free(d);
@@ -19834,16 +19951,16 @@ static const char *xr_qs_name;
 ** --questions it reads --schedules quietly, its pending count to
 ** <sock>.schedules */
 
-/* b, len bytes, as <xr_qs_sock><suf>, replaced whole */
+/* b, len bytes, as <sock><suf>, replaced whole */
 static void
-xr_side_store(const char *suf, const char *b, int len)
+xr_side_put(const char *sock, const char *suf, const char *b, int len)
 {
 	char p[1100], tmp[1200];
 	struct stat st;
 	int fd;
 
-	if (!xr_qs_sock || len <= 0 ||
-	    snprintf(p, sizeof p, "%s%s", xr_qs_sock, suf) >= (int)sizeof p ||
+	if (!sock || len <= 0 ||
+	    snprintf(p, sizeof p, "%s%s", sock, suf) >= (int)sizeof p ||
 	    snprintf(tmp, sizeof tmp, "%s.%ld", p, (long)getpid()) >=
 	    (int)sizeof tmp)
 		return;
@@ -19852,9 +19969,15 @@ xr_side_store(const char *suf, const char *b, int len)
 		return;
 	if (write(fd, b, (size_t)len) != len || close(fd) != 0 ||
 	    /* gone meanwhile: no sidecar outlives its session */
-	    stat(xr_qs_sock, &st) != 0 || !S_ISSOCK(st.st_mode) ||
+	    stat(sock, &st) != 0 || !S_ISSOCK(st.st_mode) ||
 	    rename(tmp, p) != 0)
 		unlink(tmp);
+}
+
+static void
+xr_side_store(const char *suf, const char *b, int len)
+{
+	xr_side_put(xr_qs_sock, suf, b, len);
 }
 
 static void
@@ -20262,6 +20385,8 @@ xr_list_q(const struct xr_target *t, enum xcmd_kind kind, int sch)
 		if (kind == XCMD_QUESTION)
 			return xr_qs_none(t->name, c.sid, warn);
 		xr_crec_cfg(&c, cfg, sizeof cfg);
+		if (sch)
+			xr_st_sock = t->sock;	/* #850 */
 		return cfg[0] ? xr_tasks_claude(cfg, c.sid, t->name, warn,
 		                                sch ? 1 : -1, cwd)
 		              : xr_tasks_none(t->name, c.sid, warn);

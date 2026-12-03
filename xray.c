@@ -6529,6 +6529,8 @@ struct xr_claude
 	int late;		/* #300: --chapter's late results: decode only
 				** the lines late_line picks */	struct xr_tasks *tk;	/* --tasks (#319), else NULL */
 	struct xr_scheds *sc;	/* --schedules (#684), else NULL */
+	int schpf;		/* #850: sc its only sink: lines that cannot
+				** change it or the open chapter are not parsed */
 	xr_call_fn call;	/* --memory (#322): each main-thread call */
 	void *cctx;
 	uint64_t mlo, mhi, end;	/* #301: --ref past the range, the middle no
@@ -9428,6 +9430,8 @@ cx_line(struct xr_claude *d, const struct json_parser *p)
 
 static void tk_line(struct xr_claude *d, const struct json_parser *p);
 static void sch_line(struct xr_claude *d, const struct json_parser *p);
+static int sch_pf_skip(const struct xr_scheds *s, const char *line,
+                       size_t len);
 
 void
 xr_claude_line(struct xr_claude *d, const char *line, size_t len,
@@ -9444,6 +9448,10 @@ xr_claude_line(struct xr_claude *d, const char *line, size_t len,
 	if (d->want)
 		d->want->off = (long long)off;
 	d->at = -1;
+	/* #850: past a step in an open turn only a prompt moves the chapter */
+	if (d->schpf && d->sc && !d->codex && d->turn && !d->lead &&
+	    !oversized && sch_pf_skip(d->sc, line, len))
+		return;
 	memset(&p, 0, sizeof p);
 	/* shortcut: a line past XR_LINE_TOKENS is one failed step, as an
 	** oversized one; upgrade to a streaming tokenizer if real lines do */
@@ -17410,6 +17418,503 @@ sch_line(struct xr_claude *d, const struct json_parser *p)
 		}
 	}
 	free(t);
+}
+
+/* ---- #850: the schedules-only decode's prefilter and its saved state ---- */
+
+/* Past a step in an open turn (xr_claude_line's gate) a line changes the
+** rows or the open chapter only when it is one sch_line reads (a Cron* or
+** ScheduleWakeup call, a scheduled_task_fire, a session_cron_carry, the
+** result of an open call) or a main-thread prompt (main_block opens a
+** chapter on B_PROMPT only): a user entry's string content or text part, a
+** queued_command, a compact_boundary, a compact summary or a peer's
+** message. Each needle is letters, digits and '_', so in the raw line it is
+** itself or behind a \u00XX escape of one of those (\u003X-\u007X). */
+static const char *const sch_pf_us[] = {	/* the needles with a '_' */
+	"scheduled_task_fire", "session_cron_carry", "queued_command",
+	"compact_boundary", 0
+};
+
+/* past the JSON string opening at s[i]; 0 malformed */
+static size_t
+pf_str(const char *s, size_t i, size_t n)
+{
+	const char *q;
+	size_t k;
+
+	for (i++; i < n && (q = memchr(s + i, '"', n - i)); i = k + 1)
+	{
+		size_t b = 0;
+
+		for (k = (size_t)(q - s); s[k - 1 - b] == '\\'; b++)
+			;
+		if (!(b & 1))
+			return k + 1;
+	}
+	return 0;
+}
+
+static size_t
+pf_ws(const char *s, size_t i, size_t n)
+{
+	while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' ||
+	                 s[i] == '\n'))
+		i++;
+	return i;
+}
+
+/* past the value at s[i]; 0 malformed */
+static size_t
+pf_val(const char *s, size_t i, size_t n)
+{
+	size_t depth = 0;
+
+	if (i >= n)
+		return 0;
+	if (s[i] == '"')
+		return pf_str(s, i, n);
+	if (s[i] != '{' && s[i] != '[')
+	{
+		while (i < n && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
+		       s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n')
+			i++;
+		return i;
+	}
+	while (i < n)
+	{
+		if (s[i] == '"')
+		{
+			if (!(i = pf_str(s, i, n)))
+				return 0;
+			continue;
+		}
+		if (s[i] == '{' || s[i] == '[')
+			depth++;
+		else if ((s[i] == '}' || s[i] == ']') && !--depth)
+			return i + 1;
+		i++;
+	}
+	return 0;
+}
+
+/* the object's next member from *i (past its '{' or a member): 1, its raw
+** key [*k, *k + *kl) and value from *v; 0 its end; -1 malformed */
+static int
+pf_next(const char *s, size_t *i, size_t n, size_t *k, size_t *kl, size_t *v)
+{
+	size_t j = pf_ws(s, *i, n), e;
+
+	if (j < n && s[j] == ',')
+		j = pf_ws(s, j + 1, n);
+	if (j < n && s[j] == '}')
+	{
+		*i = j + 1;
+		return 0;
+	}
+	if (j >= n || s[j] != '"' || !(e = pf_str(s, j, n)))
+		return -1;
+	*k = j + 1;
+	*kl = e - j - 2;
+	j = pf_ws(s, e, n);
+	if (j >= n || s[j] != ':')
+		return -1;
+	*v = j = pf_ws(s, j + 1, n);
+	if (!(e = pf_val(s, j, n)))
+		return -1;
+	*i = e;
+	return 1;
+}
+
+static int
+pf_key(const char *s, size_t k, size_t kl, const char *key)
+{
+	return kl == strlen(key) && !memcmp(s + k, key, kl);
+}
+
+/* 1: content's value at s[v] may make a prompt (a string, an array with a
+** part any type alias of which is "text"), or is malformed */
+static int
+pf_prompty(const char *s, size_t v, size_t n)
+{
+	size_t i, k, kl, w;
+	int r;
+
+	if (s[v] == '"')
+		return 1;
+	if (s[v] != '[')
+		return 0;
+	for (i = pf_ws(s, v + 1, n); i < n && s[i] != ']'; i = pf_ws(s, i, n))
+	{
+		if (s[i] == ',')
+			i++;
+		else if (s[i] != '{')
+		{
+			if (!(i = pf_val(s, i, n)))
+				return 1;
+		}
+		else
+		{
+			for (i++; (r = pf_next(s, &i, n, &k, &kl, &w)) > 0;)
+				if ((pf_key(s, k, kl, "type") ||
+				     pf_key(s, k, kl, "entryType") ||
+				     pf_key(s, k, kl, "entry_type")) &&
+				    n - w >= 6 && !memcmp(s + w, "\"text\"", 6))
+					return 1;
+			if (r < 0)
+				return 1;
+		}
+	}
+	return i >= n;
+}
+
+/* 1: the line cannot change s's rows or the open chapter (see above) */
+static int
+sch_pf_skip(const struct xr_scheds *s, const char *l, size_t n)
+{
+	const char *q, *e = l + n;
+	size_t i, k, kl, v, m, mk, mkl, mv;
+	int r, j, u;
+
+	for (q = l; (q = memchr(q, 'C', (size_t)(e - q))); q++)
+		if (e - q >= 4 && !memcmp(q, "Cron", 4))
+			return 0;
+	for (q = l; (q = memchr(q, 'W', (size_t)(e - q))); q++)
+		if (q - l >= 8 && e - q >= 6 && !memcmp(q - 8, "ScheduleWakeup", 14))
+			return 0;
+	for (q = l; (q = memchr(q, '_', (size_t)(e - q))); q++)
+		for (j = 0; sch_pf_us[j]; j++)
+		{
+			const char *nd = sch_pf_us[j], *us = strchr(nd, '_');
+			size_t a = (size_t)(us - nd), nl = strlen(nd);
+
+			/* each needle's first '_' */
+			if ((size_t)(q - l) >= a && (size_t)(e - q) >= nl - a &&
+			    !memcmp(q - a, nd, nl))
+				return 0;
+		}
+	for (q = l; (q = memchr(q, '\\', (size_t)(e - q))); q++)
+		if (e - q >= 5 && !memcmp(q + 1, "u00", 3) && q[4] >= '3' &&
+		    q[4] <= '7')
+			return 0;
+	/* an open call's result: its id, raw when plain, else every line */
+	for (j = 0; j < s->nopen; j++)
+	{
+		const char *t = s->open[j].tuid;
+
+		for (u = 0; t[u]; u++)
+			if (!A_UP((unsigned char)t[u]) && !A_LO((unsigned char)t[u]) &&
+			    !A_DIG((unsigned char)t[u]) && t[u] != '_' && t[u] != '-')
+				return 0;
+		if (!u || memmem(l, n, t, (size_t)u))
+			return 0;
+	}
+	i = pf_ws(l, 0, n);
+	if (i >= n || l[i] != '{')
+		return 0;
+	for (i++; (r = pf_next(l, &i, n, &k, &kl, &v)) > 0;)
+	{
+		if (pf_key(l, k, kl, "origin") || pf_key(l, k, kl, "isCompactSummary") ||
+		    pf_key(l, k, kl, "is_compact_summary"))
+			return 0;	/* a peer's message, a summary */
+		if (!pf_key(l, k, kl, "message") || l[v] != '{')
+			continue;
+		for (m = v + 1; (r = pf_next(l, &m, n, &mk, &mkl, &mv)) > 0;)
+			if (pf_key(l, mk, mkl, "content") && pf_prompty(l, mv, n))
+				return 0;
+		if (r < 0)
+			return 0;
+	}
+	return r == 0;
+}
+
+void
+xr_claude_sched_pf(struct xr_claude *d)
+{
+	d->schpf = 1;
+}
+
+void
+xr_claude_mark(struct xr_claude *d, struct xr_sch_state *st)
+{
+	st->scanned_to = d->next;
+	st->turn = d->turn;
+	st->lead = d->lead;
+	st->choff = d->turn ? tk_ch(d) : TK_NOCH;
+}
+
+void
+xr_claude_resume(struct xr_claude *d, const struct xr_sch_state *st)
+{
+	struct xr_chapter *x;
+
+	if (st->turn && (x = ch_push(&d->ch)))
+	{
+		x->offset = st->choff;
+		d->turn = 1;
+		d->lead = !!st->lead;
+	}
+	d->next = st->scanned_to;
+}
+
+/* The state: "dch-schs", the version, then every field as a 64-bit little-
+** or native-endian word (the file never leaves this host), a string as its
+** length (XR_SST_NULL: none) and its bytes; "end." last. */
+#define XR_SST_VER      1
+#define XR_SST_NULL     UINT64_MAX
+#define XR_SST_STR      (1u << 20)	/* a string's bytes, at most */
+
+struct sst
+{
+	char *b;
+	size_t n, cap;
+	int err;
+};
+
+static void
+sst_put(struct sst *k, const void *v, size_t n)
+{
+	if (k->err)
+		return;
+	if (k->n + n > k->cap)
+	{
+		size_t nc = k->cap ? k->cap : 4096;
+		char *nb;
+
+		while (nc < k->n + n)
+			nc *= 2;
+		if (!(nb = realloc(k->b, nc)))
+		{
+			k->err = 1;
+			return;
+		}
+		k->b = nb;
+		k->cap = nc;
+	}
+	memcpy(k->b + k->n, v, n);
+	k->n += n;
+}
+
+static void
+sst_u(struct sst *k, uint64_t v)
+{
+	sst_put(k, &v, sizeof v);
+}
+
+static void
+sst_s(struct sst *k, const char *s)
+{
+	size_t n = s ? strlen(s) : 0;
+
+	sst_u(k, s ? (uint64_t)n : XR_SST_NULL);
+	if (s)
+		sst_put(k, s, n);
+}
+
+char *
+xr_scheds_pack(const struct xr_scheds *s, const struct xr_sch_state *st,
+               size_t *len)
+{
+	struct sst k = { NULL, 0, 0, 0 };
+	size_t r;
+	int i;
+
+	sst_put(&k, "dch-schs", 8);
+	sst_u(&k, XR_SST_VER);
+	sst_u(&k, st->ino);
+	sst_u(&k, st->scanned_to);
+	sst_u(&k, st->hlen);
+	sst_u(&k, st->hhash);
+	sst_u(&k, (uint64_t)st->turn);
+	sst_u(&k, (uint64_t)st->lead);
+	sst_u(&k, st->choff);
+	sst_u(&k, s->n);
+	sst_u(&k, s->dropped);
+	sst_u(&k, (uint64_t)s->nopen);
+	sst_u(&k, s->seq);
+	for (r = 0; r < s->n; r++)
+	{
+		const struct sch_row *w = &s->v[r];
+
+		sst_s(&k, w->id);
+		sst_s(&k, w->cron);
+		sst_s(&k, w->human);
+		sst_s(&k, w->prompt);
+		sst_s(&k, w->reason);
+		sst_u(&k, (uint64_t)w->kind);
+		sst_u(&k, (uint64_t)w->status);
+		sst_u(&k, (uint64_t)w->recurring);
+		sst_u(&k, (uint64_t)w->durable);
+		sst_u(&k, (uint64_t)w->unk);
+		sst_u(&k, (uint64_t)w->perm);
+		sst_u(&k, (uint64_t)w->pcut);
+		sst_u(&k, (uint64_t)w->fires);
+		sst_u(&k, (uint64_t)w->noop);
+		sst_u(&k, (uint64_t)w->created);
+		sst_u(&k, (uint64_t)w->next);
+		sst_u(&k, (uint64_t)w->last);
+		sst_u(&k, w->ch);
+		sst_u(&k, w->cch);
+		sst_u(&k, w->upd);
+		sst_u(&k, w->snap);
+	}
+	for (i = 0; i < s->nopen; i++)
+	{
+		const struct sch_open *o = &s->open[i];
+
+		sst_s(&k, o->tuid);
+		sst_s(&k, o->a);
+		sst_s(&k, o->b);
+		sst_s(&k, o->c);
+		sst_u(&k, (uint64_t)o->kind);
+		sst_u(&k, (uint64_t)o->flag);
+		sst_u(&k, (uint64_t)o->cut);
+	}
+	sst_put(&k, "end.", 4);
+	if (k.err)
+	{
+		free(k.b);
+		return NULL;
+	}
+	*len = k.n;
+	return k.b;
+}
+
+struct sld
+{
+	const char *b;
+	size_t n, at;
+	int err;
+};
+
+static uint64_t
+sld_u(struct sld *u)
+{
+	uint64_t v = 0;
+
+	if (u->err || u->n - u->at < sizeof v)
+		u->err = 1;
+	else
+	{
+		memcpy(&v, u->b + u->at, sizeof v);
+		u->at += sizeof v;
+	}
+	return v;
+}
+
+/* a string, NULL for none (or an error: u->err) */
+static char *
+sld_s(struct sld *u)
+{
+	uint64_t n = sld_u(u);
+	char *s;
+
+	if (u->err || n == XR_SST_NULL)
+		return NULL;
+	if (n > XR_SST_STR || n > u->n - u->at ||
+	    memchr(u->b + u->at, '\0', (size_t)n) || !(s = malloc(n + 1)))
+	{
+		u->err = 1;
+		return NULL;
+	}
+	memcpy(s, u->b + u->at, (size_t)n);
+	s[n] = '\0';
+	u->at += (size_t)n;
+	return s;
+}
+
+/* a small int field: [lo, hi] */
+static int
+sld_i(struct sld *u, int64_t lo, int64_t hi)
+{
+	int64_t v = (int64_t)sld_u(u);
+
+	if (v < lo || v > hi)
+		u->err = 1;
+	return u->err ? 0 : (int)v;
+}
+
+struct xr_scheds *
+xr_scheds_unpack(const char *b, size_t len, struct xr_sch_state *st)
+{
+	struct sld u = { b, len, 8, 0 };
+	struct xr_scheds *s;
+	uint64_t n, no;
+	size_t r, h;
+
+	if (len < 8 || memcmp(b, "dch-schs", 8) || sld_u(&u) != XR_SST_VER ||
+	    !(s = xr_scheds_new()))
+		return NULL;
+	st->ino = sld_u(&u);
+	st->scanned_to = sld_u(&u);
+	st->hlen = sld_u(&u);
+	st->hhash = sld_u(&u);
+	st->turn = sld_i(&u, 0, 1);
+	st->lead = sld_i(&u, 0, 1);
+	st->choff = sld_u(&u);
+	n = sld_u(&u);
+	s->dropped = (size_t)sld_u(&u);
+	no = sld_u(&u);
+	s->seq = sld_u(&u);
+	if (u.err || n > XR_SCHEDS || no > XR_PENDING || st->hlen > 4096 ||
+	    st->hlen > st->scanned_to ||
+	    (n && !(s->v = calloc((size_t)n, sizeof *s->v))))
+		goto bad;
+	s->cap = (size_t)n;
+	for (r = 0; r < n && !u.err; r++)
+	{
+		struct sch_row *w = &s->v[s->n];
+
+		w->id = sld_s(&u);
+		w->cron = sld_s(&u);
+		w->human = sld_s(&u);
+		w->prompt = sld_s(&u);
+		w->reason = sld_s(&u);
+		s->n++;		/* its strings are freed with s */
+		w->kind = sld_i(&u, SCK_CRON, SCK_HEART);
+		w->status = sld_i(&u, SCS_PENDING, SCS_ENDED);
+		w->recurring = sld_i(&u, 0, 1);
+		w->durable = sld_i(&u, 0, 1);
+		w->unk = sld_i(&u, 0, 1);
+		w->perm = sld_i(&u, 0, 1);
+		w->pcut = sld_i(&u, 0, 1);
+		w->fires = (long)sld_u(&u);
+		w->noop = (long)sld_u(&u);
+		w->created = (long long)sld_u(&u);
+		w->next = (long long)sld_u(&u);
+		w->last = (long long)sld_u(&u);
+		w->ch = sld_u(&u);
+		w->cch = sld_u(&u);
+		w->upd = sld_u(&u);
+		w->snap = sld_u(&u);
+		if (!w->id)
+			u.err = 1;
+	}
+	for (r = 0; r < no && !u.err; r++)
+	{
+		struct sch_open *o = &s->open[s->nopen++];
+
+		o->tuid = sld_s(&u);
+		o->a = sld_s(&u);
+		o->b = sld_s(&u);
+		o->c = sld_s(&u);
+		o->kind = sld_i(&u, SCO_CREATE, SCO_WAKE);
+		o->flag = sld_i(&u, 0, 1);
+		o->cut = sld_i(&u, 0, 1);
+		if (!o->tuid)
+			u.err = 1;
+	}
+	if (u.err || u.n - u.at != 4 || memcmp(u.b + u.at, "end.", 4))
+		goto bad;
+	for (r = 0; r < s->n; r++)
+	{
+		h = sch_hash(s->v[r].id);
+		s->v[r].hnext = s->bucket[h];
+		s->bucket[h] = (int)r;
+	}
+	return s;
+bad:
+	xr_scheds_free(s);
+	return NULL;
 }
 
 #define SCH_FILE_MAX (1L << 20)	/* Claude Code's own cap on the file */
