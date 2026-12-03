@@ -2846,6 +2846,10 @@ questions_command = ~/bin/my-questions
   - **Fresh** (under 10 s old: it absorbs a burst of reads, such as the
     drawer's, and never hides a new question longer): answers it at once,
     the command not run; the header gains `"cached":true,"age":<seconds>`.
+    A live Claude's kept answer also names the Claude's session record, so
+    a fresh read takes the session id from that record (still that live
+    Claude's, the only one in the session) with no walk of every process:
+    ~10 ms from spawn, the floor of a one-shot (#858).
     A read never starts a background refresh; the master's pass keeps the
     answer for the stale fallback.
   - **Older** (a normal read): runs the command. Clean: its answer, kept

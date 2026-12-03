@@ -7404,6 +7404,7 @@ claude_find_sid(long root, int verify, const char *sid, struct crec *best,
 	char dirs[8][1100];
 	int nd = claude_dirs(root, dirs, 0, 8, NULL), i;
 
+	dch_trace("claude_find %ld", root);
 	memset(&cs, 0, sizeof cs);
 	cs.root = root;
 	cs.verify = verify;
@@ -18081,14 +18082,18 @@ xr_by_session_id(const char *id, struct xr_target *t)
 }
 
 /* 3.1's resolution. 0 with t; else the exit code, its line printed.
-** clear: --clear's, which takes only a live session. */
+** clear: --clear's, which takes only a live session. The history (*rp,
+** *np) loaded here, only when a form needs it: a live name never reads it
+** (#858, ~4 ms). The caller frees it. */
+#define XR_HIST() (nr < 0 ? (nr = *np = history_load(rp), r = *rp) : r)
 static int
-xr_resolve(const char *n, const struct hrec *r, int nr, int clear,
+xr_resolve(const char *n, struct hrec **rp, int *np, int clear,
            struct xr_target *t)
 {
 	char cb[256];
 	const char *stem, *why;
-	int byfile, k;
+	struct hrec *r = *rp;
+	int byfile, k, nr = *np;
 
 	memset(t, 0, sizeof *t);
 	/* INFO-2: an exact live session_id first, then names, so a legacy
@@ -18099,6 +18104,7 @@ xr_resolve(const char *n, const struct hrec *r, int nr, int clear,
 	{
 		if (xr_by_agent(n, t))
 			return 0;
+		(void)XR_HIST();
 		for (k = 0; !clear && k < nr; k++)
 			if (!r[k].live && strcmp(r[k].sid, n) == 0)
 			{
@@ -18112,6 +18118,7 @@ xr_resolve(const char *n, const struct hrec *r, int nr, int clear,
 	if (xr_record_form(n))
 	{
 		/* a .json value that is also a session's name: refused */
+		(void)XR_HIST();
 		if (name_live(n) || ((why = rec_arg(n, r, nr, cb, sizeof cb,
 		                                    &stem, &byfile)) &&
 		                     *why == 'a'))
@@ -18150,6 +18157,7 @@ xr_resolve(const char *n, const struct hrec *r, int nr, int clear,
 	if (clear)
 		return xr_no_session();
 	stem = canon_name(n, cb, sizeof cb);
+	(void)XR_HIST();
 	for (k = 0; k < nr; k++)	/* newest first: the newest ended one */
 		if (!r[k].live && rec_hit(&r[k], n, stem, 0))
 		{
@@ -18666,6 +18674,7 @@ xr_names(const char *session, char *harness, char *alias, size_t cap)
 {
 	struct slist sl = {0};
 
+	dch_trace("xr_names %s", session);	/* a walk of every process */
 	harness[0] = alias[0] = '\0';
 	slist_push(&sl, session);
 	load_aliases(&sl);
@@ -20062,6 +20071,12 @@ xr_qs_store(unsigned long n)
 #define XR_QS_FRESH_S 10L
 #define XR_QS_CAP (4L << 20)
 
+/* #858: the live Claude's record (<cfg>/sessions/<pid>.json) the kept
+** answer's sid came from, after the K line's numbers: xr_qs_fast reads the
+** sid from it, no process walk. NULL: none (a Codex, a shell, the line
+** an older dch wrote). */
+static const char *xr_qs_rec;
+
 static unsigned long long
 xr_qs_key(const char *sid, const char *cmd)
 {
@@ -20173,14 +20188,19 @@ xr_qs_keep(unsigned long long key, const char *b, size_t n, long long t0)
 
 	if (!xr_qs_sock || xr_qs_dropped() > t0)
 		return;
-	if (n == 0 || n > (size_t)XR_QS_CAP - 64 || !(s = malloc(n + 64)))
+	if (n == 0 || n > (size_t)XR_QS_CAP - 64 || !(s = malloc(n + 1500)))
 	{
 		if (snprintf(p, sizeof p, "%s.questions.json", xr_qs_sock) <
 		    (int)sizeof p)
 			unlink(p);
 		return;
 	}
-	h = snprintf(s, 64, "K %llx %lld %lld\n", key, t0 / 1000000, t0);
+	h = snprintf(s, 1500, "K %llx %lld %lld", key, t0 / 1000000, t0);
+	if (xr_qs_rec && xr_qs_rec[0] == '/' && !strchr(xr_qs_rec, '\n') &&
+	    strlen(xr_qs_rec) < 1400 &&
+	    n + (size_t)h + strlen(xr_qs_rec) + 2 <= (size_t)XR_QS_CAP)
+		h += snprintf(s + h, 1500 - (size_t)h, " %s", xr_qs_rec);
+	s[h++] = '\n';
 	memcpy(s + h, b, n);
 	xr_side_store(".questions.json", s, h + (int)n);
 	free(s);
@@ -20279,7 +20299,6 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 		         "over 1023 bytes)", what);
 	if (set <= 0 || !cmd[0])
 		return 0;
-	xr_names(session, hn, an, sizeof hn);
 	if (qs)		/* #789: a live session's kept answer */
 	{
 		key = xr_qs_key(sid, cmd);
@@ -20297,6 +20316,8 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 		else
 			o = stdout, qs = 0;
 	}
+	/* the command's env only: never on a kept answer (#858, ~9 ms) */
+	xr_names(session, hn, an, sizeof hn);
 	t0 = xr_us_now();	/* #795: before the run, for xr_qs_keep */
 	set = xcmd_rows(kind, &c, xr_tkc_row, &k, &res) != 0;
 	clean = res.ran && res.code == 0 && !res.stopped;
@@ -20343,6 +20364,115 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 		return 1;
 	}
 	*rc = xr_out_exit(fflush(o) == 0 && !ferror(o));
+	return 1;
+}
+
+/* 1 when one of <dir>/<pid>.json, dir the record rec's own, ours or pid's
+** (claude_sessions_dir), exists: a Claude's record may be there */
+static int
+xr_qs_rec_at(const char *rec, long pid)
+{
+	char d[1100], p[1200];
+	const char *s = strrchr(rec, '/');
+	struct stat st;
+	int i;
+
+	for (i = 0; i < 3; i++)
+	{
+		if (i == 0 && (!s || snprintf(d, sizeof d, "%.*s", (int)(s - rec),
+		                              rec) >= (int)sizeof d))
+			return 1;
+		if (i > 0 && claude_sessions_dir(i == 1 ? 0 : pid, d, sizeof d) < 0)
+			continue;
+		if (snprintf(p, sizeof p, "%s/%ld.json", d, pid) >= (int)sizeof p ||
+		    lstat(p, &st) == 0)
+			return 1;
+	}
+	return 0;
+}
+
+/* #858: a live Claude session's fresh kept answer without claude_find's
+** walk (~5 ms): the sid from the record the K line names, checked as
+** crec_visit checks every record (live, interactive, procStart, below the
+** session's child), and no other Claude's record for a process in the
+** session's tree outside that Claude's own subtree (claude_find would
+** count two then, or a shallower one). Anything else, 0: the full path.
+** 1: printed, *rc its exit. Never on the master's pass. */
+static int
+xr_qs_fast(const struct cmd_info *ci, int *rc)
+{
+	char p[1100], line[1600], cmd[1024], body[8192], *cb, *nl;
+	long tree[PROC_TREE_MAX], sub[PROC_TREE_MAX];
+	struct crec_scan cs;
+	struct stat st;
+	unsigned long long k;
+	long long at, us;
+	ssize_t got;
+	size_t cn;
+	long age;
+	int fd, off = 0, n, m, i, j;
+
+	if (!xr_qs_sock || getenv("DCH_LIST_PASS") || ci->pid <= 0 ||
+	    !strcmp(ci->state, "held") ||
+	    dch_config_get("questions_command", cmd, sizeof cmd) <= 0 ||
+	    !cmd[0] ||
+	    snprintf(p, sizeof p, "%s.questions.json", xr_qs_sock) >=
+	        (int)sizeof p ||
+	    (fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)) < 0)
+		return 0;
+	got = read(fd, line, sizeof line - 1);
+	close(fd);
+	if (got <= 0)
+		return 0;
+	line[got] = '\0';
+	if (!(nl = strchr(line, '\n')) ||
+	    sscanf(line, "K %llx %lld %lld %n", &k, &at, &us, &off) != 3 ||
+	    off <= 0 || line[off] != '/')
+		return 0;
+	*nl = '\0';
+	/* the record, read once whole, as visit_records_in reads one */
+	if ((fd = open(line + off, O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
+	               O_CLOEXEC)) < 0)
+		return 0;
+	got = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+	      st.st_uid == getuid() && !(st.st_mode & 022) && st.st_size > 0 &&
+	      st.st_size < (off_t)sizeof body ? read(fd, body, sizeof body) : -1;
+	close(fd);
+	if (got <= 0 || got != (ssize_t)st.st_size ||
+	    memchr(body, '\0', (size_t)got))
+		return 0;
+	body[got] = '\0';
+	memset(&cs, 0, sizeof cs);
+	cs.root = ci->pid;
+	cs.verify = 1;
+	(void)crec_visit(line + off, body, (size_t)got, &cs);
+	if (cs.n != 1 || !xr_uuid_shaped(cs.best.sid))
+		return 0;
+	n = proc_tree(ci->pid, tree, PROC_TREE_MAX);
+	m = proc_tree(cs.best.pid, sub, PROC_TREE_MAX);
+	if (n >= PROC_TREE_MAX || m >= PROC_TREE_MAX)
+		return 0;
+	for (i = 0; i < n; i++)
+	{
+		for (j = 0; j < m && sub[j] != tree[i]; j++)
+			;
+		if (j == m && xr_qs_rec_at(line + off, tree[i]))
+			return 0;
+	}
+	/* its own pid's record in another config dir: two answers */
+	if (claude_sessions_dir(0, p, sizeof p) == 0 &&
+	    snprintf(line, sizeof line, "%s/%ld.json", p, cs.best.pid) <
+	        (int)sizeof line && strcmp(line, cs.best.rec) &&
+	    lstat(line, &st) == 0)
+		return 0;
+	age = xr_qs_cached(xr_qs_key(cs.best.sid, cmd), &cb, &cn);
+	if (age < 0 || age >= XR_QS_FRESH_S)
+	{
+		free(cb);
+		return 0;
+	}
+	*rc = xr_qs_print(cb, cn, age, NULL);
+	free(cb);
 	return 1;
 }
 
@@ -20422,9 +20552,16 @@ xr_list_q(const struct xr_target *t, enum xcmd_kind kind, int sch)
 		xr_qs_sock = t->sock;
 		xr_qs_name = t->name;
 	}
+	if (kind == XCMD_QUESTION && qc == 0 && xr_qs_fast(&ci, &rc))
+	{
+		cmd_info_free(&ci);
+		return rc;
+	}
 	if (qc == 0 && ci.pid > 0)
 		(void)proc_cwd(ci.pid, cwd, sizeof cwd);
 	claude = qc == 0 && xr_live_claude(&ci, &c);
+	if (claude && kind == XCMD_QUESTION)
+		xr_qs_rec = c.rec;
 	if (!claude && qc == 0)
 		cx = xr_live_codex(&ci, &xc);
 	if (qc == 0)
@@ -23360,8 +23497,8 @@ xray_main(int argc, char **argv)
 	** cancel, 3.4: exit 0, no done) */
 	signal(SIGPIPE, SIG_IGN);
 	write_fail_line = "dch: no such session\n";
-	nr = history_load(&r);
-	rc = xr_resolve(n, r, nr, clear, &t);
+	nr = -1;	/* loaded by xr_resolve when it needs it */
+	rc = xr_resolve(n, &r, &nr, clear, &t);
 	live = rc == 0;
 	if (rc == 0)
 		rc = clear ? xr_clear(&t) : follow ? xr_follow(&t, tasks, memory, schedules)
