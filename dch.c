@@ -12544,8 +12544,8 @@ va_parse(char *txt, struct va_scr *s)
 		if (rule && w == 10 && !strncmp(l, "Background", 10))
 		{
 			rule = 0;
-			if (in == 2)
-				continue;	/* XI78: the list ended; a footer */
+			if (in == 2 || in == 4)
+				continue;	/* XI78/XI80: the list ended; a footer */
 			if ((s->top = at) <= va_floor)
 				continue;	/* there before /tasks: not ours */
 			in = hd = 1, sec = 0;
@@ -12853,7 +12853,7 @@ va_confirm(const char *path, const struct sag *sa, const int *ord, int no,
            int tk)
 {
 	long long end = wall_ms() + 1500;
-	char *txt, *dim, *p;
+	char *txt, *dim;
 	int err, v, o = no;
 
 	/* a frame drawn before the switch landed still shows the old view:
@@ -12863,16 +12863,18 @@ va_confirm(const char *path, const struct sag *sa, const int *ord, int no,
 		v = -1;
 		if ((txt = screen_faint(path, &dim, &err)))
 		{
-			det_view_read(txt);
-			v = det_view;
-			for (p = det_vlab; *p; p++)
-				if (*p >= 'A' && *p <= 'Z')
-					*p += 32;
+			char *fold = tail_fold(txt, strlen(txt));
+
+			if (fold)
+				det_view_read(fold), v = det_view;
+			free(fold);
 			free(txt);
 			free(dim);
 		}
+		/* XI79: a label that reads as the target too is unconfirmed */
 		for (o = 0; v == 1 && o < no; o++)
-			if (o != tk && sub_view_is(det_vlab, sa[ord[o]].desc))
+			if (o != tk && sub_view_is(det_vlab, sa[ord[o]].desc) &&
+			    !sub_view_is(det_vlab, sa[ord[tk]].desc))
 				break;
 		if ((v == 1 && o == no) || ty_sig || wall_ms() >= end)
 			break;

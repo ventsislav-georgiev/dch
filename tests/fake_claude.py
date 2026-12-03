@@ -582,7 +582,11 @@ def paint(c):
             # rule's label (the session title's place), "──── <desc> ─"
             d = [a.get("desc") for a in (tasks() or {}).get("agents", [])
                  if a.get("id") == vagent]
-            top = "─" * 50 + " %s ─" % (d[0] if d else vagent)
+            lab = d[0] if d else vagent
+            vc = (tasks() or {}).get("vcut")
+            if vc and len(lab) > vc:
+                lab = lab[:vc] + "\u2026"
+            top = "─" * 50 + " %s ─" % lab
         if torn(c):
             n = out.write(("\033[H\033[2J" + "\r\n".join(rows)).encode())
             out.flush()

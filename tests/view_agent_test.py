@@ -475,6 +475,37 @@ def main():
               rc == 0 and is_(o, "switched") and views(ev) == ["y2"],
               (rc, o, views(ev)))
         safe("XI78 footer Background", ev)
+        # XI80: the same footer below a one-task detail pane
+        n = sess("xh", {"version": V, "agents": [ag("z1", "Only agent")],
+                        "rows": [row("Only agent", "z1")],
+                        "below": ["\u2500" * 40, "Background"]})
+        rc, o, ev = view(n, "z1")
+        check("XI80: a rule and 'Background' below a detail pane: switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["z1"],
+              (rc, o, views(ev)))
+        safe("XI80 footer Background", ev)
+        # XI79: a label that reads as another agent AND the target is an
+        # unconfirmed switch, not a refusal
+        n = sess("xi", {"version": V, "vcut": 21, "agents": [
+            ag("w1", "Investigate the flaky login test in CI"),
+            ag("w2", "Investigate the flaky login test locally")],
+            "rows": [SHELL, row("Investigate the flaky login test in CI", "w1"),
+                     row("Investigate the flaky login test locally", "w2")]})
+        rc, o, ev = view(n, "w2")
+        check("XI79: a cut label shared by two agents: switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["w2"],
+              (rc, o, views(ev)))
+        safe("XI79 cut label", ev)
+        n = sess("xj", {"version": V, "agents": [ag("v1", "Fix  the bug"),
+                                                 ag("v2", "the bug")],
+                        "rows": [SHELL, row("Fix  the bug", "v1"),
+                                 row("the bug", "v2")]})
+        rc, o, ev = view(n, "v1")
+        check("XI79: the target 'Fix  the bug' next to agent 'the bug': "
+              "switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["v1"],
+              (rc, o, views(ev)))
+        safe("XI79 blanks", ev)
         # a rule and text streamed above with no hints row (not a pane) must
         # not hide the real pane below it
         n = sess("fr", {"version": V, "agents": [ag("l7", "Only agent")],

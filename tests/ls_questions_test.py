@@ -598,8 +598,8 @@ def head_retry():
     as the median idle gap (next start - previous end, perl timestamps)
     between consecutive runs in 25 s, which machine load barely moves; a
     run count did (#835: 27 < 28 twice on macOS CI, 16 at load 90 here).
-    1.244 (head retry 0.5-1.5 s) idles about 1 s; the fix MEDIAN_IDLE_MAX
-    is set between the two from the measured median (see the check text)."""
+    1.244 (head retry 0.5-1.5 s) idled a median 0.72 s (QA 1.256.0); the fix 0.24-0.41 s;
+    MEDIAN_IDLE_MAX 0.6 sits between the two (see the check text)."""
     log = os.path.join(T, "hruns.log")
     sq = os.path.join(T, "hq.sh")
     pl = ('perl -MTime::HiRes=time -e \'printf "%.3f", time\'')
