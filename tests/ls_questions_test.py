@@ -25,7 +25,7 @@ import json, os, shutil, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
 fails = [0]
-HEAD_MIN = int(os.environ.get("HEAD_MIN", "21"))
+MEDIAN_IDLE_MAX = float(os.environ.get("MEDIAN_IDLE_MAX", "0.6"))
 
 
 def check(msg, cond, detail=""):
@@ -594,42 +594,48 @@ def fair():
 
 def head_retry():
     """#819: 10 masters, a 1500 ms tick, 0.4 s runs: the head waiter retries
-    in 0.1-0.25 s, so the lock does not idle between queued runs. Counted
-    in 25 s: 1.244 (head retry 0.5-1.5 s) gave 23 runs here,
-    the fix 33-35; the bound is a robust one in between."""
+    in 0.1-0.25 s, so the lock does not idle between queued runs. Measured
+    as the median idle gap (next start - previous end, perl timestamps)
+    between consecutive runs in 25 s, which machine load barely moves; a
+    run count did (#835: 27 < 28 twice on macOS CI, 16 at load 90 here).
+    1.244 (head retry 0.5-1.5 s) idles about 1 s; the fix MEDIAN_IDLE_MAX
+    is set between the two from the measured median (see the check text)."""
     log = os.path.join(T, "hruns.log")
     sq = os.path.join(T, "hq.sh")
+    pl = ('perl -MTime::HiRes=time -e \'printf "%.3f", time\'')
     with open(sq, "w") as f:
-        f.write('#!/bin/sh\nperl -MTime::HiRes=time -e \'print time, "\\n"\' >> %s\n'
-                'sleep 0.4\n'
-                'echo \'{"id":"Q","title":"t","status":"pending"}\'\n' % log)
+        f.write('#!/bin/sh\ns=$(%s)\nsleep 0.4\ne=$(%s)\n'
+                'echo "$s $e" >> %s\n'
+                'echo \'{"id":"Q","title":"t","status":"pending"}\'\n'
+                % (pl, pl, log))
     os.chmod(sq, 0o755)
     with open(CONFIG, "w") as f:
         f.write("questions_command = %s\n" % sq)
     fast = dict(ENV, DCH_QUESTIONS_TICK_MS="1500")
     names = ["hq%d" % i for i in range(1, 11)]
-    secs = 20  # counted from the first run, not from the spawns
+    secs = 25
     try:
         for n in names:
             dch("--spawn", n, "sh", "-c", "sleep 120", env=fast)
-        end = time.time() + 30
-        while time.time() < end and not (os.path.exists(log)
-                                         and open(log).read().strip()):
-            time.sleep(0.1)
-        time.sleep(secs + 1)
+        time.sleep(secs)
     finally:
         for n in names:
             dch("-k", n)
     try:
-        ts = [float(l) for l in open(log).read().split("\n") if l]
-        runs = len([t for t in ts if t <= ts[0] + secs])
-    except (OSError, ValueError, IndexError):
-        runs = 0
+        rs = sorted(tuple(float(x) for x in l.split())
+                    for l in open(log).read().split("\n") if l)
+    except (OSError, ValueError):
+        rs = []
+    gaps = sorted(rs[i + 1][0] - rs[i][1] for i in range(len(rs) - 1))
+    med = gaps[len(gaps) // 2] if gaps else -1.0
     if os.environ.get("DCH_TEST_NO_BUDGET"):  # sanitizer build
-        print("  skip #819 run-count budget (sanitizer build, got %d)" % runs)
+        print("  skip #819 idle-gap budget (sanitizer build, median %.2f)"
+              % med)
         return
-    check("#819: 10 sessions on a busy lock keep it busy: >= %d runs in "
-          "%d s (got %d)" % (HEAD_MIN, secs, runs), runs >= HEAD_MIN, runs)
+    check("#819: 10 sessions on a busy lock keep it busy: median idle gap "
+          "%.2f s <= %.2f s (%d gaps, %d runs)"
+          % (med, MEDIAN_IDLE_MAX, len(gaps), len(rs)),
+          len(rs) >= 8 and len(gaps) >= 8 and med <= MEDIAN_IDLE_MAX, gaps)
 
 
 def unq():
