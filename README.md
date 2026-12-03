@@ -2846,6 +2846,10 @@ questions_command = ~/bin/my-questions
   - **Fresh** (under 10 s old: it absorbs a burst of reads, such as the
     drawer's, and never hides a new question longer): answers it at once,
     the command not run; the header gains `"cached":true,"age":<seconds>`.
+    A live Claude's kept answer also names the Claude's session record, so
+    a fresh read takes the session id from that record (still that live
+    Claude's, the only one in the session) with no walk of every process:
+    ~10 ms from spawn, the floor of a one-shot (#858).
     A read never starts a background refresh; the master's pass keeps the
     answer for the stale fallback.
   - **Older** (a normal read): runs the command. Clean: its answer, kept
@@ -3182,6 +3186,12 @@ its version probe.
   cap), its `done` line when it changes, and the whole block again when
   its header changes or its rows' order does. Its rows come from the
   follow's own read of the transcript; it has no command and no timer.
+  With a saved state (#854; `<sock>.schedules.state`, **Saved state**
+  above) a Claude transcript's block is read from it and the bytes past
+  it, so the first snapshot's block is already whole (`partial` `false`,
+  a few ms) and so is every block after it; with none, the first blocks
+  say what the follow has read (`partial` `true` on a long transcript)
+  until its whole-file pass catches up, which then saves the state.
   Durable crons (#689) are reconciled with the session's
   `.claude/scheduled_tasks.json` on every block build, as the one-shot does
   (the file is reread then; a change alone builds nothing, the next

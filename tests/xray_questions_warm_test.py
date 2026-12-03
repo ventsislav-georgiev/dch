@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""#858: a warm `dch --xray <n> --questions --json` (a live Claude session's
+kept answer under 10 s) is served without running the command and without a
+process walk: no xr_names (every process) and no claude_find (the session's
+tree and every record). The DCH_DEBUG trace shows each walk; a cold read
+shows both (the control). A new conversation (/clear: the record's sid
+changes) or a second Claude beside the first never gets the kept answer.
+
+Run:  python3 tests/xray_questions_warm_test.py   (uses ./dch; run.sh isolates)
+"""
+import json, os, shutil, signal, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
+fails = [0]
+
+
+def check(msg, cond, detail=""):
+    print("  %s %s" % ("ok  " if cond else "FAIL", msg))
+    if not cond:
+        fails[0] += 1
+        if detail:
+            print("       " + str(detail)[:900])
+
+
+T = os.path.realpath(tempfile.mkdtemp(prefix="xqw",
+                                      dir=os.environ.get("DCH_TEST_TMP")))
+HOME = os.path.join(T, "home")
+RECS = os.path.join(HOME, ".claude", "sessions")
+os.makedirs(RECS)
+CONFIG = os.path.join(T, "config")
+RUNS = os.path.join(T, "runs")
+ENV = {k: v for k, v in os.environ.items()
+       if not k.startswith(("DCH_SESSION", "DCH_SOCKET_DIR", "DCH_DEBUG",
+                            "CLAUDE", "Malloc"))}
+ENV.update(XDG_RUNTIME_DIR=T, XDG_STATE_HOME=os.path.join(T, "state"),
+           HOME=HOME, DCH_CONFIG=CONFIG, DCH_LOGIN_ENV="0", DCH_NO_REMOTE="1",
+           DCH_QUESTIONS_TICK_MS="600000")
+SID1 = "11111111-2222-4333-8444-555555555555"
+SID2 = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+SID3 = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+
+# a Claude stand-in: its record as Claude Code writes it; SIGUSR1 rewrites
+# it with the sid in <T>/newsid (a /clear)
+FAKE = os.path.join(T, "fake.py")
+with open(FAKE, "w") as f:
+    f.write("#!%s\n" % sys.executable + r'''
+import json, os, signal, subprocess, sys, time
+pid = os.getpid()
+start = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)],
+                       capture_output=True, text=True,
+                       env={"LC_ALL": "C", "TZ": "UTC"}).stdout.strip()
+def rec(sid):
+    p = os.path.join(%r, "%%d.json" %% pid)
+    with open(p + ".tmp", "w") as f:
+        json.dump({"pid": pid, "sessionId": sid, "cwd": os.getcwd(),
+                   "procStart": start, "version": "2.1.0",
+                   "kind": "interactive", "status": "idle",
+                   "statusUpdatedAt": int(time.time() * 1000)}, f)
+    os.chmod(p + ".tmp", 0o600)
+    os.rename(p + ".tmp", p)
+signal.signal(signal.SIGUSR1,
+              lambda *a: rec(open(%r).read().strip()))
+rec(sys.argv[1])
+while True:
+    time.sleep(1)
+''' % (RECS, os.path.join(T, "newsid")))
+os.chmod(FAKE, 0o755)
+Q = os.path.join(T, "q.py")
+with open(Q, "w") as f:
+    f.write("#!%s\n" % sys.executable + r'''
+import json, os
+open(%r, "a").write("r\n")
+for i in range(2):
+    print(json.dumps({"id": "W%%d" %% i, "title": "w %%d" %% i,
+                      "status": "pending"}))
+''' % RUNS)
+os.chmod(Q, 0o755)
+with open(CONFIG, "w") as f:
+    f.write("questions_command = %s\n" % Q)
+
+
+def dch(*a, env=None):
+    return subprocess.run([DCH] + list(a), capture_output=True, text=True,
+                          timeout=30, env=env or ENV, stdin=subprocess.DEVNULL)
+
+
+def nruns():
+    try:
+        return open(RUNS).read().split().count("r")
+    except OSError:
+        return 0
+
+
+def read(name):
+    """the header, the rows, this read's own trace lines"""
+    tr = os.path.join(T, "trace")
+    if os.path.exists(tr):
+        os.unlink(tr)
+    p = subprocess.Popen([DCH, "--xray", name, "--questions", "--json"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         stdin=subprocess.DEVNULL, text=True,
+                         env=dict(ENV, DCH_DEBUG=tr))
+    out, _ = p.communicate(timeout=30)
+    try:
+        ls = [json.loads(l) for l in out.splitlines()]
+    except ValueError:
+        ls = [{}]
+    try:
+        own = [l for l in open(tr) if (" %d " % p.pid) in l or
+               ("[%d]" % p.pid) in l or ("pid=%d" % p.pid) in l]
+    except OSError:
+        own = []
+    walks = [w for w in ("xr_names", "claude_find")
+             if any(w + " " in l for l in own)]
+    return p.returncode, (ls or [{}])[0], ls[1:], walks, out
+
+
+def recs():
+    return sorted(os.listdir(RECS))
+
+
+def until(pred, secs=8.0):
+    end = time.time() + secs
+    while not pred() and time.time() < end:
+        time.sleep(0.05)
+    return pred()
+
+
+def main():
+    go = os.path.join(T, "go")
+    # the second Claude starts beside the first when go appears
+    dch("--spawn", "xqw", "sh", "-c",
+        "%s %s & while [ ! -e %s ]; do sleep 0.1; done; %s %s & wait"
+        % (FAKE, SID1, go, FAKE, SID3))
+    try:
+        check("the fake Claude's record", until(lambda: len(recs()) == 1),
+              recs())
+        rc, h, rows, walks, out = read("xqw")
+        check("cold: the command runs, the Claude's sid, no cache",
+              rc == 0 and nruns() == 1 and h.get("session_id") == SID1 and
+              "cached" not in h and len(rows) == 3, (rc, nruns(), out))
+        check("cold: the trace shows both walks (the control)",
+              walks == ["xr_names", "claude_find"], walks)
+        cold = out
+        rc, h, rows, walks, out = read("xqw")
+        check("warm: the kept answer, no run",
+              rc == 0 and nruns() == 1 and h.get("cached") is True and
+              h.get("session_id") == SID1 and len(rows) == 3,
+              (rc, nruns(), out))
+        check("warm: no process walk (no xr_names, no claude_find)",
+              walks == [], walks)
+        check("warm: the same bytes as the cold answer, plus cached/age",
+              out.replace(',"cached":true,"age":%d' % h.get("age", -1), "",
+                          1) == cold, (cold[:200], out[:200]))
+
+        # /clear: a new conversation in the same Claude
+        with open(os.path.join(T, "newsid"), "w") as f:
+            f.write(SID2)
+        pid = int(recs()[0].split(".")[0])
+        os.kill(pid, signal.SIGUSR1)
+        check("the record names the new sid", until(lambda: SID2 in open(
+            os.path.join(RECS, recs()[0])).read()))
+        rc, h, rows, walks, out = read("xqw")
+        check("/clear: the new sid's answer, the command runs, not cached",
+              rc == 0 and nruns() == 2 and h.get("session_id") == SID2 and
+              "cached" not in h, (rc, nruns(), out))
+        rc, h, rows, walks, out = read("xqw")
+        check("/clear: then warm again with no walk",
+              rc == 0 and nruns() == 2 and h.get("cached") is True and
+              h.get("session_id") == SID2 and walks == [], (nruns(), walks))
+
+        # a second Claude beside the first: claude_find counts two, so the
+        # first one's kept answer is not this session's
+        open(go, "w").close()
+        check("the second record", until(lambda: len(recs()) == 2), recs())
+        rc, h, rows, walks, out = read("xqw")
+        check("two Claudes: the full path (walks), never the kept answer",
+              rc == 0 and "cached" not in h and nruns() == 3 and
+              h.get("session_id") not in (SID2, SID3) and
+              "claude_find" in walks, (rc, nruns(), walks, out[:300]))
+    finally:
+        dch("-k", "xqw")
+    print("%s: %d failure(s)" % (os.path.basename(__file__), fails[0]))
+    return 1 if fails[0] else 0
+
+
+if __name__ == "__main__":
+    try:
+        rc = main()
+    finally:
+        shutil.rmtree(T, ignore_errors=True)
+    sys.exit(rc)
