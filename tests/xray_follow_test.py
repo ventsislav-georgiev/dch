@@ -1532,12 +1532,17 @@ def test_follow_fast():
         rows = os.path.join(T, "ff-rows")
         with open(rows, "w") as f:
             f.write(json.dumps({"id": "c1", "title": "From cmd"}) + "\n")
+        mark = os.path.join(T, "ff-runs")
         with open(sh, "w") as f:
-            f.write("#!/bin/sh\nsleep 0.2; cat %s\n" % rows)
+            f.write("#!/bin/sh\necho run >> %s; sleep 0.2; cat %s\n" %
+                    (mark, rows))
         os.chmod(sh, 0o755)
+        nruns = lambda: (sum(1 for _ in open(mark))
+                         if os.path.exists(mark) else 0)
         cp = os.path.join(T, "config-ff")
         with open(cp, "w") as f:
             f.write("tasks_command = %s\n" % sh)
+        t0 = time.time()
         fl = Follow(n, dict(ENV, DCH_CONFIG=cp,
                             DCH_XRAY_CAPS="0:0:0:1048576:209715200:0"),
                     ["--tasks", "--memory", "--schedules"])
@@ -1545,6 +1550,13 @@ def test_follow_fast():
                 60)
         fl.wait(lambda o: "done" in o and
                 sum("done" in x for x in fl.objs()) >= 10, 10)
+        time.sleep(0.3)	# a run the last snapshot started: its mark
+        took, ran = time.time() - t0, nruns()
+        # master: one run at the window's snapshot, kept unread through
+        # the range's, one more at the whole file's (its 5 s timer aside)
+        check("fast: capped, 3 snapshots, the tasks_command ran once, not "
+              "once a snapshot (%d runs in %.1f s; #849)" % (ran, took),
+              ran == 1 or (took >= 5 and ran <= 2), (ran, took))
         objs = fl.objs()
         ks = fl.kinds()
         rs = ks.index("reset") if "reset" in ks else len(objs)
@@ -1590,6 +1602,36 @@ def test_follow_fast():
         check("fast: blocks never interleave, and none is held before a "
               "snapshot and then reset (Prosper's reader)", not bad,
               (bad, ks))
+        fl.stop()
+
+        # #849: uncapped, the window's snapshot and the full one: the
+        # command runs once, started before the window is read (it needs
+        # no transcript), its answer the first snapshot's or right after
+        os.unlink(mark)
+        t0 = time.time()
+        fl = Follow(n, dict(ENV, DCH_CONFIG=cp), ["--tasks", "--memory"])
+        fl.wait(lambda o: o.get("snapshot", {}).get("complete") is True,
+                60)
+        fl.wait(lambda o: "done" in o and
+                sum("done" in x for x in fl.objs()) >= 4, 10)
+        time.sleep(0.3)
+        took, ran = time.time() - t0, nruns()
+        objs = fl.objs()
+        ks = fl.kinds()
+        first = fl.got[0][0] if fl.got else 0
+        began = os.path.getmtime(mark) if os.path.exists(mark) else 1e18
+        check("fast: the window's snapshot and the full one, the "
+              "tasks_command ran once (%d runs in %.1f s; #849)" %
+              (ran, took), ran == 1 or (took >= 5 and ran <= 2), (ran, took))
+        check("fast: the tasks_command's run starts before the first "
+              "snapshot is out (%.3f s before; #849)" % (first - began),
+              began < first, (began, first))
+        rs = ks.index("reset") if "reset" in ks else len(objs)
+        cmd = [i for i, o in enumerate(objs[:rs]) if o.get("block") ==
+               "tasks" and o.get("source") == "command"]
+        check("fast: its answer before the reset full, after the first "
+              "snapshot (#849)", ks[:1] == ["snapshot"] and cmd and
+              cmd[0] > 0, (ks[:12], cmd))
     finally:
         if fl:
             fl.stop()
@@ -2461,6 +2503,84 @@ def test_screen_resize():
         dch("-k", n)
 
 
+def test_follow_rotate_cmd():
+    """#849: a snapshot alone starts no tasks_command run (its last answer
+    again), but a reset to another session id does: the new id's answer
+    comes before the 5 s timer. Two runs for the two ids."""
+    n = "xc-frc"
+    bindir = os.path.join(T, "bin")
+    fdir = os.path.join(T, "fake")
+    proj = os.path.join(T, "fproj-frc")
+    for d in (bindir, fdir, proj):
+        os.makedirs(d, exist_ok=True)
+    shutil.copy(os.path.join(HERE, "fake_claude.py"),
+                os.path.join(bindir, "claude"))
+    os.chmod(os.path.join(bindir, "claude"), 0o755)
+    env = dict(ENV, PATH=bindir + ":" + ENV.get("PATH", "/usr/bin:/bin"),
+               FAKE_CLAUDE_DIR=fdir)
+    sdir = os.path.join(HOME, ".claude", "sessions")
+    had = set(os.listdir(sdir)) if os.path.isdir(sdir) else set()
+    r = subprocess.run([DCH, "--spawn", n, "--size", "80x24", "--cwd", proj,
+                        "claude"], capture_output=True, text=True, timeout=30,
+                       env=env)
+    check("rotate cmd: claude spawned", r.returncode == 0, r.stderr)
+    mark = os.path.join(T, "frc-runs")
+    sh = os.path.join(T, "frc-tasks.sh")
+    with open(sh, "w") as f:
+        f.write('#!/bin/sh\necho run >> %s\n'
+                'printf \'{"id":"s","title":"%%s"}\\n\' '
+                '"$DCH_AGENT_SESSION_ID"\n' % mark)
+    os.chmod(sh, 0o755)
+    cp = os.path.join(T, "config-frc")
+    with open(cp, "w") as f:
+        f.write("tasks_command = %s\n" % sh)
+    nruns = lambda: (sum(1 for _ in open(mark))
+                     if os.path.exists(mark) else 0)
+    titles = lambda frm: [o["task"]["title"] for o in fl.objs(frm)
+                          if "task" in o and "title" in o["task"]]
+    fl = None
+    try:
+        rec = wait_for(lambda: [f for f in os.listdir(sdir)
+                                if f.endswith(".json") and f not in had]
+                       if os.path.isdir(sdir) else None, 10)
+        rp = os.path.join(sdir, rec[0])
+        sid = json.load(open(rp))["sessionId"]
+        pdir = os.path.join(HOME, ".claude", "projects", key(proj))
+        os.makedirs(pdir, exist_ok=True)
+        with open(os.path.join(pdir, sid + ".jsonl"), "w") as f:
+            f.write(json.dumps({"type": "user", "cwd": proj, "message": {
+                "content": "first ask #11"}}) + "\n")
+        wait_for(lambda: (xray(n, "--json")[1] or {}).get("corpus") ==
+                 "claude", 20)
+        fl = Follow(n, dict(ENV, DCH_CONFIG=cp), ["--tasks"])
+        fl.wait(lambda o: o.get("task", {}).get("title") == sid, 10)
+        k = len(fl.got)
+        t0 = time.time()
+        sid2 = "22222222-3333-4444-8555-77777777777c"
+        r0 = json.load(open(rp))
+        r0["sessionId"] = sid2
+        with open(rp + ".tmp", "w") as f:
+            json.dump(r0, f)
+        os.rename(rp + ".tmp", rp)
+        with open(os.path.join(pdir, sid2 + ".jsonl"), "w") as f:
+            f.write(json.dumps({"type": "user", "cwd": proj, "message": {
+                "content": "rotated ask #13"}}) + "\n")
+        fl.wait(lambda o: o.get("task", {}).get("title") == sid2, 4, frm=k)
+        took = time.time() - t0
+        time.sleep(0.3)
+        ks = fl.kinds(k)
+        check("rotate cmd: reset rotated, then the new id's own answer "
+              "(%.1f s, before the 5 s timer)" % took,
+              ks[:2] == ["reset", "snapshot"] and sid2 in titles(k) and
+              took < 4.5, (ks[:8], titles(k)))
+        check("rotate cmd: one run per session id (%d)" % nruns(),
+              nruns() == 2 or (took >= 4.5 and nruns() <= 3), nruns())
+    finally:
+        if fl:
+            fl.stop()
+        dch("-k", n)
+
+
 def main():
     try:
         test_follow_claude()
@@ -2469,6 +2589,7 @@ def main():
         test_follow_memory_touch_flood()
         test_follow_slow_cmd()
         test_follow_fast()
+        test_follow_rotate_cmd()
         test_follow_late()
         test_follow_cap()
         test_follow_hidden_names()

@@ -3123,7 +3123,7 @@ every 250 ms:
     first sends a fast snapshot of its newest 32 MB alone (`complete:
     false`, `why: "range"`, about 0.1-0.2 s at any size), then `reset`
     `full` and the snapshot of the usual range, read in slices between
-    events (1.269.0, #849), so block command answers and wakes are sent
+    events (1.270.0, #849), so block command answers and wakes are sent
     while it reads. A transcript past the
     per-file range (272 MB) then sends one more: its capped snapshot is
     followed by the whole-file one, read in the background. Lines written
@@ -3148,7 +3148,7 @@ client needs no `--tasks` or `--memory` polls and the transcript is read
 once. A dch before this exits 2 with `dch: bad usage: --tasks and --follow`,
 which a client can use as its version probe.
 - After every snapshot (the first, the 32 MB fast one included, and each
-  one after a `reset`): the blocks cheapest first (1.269.0, #849; before
+  one after a `reset`): the blocks cheapest first (1.270.0, #849; before
   it tasks, memory, schedules): the `--schedules` lines, the `--tasks`
   lines, then the `--memory` lines, each block whole from its header to
   its `done` line, in the one-shot shapes; blocks never interleave, and
@@ -3189,9 +3189,15 @@ which a client can use as its version probe.
   content may land after its create), when a tool call
   touches a `.md` file, and every 30 s (an edit in place that kqueue does
   not see).
-- A `tasks_command` or `memory_command` runs as for the one-shot form, after
-  each snapshot and again 5 s (tasks) or 30 s (memory) after its last run
-  ended; while its answer stays the same, the tasks run's 5 s doubles
+- A `tasks_command` or `memory_command` runs as for the one-shot form:
+  once when the follow starts, before the transcript is read (1.270.0,
+  #849; its answer sent after the first snapshot's blocks, never before
+  that snapshot), and again 5 s (tasks) or 30 s (memory) after its last
+  run ended. A later snapshot sends its last answer again and starts no
+  run of its own, unless that timer is due, the command has not answered
+  yet, or the session it answered for changed (another session id, cwd
+  or agent: a new run then); before 1.270.0 each snapshot started one.
+  While its answer stays the same, the tasks run's 5 s doubles
   after each run up to 30 s, back to 5 s on a changed answer or a
   transcript batch. A changed answer is sent as the row deltas above
   (a changed or new row's line, a gone line for a row it no longer
@@ -3211,7 +3217,7 @@ alone or with `--tasks` and `--memory`. A dch before this exits 2 with
 `dch: bad usage: --schedules and --follow …`, which a client can use as
 its version probe.
 - After every snapshot, first, before the tasks and memory blocks
-  (1.269.0, #849; after them before): the `--schedules` lines, the block
+  (1.270.0, #849; after them before): the `--schedules` lines, the block
   whole, in the one-shot shape
   (`"block":"schedules"`). Then, in the same batches, the rows that move,
   by the tasks rules above: `{"schedule":{…}}` a new or changed row,

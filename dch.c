@@ -21062,6 +21062,7 @@ struct xf
 	long tms;		/* the tasks command's cadence: doubled per same
 				** answer up to 6x xf_tasks_ms (#532), 0 unset */
 	pid_t job[2];		/* the command's run, a child of ours, 0 none */
+	unsigned long long jkey[2];	/* #849: xf_key of the last answer's args */
 	int jfd[2];		/* its answer's pipe, -1 none (#461) */
 	char *jbuf[2];		/* the answer read so far */
 	size_t jn[2];
@@ -21632,6 +21633,27 @@ xf_cadence(struct xf *f, int b, const char *old)
 	f->at[0] = xr_now_ms() + f->tms;
 }
 
+/* #849: block b's command's args (xf_cmd_run's), FNV-1a: an answer for
+** other args (a new session, a shell after the Claude) is no answer */
+static unsigned long long
+xf_key(const struct xf *f, int b)
+{
+	const char *v[5] = { f->t->name, b ? "" : f->sid, f->cwd, f->agent,
+	                     f->cl ? f->sid : "" };
+	unsigned long long h = 1469598103934665603ULL;
+	const char *c;
+	int k;
+
+	for (k = 0; k < 5; k++)
+		for (c = v[k] ? v[k] : "";; c++)
+		{
+			h = (h ^ (unsigned char)*c) * 1099511628211ULL;
+			if (!*c)
+				break;
+		}
+	return h;
+}
+
 /* A run that could not start as a job: the command now, in the loop; the
 ** next run its cadence after this one's end (#461). */
 static void
@@ -21642,8 +21664,22 @@ xf_cmd(struct xf *f, int b)
 	xf_job_kill(f, b);
 	(void)xf_cmd_run(f, b, &f->cmdout[b]);
 	f->ran[b] = 1;
+	f->jkey[b] = xf_key(f, b);
 	xf_cadence(f, b, old);
 	free(old);
+}
+
+/* #849: block b's command runs now: none in flight, and no answer yet,
+** its timer due, or the last answer was for other args (a reset kills
+** a run in flight, its answer never comes). A snapshot alone is no
+** reason: its block is the last answer again (one run an open, as when
+** the load kept the first run's answer unread until the full snapshot). */
+static int
+xf_want(const struct xf *f, int b)
+{
+	return (b ? f->memory : f->tasks) && f->cmd[b] && !f->job[b] &&
+	       (!f->ran[b] || xr_now_ms() >= f->at[b] ||
+	        f->jkey[b] != xf_key(f, b));
 }
 
 /* A timed run (#461): in a child of ours, its answer back on a pipe the
@@ -21769,6 +21805,7 @@ xf_job_read(struct xf *f, int b)
 		snprintf(f->warn[b], sizeof f->warn[b], "%s", f->jbuf[b] + 1);
 	xf_job_kill(f, b);	/* exited already: reaped */
 	f->ran[b] = 1;
+	f->jkey[b] = xf_key(f, b);	/* a reset kills a run: its args stay */
 	xf_cadence(f, b, old);
 	free(old);
 	return 1;
@@ -21992,10 +22029,11 @@ xf_blk(struct xf *f, int b, int all)
 }
 
 /* After a snapshot (all): the blocks whole now, cheapest first (#849:
-** schedules, tasks, memory), a command's last answer or the built-in one
-** (none yet), then its run as a job whose answer comes whole when it
-** lands (#468). After a batch: a built-in block's moved rows (the tasks
-** and schedules every batch;
+** schedules, tasks, memory), a command's last answer (a run's that has
+** ended read first) or the built-in one (none yet), then its run as a
+** job whose answer comes whole when it lands (#468), when xf_want. After
+** a batch: a built-in block's moved rows (the tasks and schedules every
+** batch;
 ** shortcut: the whole list printed to diff it, upgrade with a change
 ** count in xr_tasks if lists of thousands show in the CPU). */
 static int
@@ -22004,6 +22042,9 @@ xf_blocks(struct xf *f, int all)
 	static const int order[3] = { 2, 0, 1 };
 	int i, b;
 
+	for (b = 0; all && b < 2; b++)
+		if (f->jfd[b] >= 0)
+			(void)xf_job_read(f, b);
 	for (i = 0; i < 3; i++)
 	{
 		b = order[i];
@@ -22024,8 +22065,7 @@ xf_blocks(struct xf *f, int all)
 			return 1;
 	}
 	for (b = 0; all && b < 2; b++)	/* both blocks out first: their order */
-		if ((b ? f->memory : f->tasks) && f->cmd[b] && !f->job[b] &&
-		    xf_job(f, b) && xf_blk(f, b, 0))
+		if (xf_want(f, b) && xf_job(f, b) && xf_blk(f, b, 0))
 			return 1;
 	return 0;
 }
@@ -22530,6 +22570,13 @@ xf_claude(struct xf *f, const struct crec *c, const struct xr_cx *x,
 read:
 	if (!s.project[0])
 		xr_project_key(s.label, s.project, sizeof s.project);
+	/* #849: the commands need no transcript: their runs start now and
+	** run while it is read; an answer is read and written after the
+	** first snapshot (a run that could not start: its answer in that
+	** snapshot's blocks) */
+	for (r = 0; r < 2; r++)
+		if (xf_want(f, r))
+			(void)xf_job(f, r);
 	/* a fast first paint (#447): past XF_FAST, its newest XF_FAST alone
 	** and its blocks, then (#849) the full load in slices between events,
 	** so block runs and wakes are served meanwhile; at its end reset full
