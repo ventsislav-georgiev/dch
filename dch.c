@@ -12852,14 +12852,15 @@ static int
 va_confirm(const char *path, const struct sag *sa, const int *ord, int no,
            int tk)
 {
-	int o;
-
 	long long end = wall_ms() + 1500;
 	char *txt, *dim, *p;
-	int err, v = -1;
+	int err, v, o = no;
 
+	/* a frame drawn before the switch landed still shows the old view:
+	** re-read until the view is no other agent and not main, or 1.5 s */
 	for (;;)
 	{
+		v = -1;
 		if ((txt = screen_faint(path, &dim, &err)))
 		{
 			det_view_read(txt);
@@ -12870,14 +12871,16 @@ va_confirm(const char *path, const struct sag *sa, const int *ord, int no,
 			free(txt);
 			free(dim);
 		}
-		if (v >= 0 || ty_sig || wall_ms() >= end)
+		for (o = 0; v == 1 && o < no; o++)
+			if (o != tk && sub_view_is(det_vlab, sa[ord[o]].desc))
+				break;
+		if ((v == 1 && o == no) || ty_sig || wall_ms() >= end)
 			break;
 		poll(NULL, 0, AG_POLL_MS / 5);
 	}
-	for (o = 0; v == 1 && o < no; o++)
-		if (o != tk && sub_view_is(det_vlab, sa[ord[o]].desc))
-			return va_say("timeout", "after f the view shows \"%s\", "
-			              "not the agent asked for", det_vlab), -1;
+	if (v == 1 && o < no)
+		return va_say("timeout", "after f the view shows \"%s\", "
+		              "not the agent asked for", det_vlab), -1;
 	if (v == 0)
 		return va_say("timeout", "after f the view is main, not the "
 		              "agent asked for"), -1;
