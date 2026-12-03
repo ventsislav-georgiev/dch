@@ -1534,8 +1534,11 @@ def test_follow_fast():
             f.write(json.dumps({"id": "c1", "title": "From cmd"}) + "\n")
         mark = os.path.join(T, "ff-runs")
         with open(sh, "w") as f:
-            f.write("#!/bin/sh\necho run >> %s; sleep 0.2; cat %s\n" %
-                    (mark, rows))
+            # .first: the first run's start (timer reruns move the mark's
+            # mtime on a slow runner)
+            f.write("#!/bin/sh\n[ -e %s.first ] || : > %s.first\n"
+                    "echo run >> %s; sleep 0.2; cat %s\n" %
+                    (mark, mark, mark, rows))
         os.chmod(sh, 0o755)
         nruns = lambda: (sum(1 for _ in open(mark))
                          if os.path.exists(mark) else 0)
@@ -1553,10 +1556,12 @@ def test_follow_fast():
         time.sleep(0.3)	# a run the last snapshot started: its mark
         took, ran = time.time() - t0, nruns()
         # master: one run at the window's snapshot, kept unread through
-        # the range's, one more at the whole file's (its 5 s timer aside)
+        # the range's, one more at the whole file's; beyond the first,
+        # only its 5 s timer reruns it (a slow runner's follow can take
+        # 15 s and more: one timer run per 5 s at most)
         check("fast: capped, 3 snapshots, the tasks_command ran once, not "
               "once a snapshot (%d runs in %.1f s; #849)" % (ran, took),
-              ran == 1 or (took >= 5 and ran <= 2), (ran, took))
+              1 <= ran <= 1 + int(took // 5), (ran, took))
         objs = fl.objs()
         ks = fl.kinds()
         rs = ks.index("reset") if "reset" in ks else len(objs)
@@ -1608,6 +1613,7 @@ def test_follow_fast():
         # command runs once, started before the window is read (it needs
         # no transcript), its answer the first snapshot's or right after
         os.unlink(mark)
+        os.unlink(mark + ".first")
         t0 = time.time()
         fl = Follow(n, dict(ENV, DCH_CONFIG=cp), ["--tasks", "--memory"])
         fl.wait(lambda o: o.get("snapshot", {}).get("complete") is True,
@@ -1619,10 +1625,11 @@ def test_follow_fast():
         objs = fl.objs()
         ks = fl.kinds()
         first = fl.got[0][0] if fl.got else 0
-        began = os.path.getmtime(mark) if os.path.exists(mark) else 1e18
+        began = (os.path.getmtime(mark + ".first")
+                 if os.path.exists(mark + ".first") else 1e18)
         check("fast: the window's snapshot and the full one, the "
               "tasks_command ran once (%d runs in %.1f s; #849)" %
-              (ran, took), ran == 1 or (took >= 5 and ran <= 2), (ran, took))
+              (ran, took), 1 <= ran <= 1 + int(took // 5), (ran, took))
         check("fast: the tasks_command's run starts before the first "
               "snapshot is out (%.3f s before; #849)" % (first - began),
               began < first, (began, first))
