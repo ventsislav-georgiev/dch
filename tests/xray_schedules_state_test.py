@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""`dch --xray <n> --schedules --json` (#850): the prefiltered decode and
+its saved state <sock>.schedules.state, over fake transcripts only.
+
+  - prefilter: the answer is byte for byte the unfiltered decode's
+    (DCH_XRAY_NOPF=1) on a transcript with JSON-escaped forms of every
+    needle (\\u0043ronCreate, an escaped tool_use_id, an escaped
+    scheduled_task_fire), prompts in a tool_result line's text part, a
+    peer's message, a compact summary, a queued command and noise lines
+    between them (the chapter anchors included)
+  - the whole file is read: partial false with the state
+  - state: 0600, a regular file; a second read resumes it (a byte changed
+    before its resume point is not seen), an append is decoded on top and
+    matches the unfiltered answer; a changed head, a new inode, a shorter
+    file, a truncated, garbage or other-version state, a symlink: ignored,
+    the answer is the unfiltered one, a symlink's target untouched
+
+Run:  python3 tests/xray_schedules_state_test.py    (uses ./dch)
+"""
+import json, os, shutil, stat, sys
+
+from xray_cli_lib import *  # noqa: E402,F401,F403
+import xray_schedules_test as xs  # noqa: E402
+
+NOPF = dict(ENV, DCH_XRAY_NOPF="1")
+B = xs.B
+
+
+def raw(o, *subs):
+    """o as a line, each (old, new) replaced in its text"""
+    s = json.dumps(o)
+    for a, b in subs:
+        assert a in s, a
+        s = s.replace(a, b)
+    return s
+
+
+def noise(t, k):
+    """lines no schedule reads: an assistant's text, a tool's result with
+    text parts inside it, an unknown entry"""
+    return [json.dumps({"type": "assistant", "timestamp": xs.ts(t),
+                        "message": {"content": [{"type": "text",
+                                                 "text": "step %d " % k +
+                                                 "y" * 300}]}}),
+            json.dumps({"type": "user", "timestamp": xs.ts(t),
+                        "message": {"content": [{
+                            "type": "tool_result", "tool_use_id": "n%d" % k,
+                            "content": [{"type": "text",
+                                         "text": "out %d" % k}]}]}}),
+            json.dumps({"type": "api-request-blob", "timestamp": xs.ts(t),
+                        "body": {"messages": [{"role": "user",
+                                               "content": "z" * 200}]}})]
+
+
+def lines(cwd):
+    L = [json.dumps(xs.ask(B - 60, "pad " + "p" * 5000, cwd))]
+    L += noise(B - 50, 0)
+    L += [json.dumps(o) for o in xs.transcript(cwd)]
+    k = 1
+    for t in range(B + 1400, B + 1500, 10):
+        L += noise(t, k)
+        k += 1
+    # a prompt in a tool_result line's text part opens a chapter
+    L.append(json.dumps({"type": "user", "timestamp": xs.ts(B + 1500),
+                         "message": {"content": [
+                             {"type": "tool_result", "tool_use_id": "q1",
+                              "content": "done"},
+                             {"type": "text", "text": "now the nightly"}]}}))
+    L += noise(B + 1510, 50)
+    # CronCreate behind an escape, its result's id behind one too
+    c = xs.cron(B + 1520, "tu7", "ffff0006", "nightly build", True,
+                cr="0 3 * * *", human="at 03:00", nxt=xs.NOW + 3000)
+    L.append(raw(c[0], ('"CronCreate"', '"\\u0043ronCreate"')))
+    L += noise(B + 1525, 51)
+    L.append(raw(c[1], ('"tu7"', '"t\\u00757"')))
+    L += noise(B + 1530, 52)
+    # an escaped scheduled_task_fire of it
+    L.append(raw(xs.fire(B + 1540, "ffff0006"),
+                 ("scheduled_task_fire", "scheduled\\u005ftask_fire")))
+    # a peer's message, a compact summary, a queued command: prompts
+    L.append(json.dumps({"type": "user", "timestamp": xs.ts(B + 1550),
+                         "origin": {"kind": "peer", "body": "from a peer"},
+                         "message": {"content": "from a peer"}}))
+    L += noise(B + 1555, 53)
+    L.append(json.dumps({"type": "user", "timestamp": xs.ts(B + 1560),
+                         "isCompactSummary": True,
+                         "message": {"content": [{"type": "tool_result",
+                                                  "tool_use_id": "s1",
+                                                  "content": "summary"}]}}))
+    L += noise(B + 1565, 54)
+    c = xs.cron(B + 1570, "tu8", "abab0008", "after compact", False,
+                cr="15 4 * * *", human="at 04:15", nxt=xs.NOW + 4000)
+    L += [json.dumps(o) for o in c]
+    L.append(json.dumps({"type": "attachment", "timestamp": xs.ts(B + 1580),
+                         "attachment": {"type": "queued_command",
+                                        "prompt": "queued one"}}))
+    L += noise(B + 1585, 55)
+    c = xs.cron(B + 1590, "tu9", "cdcd0009", "after queued", False,
+                cr="20 5 * * *", human="at 05:20", nxt=xs.NOW + 5000)
+    L += [json.dumps(o) for o in c]
+    return L
+
+
+def put(path, L, mode="w"):
+    with open(path, mode) as f:
+        for s in L:
+            f.write(s + "\n")
+
+
+def same(what, n):
+    """the default answer is the unfiltered one; (header, rows)"""
+    a = xs.scheds(n)
+    b = xs.scheds(n, env=NOPF)
+    check("%s: the answer is the unfiltered decode's" % what,
+          a[0] == 0 and a[5] == b[5] and a[1].get("partial") is False,
+          (a[5], b[5]))
+    return a
+
+
+def test_prefilter():
+    cfg = os.path.join(HOME, ".claude")
+    cwd = "/home/demo/schedpf"
+    sid = "11111111-2222-4333-8444-5555555555e1"
+    pdir = os.path.join(cfg, "projects", key(cwd))
+    os.makedirs(pdir, exist_ok=True)
+    put(os.path.join(pdir, sid + ".jsonl"), lines(cwd))
+    xs.history("xp-hist", sid, cfg, cwd)
+    rc, h, rows, done, err, out = same("prefilter, ended", "xp-hist")
+    ids = {r["id"]: r for r in rows if r}
+    check("prefilter: the escaped CronCreate's row, its escaped fire",
+          "ffff0006" in ids and ids["ffff0006"]["fires"] == 1, out)
+    ch = set(r["chapter"] for r in rows if r and r["id"] in
+             ("ffff0006", "abab0008", "cdcd0009", "aaaa0001"))
+    check("prefilter: rows past the hidden prompts sit in 4 chapters",
+          len(ch) == 4 and None not in ch, ch)
+
+
+def spawn(n):
+    bindir = os.path.join(T, "bin")
+    fdir = os.path.join(T, "fake")
+    proj = os.path.join(T, "projst")
+    for d in (bindir, fdir, proj):
+        os.makedirs(d, exist_ok=True)
+    shutil.copy(os.path.join(HERE, "fake_claude.py"),
+                os.path.join(bindir, "claude"))
+    os.chmod(os.path.join(bindir, "claude"), 0o755)
+    env = dict(ENV, PATH=bindir + ":" + ENV.get("PATH", "/usr/bin:/bin"),
+               FAKE_CLAUDE_DIR=fdir, DCH_RECORD_MS="300")
+    r = dch("--spawn", n, "--size", "80x24", "--cwd", proj, "claude",
+            env=env)
+    check("state: fake claude spawned", r.returncode == 0, r.stderr)
+    sdir = os.path.join(HOME, ".claude", "sessions")
+    rec = wait_for(lambda: [f for f in os.listdir(sdir)
+                            if f.endswith(".json")]
+                   if os.path.isdir(sdir) else None, 10)
+    if not rec:
+        return None, None
+    sid = json.load(open(os.path.join(sdir, rec[0])))["sessionId"]
+    pdir = os.path.join(HOME, ".claude", "projects", key(proj))
+    os.makedirs(pdir, exist_ok=True)
+    return os.path.join(pdir, sid + ".jsonl"), proj
+
+
+def test_state():
+    n = "xp-live"
+    path, proj = spawn(n)
+    if not path:
+        check("state: the fake's session record", False)
+        dch("-k", n)
+        return
+    sp = sock(n) + ".schedules.state"
+    try:
+        L = lines(proj)
+        put(path, L)
+        rc, h, rows, done, err, out = same("state: first read", n)
+        st = os.lstat(sp) if os.path.lexists(sp) else None
+        check("state: written, a 0600 regular file",
+              st and stat.S_ISREG(st.st_mode) and
+              stat.S_IMODE(st.st_mode) == 0o600, st)
+        # a byte before the resume point changed: the state answers
+        with open(path, "r+b") as f:
+            data = f.read()
+            at = data.index(b"nightly build")
+            f.seek(at)
+            f.write(b"N")
+        a = xs.scheds(n)
+        b = xs.scheds(n, env=NOPF)
+        check("state: a second read resumes (the old prompt stands)",
+              a[0] == 0 and "nightly build" in a[5] and
+              "Nightly build" in b[5] and a[1].get("partial") is False,
+              (a[5], b[5]))
+        with open(path, "r+b") as f:
+            f.seek(at)
+            f.write(b"n")
+        # an append: decoded on top of the state
+        more = noise(B + 1600, 60) + [json.dumps(xs.ask(B + 1610,
+                                                        "later", proj))]
+        more += noise(B + 1615, 61)
+        more += [json.dumps(o) for o in xs.cron(
+            B + 1620, "tu10", "efef0010", "appended", True,
+            cr="*/5 * * * *", human="every 5 minutes", nxt=xs.NOW + 300)]
+        put(path, more, "a")
+        rc, h, rows, done, err, out = same("state: an append", n)
+        check("state: the appended row", '"efef0010"' in out, out)
+        # each a miss: the answer is the unfiltered one
+        good = open(sp, "rb").read()
+
+        def miss(what):
+            same("state: %s ignored" % what, n)
+
+        with open(sp, "wb") as f:
+            f.write(good[:len(good) // 2])
+        miss("a truncated state")
+        with open(sp, "wb") as f:
+            f.write(b"dch-schs" + os.urandom(len(good)))
+        miss("a garbage state")
+        with open(sp, "wb") as f:
+            f.write(good[:8] + (2).to_bytes(8, sys.byteorder) + good[16:])
+        miss("another version's state")
+        # a symlink: not followed, its target untouched
+        tgt = os.path.join(T, "elsewhere")
+        with open(tgt, "wb") as f:
+            f.write(good)
+        os.unlink(sp)
+        os.symlink(tgt, sp)
+        miss("a symlinked state")
+        check("state: the symlink's target untouched",
+              open(tgt, "rb").read() == good)
+        # the head changed (same inode, same size)
+        with open(path, "r+b") as f:
+            f.seek(100)
+            f.write(b"Q")
+        miss("a changed head")
+        # a new inode, a different middle
+        tmp = path + ".new"
+        put(tmp, lines(proj) + more)
+        with open(tmp, "r+b") as f:
+            d = f.read()
+            f.seek(d.index(b"nightly build"))
+            f.write(b"M")
+        xs.scheds(n)		# a state for the old inode
+        os.rename(tmp, path)
+        a = same("state: a new inode ignored", n)
+        check("state: the new file's prompt", "Mightly build" in a[5], a[5])
+        # a shorter file than the state's resume point
+        put(path, L[:len(L) // 2])
+        miss("a state past the file's end")
+    finally:
+        dch("-k", n)
+
+
+def main():
+    print("xray_schedules_state_test: %s" % DCH)
+    try:
+        test_prefilter()
+        test_state()
+    finally:
+        kill_all()
+        shutil.rmtree(T, ignore_errors=True)
+    if fails[0]:
+        print("%d failed" % fails[0])
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

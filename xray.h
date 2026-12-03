@@ -781,4 +781,26 @@ int xr_scheds_print_durable(FILE *f, struct xr_scheds *s, const char *cwd,
                             int partial, int live, long long now,
                             long long *until);
 
+/* #850: a schedules-only decode (sc its only sink, set before the read)
+** skips, unparsed, a line that cannot change its rows or the open chapter
+** (the decode's answer is the same, faster). */
+void xr_claude_sched_pf(struct xr_claude *d);
+/* #850: a schedules decode saved and resumed: the file (inode, the first
+** hlen <= 4096 bytes' FNV-1a), the line start the decode reached and the
+** open chapter. xr_claude_mark after a read (fills all but ino, hlen,
+** hhash); xr_claude_resume on a fresh decoder before the tail's read. */
+struct xr_sch_state
+{
+	uint64_t ino, scanned_to, hlen, hhash, choff;
+	int turn, lead;
+};
+void xr_claude_mark(struct xr_claude *d, struct xr_sch_state *st);
+void xr_claude_resume(struct xr_claude *d, const struct xr_sch_state *st);
+/* s and st as bytes (malloc'd, *len), NULL out of memory; back: NULL when
+** b is not one (another version, short, corrupt, out of bounds). */
+char *xr_scheds_pack(const struct xr_scheds *s, const struct xr_sch_state *st,
+                     size_t *len);
+struct xr_scheds *xr_scheds_unpack(const char *b, size_t len,
+                                   struct xr_sch_state *st);
+
 #endif /* DCH_XRAY_H */
