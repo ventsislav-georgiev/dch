@@ -597,7 +597,10 @@ def paint(c):
             return n
         rows += [top, comp, rule]
     rows.append("  ⏵⏵ auto mode on" +
-                (" · 1 shell" if status == "shell" else ""))
+                (" · 1 shell" if status == "shell" else "") +
+                # 2.1.332: the mode row offers esc while a turn runs (#844)
+                (" · esc to interrupt" if status == "busy" and
+                 not c.get("no_mode_esc") else ""))
     if c.get("subagents"):
         rows.append("⏺ main")
         rows += ["◯ general-purpose  digging"] * int(c["subagents"])

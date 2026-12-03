@@ -760,6 +760,15 @@ def main():
         check("busy turn, spinner over a 9-row todo list: refused busy, "
               "no key", rc == 1 and busy_refused(o) and no_keys(ev),
               (rc, o, ev))
+        # #844 (QA NIT-XI90): an unindented row under the spinner hides it
+        # from the window; the mode row's "esc to interrupt" still reads busy
+        n = sess("hm", {"version": V, "agents": [ag("i3", "Spin six")],
+                        "rows": [SHELL, row("Spin six", "i3")]},
+                 busy=True, spin="✻ Working… (3s)\r\nTip: an unindented row")
+        rc, o, ev = view(n, "i3")
+        check("busy turn, spinner hidden by an unindented row, mode row "
+              "'esc to interrupt': refused busy, no key",
+              rc == 1 and busy_refused(o) and no_keys(ev), (rc, o, ev))
 
         # --- #832: another version: refused unverified, no key at all ------
         def unverified(o, v):
