@@ -12910,7 +12910,8 @@ va_confirm(const char *path, const struct sag *sa, const int *ord, int no,
 ** status rows right above the composer's top rule: from the last unindented
 ** row over it (queued \u276f rows skipped) down, so the same words in output
 ** or prose higher up do not count (NIT-XI87), and a spinner with its todo
-** list under it, all indented, still does (#843). No composer found: the
+** list under it, all indented, still does (#843); or "esc to interrupt" in
+** the mode row under the composer (#844). No composer found: the
 ** whole screen. An unreadable screen stays busy. */
 static const char *const va_turn_marks[] = {
 	"esc to interrupt", "waiting for api response", "will retry in",
@@ -12922,7 +12923,7 @@ static int
 va_turn_runs(const char *path)
 {
 	char *txt, *dim, *p, *q, *ln[512], *from, ind[512];
-	int err, on, bol = 1, n = 0, r;
+	int err, on, bol = 1, n = 0, r, b, k, foot = 0;
 	size_t i;
 
 	if (!(txt = screen_faint(path, &dim, &err)))
@@ -12948,13 +12949,20 @@ va_turn_runs(const char *path)
 	from = txt;
 	if (r >= 0 && n < 512)
 	{
+		/* #844: the mode row under the composer's bottom rule says "esc to
+		** interrupt" exactly while the turn runs (2.1.332, seen live) */
+		for (b = r + 2; b < n && strncmp(ln[b], "\xe2\x94\x80", 3); b++)
+			;
+		for (k = b + 1; !foot && k < n && k <= b + 4 && *ln[k] != '\n'; k++)
+			foot = strncmp(ln[k], "esc to interrupt", 16) == 0 ||
+			       strstr(ln[k], " esc to interrupt") != NULL;
 		*ln[r] = '\0';	/* the window ends at the rule */
 		while (r > 0 && (ind[--r] || *ln[r] == '\n' ||
 		       !strncmp(ln[r], "\xe2\x9d\xaf", 3)))	/* queued */
 			;
 		from = ln[r];
 	}
-	on = det_claude_spin(from);
+	on = foot || det_claude_spin(from);
 	for (i = 0; !on && i < sizeof va_turn_marks / sizeof *va_turn_marks; i++)
 		on = strstr(from, va_turn_marks[i]) != NULL;
 	free(txt);
