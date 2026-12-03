@@ -600,24 +600,30 @@ def head_retry():
     log = os.path.join(T, "hruns.log")
     sq = os.path.join(T, "hq.sh")
     with open(sq, "w") as f:
-        f.write('#!/bin/sh\necho s >> %s\nsleep 0.4\n'
+        f.write('#!/bin/sh\nperl -MTime::HiRes=time -e \'print time, "\\n"\' >> %s\n'
+                'sleep 0.4\n'
                 'echo \'{"id":"Q","title":"t","status":"pending"}\'\n' % log)
     os.chmod(sq, 0o755)
     with open(CONFIG, "w") as f:
         f.write("questions_command = %s\n" % sq)
     fast = dict(ENV, DCH_QUESTIONS_TICK_MS="1500")
     names = ["hq%d" % i for i in range(1, 11)]
-    secs = 25
+    secs = 20  # counted from the first run, not from the spawns
     try:
         for n in names:
             dch("--spawn", n, "sh", "-c", "sleep 120", env=fast)
-        time.sleep(secs)
+        end = time.time() + 30
+        while time.time() < end and not (os.path.exists(log)
+                                         and open(log).read().strip()):
+            time.sleep(0.1)
+        time.sleep(secs + 1)
     finally:
         for n in names:
             dch("-k", n)
     try:
-        runs = len([l for l in open(log).read().split("\n") if l])
-    except OSError:
+        ts = [float(l) for l in open(log).read().split("\n") if l]
+        runs = len([t for t in ts if t <= ts[0] + secs])
+    except (OSError, ValueError, IndexError):
         runs = 0
     if os.environ.get("DCH_TEST_NO_BUDGET"):  # sanitizer build
         print("  skip #819 run-count budget (sanitizer build, got %d)" % runs)
