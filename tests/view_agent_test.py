@@ -749,6 +749,17 @@ def main():
         rc, o, ev = view(n, "i5")
         check("busy turn, spinner 4th status row up: refused busy, no key",
               rc == 1 and busy_refused(o) and no_keys(ev), (rc, o, ev))
+        # #843: a todo list under the spinner (indented rows) pushes it far
+        # above the composer; the turn still reads busy
+        n = sess("ht", {"version": V, "agents": [ag("i4", "Spin five")],
+                        "rows": [SHELL, row("Spin five", "i4")]},
+                 busy=True, spin="✻ Working… (3s · esc to interrupt)\r\n"
+                 "  ⎿  ☐ todo 1\r\n" + "".join(
+                     "     ☐ todo %d\r\n" % i for i in range(2, 10)))
+        rc, o, ev = view(n, "i4")
+        check("busy turn, spinner over a 9-row todo list: refused busy, "
+              "no key", rc == 1 and busy_refused(o) and no_keys(ev),
+              (rc, o, ev))
 
         # --- #832: another version: refused unverified, no key at all ------
         def unverified(o, v):
