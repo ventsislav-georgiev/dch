@@ -2573,11 +2573,12 @@ the host's dch does not know --tasks` (exit 1).
   15-20 ms on a 1.4 GB transcript instead of a whole read, about 2.5 s on a
   loaded machine), and rewrites the file. A file of another inode, head or
   format version, one past the transcript's end, short or corrupt, or a
-  symlink or not yours is ignored and the transcript read again. The whole
+  symlink or not yours is ignored and the transcript read again. The file
+  goes with the session (its end, `dch -k`). The whole
   read skips, unparsed, lines that cannot change a schedule row or its
   chapter (no `Cron`, `ScheduleWakeup`, `scheduled_task_fire`,
-  `session_cron_carry`, no prompt, in raw or `\u00XX`-escaped form), with
-  the same answer as a full decode.
+  `session_cron_carry`, no prompt, no sidechain line, in raw or
+  `\u00XX`-escaped form), with the same answer as a full decode.
 
 `--schedules` takes no other flag but `--json` (`dch: bad usage:
 --schedules and --ref`, also `--search`, `--chapter`, `--clear`, `--tasks`,

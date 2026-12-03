@@ -3162,9 +3162,10 @@ end_session(const char *name, const char *mark)
 		unlink(side);
 	/* #818: the title, version and auto-allow sidecars too; the master
 	** is gone, nothing reads them (a gone .ver is how --send tells an
-	** ended session). */
+	** ended session); #859: the saved schedules decode. */
 	static const char *const more[] = { ".title", ".ver", ".allowed",
-	                                    ".memdir", ".questions.refresh" };
+	                                    ".memdir", ".questions.refresh",
+	                                    ".schedules.state" };
 	for (size_t mi = 0; mi < sizeof more / sizeof more[0]; mi++)
 		if (snprintf(side, sizeof side, "%s/%s.sock%s", sock_dir, name,
 		             more[mi]) > 0)

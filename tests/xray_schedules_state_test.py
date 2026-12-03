@@ -14,6 +14,11 @@ its saved state <sock>.schedules.state, over fake transcripts only.
     matches the unfiltered answer; a changed head, a new inode, a shorter
     file, a truncated, garbage or other-version state, a symlink: ignored,
     the answer is the unfiltered one, a symlink's target untouched
+  - #859: sidechain lines in the main transcript (older Claude Code): a
+    tool_use-only one the prefilter must read (its agent is known later),
+    an agent seen before the resume point known after it; an open call's
+    id with a '-' its result writes as \u002d; the state goes with the
+    session (dch -k, the agent's exit)
 
 Run:  python3 tests/xray_schedules_state_test.py    (uses ./dch)
 """
@@ -151,14 +156,103 @@ def spawn(n):
     check("state: fake claude spawned", r.returncode == 0, r.stderr)
     sdir = os.path.join(HOME, ".claude", "sessions")
     rec = wait_for(lambda: [f for f in os.listdir(sdir)
-                            if f.endswith(".json")]
+                            if f.endswith(".json") and f not in SEEN]
                    if os.path.isdir(sdir) else None, 10)
     if not rec:
         return None, None
-    sid = json.load(open(os.path.join(sdir, rec[0])))["sessionId"]
+    SEEN.add(rec[0])
+    j = json.load(open(os.path.join(sdir, rec[0])))
+    PID[n] = j.get("pid")
     pdir = os.path.join(HOME, ".claude", "projects", key(proj))
     os.makedirs(pdir, exist_ok=True)
-    return os.path.join(pdir, sid + ".jsonl"), proj
+    return os.path.join(pdir, j["sessionId"] + ".jsonl"), proj
+
+
+SEEN, PID = set(), {}
+
+
+def side(t, ag, content):
+    """a sidechain line in the main transcript (older Claude Code)"""
+    return json.dumps({"type": "user" if isinstance(content, str)
+                       else "assistant", "isSidechain": True, "agentId": ag,
+                       "timestamp": xs.ts(t), "message": {"content": content}})
+
+
+def put_new(path, L):
+    tmp = path + ".new"
+    put(tmp, L)
+    os.rename(tmp, path)
+
+
+def chapters(a):
+    return [r and r["chapter"] for r in a[2]]
+
+
+def test_sidechain(n, path, proj, sp):
+    """#859: QA's two shapes (qa_x_1268 sect_h), an escaped '-' id"""
+    tool_only = [{"type": "tool_use", "id": "sb1", "name": "Bash",
+                  "input": {"command": "ls"}}]
+    # the prefilter alone: a tool_use-only sidechain line is read
+    L = [json.dumps(xs.ask(B, "p1", proj))] + noise(B + 1, 1)
+    L += [side(B + 2, "ag9", tool_only), json.dumps(xs.ask(B + 3, "p2", proj)),
+          side(B + 4, "ag9", "sub"), json.dumps(xs.ask(B + 5, "p3", proj))]
+    L += [json.dumps(o) for o in xs.cron(B + 6, "toolu_h1", "a1b2c3d4", "h1",
+                                         True, nxt=xs.NOW + 600)]
+    # NIT-XI95: an open call's '-' written \u002d in its result
+    c = xs.cron(B + 7, "tu-h3", "e5e5e5e5", "dash", True, nxt=xs.NOW + 700)
+    L += [json.dumps(c[0])] + noise(B + 8, 2)
+    L.append(raw(c[1], ('"tu-h3"', '"tu\\u002dh3"')))
+    put_new(path, L)
+    if os.path.exists(sp):
+        os.unlink(sp)
+    a = same("#859 sidechain, prefilter", n)
+    b = xs.scheds(n, env=NOPF)
+    check("#859: a skipped-agent's chapters are the full decode's",
+          chapters(a) == chapters(b), (chapters(a), chapters(b)))
+    check("#859: the \\u002d result's row is created",
+          '"e5e5e5e5"' in a[5], a[5])
+    # the resume: an agent seen before the resume point is known past it
+    L = [json.dumps(xs.ask(B, "p1", proj))] + noise(B + 1, 1)
+    L += [side(B + 2, "ag8", "sub first")] + noise(B + 3, 2)
+    put_new(path, L)
+    xs.scheds(n)		# the state, ag8 known
+    check("#859: a state saved", os.path.exists(sp))
+    more = [json.dumps(xs.ask(B + 4, "p2", proj)),
+            side(B + 5, "ag8", "sub again"),
+            json.dumps(xs.ask(B + 6, "p3", proj))]
+    more += [json.dumps(o) for o in xs.cron(B + 7, "toolu_h2", "d4c3b2a1",
+                                            "h2", True, nxt=xs.NOW + 600)]
+    put(path, more, "a")
+    a = same("#859 sidechain, resumed", n)
+    b = xs.scheds(n, env=NOPF)
+    check("#859: resumed, a known agent's chapters are the full decode's",
+          chapters(a) == chapters(b), (chapters(a), chapters(b)))
+    os.unlink(sp)
+    same("#859 sidechain, a fresh prefiltered read", n)
+
+
+def test_gone():
+    """#859 (LOW-XI94): <sock>.schedules.state goes with its session"""
+    for how in ("-k", "exit"):
+        n = "xp-gone-" + how.strip("-")
+        path, proj = spawn(n)
+        if not path:
+            check("gone %s: the fake's session record" % how, False)
+            dch("-k", n)
+            continue
+        sp = sock(n) + ".schedules.state"
+        put(path, lines(proj))
+        xs.scheds(n)
+        check("gone %s: the state written" % how, os.path.exists(sp))
+        if how == "-k" or not PID.get(n):
+            dch("-k", n)
+        else:
+            os.kill(PID[n], 15)	# the fake Claude this test spawned
+        wait_for(lambda: not os.path.exists(sock(n)), 10)
+        check("gone %s: the socket gone" % how, not os.path.exists(sock(n)))
+        check("gone %s: no .schedules.state left" % how,
+              not os.path.exists(sp))
+        dch("-k", n)
 
 
 def test_state():
@@ -215,7 +309,7 @@ def test_state():
             f.write(b"dch-schs" + os.urandom(len(good)))
         miss("a garbage state")
         with open(sp, "wb") as f:
-            f.write(good[:8] + (2).to_bytes(8, sys.byteorder) + good[16:])
+            f.write(good[:8] + (1).to_bytes(8, sys.byteorder) + good[16:])
         miss("another version's state")
         # a symlink: not followed, its target untouched
         tgt = os.path.join(T, "elsewhere")
@@ -245,6 +339,7 @@ def test_state():
         # a shorter file than the state's resume point
         put(path, L[:len(L) // 2])
         miss("a state past the file's end")
+        test_sidechain(n, path, proj, sp)
     finally:
         dch("-k", n)
 
@@ -254,6 +349,7 @@ def main():
     try:
         test_prefilter()
         test_state()
+        test_gone()
     finally:
         kill_all()
         shutil.rmtree(T, ignore_errors=True)

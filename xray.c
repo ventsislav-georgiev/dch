@@ -16762,6 +16762,9 @@ struct xr_scheds
 	struct sch_open open[XR_PENDING];
 	int nopen, codex;
 	uint64_t seq, ino;	/* seq: lines seen */
+	char **thr;		/* #859: unpacked sidechain threads, until
+				** xr_claude_resume takes them */
+	int nthr;
 };
 
 struct xr_scheds *
@@ -16805,6 +16808,9 @@ xr_scheds_free(struct xr_scheds *s)
 		sch_row_free(&s->v[k]);
 	for (i = 0; i < s->nopen; i++)
 		sch_open_free(&s->open[i]);
+	for (i = 0; i < s->nthr; i++)
+		free(s->thr[i]);
+	free(s->thr);
 	free(s->v);
 	free(s);
 }
@@ -17428,8 +17434,10 @@ sch_line(struct xr_claude *d, const struct json_parser *p)
 ** result of an open call) or a main-thread prompt (main_block opens a
 ** chapter on B_PROMPT only): a user entry's string content or text part, a
 ** queued_command, a compact_boundary, a compact summary or a peer's
-** message. Each needle is letters, digits and '_', so in the raw line it is
-** itself or behind a \u00XX escape of one of those (\u003X-\u007X). */
+** message; #859: a sidechain's line (side_block registers its thread, which
+** a later line of it reads as known). Each needle is letters, digits and
+** '_', so in the raw line it is itself or behind a \u00XX escape of one of
+** those (\u003X-\u007X); an open call's id may hold a '-' (\u002d). */
 static const char *const sch_pf_us[] = {	/* the needles with a '_' */
 	"scheduled_task_fire", "session_cron_carry", "queued_command",
 	"compact_boundary", 0
@@ -17593,8 +17601,9 @@ sch_pf_skip(const struct xr_scheds *s, const char *l, size_t n)
 				return 0;
 		}
 	for (q = l; (q = memchr(q, '\\', (size_t)(e - q))); q++)
-		if (e - q >= 5 && !memcmp(q + 1, "u00", 3) && q[4] >= '3' &&
-		    q[4] <= '7')
+		if (e - q >= 5 && !memcmp(q + 1, "u00", 3) &&
+		    ((q[4] >= '3' && q[4] <= '7') ||
+		     (q[4] == '2' && e - q >= 6 && (q[5] == 'd' || q[5] == 'D'))))
 			return 0;
 	/* an open call's result: its id, raw when plain, else every line */
 	for (j = 0; j < s->nopen; j++)
@@ -17616,6 +17625,12 @@ sch_pf_skip(const struct xr_scheds *s, const char *l, size_t n)
 		if (pf_key(l, k, kl, "origin") || pf_key(l, k, kl, "isCompactSummary") ||
 		    pf_key(l, k, kl, "is_compact_summary"))
 			return 0;	/* a peer's message, a summary */
+		/* a sidechain's (k_bool: anything but false or null may be) */
+		if ((pf_key(l, k, kl, "isSidechain") ||
+		     pf_key(l, k, kl, "is_sidechain")) &&
+		    !(i - v == 5 && !memcmp(l + v, "false", 5)) &&
+		    !(i - v == 4 && !memcmp(l + v, "null", 4)))
+			return 0;
 		if (!pf_key(l, k, kl, "message") || l[v] != '{')
 			continue;
 		for (m = v + 1; (r = pf_next(l, &m, n, &mk, &mkl, &mv)) > 0;)
@@ -17640,6 +17655,9 @@ xr_claude_mark(struct xr_claude *d, struct xr_sch_state *st)
 	st->turn = d->turn;
 	st->lead = d->lead;
 	st->choff = d->turn ? tk_ch(d) : TK_NOCH;
+	st->threads = d->threads;
+	st->nthreads = d->nthreads;
+	st->threads_full = d->threads_full;
 }
 
 void
@@ -17653,13 +17671,22 @@ xr_claude_resume(struct xr_claude *d, const struct xr_sch_state *st)
 		d->turn = 1;
 		d->lead = !!st->lead;
 	}
+	/* #859: a known thread's line reads as known, as in the full decode */
+	if (d->sc && !d->threads)
+	{
+		d->threads = d->sc->thr;
+		d->nthreads = d->sc->nthr;
+		d->sc->thr = NULL;
+		d->sc->nthr = 0;
+	}
+	d->threads_full = !!st->threads_full;
 	d->next = st->scanned_to;
 }
 
 /* The state: "dch-schs", the version, then every field as a 64-bit little-
 ** or native-endian word (the file never leaves this host), a string as its
 ** length (XR_SST_NULL: none) and its bytes; "end." last. */
-#define XR_SST_VER      1
+#define XR_SST_VER      2	/* 2: the threads (#859) */
 #define XR_SST_NULL     UINT64_MAX
 #define XR_SST_STR      (1u << 20)	/* a string's bytes, at most */
 
@@ -17731,6 +17758,10 @@ xr_scheds_pack(const struct xr_scheds *s, const struct xr_sch_state *st,
 	sst_u(&k, s->dropped);
 	sst_u(&k, (uint64_t)s->nopen);
 	sst_u(&k, s->seq);
+	sst_u(&k, (uint64_t)st->nthreads);
+	sst_u(&k, (uint64_t)st->threads_full);
+	for (i = 0; i < st->nthreads; i++)
+		sst_s(&k, st->threads[i]);
 	for (r = 0; r < s->n; r++)
 	{
 		const struct sch_row *w = &s->v[r];
@@ -17838,7 +17869,7 @@ xr_scheds_unpack(const char *b, size_t len, struct xr_sch_state *st)
 {
 	struct sld u = { b, len, 8, 0 };
 	struct xr_scheds *s;
-	uint64_t n, no;
+	uint64_t n, no, nt;
 	size_t r, h;
 
 	if (len < 8 || memcmp(b, "dch-schs", 8) || sld_u(&u) != XR_SST_VER ||
@@ -17855,6 +17886,18 @@ xr_scheds_unpack(const char *b, size_t len, struct xr_sch_state *st)
 	s->dropped = (size_t)sld_u(&u);
 	no = sld_u(&u);
 	s->seq = sld_u(&u);
+	nt = sld_u(&u);
+	st->threads = NULL;
+	st->nthreads = 0;
+	st->threads_full = sld_i(&u, 0, 1);
+	if (u.err || nt > XR_THREADS ||
+	    (nt && !(s->thr = calloc((size_t)nt, sizeof *s->thr))))
+		goto bad;
+	for (r = 0; r < nt && !u.err; r++)
+		if ((s->thr[s->nthr] = sld_s(&u)))
+			s->nthr++;
+		else
+			u.err = 1;
 	if (u.err || n > XR_SCHEDS || no > XR_PENDING || st->hlen > 4096 ||
 	    st->hlen > st->scanned_to ||
 	    (n && !(s->v = calloc((size_t)n, sizeof *s->v))))
