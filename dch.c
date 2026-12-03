@@ -22,6 +22,7 @@
 #include <poll.h>
 #include <regex.h>
 #include <stdarg.h>
+#include <sys/file.h>
 #include <sys/time.h>
 #include <pwd.h>
 #include <sys/types.h>
@@ -3163,7 +3164,7 @@ end_session(const char *name, const char *mark)
 	** is gone, nothing reads them (a gone .ver is how --send tells an
 	** ended session). */
 	static const char *const more[] = { ".title", ".ver", ".allowed",
-	                                    ".memdir" };
+	                                    ".memdir", ".questions.refresh" };
 	for (size_t mi = 0; mi < sizeof more / sizeof more[0]; mi++)
 		if (snprintf(side, sizeof side, "%s/%s.sock%s", sock_dir, name,
 		             more[mi]) > 0)
@@ -20065,7 +20066,10 @@ xr_qs_store(unsigned long n)
 ** conversation or command never gets it), then the lines as printed. The
 ** master's pass (every 60 s + 0-5 s) and any clean read rewrite it. A read
 ** finds it under XR_QS_FRESH_S old: the answer at once, no run; older, the
-** command runs and, failed or timed out, this answer comes back with
+** same while questions_watch's stamp (a "W <hash>" line after the K line,
+** #856) is unchanged; else the answer at once with "refreshing":true and
+** one background refresh (xr_qs_refresh). Only when none can start does
+** the read run the command and, failed or timed out, answer this with
 ** "stale":true. A regular file of ours under XR_QS_CAP only. 10 s: it
 ** absorbs a drawer's burst of reads, never hides a new question for long. */
 #define XR_QS_FRESH_S 10L
@@ -20077,34 +20081,178 @@ xr_qs_store(unsigned long n)
 ** an older dch wrote). */
 static const char *xr_qs_rec;
 
+/* FNV-1a of s and its NUL, on h */
+static unsigned long long
+xr_fnv(unsigned long long h, const char *s)
+{
+	const unsigned char *p = (const unsigned char *)s;
+
+	do
+		h = (h ^ *p) * 1099511628211ULL;
+	while (*p++);
+	return h;
+}
+
 static unsigned long long
 xr_qs_key(const char *sid, const char *cmd)
 {
 	char ac[1024] = "";
-	const char *s[3];
-	unsigned long long h = 1469598103934665603ULL;	/* FNV-1a */
-	int i;
+	unsigned long long h = 1469598103934665603ULL;
 
 	if (dch_config_get("answer_command", ac, sizeof ac) <= 0)
 		ac[0] = '\0';
-	s[0] = sid ? sid : "";
-	s[1] = cmd;
-	s[2] = ac;
-	for (i = 0; i < 3; i++)
-	{
-		const unsigned char *p = (const unsigned char *)s[i];
+	h = xr_fnv(h, sid ? sid : "");
+	h = xr_fnv(h, cmd);
+	return xr_fnv(h, ac);
+}
 
-		do
-			h = (h ^ *p) * 1099511628211ULL;
-		while (*p++);
+/* #856: the stamp of questions_watch's files (the ledger the command
+** reads): a hash of that line and each file's device, inode, size and
+** mtime (ns), a missing file as missing. 0: no exact key (no line, an
+** empty one, or one that does not split as a command line does). */
+static unsigned long long
+xr_qs_watch(void)
+{
+	char line[1024], buf[2048], one[160], *av[65];
+	unsigned long long h = 1469598103934665603ULL;
+	struct stat st;
+	int n, i;
+
+	if (dch_config_get("questions_watch", line, sizeof line) <= 0 ||
+	    (n = xcmd_argv(line, getenv("HOME"), buf, sizeof buf, av, 65)) < 0)
+		return 0;
+	h = xr_fnv(h, line);
+	for (i = 0; i < n; i++)
+	{
+		h = xr_fnv(h, av[i]);
+		if (stat(av[i], &st) != 0)
+			snprintf(one, sizeof one, "-");
+		else
+		{
+#ifdef __APPLE__
+			const struct timespec *m = &st.st_mtimespec;
+#else
+			const struct timespec *m = &st.st_mtim;
+#endif
+			snprintf(one, sizeof one, "%llu %llu %lld %lld %ld",
+			         (unsigned long long)st.st_dev,
+			         (unsigned long long)st.st_ino, (long long)st.st_size,
+			         (long long)m->tv_sec, (long)m->tv_nsec);
+		}
+		h = xr_fnv(h, one);
 	}
-	return h;
+	return h | 1;	/* never 0, "none" */
+}
+
+/* #856: one background refresh of this session's kept answer: `dch --xray
+** <name> --questions --json` with DCH_QS_REFRESH=1 (it runs and keeps as
+** the master's pass does, schedules aside), detached (two forks, setsid,
+** stdio on /dev/null: nothing the one-shot waits for), niced to 10, and
+** queued on <dir>/.questions.lock as every pass is, so runs stay one at a
+** time machine-wide (a wait over 60 s gives up). <sock>.questions.refresh:
+** the refresh holds its flock to its exit (one pending or running per
+** session); it holds the last start (epoch s), at most one per
+** XR_QS_FRESH_S, so a failing command is not rerun on every read. 1: one
+** runs, was started now or under 10 s ago; 0: none can start. */
+static int
+xr_qs_refresh(void)
+{
+	char p[1100], dir[1100], lp[1200], nm[600], b[32];
+	const char *sl;
+	long long last = 0, now = (long long)time(NULL);
+	struct stat st;
+	ssize_t r;
+	size_t nl;
+	pid_t pid;
+	int fd, e, ws;
+
+	if (!xr_qs_sock || !dch_exe || !(sl = strrchr(xr_qs_sock, '/')) ||
+	    (nl = strlen(sl + 1)) < 6 || nl - 5 >= sizeof nm ||
+	    strcmp(sl + 1 + nl - 5, ".sock") != 0 ||
+	    snprintf(p, sizeof p, "%s.questions.refresh", xr_qs_sock) >=
+	        (int)sizeof p ||
+	    snprintf(dir, sizeof dir, "%.*s", (int)(sl - xr_qs_sock),
+	             xr_qs_sock) >= (int)sizeof dir ||
+	    snprintf(lp, sizeof lp, "%s/.questions.lock", dir) >= (int)sizeof lp)
+		return 0;
+	memcpy(nm, sl + 1, nl - 5);
+	nm[nl - 5] = '\0';
+	if ((fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK |
+	               O_CLOEXEC, 0600)) < 0)
+		return 0;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_uid != getuid())
+	{
+		close(fd);
+		return 0;
+	}
+	if (flock(fd, LOCK_EX | LOCK_NB) != 0)
+	{
+		e = errno;
+		close(fd);
+		return e == EWOULDBLOCK;	/* one is pending or running */
+	}
+	if ((r = pread(fd, b, sizeof b - 1, 0)) > 0)
+	{
+		b[r] = '\0';
+		last = atoll(b);
+	}
+	if (last > 0 && last <= now && now - last < XR_QS_FRESH_S)
+	{
+		close(fd);
+		return 1;
+	}
+	r = snprintf(b, sizeof b, "%lld\n", now);
+	if (ftruncate(fd, 0) != 0 || pwrite(fd, b, (size_t)r, 0) != r ||
+	    (pid = fork()) < 0)
+	{
+		(void)!ftruncate(fd, 0);
+		close(fd);
+		return 0;
+	}
+	if (pid == 0)
+	{
+		int nul = open("/dev/null", O_RDWR), lk, i;
+		sigset_t none;
+
+		if (nul < 0 || dup2(nul, 0) < 0 || dup2(nul, 1) < 0 ||
+		    dup2(nul, 2) < 0 || fork() != 0)
+			_exit(0);
+		setsid();
+		alarm(60);
+		if ((lk = open(lp, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+		               0600)) < 0 || flock(lk, LOCK_EX) != 0)
+			_exit(1);
+		alarm(0);
+		for (i = 3; i < 1024; i++)
+			if (i != fd && i != lk)
+				close(i);
+		/* both locks go through exec, released when the run exits */
+		fcntl(fd, F_SETFD, 0);
+		fcntl(lk, F_SETFD, 0);
+		setpriority(PRIO_PROCESS, 0, 10);
+		sigemptyset(&none);
+		sigprocmask(SIG_SETMASK, &none, NULL);
+		if (setenv("DCH_SOCKET_DIR", dir, 1) != 0 ||
+		    setenv("DCH_QS_REFRESH", "1", 1) != 0)
+			_exit(1);
+		unsetenv("DCH_LIST_PASS");
+		execl(dch_exe, "dch", "--xray", nm, "--questions", "--json",
+		      (char *)NULL);
+		_exit(127);
+	}
+	close(fd);
+	while (waitpid(pid, &ws, 0) < 0 && errno == EINTR)
+		;
+	return 1;
 }
 
 /* the answer kept for key: its lines in a malloc'd *b (*n bytes, the first
-** a JSON header); its age in seconds, -1 with none (*b NULL) */
+** a JSON header), its questions_watch stamp in *w (0 none); its age in
+** seconds, -1 with none (*b NULL) */
 static long
-xr_qs_cached(unsigned long long key, char **b, size_t *n)
+xr_qs_cached(unsigned long long key, char **b, size_t *n,
+             unsigned long long *w)
 {
 	char p[1100], *s, *e;
 	struct stat st;
@@ -20115,6 +20263,7 @@ xr_qs_cached(unsigned long long key, char **b, size_t *n)
 	int fd, f;
 
 	*b = NULL;
+	*w = 0;
 	if (!xr_qs_sock || snprintf(p, sizeof p, "%s.questions.json",
 	                            xr_qs_sock) >= (int)sizeof p ||
 	    (fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)) < 0)
@@ -20131,12 +20280,17 @@ xr_qs_cached(unsigned long long key, char **b, size_t *n)
 		got += (size_t)r;
 	close(fd);
 	s[got] = '\0';
-	/* "K <key> <epoch> <us>\n{…}\n…": the header a whole JSON line;
-	** a run that started before the last --answer is none (#795) */
+	/* "K <key> <epoch> <us>\n[W <stamp>\n]{…}\n…": the header a whole
+	** JSON line; a run that started before the last --answer is none
+	** (#795) */
 	dr = xr_qs_dropped();
+	if ((e = memchr(s, '\n', got)) && e[1] == 'W' &&
+	    (sscanf(e + 1, "W %llx", w) != 1 ||
+	     !(e = memchr(e + 1, '\n', got - (size_t)(e + 1 - s)))))
+		e = NULL;
 	if ((f = sscanf(s, "K %llx %lld %lld", &k, &at, &us)) < 2 || k != key ||
 	    at > now || (dr >= 0 && dr > (f == 3 ? us : at * 1000000 + 999999)) ||
-	    !(e = memchr(s, '\n', got)) || e[1] != '{' ||
+	    !e || e[1] != '{' ||
 	    !(*b = memchr(e + 1, '\n', got - (size_t)(e + 1 - s))) ||
 	    (*b)[-1] != '}')
 	{
@@ -20151,9 +20305,11 @@ xr_qs_cached(unsigned long long key, char **b, size_t *n)
 }
 
 /* the kept answer, its header given "cached":true and "age"; stale, also
-** "stale":true and the failed run's warn (unless it has one) */
+** "stale":true and the failed run's warn (unless it has one); with a
+** background refresh on its way, "refreshing":true (#856) */
 static int
-xr_qs_print(const char *b, size_t n, long age, const char *warn)
+xr_qs_print(const char *b, size_t n, long age, const char *warn,
+            int refreshing)
 {
 	const char *nl = memchr(b, '\n', n);
 	size_t h = (size_t)(nl - b), i;
@@ -20163,6 +20319,8 @@ xr_qs_print(const char *b, size_t n, long age, const char *warn)
 		has = !memcmp(b + i, "\"warn\":", 7);
 	fwrite(b, 1, h - 1, stdout);
 	printf(",\"cached\":true,\"age\":%ld", age);
+	if (refreshing)
+		fputs(",\"refreshing\":true", stdout);
 	if (warn)
 	{
 		fputs(",\"stale\":true", stdout);
@@ -20181,14 +20339,15 @@ xr_qs_print(const char *b, size_t n, long age, const char *warn)
 ** before the last --answer: nothing kept (#795). Too big to keep: the
 ** older kept answer goes too, never served as the last good list. */
 static void
-xr_qs_keep(unsigned long long key, const char *b, size_t n, long long t0)
+xr_qs_keep(unsigned long long key, const char *b, size_t n, long long t0,
+           unsigned long long w)
 {
 	char p[1100], *s;
 	int h;
 
 	if (!xr_qs_sock || xr_qs_dropped() > t0)
 		return;
-	if (n == 0 || n > (size_t)XR_QS_CAP - 64 || !(s = malloc(n + 1500)))
+	if (n == 0 || n > (size_t)XR_QS_CAP - 96 || !(s = malloc(n + 1600)))
 	{
 		if (snprintf(p, sizeof p, "%s.questions.json", xr_qs_sock) <
 		    (int)sizeof p)
@@ -20198,12 +20357,37 @@ xr_qs_keep(unsigned long long key, const char *b, size_t n, long long t0)
 	h = snprintf(s, 1500, "K %llx %lld %lld", key, t0 / 1000000, t0);
 	if (xr_qs_rec && xr_qs_rec[0] == '/' && !strchr(xr_qs_rec, '\n') &&
 	    strlen(xr_qs_rec) < 1400 &&
-	    n + (size_t)h + strlen(xr_qs_rec) + 2 <= (size_t)XR_QS_CAP)
+	    n + (size_t)h + strlen(xr_qs_rec) + 24 <= (size_t)XR_QS_CAP)
 		h += snprintf(s + h, 1500 - (size_t)h, " %s", xr_qs_rec);
+	if (w)	/* #856: the watch stamp, taken before the run */
+		h += snprintf(s + h, 1600 - (size_t)h, "\nW %llx", w);
 	s[h++] = '\n';
 	memcpy(s + h, b, n);
 	xr_side_store(".questions.json", s, h + (int)n);
 	free(s);
+}
+
+/* #856: a read's kept answer (age s old, watch stamp w): under
+** XR_QS_FRESH_S, or questions_watch's stamp unchanged, as it is; else with
+** "refreshing":true while a background refresh runs. 1: printed, *rc its
+** exit; 0: no refresh can start, the read runs the command itself. */
+static int
+xr_qs_serve(const char *b, size_t n, long age, unsigned long long w, int *rc)
+{
+	if (age < XR_QS_FRESH_S || (w && w == xr_qs_watch()))
+		*rc = xr_qs_print(b, n, age, NULL, 0);
+	else if (xr_qs_refresh())
+		*rc = xr_qs_print(b, n, age, NULL, 1);
+	else
+		return 0;
+	return 1;
+}
+
+/* the master's pass or a background refresh (#856): the command runs */
+static int
+xr_qs_forced(void)
+{
+	return getenv("DCH_LIST_PASS") || getenv("DCH_QS_REFRESH");
 }
 
 /* #766: "<n>\n", and with a key "k <key> <until>\n" for xr_sc_fresh */
@@ -20278,7 +20462,7 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 	                   XCMD_QUESTION ? "questions_command" : "memory_command";
 	char hn[600], an[600], *mb = NULL, *cb = NULL;
 	size_t ml = 0, cn = 0;
-	unsigned long long key = 0;
+	unsigned long long key = 0, w = 0, wk = 0;
 	long long t0;
 	long age = -1;
 	int set, clean, qs = kind == XCMD_QUESTION && xr_qs_sock;
@@ -20302,14 +20486,15 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 	if (qs)		/* #789: a live session's kept answer */
 	{
 		key = xr_qs_key(sid, cmd);
-		age = xr_qs_cached(key, &cb, &cn);
-		/* fresh: answered at once; the master's pass is the refresh */
-		if (age >= 0 && age < XR_QS_FRESH_S && !getenv("DCH_LIST_PASS"))
+		age = xr_qs_cached(key, &cb, &cn, &w);
+		/* kept: answered at once; the master's pass or a background
+		** refresh runs the command (#856) */
+		if (age >= 0 && !xr_qs_forced() && xr_qs_serve(cb, cn, age, w, rc))
 		{
-			*rc = xr_qs_print(cb, cn, age, NULL);
 			free(cb);
 			return 1;
 		}
+		wk = xr_qs_watch();	/* #856: before the run */
 		/* the run's lines held until it is known clean */
 		if ((o = open_memstream(&mb, &ml)) != NULL)
 			k.o = o;
@@ -20329,7 +20514,7 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 		fclose(o);
 		free(mb);
 		*rc = xr_qs_print(cb, cn, age, res.warn[0] ? res.warn
-		                  : "questions_command: failed");
+		                  : "questions_command: failed", 0);
 		free(cb);
 		return 1;
 	}
@@ -20356,7 +20541,7 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 	{
 		set = fclose(o) == 0;
 		if (clean)	/* not written whole: none kept (#795) */
-			xr_qs_keep(key, set ? mb : NULL, set ? ml : 0, t0);
+			xr_qs_keep(key, set ? mb : NULL, set ? ml : 0, t0, wk);
 		if (set && ml)
 			fwrite(mb, 1, ml, stdout);
 		free(mb);
@@ -20391,8 +20576,8 @@ xr_qs_rec_at(const char *rec, long pid)
 	return 0;
 }
 
-/* #858: a live Claude session's fresh kept answer without claude_find's
-** walk (~5 ms): the sid from the record the K line names, checked as
+/* #858: a live Claude session's kept answer (as xr_qs_serve answers it,
+** #856) without claude_find's walk (~5 ms): the sid from the record the K line names, checked as
 ** crec_visit checks every record (live, interactive, procStart, below the
 ** session's child), and no other Claude's record for a process in the
 ** session's tree outside that Claude's own subtree (claude_find would
@@ -20412,7 +20597,7 @@ xr_qs_fast(const struct cmd_info *ci, int *rc)
 	long age;
 	int fd, off = 0, n, m, i, j;
 
-	if (!xr_qs_sock || getenv("DCH_LIST_PASS") || ci->pid <= 0 ||
+	if (!xr_qs_sock || xr_qs_forced() || ci->pid <= 0 ||
 	    !strcmp(ci->state, "held") ||
 	    dch_config_get("questions_command", cmd, sizeof cmd) <= 0 ||
 	    !cmd[0] ||
@@ -20465,15 +20650,11 @@ xr_qs_fast(const struct cmd_info *ci, int *rc)
 	        (int)sizeof line && strcmp(line, cs.best.rec) &&
 	    lstat(line, &st) == 0)
 		return 0;
-	age = xr_qs_cached(xr_qs_key(cs.best.sid, cmd), &cb, &cn);
-	if (age < 0 || age >= XR_QS_FRESH_S)
-	{
-		free(cb);
-		return 0;
-	}
-	*rc = xr_qs_print(cb, cn, age, NULL);
+	age = xr_qs_cached(xr_qs_key(cs.best.sid, cmd), &cb, &cn, &k);
+	/* #856: past 10 s, the same exact-by-watch or refreshing answer */
+	i = age >= 0 && xr_qs_serve(cb, cn, age, k, rc);
 	free(cb);
-	return 1;
+	return i;
 }
 
 /* --questions (#652): questions_command's answer, else (no command, no

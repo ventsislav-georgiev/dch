@@ -1006,6 +1006,7 @@ running sessions.
 | `memory_command` | the same for X-ray's memory list (`--memory`) | empty |
 | `memory_dir_command` | 1.248.0 (#823): a program and its arguments, run with no shell before each named Claude launch: its first output line is that Claude's auto-memory folder (see [A memory folder per Claude](#a-memory-folder-per-claude-memory_dir_command)). Off by default | empty |
 | `questions_command` | the same for X-ray's open questions (`--questions`); no built-in list (see [Your own open questions](#your-own-open-questions-questions_command)) | empty |
+| `questions_watch` | (#856) the files your `questions_command` reads (such as a ledger database and its `-wal`), separated by spaces as a command line's words are (quotes for a space in a name, a leading `~/` is your home): while none of them changed, a kept answer is served at any age (see [The kept answer](#your-own-open-questions-questions_command)). Off by default | empty |
 | `answer_command` | a program and its arguments, run with no shell, the qid last and the answer on its stdin: records your answer to an open question (`--answer`). Its exit is the contract: 0 answered, 5 or 3 not open any more, 4 no such question, 2 refused the qid or text, any other failed (see [Answering](#answering-answer_command)). Your own config only; through `dch serve` the host's | empty |
 | `define_command` | a program and its arguments, run with no shell, the ref last: X-ray's definition of a ref no transcript defines (see [Your own definitions](#your-own-definitions-define_command)). Your own config only; through `dch serve` the host's | empty |
 | `xray_github` | `true`/`false`: X-ray looks up a `#N`, `owner/repo#N` or GitHub issue/pull URL with your `gh` (title and state; see [Refs](#refs)) | `true` |
@@ -2842,7 +2843,12 @@ questions_command = ~/bin/my-questions
   old list again: it notes its time in `.questions.dropped` in the socket
   directory, and a run that started earlier keeps nothing, its kept answer
   read as none (#795). A clean answer over 4 MB is not kept, and the older
-  kept answer goes with it (#795). A read finds it and:
+  kept answer goes with it (#795). With a `questions_watch` line (#856,
+  for example `questions_watch = ~/.todos/ledger.sqlite3
+  ~/.todos/ledger.sqlite3-wal`), the kept answer also holds a stamp of
+  that line and of each file it names (device, inode, size, mtime to the
+  nanosecond; a missing file is a stamp too), taken before the run. A read
+  finds it and:
   - **Fresh** (under 10 s old: it absorbs a burst of reads, such as the
     drawer's, and never hides a new question longer): answers it at once,
     the command not run; the header gains `"cached":true,"age":<seconds>`.
@@ -2850,22 +2856,43 @@ questions_command = ~/bin/my-questions
     a fresh read takes the session id from that record (still that live
     Claude's, the only one in the session) with no walk of every process:
     ~10 ms from spawn, the floor of a one-shot (#858).
-    A read never starts a background refresh; the master's pass keeps the
-    answer for the stale fallback.
-  - **Older** (a normal read): runs the command. Clean: its answer, kept
-    again. Failed, timed out or stopped at a cap (50000 rows, 32 MB): the
-    kept answer, its header with
+  - **Watched files unchanged** (#856, any age): the same, an exact
+    answer: `"cached":true,"age":<seconds>`, the command not run. The stamp
+    must match the current `questions_watch` line and every file it names
+    (missing then and now is unchanged); a changed list, a changed file or
+    a kept answer with no stamp is older.
+  - **Older** (#856; no `questions_watch`, or the stamp changed): answers it
+    at once all the same, its header with
+    `"cached":true,"age":<seconds>,"refreshing":true`, and starts one
+    background refresh: `dch --xray <n> --questions --json` run detached
+    (nothing on the read's own output, never waited for), queued on
+    `.questions.lock` behind the masters' passes so runs stay one at a
+    time machine-wide, at nice 10, with the read's environment and the
+    command's usual one. It runs the command as the master's pass does and,
+    clean, keeps its answer (an `--answer` meanwhile keeps nothing, as
+    above), so the next read gets it, `cached` and not `refreshing`. A
+    session has at most one refresh pending or running
+    (`<sock>.questions.refresh` holds its lock; a read meanwhile starts
+    none and answers `refreshing` again) and starts at most one per 10 s:
+    a failed one keeps the old answer, and a read in those 10 s answers it
+    `refreshing` with none started. Usually the new answer lands within
+    about 0.5 s; behind other runs on the lock, seconds. A read never runs
+    the command itself while a kept answer exists, unless no refresh can
+    start (that file is not a regular file of yours, or no fork): then it
+    runs it, clean its answer, kept again; failed, timed out or stopped at
+    a cap (50000 rows, 32 MB), the kept answer, its header with
     `"cached":true,"age":<seconds>,"stale":true` and the failed run's
     `warn` (`"questions_command: exit 1"`, `"…: stopped early after 5 s"`),
-    exit 0.
+    exit 0. The master's pass always runs the command.
   - **None kept** (a session that is not live, a first read, a key
     mismatch): as before; a failure is `"source":"none"` with its `warn`,
     exit 0. No `questions_command`: `"source":"none"` and no `warn`, never
     a kept answer.
 
   The rows are unchanged. A client tells the answers apart by the header:
-  `"stale":true` (the last good list, `age` seconds old, the refresh
-  failed: say so), `"source":"none"` with `warn` (the command failed and
+  `"refreshing":true` (the last good list, `age` seconds old, a newer one
+  on its way: read again shortly), `"stale":true` (the last good list,
+  `age` seconds old, the refresh failed: say so), `"source":"none"` with `warn` (the command failed and
   nothing is kept), `"source":"none"` without `warn` (no command, or no
   question). Every one of these exits 0. A non-zero exit is never the
   command's: 1 no such session (not running, or its master did not

@@ -7,9 +7,12 @@ Covered: 2 pending + 1 done -> "questions":2; 0 pending -> 0 after the next
 tick; a failing run keeps the last count; --ls-json stays fast while a slow
 command runs; no questions_command -> no key; a --questions read updates the
 count at once (a session with a long tick, before its first run: no key);
-#789: the kept answer (<sock>.questions.json): fresh answers with no run,
-stale + a failed or timed-out run answers stale, no kept answer + a failure
-and no command keep today's answers, an answer drops it;
+#789: the kept answer (<sock>.questions.json): fresh answers with no run;
+#856: older answers at once "refreshing" with one background refresh (one
+at a time per session, one start per 10 s, a failed one keeps the answer,
+an answer meanwhile keeps nothing); stale + a failed or timed-out run only
+when no refresh can start; no kept answer + a failure and no command keep
+today's answers, an answer drops it;
 3 sessions with short ticks run their questions_command one at a time
 (machine-wide lock), each still getting its count; #815: 5 sessions on a
 tick shorter than their runs' total each run again within a bound. #788: the count pass
@@ -345,6 +348,23 @@ def serial():
           ok and len(iv) >= 3, ev[-12:])
 
 
+def wait_bg(side, secs=20.0):
+    """#856: until no background refresh holds <sock>.questions.refresh"""
+    import fcntl
+    end = time.time() + secs
+    p = side[:-5] + ".refresh"
+    while time.time() < end:
+        try:
+            with open(p, "a") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+        except BlockingIOError:
+            time.sleep(0.05)
+        except OSError:
+            return True
+    return False
+
+
 def kept():
     """#789: a live session's last clean answer, <sock>.questions.json. A
     fresh one answers with no run; older, a failed or timed-out run answers
@@ -355,7 +375,8 @@ def kept():
     with open(kq, "w") as f:
         f.write("#!%s\n" % sys.executable + r"""
 import json, os, sys, time
-open(%r, "a").write("p\n" if os.environ.get("DCH_LIST_PASS") else "r\n")
+open(%r, "a").write("p\n" if os.environ.get("DCH_LIST_PASS") else
+                   "b\n" if os.environ.get("DCH_QS_REFRESH") else "r\n")
 mode = open(%r).read().strip()
 if mode == "fail":
     sys.exit(1)
@@ -391,6 +412,12 @@ for i in range(int(mode)):
         except OSError:
             return 0
 
+    def nbg():
+        try:	# #856: background refreshes
+            return open(runs).read().split().count("b")
+        except OSError:
+            return 0
+
     def read():
         r = dch("--xray", "lqk", "--questions", "--json")
         try:
@@ -403,8 +430,15 @@ for i in range(int(mode)):
         with open(side) as f:
             k, rest = f.read().split("\n", 1)
         w = k.split()
+        w[2] = str(int(w[2]) - sec)
+        if len(w) > 3:	# the run's start in us (#795) moves with it
+            w[3] = str(int(w[3]) - sec * 1000000)
         with open(side, "w") as f:
-            f.write("%s %s %d\n%s" % (w[0], w[1], int(w[2]) - sec, rest))
+            f.write("%s\n%s" % (" ".join(w), rest))
+
+    def unlimit():	# #856: the last refresh start, long past
+        with open(side[:-5] + ".refresh", "w") as f:
+            f.write("1\n")
 
     slow = dict(ENV, DCH_QUESTIONS_TICK_MS="600000")
     mode("2")
@@ -429,16 +463,57 @@ for i in range(int(mode)):
               h.get("source") == "command" and len(rows) == 3 and
               rows[-1].get("count") == 2, (rc, nruns(), r.stdout))
         age_by(11)
+        t0 = time.time()
         rc, h, rows, r = read()
-        check("kept: 11 s old (budget 10 s): the command runs, 3 rows",
-              rc == 0 and nruns() == 2 and "cached" not in h and
-              len(rows) == 4, (rc, nruns(), r.stdout))
+        dt = time.time() - t0
+        check("#856: 11 s old (budget 10 s): the kept answer at once, "
+              "refreshing, no stale, no run in the read (%.2fs)" % dt,
+              rc == 0 and nruns() == 1 and h.get("cached") is True and
+              h.get("refreshing") is True and "stale" not in h and
+              h.get("age", 0) >= 11 and len(rows) == 3 and dt < 1.0,
+              (rc, nruns(), r.stdout))
+        wait_bg(side)
+        rc, h, rows, r = read()
+        check("#856: one background refresh ran and kept 3 rows; the next "
+              "read is cached, not refreshing",
+              rc == 0 and nbg() == 1 and nruns() == 1 and
+              h.get("cached") is True and "refreshing" not in h and
+              len(rows) == 4, (rc, nbg(), nruns(), r.stdout))
+        # #856: a failing refresh keeps the old answer; no start in 10 s
         age_by(200)
+        mode("fail")
+        unlimit()
+        rc, h, rows, r = read()
+        wait_bg(side)
+        rc2, h2, rows2, r2 = read()
+        check("#856: a failed refresh keeps the kept answer; a read under "
+              "10 s after its start starts none (rate limit)",
+              rc == 0 and h.get("refreshing") is True and nbg() == 2 and
+              rc2 == 0 and h2.get("refreshing") is True and
+              "stale" not in h2 and len(rows2) == 4 and nruns() == 1,
+              (nbg(), nruns(), r.stdout, r2.stdout))
+        # #856: a read while one runs starts none (its flock, whatever
+        # the rate limit says)
+        mode("hang")
+        unlimit()
+        read()
+        time.sleep(0.5)
+        unlimit()
+        rc, h, rows, r = read()
+        check("#856: a read while a refresh is pending or running starts "
+              "none and answers refreshing",
+              rc == 0 and h.get("refreshing") is True and nbg() == 3 and
+              len(rows) == 4, (nbg(), r.stdout))
+        wait_bg(side)
+        # #789 stale: only when no refresh can start (here the refresh's
+        # state file is not a regular file): the read runs the command
+        os.unlink(side[:-5] + ".refresh")
+        os.symlink("/dev/null", side[:-5] + ".refresh")
         mode("fail")
         rc, h, rows, r = read()
         check("kept: stale + a failing run: the kept answer, stale, age, "
               "the warn, exit 0",
-              rc == 0 and nruns() == 3 and h.get("stale") is True and
+              rc == 0 and nruns() == 2 and h.get("stale") is True and
               h.get("cached") is True and h.get("age", 0) >= 200 and
               h.get("warn") == "questions_command: exit 1" and
               len(rows) == 4 and rows[0]["question"]["id"] == "K0",
@@ -456,6 +531,7 @@ for i in range(int(mode)):
         check("kept: stale + a clean run: the new answer, kept again",
               rc == 0 and "cached" not in h and len(rows) == 5 and
               read()[1].get("cached") is True, (rc, nruns(), r.stdout))
+        os.unlink(side[:-5] + ".refresh")
         os.unlink(side)
         mode("fail")
         rc, h, rows, r = read()
@@ -510,6 +586,31 @@ for i in range(int(mode)):
               a.returncode == 0 and rc == 0 and "cached" not in h and
               len(rows) == 2 and rows[0]["question"]["id"] == "K0",
               (a.returncode, rc, r.stdout))
+        # #856: the same answer while a background refresh runs
+        mode("slow2")
+        with open(os.path.join(os.path.dirname(side), ".questions.dropped"),
+                  "w") as f:
+            f.write("1\n")	# the last answer long past, so aging keeps it
+        age_by(11)
+        unlimit()
+        n = nbg()
+        rc, h, rows, r = read()
+        time.sleep(0.8)
+        mode("1")
+        a = subprocess.run([DCH, "--xray", "lqk", "--answer", "K1", "-",
+                            "--json"], input="yes", capture_output=True,
+                           text=True, env=ENV, timeout=30)
+        wait_bg(side)
+        n2 = nruns()
+        rc, h2, rows2, r2 = read()
+        check("#856: an answer during a background refresh: it keeps "
+              "nothing, the next read runs (no question)",
+              h.get("refreshing") is True and nbg() == n + 1 and
+              a.returncode == 0 and "cached" not in h2 and
+              nruns() == n2 + 1 and len(rows2) == 2,
+              (h, nbg(), n, a.stdout, r2.stdout))
+        mode("2")
+        read()
         dm = os.path.join(os.path.dirname(side), ".questions.dropped")
         st = os.lstat(dm)
         check("#795: the drop marker, a regular 0600 file of ours",

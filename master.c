@@ -351,7 +351,8 @@ unlink_socket(void)
 	static const char *suffix[] = { ".act", ".state", ".ver", ".resume",
 	                                ".meta", ".killed", ".stopped",
 	                                ".allowed", ".questions", ".questions.json",
-	                                ".schedules", ".title", ".memdir" };
+	                                ".questions.refresh", ".schedules",
+	                                ".title", ".memdir" };
 	struct stat st;
 	char side[1100];
 	size_t i;
@@ -2193,7 +2194,8 @@ touch_sidecars(void)
 {
 	static const char *suffix[] = { ".act", ".state", ".alias", ".meta",
 	                                ".allowed", ".questions", ".questions.json",
-	                                ".schedules", ".title", ".memdir" };
+	                                ".questions.refresh", ".schedules",
+	                                ".title", ".memdir" };
 	struct timespec times[2];
 	char path[1100];
 	size_t i;

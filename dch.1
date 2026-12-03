@@ -4650,6 +4650,17 @@ goes with
 only, not with
 .BR \-\-follow .
 .TP
+.B questions_watch
+The files
+.B questions_command
+reads (#856), split as a command line is (a leading
+.B ~/
+is your home): while none of them changed (device, inode, size, mtime;
+a missing one stays missing), a live session's kept answer is served at
+any age; else a kept answer over 10 s old is served with
+.B refreshing:true
+while one background run refreshes it.
+.TP
 .B answer_command
 Records the operator's answer to an open question:
 .B dch \-\-xray
