@@ -12853,7 +12853,7 @@ va_confirm(const char *path, const struct sag *sa, const int *ord, int no,
            int tk)
 {
 	long long end = wall_ms() + 1500;
-	char *txt, *dim, *p;
+	char *txt, *dim;
 	int err, v, o = no;
 
 	/* a frame drawn before the switch landed still shows the old view:
