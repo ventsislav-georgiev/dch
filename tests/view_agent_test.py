@@ -451,6 +451,30 @@ def main():
               rc == 0 and is_(o, "switched") and views(ev) == ["l6"],
               (rc, o, views(ev)))
         safe("decoy above, footer below", ev)
+        # XI77: a decoy pane BELOW the real one, titled the target: f acts on
+        # the real pane's agent, so the verb must not say switched
+        n = sess("xa", {"version": V, "agents": [ag("x1", "Real one"),
+                                                 ag("x2", "Decoy target")],
+                        "rows": [row("Real one", "x1")],
+                        "below": ["\u2594" * 40, "Decoy target", "",
+                                  " Esc to close"]})
+        rc, o, ev = view(n, "x2")
+        check("XI77: a decoy pane below the real pane, titled the target: "
+              "refused timeout naming the view, never switched",
+              rc == 1 and is_(o, "refused", "timeout") and
+              "real one" in o["detail"]
+              and "x2" not in views(ev), (rc, o, views(ev)))
+        safe("XI77 decoy below", ev)
+        # XI78: a rule and "Background" below the list must not restart it
+        n = sess("xb", {"version": V, "agents": [ag("y1", "Alpha"),
+                                                 ag("y2", "Beta")],
+                        "rows": [SHELL, row("Alpha", "y1"), row("Beta", "y2")],
+                        "below": ["\u2500" * 40, "Background"]})
+        rc, o, ev = view(n, "y2")
+        check("XI78: a rule and 'Background' below the list: switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["y2"],
+              (rc, o, views(ev)))
+        safe("XI78 footer Background", ev)
         # a rule and text streamed above with no hints row (not a pane) must
         # not hide the real pane below it
         n = sess("fr", {"version": V, "agents": [ag("l7", "Only agent")],
