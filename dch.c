@@ -25034,6 +25034,9 @@ main_run(int argc, char **argv)
 		else if (!did && !opt_json)
 			printf("nothing to restart: %d session%s too old\n",
 			       old, old == 1 ? " is" : "s are");
+		else if (did && newer && !opt_json)
+			printf("skipped: %d session%s on a newer dch; -f moves them down\n",
+			       newer, newer == 1 ? "" : "s");
 		fflush(stdout);
 		/* Then the agents, on masters that now speak --respawn. */
 		if (opt_agents && restart_agents(force, NULL, opt_json))
