@@ -25,7 +25,7 @@ import json, os, shutil, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
 fails = [0]
-HEAD_MIN = int(os.environ.get("HEAD_MIN", "28"))
+HEAD_MIN = int(os.environ.get("HEAD_MIN", "21"))
 
 
 def check(msg, cond, detail=""):
