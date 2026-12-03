@@ -132,8 +132,9 @@ def files(root):
         for f in dn + fn:
             p = os.path.join(dp, f)
             # the master's questions/schedules pass (#755, #766), not the read
+            # and its schedules state (#850)
             if re.search(r"(^\.questions\.lock|\.sock\.(questions|schedules)"
-                         r"(\.\d+)?)$", f):
+                         r"(\.state)?(\.\d+)?)$", f):
                 continue
             m = re.search(r"\.json\.(\d+)\.tmp$", f)
             if m and is_master(int(m.group(1))):
