@@ -12544,6 +12544,8 @@ va_parse(char *txt, struct va_scr *s)
 		if (rule && w == 10 && !strncmp(l, "Background", 10))
 		{
 			rule = 0;
+			if (in == 2)
+				continue;	/* XI78: the list ended; a footer */
 			if ((s->top = at) <= va_floor)
 				continue;	/* there before /tasks: not ours */
 			in = hd = 1, sec = 0;
@@ -12840,6 +12842,51 @@ va_main_close(const char *path, const char *ver)
 	return -1;
 }
 
+/* XI77: after f closed the dialog, does the composer rule's label (#796)
+** name a listed agent other than the target, or main? A decoy pane can make
+** f act on another task. 0 no, or no label to read (unconfirmed, as
+** --ls-json's viewing); -1 yes, the refusal set. Re-reads up to 1.5 s for a
+** composer. shortcut: a label no listed agent has (a named agent's
+** "@name") is not refused. */
+static int
+va_confirm(const char *path, const struct sag *sa, const int *ord, int no,
+           int tk)
+{
+	long long end = wall_ms() + 1500;
+	char *txt, *dim, *p;
+	int err, v, o = no;
+
+	/* a frame drawn before the switch landed still shows the old view:
+	** re-read until the view is no other agent and not main, or 1.5 s */
+	for (;;)
+	{
+		v = -1;
+		if ((txt = screen_faint(path, &dim, &err)))
+		{
+			det_view_read(txt);
+			v = det_view;
+			for (p = det_vlab; *p; p++)
+				if (*p >= 'A' && *p <= 'Z')
+					*p += 32;
+			free(txt);
+			free(dim);
+		}
+		for (o = 0; v == 1 && o < no; o++)
+			if (o != tk && sub_view_is(det_vlab, sa[ord[o]].desc))
+				break;
+		if ((v == 1 && o == no) || ty_sig || wall_ms() >= end)
+			break;
+		poll(NULL, 0, AG_POLL_MS / 5);
+	}
+	if (v == 1 && o < no)
+		return va_say("timeout", "after f the view shows \"%s\", "
+		              "not the agent asked for", det_vlab), -1;
+	if (v == 0)
+		return va_say("timeout", "after f the view is main, not the "
+		              "agent asked for"), -1;
+	return 0;
+}
+
 /* Drive /tasks to description want (NULL: main): 0 switched, 1 already on
 ** main, -1 refused (va_reason, va_detail). */
 static int
@@ -12919,7 +12966,7 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 		if (!va_until(path, &s, 0, NULL, 3000))
 			return va_say("timeout", "the detail pane stayed open after "
 			              "f"), -1;
-		return 0;
+		return va_confirm(path, sa, ord, no, tk);
 	}
 	if (!want)
 	{
@@ -12971,7 +13018,7 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 		return -1;
 	if (!va_until(path, &s, 0, NULL, 3000))
 		return va_say("timeout", "the dialog stayed open after f"), -1;
-	return 0;
+	return va_confirm(path, sa, ord, no, tk);
 }
 
 /* #793: navigation was cut by a signal or the cap: the close rule once, to
