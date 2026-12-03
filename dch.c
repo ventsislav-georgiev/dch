@@ -12904,20 +12904,37 @@ va_confirm(const char *path, const struct sag *sa, const int *ord, int no,
 
 /* Claude Code's record reads busy while a background agent runs, its own
 ** turn idle (the /tasks dialog then hides the composer as on any idle
-** turn): busy only when its turn spinner row is on screen. An unreadable
-** screen stays busy. */
+** turn), so a busy record reads idle only on proof the turn is not running:
+** no spinner row (leading blanks ignored) and none of the rows 2.1.332
+** draws in its place while a turn waits on the API (LOW-XI86). An
+** unreadable screen stays busy. */
+static const char *const va_turn_marks[] = {
+	"esc to interrupt", "waiting for api response", "will retry in",
+	"next try in", "no response from the api", "retrying in ",
+	"retrying, waiting up to",
+};
+
 static int
 va_turn_runs(const char *path)
 {
-	char *txt, *dim, *p;
-	int err, on;
+	char *txt, *dim, *p, *q;
+	int err, on, bol = 1;
+	size_t i;
 
 	if (!(txt = screen_faint(path, &dim, &err)))
 		return 1;
-	for (p = txt; *p; p++)
-		if (*p >= 'A' && *p <= 'Z')
-			*p += 32;
-	on = det_claude_spin(txt);
+	for (p = q = txt; *p; p++)	/* lowercase, each line's indent cut */
+	{
+		if (bol && (*p == ' ' || *p == '\t'))
+			continue;
+		bol = *p == '\n';
+		*q++ = *p >= 'A' && *p <= 'Z' ? *p + 32 : *p;
+	}
+	*q = '\0';
+	on = det_claude_spin(txt) || det_match(det_cworking,
+	     sizeof det_cworking / sizeof det_cworking[0], txt);
+	for (i = 0; !on && i < sizeof va_turn_marks / sizeof *va_turn_marks; i++)
+		on = strstr(txt, va_turn_marks[i]) != NULL;
 	free(txt);
 	free(dim);
 	return on;

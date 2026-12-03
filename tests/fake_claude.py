@@ -531,7 +531,7 @@ def paint(c):
     if c.get("pasted_decoy"):
         rows.append("❯ [Pasted text #1 +3 lines]")
     if status == "busy":
-        rows.append("✻ Working… (3s · esc to interrupt)")
+        rows.append(c.get("spin", "✻ Working… (3s · esc to interrupt)"))
     for q in queue:
         rows += ["❯ " + q, "  ctrl+enter to send now"]
     rule = "─" * 60

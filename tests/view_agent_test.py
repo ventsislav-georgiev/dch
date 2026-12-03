@@ -697,6 +697,35 @@ def main():
               (rc, o, views(ev)))
         safe("bg busy", ev)
 
+        # LOW-XI86: a running turn whose spinner row 2.1.332 replaces (API
+        # wait/retry rows), has no timer, or is indented: still busy
+        for k, spin in enumerate((
+                "Waiting for API response · will retry in 5s · check your "
+                "network",
+                "· next try in 4s · attempt 2 · esc to interrupt",
+                "No response from the API after 30s · retrying, waiting up "
+                "to 60s · attempt 1/3",
+                "Overloaded · retrying in 5s · attempt 2/10",
+                "✻ Thinking… (esc to interrupt)",
+                "  ✻ Working… (3s)")):
+            n = sess("sp%d" % k, {"version": V,
+                                  "agents": [ag("i8", "Spin helper")],
+                                  "rows": [SHELL, row("Spin helper", "i8")]},
+                     busy=True, spin=spin)
+            rc, o, ev = view(n, "i8")
+            check("busy turn, spinner row %r: refused busy, no key" % spin,
+                  rc == 1 and busy_refused(o) and no_keys(ev), (rc, o, ev))
+        # an idle turn's "Crunched for" summary row is not a running turn
+        n = sess("cr", {"version": V, "agents": [ag("i7", "Bg two")],
+                        "rows": [SHELL, row("Bg two", "i7")]},
+                 bgbusy=True, above=["✻ Crunched for 1h 40m 41s · done 7:33 AM"
+                                     " · 7 shells still running"])
+        rc, o, ev = view(n, "i7")
+        check("record busy, idle turn with a 'Crunched for' row: switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["i7"],
+              (rc, o, views(ev)))
+        safe("crunched", ev)
+
         # --- #832: another version: refused unverified, no key at all ------
         def unverified(o, v):
             return is_(o, "refused", "unverified") and \
