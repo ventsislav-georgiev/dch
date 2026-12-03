@@ -21257,6 +21257,10 @@ struct xf_cl
 	struct xr_tasks *tk, *tk2;	/* --tasks: d's, d2's (#446) */
 	struct xm_live *xm, *xm2;	/* --memory: d's, d2's */
 	struct xr_scheds *sc, *sc2;	/* --schedules: d's, d2's (#686) */
+	/* #854: the saved schedules decode (#850) and its tail, a decoder
+	** of its own: the block complete before d2 catches up; NULL none */
+	struct xr_claude *ds;
+	struct xr_scheds *ssc;
 };
 
 /* ---- --tasks, --memory (#446): blocks [0] and [1] ---- */
@@ -21459,10 +21463,11 @@ xf_blk_text(struct xf *f, int b)
 	{
 		long long now = (long long)time(NULL), until;
 
-		(void)xr_scheds_print_durable(m, f->cl ? f->cl->sc : f->sc_gone,
+		(void)xr_scheds_print_durable(m, !f->cl ? f->sc_gone
+		                      : f->cl->ssc ? f->cl->ssc : f->cl->sc,
 		                      f->cwd, f->t->name, f->cl || !f->sc_gone
-		                      ? f->sid : f->sid_gone, f->cl ? capped
-		                      : f->capped_gone, f->cl && !f->dead, now,
+		                      ? f->sid : f->sid_gone, !f->cl
+		                      ? f->capped_gone : f->cl->ssc ? 0 : capped, f->cl && !f->dead, now,
 		                      &until);
 		/* #782: an expiry with nothing written moves the block too */
 		f->sc_at = until < 0 ? 0 : xr_now_ms() + (until - now) * 1000;
@@ -21815,6 +21820,60 @@ xf_cl_load(const struct xf *f, struct xf_cl *s, uint64_t size, uint64_t win)
 	return xr_claude_window(s->d, s->fd, size, win) < 0 ? -1 : 0;
 }
 
+/* #854: s's schedules state applies: a Claude transcript of size, read
+** whole by the one-shot (#850); the tests' unfiltered decode: never */
+static int
+xf_sst_ok(const struct xf *f, const struct xf_cl *s, uint64_t size)
+{
+	if (!f->schedules || s->cx || s->fd < 0 || size > XR_SCH_WHOLE ||
+	    getenv("DCH_XRAY_NOPF"))
+		return 0;
+	xr_st_sock = f->t->sock;
+	return 1;
+}
+
+/* #854: s's schedules from the saved decode and the bytes past it to st's
+** size (prefiltered, as the one-shot), saved again when it moved; a miss
+** leaves s->ds NULL: the block is the load's (partial until d2) */
+static void
+xf_cl_sst(const struct xf *f, struct xf_cl *s, const struct stat *st)
+{
+	struct xr_sch_state ss;
+
+	if (!xf_sst_ok(f, s, (uint64_t)st->st_size) ||
+	    !(s->ssc = xr_sst_load(s->fd, st, &ss)))
+		return;
+	if ((s->ds = xr_claude_new()))
+	{
+		xr_claude_scheds(s->ds, s->ssc, s->ino);
+		xr_claude_sched_pf(s->ds);
+		xr_claude_resume(s->ds, &ss);
+		if (xr_claude_tail(s->ds, s->fd, ss.scanned_to,
+		                   (uint64_t)st->st_size) == 0)
+		{
+			if (xr_claude_next(s->ds) != ss.scanned_to)
+				xr_sst_save(s->fd, st, s->ds, s->ssc);
+			return;
+		}
+	}
+	xr_claude_free(s->ds);
+	xr_scheds_free(s->ssc);
+	s->ds = NULL;
+	s->ssc = NULL;
+}
+
+/* #854: s's decoder d read fd from byte 0 to its end: saved for the next
+** read (the one-shot's, the next follow's) */
+static void
+xf_cl_sst_save(const struct xf *f, struct xf_cl *s)
+{
+	struct stat st;
+
+	if (s->sc && s->fd >= 0 && fstat(s->fd, &st) == 0 &&
+	    xf_sst_ok(f, s, (uint64_t)st.st_size))
+		xr_sst_save(s->fd, &st, s->d, s->sc);
+}
+
 static int
 xf_slice(void *ctx, uint64_t bytes)
 {
@@ -21835,8 +21894,12 @@ xf_cl_free(struct xf_cl *s)
 	xm_live_free(s->xm2);
 	xr_scheds_free(s->sc);
 	xr_scheds_free(s->sc2);
+	xr_claude_free(s->ds);
+	xr_scheds_free(s->ssc);
 	if (s->fd >= 0)
 		close(s->fd);
+	s->ds = NULL;
+	s->ssc = NULL;
 	s->d = s->d2 = NULL;
 	s->ix = s->ix2 = NULL;
 	s->tk = s->tk2 = NULL;
@@ -22041,6 +22104,7 @@ xf_claude(struct xf *f, const struct crec *c, const struct xr_cx *x,
 		}
 		s.ino = (uint64_t)st.st_ino;
 		size = (uint64_t)st.st_size;
+		xf_cl_sst(f, &s, &st);	/* #854 */
 	}
 	else
 	{
@@ -22076,6 +22140,8 @@ read:
 		xf_cl_free(&s);
 		return xr_failed();
 	}
+	if (s.fd >= 0 && !s.capped && !s.ds)
+		xf_cl_sst_save(f, &s);	/* #854: read whole, no state */
 	xf_cl_answer(t, &s, &a);
 	if (xf_snapshot(f, &a, f->why))
 	{
@@ -22230,6 +22296,16 @@ read:
 				rc = xr_failed();
 				break;
 			}
+			/* #854: the saved decode's tail, the same bytes; a
+			** failure falls back to d's sink */
+			if (s.ds && xr_claude_tail(s.ds, s.fd, xr_claude_next(s.ds),
+			                           (uint64_t)st.st_size) != 0)
+			{
+				xr_claude_free(s.ds);
+				xr_scheds_free(s.ssc);
+				s.ds = NULL;
+				s.ssc = NULL;
+			}
 			xf_cl_answer(t, &s, &a);
 			/* lost ignored: past XR_CHAPTERS the oldest chapter drops
 			** from --json with no line here; a reset per new chapter
@@ -22280,6 +22356,13 @@ read:
 				s.xm2 = NULL;
 				s.sc2 = NULL;
 				s.capped = 0;
+				/* #854: the whole file's decode: its schedules
+				** replace the saved one's, and are saved */
+				xr_claude_free(s.ds);
+				xr_scheds_free(s.ssc);
+				s.ds = NULL;
+				s.ssc = NULL;
+				xf_cl_sst_save(f, &s);
 				xr_index_sink(s.ix, &k);
 				xr_claude_refs(s.d, &k, s.ino, NULL, NULL);
 				xf_cl_answer(t, &s, &a);
@@ -22301,12 +22384,15 @@ read:
 	/* --schedules (#686): the Claude left (the master's wake, then
 	** xf_cl_same: a reset) or the session ended; its block not live, so
 	** pending rows read ended, in the shell's snapshot or as the last line */
-	if (rc == XF_RESET && s.sc)
+	if (rc == XF_RESET && (s.ssc || s.sc))
 	{
-		f->sc_gone = s.sc;
-		s.sc = NULL;
+		f->sc_gone = s.ssc ? s.ssc : s.sc;
+		f->capped_gone = s.ssc ? 0 : s.capped;
+		if (s.ssc)
+			s.ssc = NULL;
+		else
+			s.sc = NULL;
 		snprintf(f->sid_gone, sizeof f->sid_gone, "%s", s.sid);
-		f->capped_gone = s.capped;
 	}
 	else if (ended && f->schedules)
 	{

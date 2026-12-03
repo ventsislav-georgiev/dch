@@ -3182,6 +3182,12 @@ its version probe.
   cap), its `done` line when it changes, and the whole block again when
   its header changes or its rows' order does. Its rows come from the
   follow's own read of the transcript; it has no command and no timer.
+  With a saved state (#854; `<sock>.schedules.state`, **Saved state**
+  above) a Claude transcript's block is read from it and the bytes past
+  it, so the first snapshot's block is already whole (`partial` `false`,
+  a few ms) and so is every block after it; with none, the first blocks
+  say what the follow has read (`partial` `true` on a long transcript)
+  until its whole-file pass catches up, which then saves the state.
   Durable crons (#689) are reconciled with the session's
   `.claude/scheduled_tasks.json` on every block build, as the one-shot does
   (the file is reread then; a change alone builds nothing, the next
