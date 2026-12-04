@@ -12851,7 +12851,8 @@ static int va_floor = -1;
 static int va_busy;
 /* XI119: f was sent this drive (the view may have moved: no idle re-read);
 ** va_bot: the last parse's last text is a hints row ("Esc to close", any
-** dialog's) or a mode row, so nothing unknown (a prompt) is the bottom */
+** dialog's) or a mode row, so nothing unknown (a prompt) is the bottom,
+** and no prompt shows (va_read, XI121) */
 static int va_fsent, va_bot;
 
 /* XI112: 2.1.332's mode row ("⏵⏵ auto mode on …", "⏸ plan mode on …",
@@ -13194,6 +13195,10 @@ va_read(const char *path, struct va_scr *s)
 		return -1;
 	}
 	va_parse(txt, s);
+	/* XI121: a prompt (screen_modal, as the --say gate reads one) may paint
+	** a mode row under it; the idle re-read sends nothing over a prompt */
+	if (va_bot && screen_modal(txt) == CG_DIALOG)
+		va_bot = 0;
 	free(txt);
 	free(dim);
 	return 0;
@@ -13297,7 +13302,8 @@ va_close(const char *path, const char *ver)
 	/* XI119: a busy read that sees no dialog (two status lines over the mode
 	** row as the turn ended; a list block streamed above a pane) is re-read
 	** once by the idle rule, only before any f: no composer, so a dialog,
-	** and the bottom text a hints row or a mode row (else maybe a prompt) */
+	** and the bottom text a hints row or a mode row (else maybe a prompt),
+	** and no prompt on screen (XI121: one may paint a mode row under it) */
 	if (!s.mode && va_busy && !va_fsent)
 	{
 		va_busy = 0;
