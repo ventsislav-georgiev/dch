@@ -372,6 +372,29 @@ def test_requests():
                   not out and err and end == {"req": req if rq else None,
                                               "exit": 2, "why": "refused"},
                   (out, err, end))
+        # XI109: asks the one-shot refuses: the reader answers as it does,
+        # cold (first) and warm (after the session is kept)
+        for rnd in ("cold", "warm"):
+            if rnd == "warm":
+                req += 1
+                rd.ask(req, [n, "--schedules", "--json"])
+            for av in (["./r2", "--schedules", "--json"],
+                       ["./r2", "--json"], ["a/b", "--tasks", "--json"],
+                       [n, "--json", "--json"], [n, "--json", "--perf",
+                                                 "--perf"],
+                       [n, "--schedules", "--schedules", "--json"],
+                       [n, "--tasks", "--tasks", "--json"]):
+                req += 1
+                out, err, end, ms = rd.ask(req, av)
+                one = dch("--xray", *av)
+                check("XI109 %s %s: the one-shot's stdout, stderr, exit"
+                      % (rnd, av),
+                      out == one.stdout.splitlines() and
+                      err == one.stderr.splitlines() and
+                      end and end["exit"] == one.returncode,
+                      (out, err, end, one.stdout, one.stderr,
+                       one.returncode))
+
         req += 1
         out, err, end, ms = rd.ask(req, ["nosuch", "--json"])
         check("no such session: the one-shot's stderr and exit 1",

@@ -24470,7 +24470,7 @@ xq_argv(char **av, int ac, const char **n, int *kind, int *perf)
 	                             "--schedules", "--full", "--no-github",
 	                             "--prompts", "--refs", "--questions",
 	                             NULL };
-	int k, j, json = 0, other = 0, blk = 0;
+	int k, j, json = 0, other = 0, blk = 0, seen = 0;
 
 	*n = NULL;
 	*kind = -1;
@@ -24489,6 +24489,11 @@ xq_argv(char **av, int ac, const char **n, int *kind, int *perf)
 			;
 		if (one[j])
 		{
+			/* XI109: a repeated flag is the one-shot's "twice" error:
+			** the fork answers it */
+			if (seen & 1 << j)
+				other = 1;
+			seen |= 1 << j;
 			json |= j == 0;
 			*perf |= j == 1;
 			if (j >= 2 && j <= 4 && !blk)
@@ -24508,7 +24513,9 @@ xq_argv(char **av, int ac, const char **n, int *kind, int *perf)
 		return "dch: bad request: --json is required";
 	if (!*n)
 		return "dch: bad session";
-	if (!other)
+	/* XI109: a word the one-shot's name_ok refuses is its "bad session":
+	** the fork answers it */
+	if (!other && name_ok(*n))
 		*kind = blk;
 	return NULL;
 }
