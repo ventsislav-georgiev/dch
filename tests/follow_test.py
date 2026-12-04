@@ -22,6 +22,9 @@ NOBUDGET = bool(os.environ.get("DCH_TEST_NO_BUDGET"))
 # A frame is due within one 150 ms tick plus a render; sanitizer builds only
 # have to get there eventually.
 DUE = 15.0 if NOBUDGET else 1.5
+# The first frame also pays for starting dch and connecting; a loaded CI
+# runner has taken over 1.5 s for that alone (#726).
+FIRST = 15.0 if NOBUDGET else 4.0
 HDR = re.compile(rb"^dch-frame (\d+) (\d+)x(\d+) (\d+) (\d+) ([01])\n$")
 
 TMP = tempfile.mkdtemp()
@@ -223,10 +226,10 @@ def main():
     t0 = time.time()
     f = Follower(name)
     try:
-        first = f.wait(lambda fr: True, DUE)
-        if not expect(first, "first frame within %.1fs (bad=%r)" % (DUE, f.bad)):
+        first = f.wait(lambda fr: True, FIRST)
+        if not expect(first, "first frame within %.1fs (bad=%r)" % (FIRST, f.bad)):
             return
-        expect(first["t"] - t0 < DUE, "first frame immediate")
+        expect(first["t"] - t0 < FIRST, "first frame immediate")
         expect((first["rows"], first["cols"]) == (10, 40),
                "header size 10x40, got %(rows)dx%(cols)d" % first)
         expect(first["body"] == want, "payload == --read --ansi stdout:\n"
