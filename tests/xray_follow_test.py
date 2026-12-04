@@ -658,11 +658,14 @@ def test_follow_tasks_memory():
         check("tasks+memory: a tasks_command's answer is the tasks block, "
               "after the built-in one",
               ob[1].get("source") != "command" and ob[d1 + 1:] == tc1 and
-              tc1[0]["source"] == "command", (ob, tc1))
+              tc1[0]["source"] == "command",
+              ("kinds", [sorted(o)[:3] for o in ob], "d1", d1, ob, tc1))
         check("tasks+memory: the built-in block sent while the command's "
               "first run is out says partial true, the command's answer "
               "partial false (#783)", ob[1].get("partial") is True and
-              ob[d1 + 1].get("partial") is False, (ob[:2], ob[d1 + 1:]))
+              ob[d1 + 1].get("partial") is False,
+              ("kinds", [sorted(o)[:3] for o in ob], "d1", d1, ob[:2],
+               ob[d1 + 1:]))
         k5 = len(cf.got)
         with open(rows, "w") as f:
             f.write(json.dumps({"id": "c2", "title": "Moved"}) + "\n")

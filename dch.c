@@ -7478,7 +7478,7 @@ crec_visit(const char *path, const char *body, size_t len, void *arg)
 	struct crec_scan *cs = arg;
 	struct crec c;
 	const char *base = strrchr(path, '/');
-	char kind[32], start[128], actual[128], *endp;
+	char kind[32], start[128], *endp;
 	long jpid;
 	int i, self, nested;
 
@@ -7511,8 +7511,7 @@ crec_visit(const char *path, const char *body, size_t len, void *arg)
 		c.wait[0] = '\0';
 	if (cs->verify && len &&
 	    (dch_json_string(body, "procStart", start, sizeof start) < 0 ||
-	     dch_process_start(c.pid, actual, sizeof actual) < 0 ||
-	     strcmp(start, actual)))
+	     !dch_process_start_is(c.pid, start)))
 		return 0;
 	snprintf(c.rec, sizeof c.rec, "%s", path);
 	if (cs->want && !strcmp(c.sid, cs->want))
@@ -17057,7 +17056,7 @@ static int
 sid_visit(const char *path, const char *body, size_t len, void *arg)
 {
 	struct sidset *s = arg;
-	char kind[32], sid[64], start[128], actual[128], sn[600];
+	char kind[32], sid[64], start[128], sn[600];
 	long pid;
 
 	(void)path;
@@ -17068,8 +17067,7 @@ sid_visit(const char *path, const char *body, size_t len, void *arg)
 	    dch_json_string(body, "sessionId", sid, sizeof sid) < 0 ||
 	    !*sid || sid_held(s, sid) || kill((pid_t)pid, 0) < 0 ||
 	    dch_json_string(body, "procStart", start, sizeof start) < 0 ||
-	    dch_process_start(pid, actual, sizeof actual) < 0 ||
-	    strcmp(start, actual))
+	    !dch_process_start_is(pid, start))
 		return 0;
 	if (proc_dch_session(pid, sn, sizeof sn) == 0 && *sn && name_live(sn))
 		sid_add(s, sid, 0, "live session %s (claude pid %ld)", sn, pid);

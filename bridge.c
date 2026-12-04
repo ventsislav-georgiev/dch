@@ -2210,6 +2210,40 @@ int dch_process_start(long pid, char *out, size_t cap) {
   return process_start(pid, out, cap);
 }
 
+/* Seconds since the epoch of a procStart string ("%a %b %e %T %Y", UTC),
+   -1 when it does not parse. */
+static long long lstart_secs(const char *s) {
+  static const char mon[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  char m[4];
+  const char *p;
+  struct tm tm;
+  memset(&tm, 0, sizeof tm);
+  if (sscanf(s, "%*s %3s %d %d:%d:%d %d", m, &tm.tm_mday, &tm.tm_hour,
+             &tm.tm_min, &tm.tm_sec, &tm.tm_year) != 6 ||
+      strlen(m) != 3 || !(p = strstr(mon, m)) || (p - mon) % 3)
+    return -1;
+  tm.tm_mon = (int)(p - mon) / 3;
+  tm.tm_year -= 1900;
+  return (long long)timegm(&tm);
+}
+
+/* 1 when a record's procStart names pid's process. Exact, or within 1 s:
+   on Linux the start is btime + ticks/HZ, and btime (wall clock minus
+   boot-clock at read time) moves by a second when the clock is stepped or
+   slewed, so a procStart written by ps (or Claude Code) earlier can read one
+   second off later (#868). A recycled pid within a second is not a case. */
+int dch_process_start_is(long pid, const char *recorded) {
+  char actual[128];
+  long long a, r;
+  if (process_start(pid, actual, sizeof actual) < 0)
+    return 0;
+  if (!strcmp(recorded, actual))
+    return 1;
+  a = lstart_secs(actual);
+  r = lstart_secs(recorded);
+  return a >= 0 && r >= 0 && a - r <= 1 && r - a <= 1;
+}
+
 /* A --meta object's "prs" (README) for the picker: the open PRs as
    space-separated "owner/repo#N" labels into out[cap] (repo + num, else a
    github pull url; a label that does not fit is left out), *merged the
