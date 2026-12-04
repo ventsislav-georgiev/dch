@@ -72,12 +72,14 @@ os.chmod(FAKE, 0o755)
 Q = os.path.join(T, "q.py")
 with open(Q, "w") as f:
     f.write("#!%s\n" % sys.executable + r'''
-import json, os
+import json, os, sys
 open(%r, "a").write("b\n" if os.environ.get("DCH_QS_REFRESH") else "r\n")
+if os.path.exists(%r):
+    sys.exit(1)
 for i in range(2):
     print(json.dumps({"id": "W%%d" %% i, "title": "w %%d" %% i,
                       "status": "pending"}))
-''' % RUNS)
+''' % (RUNS, os.path.join(T, "qfail")))
 os.chmod(Q, 0o755)
 with open(CONFIG, "w") as f:
     f.write("questions_command = %s\n" % Q)
@@ -277,6 +279,23 @@ def main():
                   rc == 0 and "refreshing" not in h and nbg() == n,
                   (nbg(), out[:300]))
         watch_conf()
+
+        # #861: a failed background refresh, on the warm path too: stale
+        # with its warn, not refreshing while none runs
+        open(os.path.join(T, "qfail"), "w").close()
+        age_by(100)
+        unlimit()
+        rc, h, rows, walks, out = read("xqw")
+        ok = wait_bg()
+        rc2, h2, rows2, walks2, out2 = read("xqw")
+        check("#861 warm: a failed refresh: then stale with its warn, not "
+              "refreshing, no walk, no run",
+              rc == 0 and h.get("refreshing") is True and ok and
+              nbg() == n + 1 and rc2 == 0 and h2.get("stale") is True and
+              h2.get("warn") == "questions_command: exit 1" and
+              "refreshing" not in h2 and walks2 == [] and nruns() == 2 and
+              len(rows2) == 3, (nbg(), nruns(), walks2, out2[:300]))
+        os.unlink(os.path.join(T, "qfail"))
 
         # a second Claude beside the first: claude_find counts two, so the
         # first one's kept answer is not this session's

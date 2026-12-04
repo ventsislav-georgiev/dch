@@ -2874,8 +2874,16 @@ questions_command = ~/bin/my-questions
     above), so the next read gets it, `cached` and not `refreshing`. A
     session has at most one refresh pending or running
     (`<sock>.questions.refresh` holds its lock; a read meanwhile starts
-    none and answers `refreshing` again) and starts at most one per 10 s:
-    a failed one keeps the old answer, and a read in those 10 s answers it
+    none and answers `refreshing` again) and starts at most one per 10 s
+    (to the microsecond). A failed or timed-out one keeps the old answer
+    and records its `warn` in that file (#861: one line, `<start µs>
+    <failed start µs> <warn>`; a bare epoch in seconds from 1.269.0 still
+    reads). Until a refresh or a pass keeps a newer answer, a read past
+    the 10 s answers the kept one as a failed foreground run does (below):
+    `"stale":true` and that `warn`, plus `"refreshing":true` only while a
+    refresh is pending or running (one it started, rate limit allowing, or
+    one already on its way); in the 10 s after a failed start, stale with
+    no `refreshing`. With no failure recorded, a read in those 10 s answers
     `refreshing` with none started. Usually the new answer lands within
     about 0.5 s; behind other runs on the lock, seconds. A read never runs
     the command itself while a kept answer exists, unless no refresh can
@@ -2893,7 +2901,8 @@ questions_command = ~/bin/my-questions
   The rows are unchanged. A client tells the answers apart by the header:
   `"refreshing":true` (the last good list, `age` seconds old, a newer one
   on its way: read again shortly), `"stale":true` (the last good list,
-  `age` seconds old, the refresh failed: say so), `"source":"none"` with `warn` (the command failed and
+  `age` seconds old, the last run, foreground or background, failed: say
+  so; with `refreshing` too, another is on its way), `"source":"none"` with `warn` (the command failed and
   nothing is kept), `"source":"none"` without `warn` (no command, or no
   question). Every one of these exits 0. A non-zero exit is never the
   command's: 1 no such session (not running, or its master did not
