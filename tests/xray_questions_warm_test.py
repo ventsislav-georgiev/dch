@@ -299,6 +299,19 @@ def main():
               len(rows2) == 3, (nbg(), nruns(), walks2, out2[:300]))
         os.unlink(os.path.join(T, "qfail"))
 
+        # NIT-XI101: a refresh that died before its outcome leaves a fresh
+        # start line and no lock: stale, never refreshing, nothing started
+        with open(side()[:-5] + ".refresh", "w") as f:
+            f.write("%d\n" % int(time.time()))
+        age_by(100)
+        b0 = nbg()
+        rc, h, rows, walks, out = read("xqw")
+        check("XI101 warm: a dead refresh's fresh line: stale, not "
+              "refreshing, none started",
+              rc == 0 and h.get("cached") is True and h.get("stale") is True
+              and "refreshing" not in h and nbg() == b0 and walks == [],
+              (nbg(), b0, out[:300]))
+
         # a second Claude beside the first: claude_find counts two, so the
         # first one's kept answer is not this session's
         open(go, "w").close()

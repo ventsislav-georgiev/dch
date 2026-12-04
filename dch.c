@@ -20639,8 +20639,9 @@ xr_qs_serve(const char *b, size_t n, long age, unsigned long long w,
 	else if ((r = xr_qs_refresh(t0, wn, sizeof wn)) == 0)
 		return 0;
 	else
-		*rc = xr_qs_print(b, n, age, wn[0] ? wn : NULL,
-		                  !wn[0] || r == 1);
+		/* r==2: the flock was free, so none runs: stale, not refreshing */
+		*rc = xr_qs_print(b, n, age, wn[0] ? wn : r == 2 ? "" : NULL,
+		                  r == 1);
 	return 1;
 }
 
