@@ -205,6 +205,44 @@ def test_perf():
         check("follow: first snapshot %s ms from main <= %.1f" %
               (best_snap, 30 * M),
               best_snap is not None and best_snap <= 30 * M, firsts)
+
+        # #885 (XI118): a follow over a transcript with a saved schedules
+        # state that then grew: the first read's bytes are the snapshot's
+        # load, not the state's small resume tail (the growth)
+        dch("--xray", n, "--schedules", "--json")	# saves the state
+        grow = "".join(json.dumps({"type": "user", "cwd": proj,
+                                   "timestamp": ts(NOW), "message": {
+                                       "content": "grown line %d" % i}}) + "\n"
+                       for i in range(10))
+        with open(tp, "a") as f:
+            f.write(grow)
+        size2 = os.path.getsize(tp)
+        fl = Follow(n, extra=["--schedules", "--perf"])
+        fl.wait(lambda o: "perf" in o)
+        got = fl.objs()
+        fl.stop()
+        fl = None
+        q = (perf_of(got) or [{}])[0]
+        check("follow --schedules --perf on a grown transcript with a saved "
+              "state: bytes %s is the snapshot load (%d), not the growth "
+              "(%d)" % (q.get("bytes"), size2, len(grow)),
+              q.get("bytes") == size2, (q, size2, len(grow)))
+
+        # #885 (XI120): --search and --since on a file over one window:
+        # bytes is the range covered, never past the file
+        with open(tp, "a") as f:
+            for i in range(9000):
+                f.write(json.dumps({"type": "user", "cwd": proj,
+                                    "timestamp": ts(NOW), "message": {
+                                        "content": "pad %d " % i + "z" * 300}})
+                        + "\n")
+        size3 = os.path.getsize(tp)
+        for form in (["--search", "fixture"], ["--since", "1d"]):
+            r = dch("--xray", n, *form, "--json", "--perf")
+            p = (perf_of(lines(r)) or [{}])[0]
+            check("%s --perf on a %d-byte file: bytes %s <= size" %
+                  (form[0], size3, p.get("bytes")),
+                  0 < p.get("bytes", 0) <= size3, (r.returncode, p, size3))
     finally:
         dch("-k", n)
         if fl:
