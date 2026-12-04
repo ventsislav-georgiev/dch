@@ -12835,6 +12835,18 @@ static int va_floor = -1;
 ** block (its hints row the last non-blank line), output streams above */
 static int va_busy;
 
+/* XI112: 2.1.332's mode row ("⏵⏵ auto mode on …", "⏸ plan mode on …",
+** "? for shortcuts"), painted under the dialog again once a busy turn ends.
+** shortcut: default mode with no mode row at all is not matched; such a
+** turn's end reads as no dialog (refused, then closed by va_close). */
+static int
+va_moderow(char *l, size_t w)
+{
+	return (w >= 7 && !strncmp(l, "\xe2\x8f\xb5\xe2\x8f\xb5 ", 7)) ||
+	       (w >= 4 && !strncmp(l, "\xe2\x8f\xb8 ", 4)) ||
+	       mem_find(l, l + w, "? for shortcuts", 15);
+}
+
 /* s[0..n) into out[VA_LAB], cut on a UTF-8 character boundary */
 static void
 va_cpy(char *out, const char *s, size_t n)
@@ -12927,6 +12939,9 @@ va_parse(char *txt, struct va_scr *s)
 	** in the list's title block (title, subtitle) */
 	int in = 0, hd = 0, rule = 0, sec = 0, at = -1, pv = 0, pl = 0, x;
 	int hint = -1, last = -1;	/* lines of the hints row, the last text */
+	/* XI112: after the hints row, -1 not yet, 0..1 status lines seen (no
+	** rule), 2 a mode row came: the idle footer, the turn has ended */
+	int ft = -1;
 	/* the last complete pane's title, while pv (a retitle) or pl (a list
 	** after it) has not completed */
 	char pdet[VA_LAB];
@@ -12951,6 +12966,9 @@ va_parse(char *txt, struct va_scr *s)
 			continue;
 		}
 		last = at;
+		if (ft == 0 || ft == 1)
+			ft = va_moderow(l, w) ? 2 : (ft || !strncmp(l, "\xe2\x94\x80",
+			     3) || !strncmp(l, "\xe2\x96\x94", 3)) ? -1 : 1;
 		/* a reply's "Background" heading has no rule right above it */
 		if (rule && w == 10 && !strncmp(l, "Background", 10))
 		{
@@ -12998,12 +13016,12 @@ va_parse(char *txt, struct va_scr *s)
 			last = ++at;
 		}
 		if (in == 3 && x)
-			in = 4, pv = 0, hint = at;	/* the detail pane's hints row */
+			in = 4, pv = 0, hint = at, ft = 0;	/* the pane's hints row */
 		if (in != 1 || hd)
 			continue;
 		if (x)
 		{
-			in = 2, hint = at;	/* the hints row: the list is over */
+			in = 2, hint = at, ft = 0;	/* the hints row: the list is over */
 			continue;
 		}
 		/* a heading: bare (2.1.332) or "<head> (<n>)" (2.1.322) */
@@ -13041,8 +13059,10 @@ va_parse(char *txt, struct va_scr *s)
 		memcpy(s->det, pdet, sizeof pdet), in = 4;
 	/* #831: busy (2.1.332, captured): the dialog replaces the composer at
 	** the bottom, output and the spinner stream above its rule, so its
-	** hints row must be the last text; a restored pane's never is */
-	if (va_busy && hint != last)
+	** hints row must be the last text; a restored pane's never is.
+	** XI112: or the turn ended since: only the idle footer under it (at
+	** most one status line, then a mode row; the rest of the footer) */
+	if (va_busy && hint != last && ft != 2)
 		in = 0;
 	/* idle turn: the real dialog hides the composer, a decoy streams above it */
 	if (in == 2 && !composer_find(txt, &end))
@@ -13222,8 +13242,9 @@ va_main_row(const char *path, struct va_scr *s)
 ** already_main. The rows re-read right before the key: "main" on row 0 is
 ** reached with Up and taken with f (the view is main then, and the detail
 ** says so); else Esc, only to the list and only on VA_VERIFIED (ver);
-** Space closes a detail pane; no dialog, no key. Appends to va_detail;
-** -1 when the dialog was left open for want of a verified Esc. */
+** Space closes a detail pane (re-read: still open, "dialog_open"); no
+** dialog, no key. Appends to va_detail; -1 when the dialog was left open
+** for want of a verified Esc or after the Space. */
 static int
 va_close(const char *path, const char *ver)
 {
@@ -13239,7 +13260,12 @@ va_close(const char *path, const char *ver)
 	if (va_read(path, &s) < 0 || !s.mode)
 		return 0;
 	if (s.mode == 2)
-		(void)ty_push(path, " ", 0);
+	{
+		/* XI113: a misread list ignores Space: say it stayed open */
+		if (ty_push(path, " ", 0) < 0 || !va_until(path, &s, 0, NULL, 1500))
+			return snprintf(va_detail + l, sizeof va_detail - l,
+			                "%sdialog_open", l ? "; " : ""), -1;
+	}
 	else if (s.n && !strcmp(s.lab[0], "main"))
 	{
 		const char *r = va_reason;
@@ -13674,8 +13700,12 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 		return va_say(say_code[SAY_NOT_TYPED], "/tasks could not be "
 		              "typed"), -1;
 	}
+	/* XI112: every refusal from here runs the close rule */
 	if (!va_until(path, &s, -1, NULL, env_ms("DCH_VIEW_MS", 5000)))
-		return va_say("timeout", "no /tasks dialog seen"), -1;
+	{
+		va_say("timeout", "no /tasks dialog seen");
+		return (void)va_close(path, ver), -1;
+	}
 	if (s.mode == 2)
 	{
 		if (!va_title(s.det, want, cut))
@@ -13694,8 +13724,10 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 		if (va_key(path, "f") < 0)
 			return -1;
 		if (!va_until(path, &s, 0, NULL, 3000))
-			return va_say("timeout", "the detail pane stayed open after "
-			              "f"), -1;
+		{
+			va_say("timeout", "the detail pane stayed open after f");
+			return (void)va_close(path, ver), -1;
+		}
 		return va_confirm(path, sa, ord, no, tk);
 	}
 	for (i = 0; ; i++)
@@ -13741,7 +13773,10 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 	if (va_key(path, "f") < 0)
 		return -1;
 	if (!va_until(path, &s, 0, NULL, 3000))
-		return va_say("timeout", "the dialog stayed open after f"), -1;
+	{
+		va_say("timeout", "the dialog stayed open after f");
+		return (void)va_close(path, ver), -1;
+	}
 	return va_confirm(path, sa, ord, no, tk);
 }
 
