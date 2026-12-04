@@ -173,7 +173,9 @@ def watch_conf(*files):
 
 
 def recs():
-    return sorted(os.listdir(RECS))
+    # the records, not a <pid>.json.tmp a fake is writing (#863): dch
+    # reads only *.json, so until rename() a second Claude is not one
+    return sorted(n for n in os.listdir(RECS) if n.endswith(".json"))
 
 
 def until(pred, secs=8.0):
