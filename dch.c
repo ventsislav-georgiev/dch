@@ -6873,6 +6873,32 @@ xr_pf_claude_read(struct xr_claude *d, int fd, uint64_t size, int *capped)
 }
 #define xr_claude_read xr_pf_claude_read
 
+/* #874 (XI105): the light read (--search, --since, --ref) is the same range
+** as the whole one's; the tail read's bytes are [from, to), none when
+** from >= to (a state hit with no growth reads nothing) */
+static int
+xr_pf_claude_newest(struct xr_claude *d, int fd, uint64_t size, int *capped)
+{
+	int rc = xr_claude_newest(d, fd, size, capped);
+	uint64_t r = xr_lim.head + xr_lim.tail;
+
+	if (rc == 0)
+		xr_pf_read(size < r ? size : r);
+	return rc;
+}
+#define xr_claude_newest xr_pf_claude_newest
+
+static int
+xr_pf_claude_tail(struct xr_claude *d, int fd, uint64_t from, uint64_t to)
+{
+	int rc = xr_claude_tail(d, fd, from, to);
+
+	if (rc == 0 && to > from)
+		xr_pf_read(to - from);
+	return rc;
+}
+#define xr_claude_tail xr_pf_claude_tail
+
 static int
 cmd_query(const char *path, struct cmd_info *ci)
 {
@@ -19211,6 +19237,8 @@ xr_search_out(struct xr_search *s, const struct xr_refq *q,
 			                    (uint64_t)v[k].st.st_ino, v[k].codex);
 			close(fd);
 			if (rc == 0)
+				xr_pf_read(xr_search_bytes(s));	/* #874 */
+			if (rc == 0)
 				xr_ends_add(&ends, s, v[k].name, v[k].sid, k + 1);
 			if (rc == 0 && xr_search_hits(s) && q->txt)
 				xr_search_text(f, s, v[k].name, v[k].seen);
@@ -19275,6 +19303,7 @@ xr_search_one(const char *path, const struct stat *st, int codex,
 		xr_search_free(s);
 		return xr_failed();
 	}
+	xr_pf_read(xr_search_bytes(s));	/* #874 */
 	return xr_search_out(s, q, session, sid, codex ? "codex" : "claude", NULL,
 	                     project, (long long)st->st_mtime, live);
 }
@@ -19291,6 +19320,8 @@ xr_since_one(const char *path, const struct stat *st, int codex,
 	rc = xr_since_print(stdout, fd, (uint64_t)st->st_size,
 	                    (uint64_t)st->st_ino, codex, session, since, xr_t0);
 	close(fd);
+	if (rc >= 0)
+		xr_pf_read(xr_since_bytes);	/* #874 */
 	return rc < 0 ? xr_failed() : xr_out_exit(rc == 0);
 }
 
@@ -20014,7 +20045,10 @@ xr_chapter_file(const char *path, const struct stat *st, int codex,
 		return errno == EACCES || errno == EPERM || errno == EIO
 		       ? xr_failed() : xr_no_corpus();
 	xr_entries_begin(&e, anchor, session, XR_CH_OUT);
-	if ((rc = seek = xr_chapter_seek(fd, st, codex, &e, &ch)) == 0)
+	rc = seek = xr_chapter_seek(fd, st, codex, &e, &ch);
+	if (seek > 0 && xr_seek_bytes)
+		xr_pf_read(xr_seek_bytes);	/* #874: a seek that answered */
+	if (rc == 0)
 	{
 		if (!(d = xr_claude_new()))
 			rc = -1;
@@ -20313,10 +20347,7 @@ xr_tasks_file(const char *path, const struct stat *st, int codex,
 			rc = xr_claude_tail(d, fd, hit ? ss.scanned_to : 0,
 			                    (uint64_t)st->st_size);
 			/* #877: --perf's bytes: the tail a resume read, the
-			** whole file a fresh one; none read, none */
-			if (rc == 0 && (uint64_t)st->st_size > (hit ? ss.scanned_to : 0))
-				xr_pf_read((uint64_t)st->st_size -
-				           (hit ? ss.scanned_to : 0));
+			** whole file a fresh one (stamped by xr_claude_tail) */
 			if (rc == 1)	/* shrank under the read */
 				capped = 1, rc = 0;
 			else if (rc == 0 && pf && (!hit ||

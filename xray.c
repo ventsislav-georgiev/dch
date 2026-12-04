@@ -10585,11 +10585,18 @@ late_line(const struct xr_claude *d, const char *s, size_t n)
 /* The lines from `from` on (a line start of the head, or of the tail from
 ** its first line; the head's end for the tail's first) as xr_claude_read
 ** gives them. */
+uint64_t xr_seek_bytes;
+
 static int
 seek_read(struct xr_claude *d, int fd, uint64_t size, uint64_t from,
           char *buf, char *acc)
 {
 	int rc;
+
+	/* #874: --perf's bytes: the range asked, summed over every pass */
+	xr_seek_bytes += size <= xr_lim.head + xr_lim.tail || from > xr_lim.head
+	                 ? size - from
+	                 : xr_lim.head - from + xr_lim.tail;
 
 	if (size <= xr_lim.head + xr_lim.tail || from > xr_lim.head)
 		return read_range(d, fd, from, size, 0, buf, acc);
@@ -10647,6 +10654,7 @@ xr_chapter_seek(int fd, const struct stat *st, int codex,
 	int k, rc = 0, done = 0;
 
 	memset(out, 0, sizeof *out);
+	xr_seek_bytes = 0;
 	/* 1: stale is gone, as the whole read finds it: not this file's
 	** anchor as ch_anchors writes it, past its end, outside the range, or
 	** not a line start */
@@ -15720,6 +15728,8 @@ xs_reached(const struct xr_chapters *ch, long long since)
 	return 0;
 }
 
+uint64_t xr_since_bytes;
+
 int
 xr_since_print(FILE *f, int fd, uint64_t size, uint64_t ino, int codex,
                const char *session, long long since, long long t0)
@@ -15764,7 +15774,8 @@ xr_since_print(FILE *f, int fd, uint64_t size, uint64_t ino, int codex,
 		xr_claude_free(pd);
 		xr_index_free(px);
 		pd = NULL, px = NULL;
-		done += win;
+		done += win < size ? win : size;
+		xr_since_bytes = done;	/* #874: --perf's bytes: every round's */
 		if (win >= size || xs_reached(xr_claude_chapters(d), since))
 			break;
 		next = win > size / 4 ? size : win * 4;
@@ -15924,6 +15935,12 @@ xr_light_print(FILE *f, const struct xr_answer *a, int refs, size_t limit)
 		fprintf(f, "{\"done\":true,\"count\":%zu,\"dropped\":%llu}\n", count,
 		        (unsigned long long)(dropped + all - (refs ? count : 0)));
 	return fflush(f) == 0 && !ferror(f) ? 0 : -1;
+}
+
+uint64_t
+xr_search_bytes(const struct xr_search *s)
+{
+	return s->bytes;
 }
 
 size_t

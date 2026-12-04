@@ -544,6 +544,7 @@ void xr_claude_entries(struct xr_claude *d, struct xr_entries *e,
 ** chapter with the anchor: gone), 0 not sure: read it whole, e as begun;
 ** -1 a read error or out of memory. No ordinal check: a chapter past the
 ** newest XR_CHAPTERS opens. */
+extern uint64_t xr_seek_bytes;	/* #874: the bytes the last seek asked of the file */
 int xr_chapter_seek(int fd, const struct stat *st, int codex,
                     struct xr_entries *e, struct xr_chapters *out);
 /* {"schema":1,"session","session_id","anchor","title","at","kind",
@@ -689,6 +690,9 @@ int xr_search_print(FILE *f, const struct xr_search *s, const char *session,
 ** "turn_title" (the first hit's),"hits":[{"chapter","offset","at","who",
 ** "tool","turn_title","snippet"}…],"more","partial","why","bytes"};
 ** session_id and project null for "", last_active null for < 0. */
+/* #874: the bytes the search read (--perf) */
+uint64_t xr_search_bytes(const struct xr_search *s);
+extern uint64_t xr_since_bytes;	/* #874: the bytes the last xr_since_print read */
 size_t xr_search_hits(const struct xr_search *s);
 /* --since (#516): fd's turns begun and refs mentioned at or after since
 ** (epoch s), read from the end back only as far as since:

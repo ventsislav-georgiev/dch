@@ -3312,11 +3312,13 @@ Each value is ms (0.1 ms steps) from the process's exec, as the kernel
 records it (`proc_pidinfo` on macOS, `/proc/self/stat` on Linux), so the
 caller's spawn cost counts: `exec_ms` reaching `main`, `resolve_ms` the name
 resolved, `query_ms` the master's first answer after it, `load_ms` and
-`bytes` the first transcript read (the follow's: its fast window when it
-has one), `blocks` each block's first whole answer (a configured command's
+`bytes` the first transcript read, the range it covers (the tail a
+`--schedules` resume read; the follow's: its fast window when it has one;
+every form that reads the transcript has both: `--schedules`, `--tasks`,
+`--search`, `--since`, `--ref`, `--chapter`, the object), `blocks` each block's first whole answer (a configured command's
 answer, not the stand-in before it), `snapshot_ms` the first snapshot. Only
-the points the verb reached are there: a `--schedules` read from its saved
-state has no `load_ms`. A one-shot prints it last, after its answer; the
+the points the verb reached are there: a read that reads nothing (a `--schedules`
+state hit with no growth) has neither `load_ms` nor `bytes`. A one-shot prints it last, after its answer; the
 follow once, after the first snapshot and the first whole answer of every
 block it asked for, always between blocks (after a `done` line). A dch
 before this exits 2 on `--perf`. `tests/xray_perf_test.py` holds the
