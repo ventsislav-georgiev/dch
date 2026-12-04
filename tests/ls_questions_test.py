@@ -479,19 +479,97 @@ for i in range(int(mode)):
               rc == 0 and nbg() == 1 and nruns() == 1 and
               h.get("cached") is True and "refreshing" not in h and
               len(rows) == 4, (rc, nbg(), nruns(), r.stdout))
-        # #856: a failing refresh keeps the old answer; no start in 10 s
+        # #856: a failing refresh keeps the old answer; no start in 10 s.
+        # #861: its outcome is recorded; the reads after it are stale with
+        # its warn, refreshing only while one runs
+        rf = side[:-5] + ".refresh"
+
+        def rline():
+            w = open(rf).read().rstrip("\n").split(" ", 2)
+            return int(w[0]), int(w[1]) if len(w) > 1 else 0, \
+                w[2] if len(w) > 2 else ""
+
+        def start_at(us):	# the last start moved, its failure kept
+            _, fl, wn = rline()
+            with open(rf, "w") as f:
+                f.write("%d %d %s\n" % (us, fl, wn) if fl else "%d 0\n" % us)
+
+        def now_us():
+            return int(time.time() * 1000000)
+
         age_by(200)
         mode("fail")
         unlimit()
         rc, h, rows, r = read()
         wait_bg(side)
         rc2, h2, rows2, r2 = read()
-        check("#856: a failed refresh keeps the kept answer; a read under "
-              "10 s after its start starts none (rate limit)",
-              rc == 0 and h.get("refreshing") is True and nbg() == 2 and
-              rc2 == 0 and h2.get("refreshing") is True and
-              "stale" not in h2 and len(rows2) == 4 and nruns() == 1,
+        st, fl, wn = rline()
+        check("#861: a failed refresh: the read that started it is "
+              "refreshing; the next, rate-limited, is stale with its warn "
+              "and not refreshing",
+              rc == 0 and h.get("refreshing") is True and "stale" not in h
+              and nbg() == 2 and rc2 == 0 and h2.get("stale") is True and
+              h2.get("warn") == "questions_command: exit 1" and
+              "refreshing" not in h2 and h2.get("cached") is True and
+              len(rows2) == 4 and nruns() == 1,
               (nbg(), nruns(), r.stdout, r2.stdout))
+        check("#861: .questions.refresh: '<start us> <fail us> <warn>', "
+              "a regular 0600 file",
+              st > 10 ** 15 and fl == st and wn == "questions_command: "
+              "exit 1" and os.stat(rf).st_mode & 0o777 == 0o600,
+              open(rf).read())
+        start_at(now_us() - 9500000)	# 9.5 s ago: none starts
+        rc, h, rows, r = read()
+        b9 = nbg()
+        time.sleep(0.6)			# 10.1 s: one starts
+        rc2, h2, rows2, r2 = read()
+        check("#861: the rate limit in us: 9.5 s after a start none "
+              "starts (stale), 10.1 s after one does (stale + refreshing)",
+              b9 == 2 and h.get("stale") is True and "refreshing" not in h
+              and h2.get("stale") is True and
+              h2.get("refreshing") is True and
+              h2.get("warn") == "questions_command: exit 1" and
+              len(rows2) == 4, (b9, nbg(), r.stdout, r2.stdout))
+        wait_bg(side)
+        check("#861: still failing: stale, not refreshing",
+              read()[1].get("stale") is True and nbg() == 3, nbg())
+        mode("hang")
+        start_at(1)
+        read()
+        wait_bg(side)
+        rc, h, rows, r = read()
+        check("#861: a timed-out refresh: stale with a 'stopped' warn",
+              rc == 0 and h.get("stale") is True and
+              "stopped" in h.get("warn", "") and "refreshing" not in h and
+              nbg() == 4 and len(rows) == 4, (nbg(), r.stdout))
+        mode("3")
+        start_at(1)
+        rc, h, rows, r = read()
+        wait_bg(side)
+        rc2, h2, rows2, r2 = read()
+        check("#861: the command fixed: the read that starts the refresh is "
+              "stale + refreshing; after it lands, cached, no stale",
+              h.get("stale") is True and h.get("refreshing") is True and
+              rc2 == 0 and h2.get("cached") is True and "stale" not in h2
+              and "refreshing" not in h2 and "warn" not in h2 and
+              len(rows2) == 4 and nbg() == 5 and rline()[1] == 0,
+              (nbg(), r.stdout, r2.stdout, open(rf).read()))
+        # #861: 1.269.0's line, a bare epoch in seconds, still parses
+        age_by(200)
+        with open(rf, "w") as f:
+            f.write("%d\n" % int(time.time()))
+        rc, h, rows, r = read()
+        b5 = nbg()
+        with open(rf, "w") as f:
+            f.write("%d\n" % (int(time.time()) - 11))
+        rc2, h2, rows2, r2 = read()
+        wait_bg(side)
+        check("#861: a 1.269.0 seconds-only .questions.refresh: now, none "
+              "starts; 11 s ago, one does",
+              b5 == 5 and h.get("refreshing") is True and
+              "stale" not in h and h2.get("refreshing") is True and
+              nbg() == 6, (b5, nbg(), r.stdout, r2.stdout))
+        age_by(200)
         # #856: a read while one runs starts none (its flock, whatever
         # the rate limit says)
         mode("hang")
@@ -502,7 +580,7 @@ for i in range(int(mode)):
         rc, h, rows, r = read()
         check("#856: a read while a refresh is pending or running starts "
               "none and answers refreshing",
-              rc == 0 and h.get("refreshing") is True and nbg() == 3 and
+              rc == 0 and h.get("refreshing") is True and nbg() == 7 and
               len(rows) == 4, (nbg(), r.stdout))
         wait_bg(side)
         # #789 stale: only when no refresh can start (here the refresh's

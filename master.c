@@ -352,7 +352,7 @@ unlink_socket(void)
 	                                ".meta", ".killed", ".stopped",
 	                                ".allowed", ".questions", ".questions.json",
 	                                ".questions.refresh", ".schedules",
-	                                ".title", ".memdir" };
+	                                ".schedules.state", ".title", ".memdir" };
 	struct stat st;
 	char side[1100];
 	size_t i;
@@ -2195,7 +2195,7 @@ touch_sidecars(void)
 	static const char *suffix[] = { ".act", ".state", ".alias", ".meta",
 	                                ".allowed", ".questions", ".questions.json",
 	                                ".questions.refresh", ".schedules",
-	                                ".title", ".memdir" };
+	                                ".schedules.state", ".title", ".memdir" };
 	struct timespec times[2];
 	char path[1100];
 	size_t i;

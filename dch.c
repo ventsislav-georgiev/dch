@@ -3162,9 +3162,10 @@ end_session(const char *name, const char *mark)
 		unlink(side);
 	/* #818: the title, version and auto-allow sidecars too; the master
 	** is gone, nothing reads them (a gone .ver is how --send tells an
-	** ended session). */
+	** ended session); #859: the saved schedules decode. */
 	static const char *const more[] = { ".title", ".ver", ".allowed",
-	                                    ".memdir", ".questions.refresh" };
+	                                    ".memdir", ".questions.refresh",
+	                                    ".schedules.state" };
 	for (size_t mi = 0; mi < sizeof more / sizeof more[0]; mi++)
 		if (snprintf(side, sizeof side, "%s/%s.sock%s", sock_dir, name,
 		             more[mi]) > 0)
@@ -20151,20 +20152,64 @@ xr_qs_watch(void)
 ** queued on <dir>/.questions.lock as every pass is, so runs stay one at a
 ** time machine-wide (a wait over 60 s gives up). <sock>.questions.refresh:
 ** the refresh holds its flock to its exit (one pending or running per
-** session); it holds the last start (epoch s), at most one per
-** XR_QS_FRESH_S, so a failing command is not rerun on every read. 1: one
-** runs, was started now or under 10 s ago; 0: none can start. */
-static int
-xr_qs_refresh(void)
+** session); it holds one line "<start> <fail> [<warn>]" (#861): the
+** last start (us; a bare epoch in s from 1.269.0), at most one per
+** XR_QS_FRESH_S, so a failing command is not rerun on every read; the
+** start (us) of the last refresh that failed, 0 none since one landed
+** clean (xr_qs_outcome), and its warn. A failure that started after the
+** kept answer's run (t0, us) gives its warn in warn ("" none). 1: one is
+** pending or running, or was started now; 2: none runs, the last started
+** under 10 s ago; 0: none can start. */
+#define XR_QS_WARN 400
+
+/* #861: a .questions.refresh line: start and failure (us), the warn */
+static void
+xr_qs_rf_parse(char *b, long long *start, long long *fail, char *warn,
+               size_t cap)
 {
-	char p[1100], dir[1100], lp[1200], nm[600], b[32];
+	char *e = strchr(b, '\n');
+	int off = 0;
+
+	if (e)
+		*e = '\0';
+	*start = *fail = 0;
+	warn[0] = '\0';
+	if (sscanf(b, "%lld %lld %n", start, fail, &off) < 2)
+		*fail = 0;
+	else if (off > 0)
+		snprintf(warn, cap, "%s", b + off);
+	if (*start > 0 && *start < 100000000000LL)	/* 1.269.0: seconds */
+		*start *= 1000000;
+}
+
+/* #861: the line in place (the flock is on this inode): written over,
+** then cut, so a reader never sees it empty */
+static int
+xr_qs_rf_write(int fd, long long start, long long fail, const char *warn)
+{
+	char b[XR_QS_WARN + 64];
+	int n = snprintf(b, sizeof b, fail ? "%lld %lld %s\n" : "%lld 0\n",
+	                 start, fail, warn);
+
+	if (n <= 0 || n >= (int)sizeof b)
+		return -1;
+	return pwrite(fd, b, (size_t)n, 0) == n && ftruncate(fd, n) == 0 ? 0
+	       : -1;
+}
+
+static int
+xr_qs_refresh(long long t0, char *warn, size_t cap)
+{
+	char p[1100], dir[1100], lp[1200], nm[600], b[XR_QS_WARN + 64];
 	const char *sl;
-	long long last = 0, now = (long long)time(NULL);
+	long long last = 0, fail = 0, now = xr_us_now();
 	struct stat st;
 	ssize_t r;
 	size_t nl;
 	pid_t pid;
 	int fd, e, ws;
+
+	warn[0] = '\0';
 
 	if (!xr_qs_sock || !dch_exe || !(sl = strrchr(xr_qs_sock, '/')) ||
 	    (nl = strlen(sl + 1)) < 6 || nl - 5 >= sizeof nm ||
@@ -20186,25 +20231,26 @@ xr_qs_refresh(void)
 		close(fd);
 		return 0;
 	}
-	if (flock(fd, LOCK_EX | LOCK_NB) != 0)
-	{
-		e = errno;
-		close(fd);
-		return e == EWOULDBLOCK;	/* one is pending or running */
-	}
+	e = flock(fd, LOCK_EX | LOCK_NB) != 0 ? errno : 0;
 	if ((r = pread(fd, b, sizeof b - 1, 0)) > 0)
 	{
 		b[r] = '\0';
-		last = atoll(b);
+		xr_qs_rf_parse(b, &last, &fail, warn, cap);
+		if (fail <= t0)	/* none, or the kept answer is newer */
+			warn[0] = '\0';
 	}
-	if (last > 0 && last <= now && now - last < XR_QS_FRESH_S)
+	if (e)
 	{
 		close(fd);
-		return 1;
+		return e == EWOULDBLOCK;	/* one is pending or running */
 	}
-	r = snprintf(b, sizeof b, "%lld\n", now);
-	if (ftruncate(fd, 0) != 0 || pwrite(fd, b, (size_t)r, 0) != r ||
-	    (pid = fork()) < 0)
+	if (last > 0 && last <= now && now - last < XR_QS_FRESH_S * 1000000)
+	{
+		close(fd);
+		return 2;
+	}
+	/* the last failure stays until one lands clean */
+	if (xr_qs_rf_write(fd, now, fail, warn) != 0 || (pid = fork()) < 0)
 	{
 		(void)!ftruncate(fd, 0);
 		close(fd);
@@ -20247,12 +20293,55 @@ xr_qs_refresh(void)
 	return 1;
 }
 
+/* #861: a background refresh's outcome into <sock>.questions.refresh,
+** whose flock this run holds (an fd from xr_qs_refresh, through exec):
+** clean, the failure clears; failed or timed out, it is this run's start
+** with its warn (control bytes as spaces, cut at a UTF-8 boundary). A file
+** not locked is not the one this run holds (gone, made anew): left. */
+static void
+xr_qs_outcome(int clean, const char *warn)
+{
+	char p[1100], b[XR_QS_WARN + 64], wn[XR_QS_WARN], tmp[XR_QS_WARN];
+	long long start = 0, fail = 0;
+	struct stat st;
+	ssize_t r;
+	size_t i, n;
+	int fd;
+
+	if (!xr_qs_sock || snprintf(p, sizeof p, "%s.questions.refresh",
+	                            xr_qs_sock) >= (int)sizeof p ||
+	    (fd = open(p, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)) < 0)
+		return;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_uid != getuid() || flock(fd, LOCK_EX | LOCK_NB) == 0 ||
+	    errno != EWOULDBLOCK || (r = pread(fd, b, sizeof b - 1, 0)) <= 0)
+	{
+		close(fd);	/* closing drops a lock taken here only */
+		return;
+	}
+	b[r] = '\0';
+	xr_qs_rf_parse(b, &start, &fail, tmp, sizeof tmp);
+	if (start <= 0)
+		start = xr_us_now();
+	n = strlen(warn);
+	if (n >= sizeof wn)
+		for (n = sizeof wn - 1; n > 0 && ((unsigned char)warn[n] & 0xC0) ==
+		     0x80; n--)
+			;
+	for (i = 0; i < n; i++)
+		wn[i] = (unsigned char)warn[i] < 0x20 || warn[i] == 0x7f ? ' '
+		        : warn[i];
+	wn[n] = '\0';
+	(void)xr_qs_rf_write(fd, start, clean ? 0 : start, wn);
+	close(fd);
+}
+
 /* the answer kept for key: its lines in a malloc'd *b (*n bytes, the first
 ** a JSON header), its questions_watch stamp in *w (0 none); its age in
 ** seconds, -1 with none (*b NULL) */
 static long
 xr_qs_cached(unsigned long long key, char **b, size_t *n,
-             unsigned long long *w)
+             unsigned long long *w, long long *t0)
 {
 	char p[1100], *s, *e;
 	struct stat st;
@@ -20299,6 +20388,7 @@ xr_qs_cached(unsigned long long key, char **b, size_t *n,
 		return -1;
 	}
 	*n = got - (size_t)(e + 1 - s);
+	*t0 = f == 3 ? us : at * 1000000;
 	memmove(s, e + 1, *n);
 	*b = s;
 	return (long)(now - at);
@@ -20367,19 +20457,26 @@ xr_qs_keep(unsigned long long key, const char *b, size_t n, long long t0,
 	free(s);
 }
 
-/* #856: a read's kept answer (age s old, watch stamp w): under
-** XR_QS_FRESH_S, or questions_watch's stamp unchanged, as it is; else with
-** "refreshing":true while a background refresh runs. 1: printed, *rc its
+/* #856: a read's kept answer (age s old, watch stamp w, its run's start
+** t0 us): under XR_QS_FRESH_S, or questions_watch's stamp unchanged, as it
+** is; else with "refreshing":true while a background refresh runs. #861:
+** a refresh that failed after t0: "stale":true and its warn (#789's
+** answer), "refreshing":true only while one runs. 1: printed, *rc its
 ** exit; 0: no refresh can start, the read runs the command itself. */
 static int
-xr_qs_serve(const char *b, size_t n, long age, unsigned long long w, int *rc)
+xr_qs_serve(const char *b, size_t n, long age, unsigned long long w,
+            long long t0, int *rc)
 {
+	char wn[XR_QS_WARN];
+	int r;
+
 	if (age < XR_QS_FRESH_S || (w && w == xr_qs_watch()))
 		*rc = xr_qs_print(b, n, age, NULL, 0);
-	else if (xr_qs_refresh())
-		*rc = xr_qs_print(b, n, age, NULL, 1);
-	else
+	else if ((r = xr_qs_refresh(t0, wn, sizeof wn)) == 0)
 		return 0;
+	else
+		*rc = xr_qs_print(b, n, age, wn[0] ? wn : NULL,
+		                  !wn[0] || r == 1);
 	return 1;
 }
 
@@ -20463,7 +20560,7 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 	char hn[600], an[600], *mb = NULL, *cb = NULL;
 	size_t ml = 0, cn = 0;
 	unsigned long long key = 0, w = 0, wk = 0;
-	long long t0;
+	long long t0, kt = 0;
 	long age = -1;
 	int set, clean, qs = kind == XCMD_QUESTION && xr_qs_sock;
 	/* a session cwd not known: HOME, never the querying process's (a
@@ -20486,10 +20583,11 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 	if (qs)		/* #789: a live session's kept answer */
 	{
 		key = xr_qs_key(sid, cmd);
-		age = xr_qs_cached(key, &cb, &cn, &w);
+		age = xr_qs_cached(key, &cb, &cn, &w, &kt);
 		/* kept: answered at once; the master's pass or a background
 		** refresh runs the command (#856) */
-		if (age >= 0 && !xr_qs_forced() && xr_qs_serve(cb, cn, age, w, rc))
+		if (age >= 0 && !xr_qs_forced() &&
+		    xr_qs_serve(cb, cn, age, w, kt, rc))
 		{
 			free(cb);
 			return 1;
@@ -20508,6 +20606,9 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 	clean = res.ran && res.code == 0 && !res.stopped;
 	if (kind == XCMD_QUESTION && clean)
 		xr_qs_store(k.pending);
+	if (qs && getenv("DCH_QS_REFRESH"))	/* #861: for the reads after */
+		xr_qs_outcome(clean, res.warn[0] ? res.warn
+		              : "questions_command: failed");
 	if (qs && !clean && cb)
 	{
 		/* failed or timed out: the last good answer, marked stale */
@@ -20591,7 +20692,7 @@ xr_qs_fast(const struct cmd_info *ci, int *rc)
 	struct crec_scan cs;
 	struct stat st;
 	unsigned long long k;
-	long long at, us;
+	long long at, us, kt = 0;
 	ssize_t got;
 	size_t cn;
 	long age;
@@ -20650,9 +20751,9 @@ xr_qs_fast(const struct cmd_info *ci, int *rc)
 	        (int)sizeof line && strcmp(line, cs.best.rec) &&
 	    lstat(line, &st) == 0)
 		return 0;
-	age = xr_qs_cached(xr_qs_key(cs.best.sid, cmd), &cb, &cn, &k);
+	age = xr_qs_cached(xr_qs_key(cs.best.sid, cmd), &cb, &cn, &k, &kt);
 	/* #856: past 10 s, the same exact-by-watch or refreshing answer */
-	i = age >= 0 && xr_qs_serve(cb, cn, age, k, rc);
+	i = age >= 0 && xr_qs_serve(cb, cn, age, k, kt, rc);
 	free(cb);
 	return i;
 }

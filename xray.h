@@ -787,12 +787,16 @@ int xr_scheds_print_durable(FILE *f, struct xr_scheds *s, const char *cwd,
 void xr_claude_sched_pf(struct xr_claude *d);
 /* #850: a schedules decode saved and resumed: the file (inode, the first
 ** hlen <= 4096 bytes' FNV-1a), the line start the decode reached and the
-** open chapter. xr_claude_mark after a read (fills all but ino, hlen,
-** hhash); xr_claude_resume on a fresh decoder before the tail's read. */
+** open chapter, the sidechain threads seen (#859). xr_claude_mark after a
+** read (fills all but ino, hlen, hhash; threads borrowed from d, for
+** xr_scheds_pack); xr_claude_resume on a fresh decoder, its xr_claude_scheds
+** the unpacked one (which holds the threads), before the tail's read. */
 struct xr_sch_state
 {
 	uint64_t ino, scanned_to, hlen, hhash, choff;
 	int turn, lead;
+	char *const *threads;
+	int nthreads, threads_full;
 };
 void xr_claude_mark(struct xr_claude *d, struct xr_sch_state *st);
 void xr_claude_resume(struct xr_claude *d, const struct xr_sch_state *st);
