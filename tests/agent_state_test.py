@@ -36,6 +36,24 @@ def check(msg, cond, extra=""):
         fails += 1
 
 
+def dch_start(pid):
+    """dch's reading of pid's procStart (bridge.c process_start): on Linux
+    btime + starttime/HZ truncated, else ps. For failure details (#868)."""
+    import time as _t
+    try:
+        with open("/proc/%s/stat" % pid) as f:
+            tk = int(f.read().rsplit(")", 1)[1].split()[19])
+        with open("/proc/stat") as f:
+            bt = int([l for l in f if l.startswith("btime")][0].split()[1])
+        return _t.strftime("%a %b %e %H:%M:%S %Y", _t.gmtime(
+            bt + tk // os.sysconf("SC_CLK_TCK")))
+    except (OSError, ValueError, IndexError):
+        return subprocess.run(
+            ["/bin/ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True, text=True,
+            env={"LC_ALL": "C", "TZ": "UTC"}).stdout.strip()
+
+
 def until(fn, timeout=15.0):
     end = time.time() + timeout
     while time.time() < end:
@@ -109,7 +127,7 @@ def main():
 
     lite = run("--build").stdout.strip() == "lite"   # no screen mirror
 
-    def expect(label, n, state, src, why=None):
+    def expect(label, n, state, src, why=None, diag=None):
         if lite and src == "screen":
             print("  skip %s: no screen on a lite build" % label)
             return
@@ -117,7 +135,8 @@ def main():
         got = (s, r.get("state"), r.get("state_source"),
                r.get("state_reason"))
         check("%s: %s/%s/%s" % (label, state, src, why),
-              got == (state, state, src, why), got)
+              got == (state, state, src, why),
+              got if diag is None else "%s; %s" % (got, diag))
 
     try:
         rec = spawn("strec", "claude", c={})
@@ -334,13 +353,16 @@ def main():
         run("--send", q8, "claude\r")
         ev = os.path.join(fc, q8 + ".log")
 
-        def fpid():
+        def fstart(key="pid"):
             try:
                 with open(ev) as f:
-                    return [json.loads(l)["pid"] for l in f
+                    return [json.loads(l)[key] for l in f
                             if '"start"' in l][0]
             except (OSError, ValueError, IndexError, KeyError):
                 return None
+
+        def fpid():
+            return fstart()
         pid = until(fpid, 15)
         until(lambda: row(q8).get("state_source") == "claude", 10)
         expect("q8 Claude in front", q8, "idle", "claude")
@@ -354,7 +376,9 @@ def main():
         run("--send", q8, "fg\r")
         until(lambda: row(q8).get("claude_foreground") is True, 10)
         until(lambda: row(q8).get("state_source") == "claude", 10)
-        expect("q8 fg: the record again", q8, "idle", "claude")
+        expect("q8 fg: the record again", q8, "idle", "claude",
+               diag="procStart record %r, dch reads %r (pid %s)" % (
+                   fstart("procStart"), dch_start(pid), pid))
 
         # #808: an exited or suspended Claude's last title stays; it
         # counts only while the Claude holds the foreground

@@ -230,6 +230,19 @@ def main():
         check("rotation: the next --ls-json follows the new sessionId",
               field(a, "claude_session_id") == s2
               and field(a, "transcript_path") == t2)
+        def shifted(sec):
+            t = calendar.timegm(time.strptime(proc_start(pa),
+                                              "%a %b %d %H:%M:%S %Y"))
+            return time.strftime("%a %b %e %H:%M:%S %Y",
+                                 time.gmtime(t + sec))
+        record(pa, s1, start=shifted(1))
+        check("procStart 1 s off the process's (#868): accepted",
+              field(a, "claude_session_id") == s1
+              and field(a, "transcript_path") == t1)
+        record(pa, s1, start=shifted(3))
+        check("procStart 3 s off the process's: both null",
+              field(a, "claude_session_id") is None
+              and field(a, "transcript_path") is None)
         record(pa, s1, start="Thu Jan  1 00:00:00 1970")
         check("procStart mismatch: both null",
               field(a, "claude_session_id") is None

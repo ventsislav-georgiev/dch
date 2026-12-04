@@ -188,6 +188,24 @@ def check(msg, cond, detail=""):
             print("       " + repr(detail)[-800:])
 
 
+def dch_start(pid):
+    """dch's reading of pid's procStart (bridge.c process_start): on Linux
+    btime + starttime/HZ truncated, else ps. For failure details (#868)."""
+    import time as _t
+    try:
+        with open("/proc/%s/stat" % pid) as f:
+            tk = int(f.read().rsplit(")", 1)[1].split()[19])
+        with open("/proc/stat") as f:
+            bt = int([l for l in f if l.startswith("btime")][0].split()[1])
+        return _t.strftime("%a %b %e %H:%M:%S %Y", _t.gmtime(
+            bt + tk // os.sysconf("SC_CLK_TCK")))
+    except (OSError, ValueError, IndexError):
+        return subprocess.run(
+            ["/bin/ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True, text=True,
+            env={"LC_ALL": "C", "TZ": "UTC"}).stdout.strip()
+
+
 T = tempfile.mkdtemp(prefix="xv")
 HOME = os.path.join(T, "home")
 os.makedirs(HOME)

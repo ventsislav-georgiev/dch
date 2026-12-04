@@ -685,7 +685,9 @@ def test_reply_live():
         check("Refs #452: live: the screen's #412 and PAY-219 in the "
               "on-screen group only, #418 and #377 under the last-reply "
               "line (lite: all four in it)", ok and -1 not in at and at == sorted(at) and
-              text.count("#412") == 1 and text.count("PAY-219") == 1, text)
+              text.count("#412") == 1 and text.count("PAY-219") == 1,
+              "procStart record %r, dch reads %r (pid %s); %s" % (
+                  start, dch_start(pid), pid, text))
         v.key(b"q")
     finally:
         v.close()

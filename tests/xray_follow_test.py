@@ -658,11 +658,14 @@ def test_follow_tasks_memory():
         check("tasks+memory: a tasks_command's answer is the tasks block, "
               "after the built-in one",
               ob[1].get("source") != "command" and ob[d1 + 1:] == tc1 and
-              tc1[0]["source"] == "command", (ob, tc1))
+              tc1[0]["source"] == "command",
+              ("kinds", [sorted(o)[:3] for o in ob], "d1", d1, ob, tc1))
         check("tasks+memory: the built-in block sent while the command's "
               "first run is out says partial true, the command's answer "
               "partial false (#783)", ob[1].get("partial") is True and
-              ob[d1 + 1].get("partial") is False, (ob[:2], ob[d1 + 1:]))
+              ob[d1 + 1].get("partial") is False,
+              ("kinds", [sorted(o)[:3] for o in ob], "d1", d1, ob[:2],
+               ob[d1 + 1:]))
         k5 = len(cf.got)
         with open(rows, "w") as f:
             f.write(json.dumps({"id": "c2", "title": "Moved"}) + "\n")
@@ -1295,6 +1298,33 @@ def test_follow_slow_cmd():
                ob[j + 1:j + 2] == [{"task": {"id": "r1", "gone": True}}]),
               (stopped, [next((k for k in o if k != "schema"), "?")
                          for o in ob[j - 2:j + 4]]))
+        fl.stop()
+
+        # 6b. #865: a reset (shrunk) with the args unchanged keeps the run
+        # in flight: its answer serves the new snapshot, no second start
+        # (1.277 killed it and the snapshot started a fresh one)
+        with open(rows, "w") as f:
+            f.write(json.dumps({"id": "k1", "title": "Kept"}) + "\n")
+        kst = os.path.join(T, "sc-keep-starts")
+        open(kst, "w").close()
+        e6b = cfg("keep", "echo run >> %s; sleep 3.5; cat %s" % (kst, rows))
+        fl = Follow(n, e6b, ["--tasks"])
+        fl.wait(lambda o: "done" in o, 15)
+        wait_for(lambda: open(kst).read().strip(), 10)
+        k6b = len(fl.got)
+        with open(tp) as f:
+            first = len(f.readline())
+        os.truncate(tp, first)
+        fl.wait(lambda o: "snapshot" in o, 10, frm=k6b)
+        kept = fl.wait(lambda o: "task" in o and o["task"]["id"] == "k1", 10,
+                       frm=k6b)
+        time.sleep(0.5)
+        with open(kst) as f:
+            nst = len(f.readlines())
+        check("slow command (#865): a reset with unchanged args keeps the "
+              "run in flight: its answer after the reset's snapshot, one "
+              "start", kept and fl.kinds(k6b)[:2] == ["reset", "snapshot"]
+              and nst == 1, (nst, fl.kinds(k6b)[:8]))
         fl.stop()
 
         # 7. SIGTERM, then SIGKILL, of the follow mid-run: the run's job,

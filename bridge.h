@@ -42,6 +42,7 @@ char *dch_utf8_fix(const char *s);
 char **dch_json_strv(const char *json, const char *object, const char *key,
                      int *argc);
 int dch_process_start(long pid, char *out, size_t cap);
+int dch_process_start_is(long pid, const char *recorded);
 
 /* The JSON tokenizer (json.c), for callers that walk a document themselves.
 ** dch_json_parse() needs NUL-terminated UTF-8; dch_json_free() after every
