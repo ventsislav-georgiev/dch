@@ -6860,6 +6860,14 @@ xr_pf_read(uint64_t bytes)
 	xr_pf_at(&xr_pf.load);
 }
 
+/* #885 (XI120): --search/--since sum every window, overlaps and rounds;
+** the perf bytes is the range covered, so never past the file */
+static uint64_t
+xr_pf_cap(uint64_t bytes, uint64_t size)
+{
+	return bytes < size ? bytes : size;
+}
+
 /* every whole read below stamps the perf line's load (3.8's range) */
 static int
 xr_pf_claude_read(struct xr_claude *d, int fd, uint64_t size, int *capped)
@@ -6887,6 +6895,14 @@ xr_pf_claude_newest(struct xr_claude *d, int fd, uint64_t size, int *capped)
 	return rc;
 }
 #define xr_claude_newest xr_pf_claude_newest
+
+/* the unwrapped tail read: the #define below is object-like, so
+** (xr_claude_tail)(...) still runs the wrapper (#885, XI118) */
+static int
+xr_claude_tail_raw(struct xr_claude *d, int fd, uint64_t from, uint64_t to)
+{
+	return xr_claude_tail(d, fd, from, to);
+}
 
 static int
 xr_pf_claude_tail(struct xr_claude *d, int fd, uint64_t from, uint64_t to)
@@ -19304,7 +19320,8 @@ xr_search_out(struct xr_search *s, const struct xr_refq *q,
 			                    (uint64_t)v[k].st.st_ino, v[k].codex);
 			close(fd);
 			if (rc == 0)
-				xr_pf_read(xr_search_bytes(s));	/* #874 */
+				xr_pf_read(xr_pf_cap(xr_search_bytes(s),
+				                     (uint64_t)v[k].st.st_size));
 			if (rc == 0)
 				xr_ends_add(&ends, s, v[k].name, v[k].sid, k + 1);
 			if (rc == 0 && xr_search_hits(s) && q->txt)
@@ -19370,7 +19387,7 @@ xr_search_one(const char *path, const struct stat *st, int codex,
 		xr_search_free(s);
 		return xr_failed();
 	}
-	xr_pf_read(xr_search_bytes(s));	/* #874 */
+	xr_pf_read(xr_pf_cap(xr_search_bytes(s), (uint64_t)st->st_size));
 	return xr_search_out(s, q, session, sid, codex ? "codex" : "claude", NULL,
 	                     project, (long long)st->st_mtime, live);
 }
@@ -19388,7 +19405,7 @@ xr_since_one(const char *path, const struct stat *st, int codex,
 	                    (uint64_t)st->st_ino, codex, session, since, xr_t0);
 	close(fd);
 	if (rc >= 0)
-		xr_pf_read(xr_since_bytes);	/* #874 */
+		xr_pf_read(xr_pf_cap(xr_since_bytes, (uint64_t)st->st_size));
 	return rc < 0 ? xr_failed() : xr_out_exit(rc == 0);
 }
 
@@ -23116,8 +23133,8 @@ xf_cl_sst(const struct xf *f, struct xf_cl *s, const struct stat *st)
 		xr_claude_scheds(s->ds, s->ssc, s->ino);
 		xr_claude_sched_pf(s->ds);
 		xr_claude_resume(s->ds, &ss);
-		/* the unwrapped read: --perf's load is the snapshot's (#874) */
-		if ((xr_claude_tail)(s->ds, s->fd, ss.scanned_to,
+		/* the unwrapped read: --perf's load is the snapshot's (#874, #885) */
+		if (xr_claude_tail_raw(s->ds, s->fd, ss.scanned_to,
 		                     (uint64_t)st->st_size) == 0)
 		{
 			if (xr_claude_next(s->ds) != ss.scanned_to)

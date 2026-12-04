@@ -3312,7 +3312,8 @@ Each value is ms (0.1 ms steps) from the process's exec, as the kernel
 records it (`proc_pidinfo` on macOS, `/proc/self/stat` on Linux), so the
 caller's spawn cost counts: `exec_ms` reaching `main`, `resolve_ms` the name
 resolved, `query_ms` the master's first answer after it, `load_ms` and
-`bytes` the first transcript read, the range it covers (the tail a
+`bytes` the first transcript read, the range it covers, never past the file
+(`--search` and `--since` read in windows and rounds: not their sum) (the tail a
 `--schedules` resume read; the follow's: its fast window when it has one;
 every form that reads the transcript has both: `--schedules`, `--tasks`,
 `--search`, `--since`, `--ref`, `--chapter`, the object), `blocks` each block's first whole answer (a configured command's
