@@ -12742,7 +12742,8 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 **
 ** `--view-agent <name> <id|main>` makes the Claude Code in a session show
 ** one subagent (or main again) in its main view, by driving the /tasks
-** dialog (2.1.332, #832: immediate, but refused on a busy turn). --say's
+** dialog (2.1.332, #832: immediate; on a busy turn only on that version,
+** the dialog the screen's bottom block, #831). --say's
 ** gate first, the id looked up in the session's subagents (sub_collect)
 ** before any key, then "/tasks" and one key at a time, the screen re-read
 ** after each: Down/Up to the row whose label is the agent's description (a
@@ -12798,6 +12799,9 @@ struct va_scr { int mode, n, focus, top; char ag[VA_ROWS],
 /* XI7: the last title on screen before /tasks was typed; output only
 ** scrolls up, so a title at or above it is not the dialog we opened */
 static int va_floor = -1;
+/* #831: a busy turn; the dialog then counts only as the screen's bottom
+** block (its hints row the last non-blank line), output streams above */
+static int va_busy;
 
 /* s[0..n) into out[VA_LAB], cut on a UTF-8 character boundary */
 static void
@@ -12838,6 +12842,7 @@ va_parse(char *txt, struct va_scr *s)
 	/* in: 1 the list, 2 it ended, 3 a detail pane, 4 it ended; hd: still
 	** in the list's title block (title, subtitle) */
 	int in = 0, hd = 0, rule = 0, sec = 0, at = -1, pv = 0, pl = 0;
+	int hint = -1, last = -1;	/* lines of the hints row, the last text */
 	/* the last complete pane's title, while pv (a retitle) or pl (a list
 	** after it) has not completed */
 	char pdet[VA_LAB];
@@ -12877,6 +12882,7 @@ va_parse(char *txt, struct va_scr *s)
 				sec = 0;	/* a gap: the section is over */
 			continue;
 		}
+		last = at;
 		/* a reply's "Background" heading has no rule right above it */
 		if (rule && w == 10 && !strncmp(l, "Background", 10))
 		{
@@ -12917,12 +12923,12 @@ va_parse(char *txt, struct va_scr *s)
 		if ((rule = k == w && w >= 30))
 			continue;
 		if (in == 3 && mem_find(l, l + w, "Esc to close", 12))
-			in = 4, pv = 0;	/* the detail pane's hints row */
+			in = 4, pv = 0, hint = at;	/* the detail pane's hints row */
 		if (in != 1 || hd)
 			continue;
 		if (mem_find(l, l + w, "Esc to close", 12))
 		{
-			in = 2;	/* the hints row: the list is over */
+			in = 2, hint = at;	/* the hints row: the list is over */
 			continue;
 		}
 		/* a heading: bare (2.1.332) or "<head> (<n>)" (2.1.322) */
@@ -12958,6 +12964,11 @@ va_parse(char *txt, struct va_scr *s)
 	** has a focused row, so it is not taken for a footer (XI85) */
 	if ((in == 3 && pv) || (in == 1 && pl && s->focus < 0))
 		memcpy(s->det, pdet, sizeof pdet), in = 4;
+	/* #831: busy (2.1.332, captured): the dialog replaces the composer at
+	** the bottom, output and the spinner stream above its rule, so its
+	** hints row must be the last text; a restored pane's never is */
+	if (va_busy && hint != last)
+		in = 0;
 	/* idle turn: the real dialog hides the composer, a decoy streams above it */
 	if (in == 2 && !composer_find(txt, &end))
 		s->mode = 1;
@@ -13336,10 +13347,12 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 		return va_say(say_code[SAY_NO_SCREEN], "%s",
 		              say_why[SAY_NO_SCREEN]), -1;
 	}
-	/* busy: the dialog keeps the composer then, so a streamed decoy cannot
-	** be told from it, and the Esc it draws would interrupt the turn */
-	if (busy)
+	/* busy (#831): read on VA_VERIFIED only, where /tasks replaces the
+	** composer and stays the bottom block (it never retires at the turn's
+	** end, so it is closed here, each key after a re-read of that block) */
+	if (busy && (!ver || strcmp(ver, VA_VERIFIED)))
 		return va_say("busy", "Claude is mid-turn; try when idle"), -1;
+	va_busy = busy;
 	/* #832: on another version the close rule may have no Esc, so a list
 	** opened there could be left open: refused before any key */
 	if (!ver || strcmp(ver, VA_VERIFIED))

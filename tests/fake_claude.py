@@ -207,7 +207,8 @@ exit_up = []         # /exit's "Background work is running" prompt, its work
 # 2.1.332's list: sections apart by a blank line, bare headings ("Shells" only
 # beside other kinds, "Background agents", "Completed"; none for main and for
 # a "history" row, "Earlier in this session (N)").
-# /tasks (immediate: busy too) opens the list, focus on row 0, or with one row while on main that row's detail
+# /tasks (immediate: busy too; busy, the dialog is the screen's bottom block,
+# no mode row under it, the spinner and output above, #831) opens the list, focus on row 0, or with one row while on main that row's detail
 # pane (the frame titled with the label). List: Up/Down move, f takes main or an agent
 # (the view switches) and closes, Enter opens a detail pane, Esc closes, x
 # logs stop. Detail: f takes the agent, Space or Enter close, Left goes
@@ -596,15 +597,19 @@ def paint(c):
             out.flush()
             return n
         rows += [top, comp, rule]
-    rows.append("  ⏵⏵ auto mode on" +
-                (" · 1 shell" if status == "shell" else "") +
-                # 2.1.332: the mode row offers esc while a turn runs (#844)
-                (" · esc to interrupt" if (status == "busy" and
-                 not c.get("no_mode_esc")) or c.get("mode_esc") else ""))
-    if c.get("subagents"):
-        rows.append("⏺ main")
-        rows += ["◯ general-purpose  digging"] * int(c["subagents"])
-    rows += c.get("footer", [])
+    # 2.1.332 on a busy turn (#831, captured): the dialog replaces the
+    # composer and the mode row, its hints row the screen's last text
+    if not (dlg and status == "busy"):
+        rows.append("  ⏵⏵ auto mode on" +
+                    (" · 1 shell" if status == "shell" else "") +
+                    # 2.1.332: the mode row offers esc while a turn runs
+                    (" · esc to interrupt" if (status == "busy" and
+                     not c.get("no_mode_esc")) or c.get("mode_esc")
+                     else ""))
+        if c.get("subagents"):
+            rows.append("⏺ main")
+            rows += ["◯ general-purpose  digging"] * int(c["subagents"])
+        rows += c.get("footer", [])
     n = out.write(("\033[H\033[2J" + "\r\n".join(rows) +
                    c.get("emit", "")).encode("utf-8", "surrogateescape"))
     out.flush()
