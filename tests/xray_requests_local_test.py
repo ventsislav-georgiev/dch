@@ -139,11 +139,23 @@ def test_requests():
                 req += 1
                 out, err, end, ms = rd.ask(req, [n] + fm + ["--json"])
                 cold.setdefault(" ".join(fm) or "snapshot", ms)
+                # #886: a kept answer (the warm snapshot, --tasks, --memory)
+                # carries kept_ms, 0..10000; fresh ones and --schedules
+                # (printed again each ask) and --questions never do
+                kept = rnd == "warm" and fm in ([], ["--tasks"],
+                                                ["--memory"])
+                km = (end or {}).get("kept_ms")
+                check("%s %s: kept_ms %s" % (" ".join(fm) or "snapshot", rnd,
+                      "present, 0..10000" if kept else "absent"),
+                      (type(km) is int and 0 <= km <= 10000) if kept
+                      else "kept_ms" not in (end or {}), end)
                 check("%s %s: the one-shot's stdout, byte for byte, exit 0"
                       % (" ".join(fm) or "snapshot", rnd),
                       out == one.stdout.splitlines() and not err and
-                      end == {"req": req, "exit": one.returncode,
-                              "why": None} and one.returncode == 0,
+                      end is not None and
+                      {k: v for k, v in end.items() if k != "kept_ms"} ==
+                      {"req": req, "exit": one.returncode, "why": None}
+                      and one.returncode == 0,
                       (out, one.stdout, err, end))
         print("  cold ms: %s" % {k: round(v, 2) for k, v in cold.items()})
 
@@ -180,6 +192,8 @@ def test_requests():
             check("after an append, %s: the new one-shot's"
                   % (" ".join(fm) or "snapshot"),
                   out == want.splitlines() and end["exit"] == 0, (out, want))
+            check("after an append, %s: fresh, no kept_ms"
+                  % (" ".join(fm) or "snapshot"), "kept_ms" not in end, end)
         check("the append changed the schedules", before != after)
 
         # #869: a grown transcript: the reader's kept schedules decode reads
@@ -380,10 +394,12 @@ def test_requests():
 
         time.sleep(max(0, kept_at + 10.3 - time.time()))
         req += 1
-        out = rd.ask(req, [n, "--json"])[0]
+        out, _, end, _ = rd.ask(req, [n, "--json"])
         one = dch("--xray", n, "--json").stdout
         check("other_projects past the 10 s: the one-shot's snapshot",
               out == one.splitlines(), (out, one))
+        check("past the 10 s TTL: fresh, no kept_ms",
+              end and "kept_ms" not in end, end)
         check("another project's session counted",
               json.loads(out[0]).get("other_projects") == (oth0 or 0) + 1,
               (oth0, out[0][:300]))
