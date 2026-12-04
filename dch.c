@@ -13364,7 +13364,9 @@ va_turn_runs(const char *path, const char *title)
 ** glyph "⏺". foc: 2 the rows (a row led by "❯"; the hints vary with it:
 ** "↑/↓ to select", "… · enter to view", "enter to view · x to stop"), else
 ** the footer's hints: 1 the footer ("enter to view tasks", a step seen
-** only with shells listed), 0 the composer ("↓ to manage"), -1 unread.
+** only with shells listed), 0 the composer ("↓ to manage"; or no panel,
+** gone once main is viewed with no agent running, captured: "/tasks to
+** see subagents"), -1 unread.
 ** view: 0 main (a bare rule or the session's title, #796/#797, and no
 ** "Message @…" composer), 1 an agent, -1 unread or the "⏺" row disagrees;
 ** cur the focused row, main the "main" row, -1 none. */
@@ -13408,10 +13410,13 @@ va_pan_read(const char *path, struct va_pan *p, const char *title)
 				break;	/* the blank after the rows */
 			if (l == e)
 				continue;
-			/* "enter to view" alone is the rows' hint */
+			/* "enter to view" alone is the rows' hint; with no panel
+			** (main viewed, no agent running) "/tasks to see
+			** subagents" */
 			if (!blk && hf < 0)
 				hf = mem_find(l, e, "enter to view tasks", 19) ? 1
-				     : mem_find(l, e, "\xe2\x86\x93 to manage", 13) ? 0
+				     : mem_find(l, e, "\xe2\x86\x93 to manage", 13) ||
+				       mem_find(l, e, "/tasks to see subagents", 23) ? 0
 				     : -1;
 			if (!blk)
 				continue;
@@ -13431,7 +13436,8 @@ va_pan_read(const char *path, struct va_pan *p, const char *title)
 				p->main = p->n;
 			p->n++;
 		}
-		p->foc = p->cur >= 0 ? 2 : hf;
+		/* no panel rows under a composer: nothing else takes focus */
+		p->foc = p->cur >= 0 ? 2 : hf >= 0 ? hf : !p->n ? 0 : -1;
 		if (vw >= 0 && p->view >= 0 && p->main >= 0 &&
 		    (vw == p->main) != (p->view == 0))
 			p->view = -1;	/* the composer and the panel disagree */

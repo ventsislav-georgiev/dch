@@ -386,6 +386,21 @@ def main():
                 check("#871 %s: then main again: already_main, no key" %
                       what, rc == 0 and is_(o, "already_main") and nokey(ev),
                       (rc, o))
+        # live: idle, viewing a finished agent; once main is viewed the
+        # panel is gone ("/tasks to see subagents"), the focus on the
+        # composer: switched with no Up
+        n = sess("pg", {"version": V, "view": "g9", "panel": True,
+                        "panel_gone": True,
+                        "agents": [ag("g9", "Done one", state="done")],
+                        "rows": [row("Done one", "g9", kind="completed")]})
+        rc, o, ev = view(n, "main")
+        check("#871: the panel gone after Enter on main: switched, no Up",
+              rc == 0 and is_(o, "switched") and views(ev) == ["main"] and
+              pan(ev) == ["2 1", "2 0", "0 0"], (rc, o, views(ev), pan(ev)))
+        pan_ok("#871 panel gone", ev)
+        rc, o, ev = view(n, "main")
+        check("#871: the panel gone, main again: already_main, no key",
+              rc == 0 and is_(o, "already_main") and nokey(ev), (rc, o))
         n = sess("pb", {"version": V, "view": "q2", "panel": True,
                         "panel_footer": True, "panel_bad": "rows",
                         "agents": [ag("q2", "Viewed one")],

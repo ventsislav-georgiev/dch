@@ -232,6 +232,9 @@ exit_up = []         # /exit's "Background work is running" prompt, its work
 # row goes to the footer (panel_footer) or the composer, Up on the footer
 # to the composer (Up there logs history).
 # "panel_bad": "rows" ignores the Down that would focus the rows.
+# "panel_gone": true (captured, idle): on main with every agent done there is
+# no panel, the focus is on the composer and the mode row ends "/tasks to see
+# subagents".
 # Narrow panes (#831, captured at 80 columns): the list's and the detail
 # pane's hints rows word-wrap at the pane's width less 4.
 vagent = None        # the agent id the main view shows, None main
@@ -507,7 +510,8 @@ def tasks_key(k):
 def panel():
     """#871: the agents panel's rows: main, then each agent."""
     t = tasks() or {}
-    if not t.get("panel"):
+    if not t.get("panel") or (t.get("panel_gone") and vagent is None and all(
+            a.get("state") == "done" for a in t.get("agents", []))):
         return []
     return [{"id": None, "label": "main"}] + [
         {"id": a["id"], "label": "%s  Running a tool… 1m 2s · "
@@ -538,6 +542,8 @@ def panel_key(k):
         log(ev="history")   # Up in the composer recalls history
     elif k == "enter" and pfoc == 2:
         set_view(rows[pcur]["id"])
+        if not panel():
+            pfoc, pcur = 0, 0   # panel_gone: the focus back on the composer
     elif k == "x" and pfoc == 2:
         log(ev="stop", text=rows[pcur]["label"])
     elif k == "enter" and pfoc == 1:
@@ -682,7 +688,9 @@ def paint(c):
                     (" · esc to interrupt" if (status == "busy" and
                      not c.get("no_mode_esc")) or c.get("mode_esc")
                      else "") + ("" if not pr else " · enter to view tasks"
-                                 if pfoc == 1 else " · ↓ to manage"))
+                                 if pfoc == 1 else " · ↓ to manage") +
+                    (" · /tasks to see subagents" if not pr and
+                     (tasks() or {}).get("panel_gone") else ""))
         if c.get("subagents"):
             rows.append("⏺ main")
             rows += ["◯ general-purpose  digging"] * int(c["subagents"])
