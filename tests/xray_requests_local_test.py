@@ -287,9 +287,11 @@ def test_requests():
 
         # XI106: --schedules is printed again on each ask, so a kept one
         # follows the clock and <cwd>/.claude/scheduled_tasks.json as the
-        # one-shot does. A recurring cron that expires 2 s from now
-        # (created 7 d before that) and a durable one the file lists.
-        exp = int(time.time()) + 2
+        # one-shot does. A recurring cron that expires 8 s from now
+        # (created 7 d before that) and a durable one the file lists. 8 s:
+        # the spawn below lands well before it on a slow runner (XI116),
+        # and the 10 s TTL wait after it is the longer one anyway.
+        exp = int(time.time()) + 8
         with open(tp, "a") as f:
             f.write("".join(json.dumps(o) + "\n" for o in [
                 {"type": "assistant", "timestamp": ts(exp - 7 * 86400),
