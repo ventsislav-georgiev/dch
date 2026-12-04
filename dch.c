@@ -12752,7 +12752,9 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 ** too). Never Ctrl-C or x (both stop an agent). Esc kills
 ** a viewed running agent outside the dialog, so it is sent only to a list
 ** with no "main" leader row (main is the view then), re-read right before
-** it, and only on the Claude Code version the keys were read from. */
+** it, and only on the Claude Code version the keys were read from. main
+** (#871): 2.1.332's /tasks lists no main row, so the agents panel under
+** the composer is driven instead (va_pan_main), never with Esc. */
 
 /* bump only after tests/claude_tasks_contract.py passes on the new one */
 #define VA_VERIFIED "2.1.332"
@@ -13188,17 +13190,6 @@ va_close(const char *path, const char *ver)
 	return 0;
 }
 
-/* already_main, unless the list could not be closed: refused dialog_open */
-static int
-va_main_close(const char *path, const char *ver)
-{
-	va_detail[0] = '\0';
-	if (va_close(path, ver) == 0)
-		return 1;
-	va_reason = "dialog_open";
-	return -1;
-}
-
 /* XI77: after f closed the dialog, does the composer rule's label (#796)
 ** name a listed agent other than the target, or main? A decoy pane can make
 ** f act on another task. 0 no, or no label to read (unconfirmed, as
@@ -13324,11 +13315,218 @@ va_turn_runs(const char *path, const char *title)
 	return on;
 }
 
+/* #871: Claude Code 2.1.332's agents panel under the composer (captured):
+** the footer block under the composer's bottom rule, its hints row saying
+** where the focus is ("↓ to manage": the composer; "enter to view tasks":
+** the footer; "↑/↓ to select": the panel's rows), a blank, then one row per
+** view ("◯ main", "◯ general-purpose …"), the focused one led by "❯".
+** view: 0 main (a bare rule or the session's title, #796/#797, and no
+** "Message @…" composer), 1 an agent, -1 unread; cur the focused row,
+** main the "main" row, -1 none. */
+struct va_pan { int foc, cur, main, n, view; };
+
+#define VA_UP "\x1b[A"
+#define VA_DOWN "\x1b[B"
+
+static int
+va_pan_read(const char *path, struct va_pan *p, const char *title)
+{
+	char *txt, *dim, *comp, *end, *l, *e, *nx, *c;
+	int err, blk = 0, k;
+
+	p->foc = p->cur = p->main = p->view = -1;
+	p->n = 0;
+	if (!(txt = screen_faint(path, &dim, &err)))
+		return -1;
+	for (c = txt; *c; c++)	/* folded, as det_view_read reads */
+		if (*c >= 'A' && *c <= 'Z')
+			*c += 32;
+	det_view_read(txt);
+	if (det_view >= 0 && (comp = composer_find(txt, &end)))
+	{
+		for (c = comp + 3; *c == ' ' || !strncmp(c, "\xc2\xa0", 2); )
+			c += *c == ' ' ? 1 : 2;
+		p->view = !strncmp(c, "message @", 9) ? 1 : det_view == 0 ? 0
+		          : !view_is_title(det_vlab, title);
+		/* blk 0: the footer block (the hints), 1: the panel's rows */
+		for (l = (l = strchr(end, '\n')) ? l + 1 : NULL; l && *l; l = nx)
+		{
+			nx = strchr(l, '\n');
+			e = nx ? nx : l + strlen(l);
+			if (nx)
+				nx++;
+			while (l < e && (*l == ' ' || !strncmp(l, "\xc2\xa0", 2)))
+				l += *l == ' ' ? 1 : 2;
+			while (e > l && (e[-1] == ' ' || e[-1] == '\r'))
+				e--;
+			if (l == e && blk++)
+				break;	/* the blank after the rows */
+			if (l == e)
+				continue;
+			if (!blk && p->foc < 0)
+				p->foc = mem_find(l, e, "\xe2\x86\x91/\xe2\x86\x93 to "
+				                  "select", 15) ? 2
+				         : mem_find(l, e, "enter to view tasks", 19) ? 1
+				         : mem_find(l, e, "\xe2\x86\x93 to manage", 13)
+				         ? 0 : -1;
+			if (!blk)
+				continue;
+			if ((k = !strncmp(l, "\xe2\x9d\xaf", 3)))	/* "❯" */
+				for (l += 3; l < e && *l == ' '; l++)
+					;
+			/* the row's glyph, one character, then the name */
+			for (l++; l < e && (*l & 0xC0) == 0x80; l++)
+				;
+			while (l < e && *l == ' ')
+				l++;
+			if (k)
+				p->cur = p->n;
+			if (e - l == 4 && !strncmp(l, "main", 4))
+				p->main = p->n;
+			p->n++;
+		}
+	}
+	free(txt);
+	free(dim);
+	return 0;
+}
+
+/* Re-read the panel until the focus is foc (-9: any) and the view is view
+** (-1: any), and with was, until the focus or its row moved off was's; 1
+** when seen within ms, never past cap. */
+static int
+va_pan_until(const char *path, struct va_pan *p, const char *title, int foc,
+             int view, const struct va_pan *was, long ms, long long cap)
+{
+	long long end = wall_ms() + ms;
+
+	if (cap && end > cap)
+		end = cap;
+	for (;;)
+	{
+		if (va_pan_read(path, p, title) == 0 &&
+		    (foc == -9 || p->foc == foc) && (view < 0 || p->view == view) &&
+		    (!was || p->foc != was->foc || p->cur != was->cur))
+			return 1;
+		if ((ty_sig && !ty_let) || wall_ms() >= end)
+			return 0;
+		poll(NULL, 0, AG_POLL_MS / 5);
+	}
+}
+
+/* Up, each press re-read, until the focus is back on the composer: only
+** from a focus read on the footer or the rows (Up in the composer recalls
+** history), each press one step back. 0 back, -1 not. */
+static int
+va_pan_home(const char *path, struct va_pan *p, const char *title)
+{
+	struct va_pan was;
+	int i, let = ty_let;
+
+	ty_let = 1;	/* the way back passes a signal, as the close rule */
+	for (i = 0; p->foc > 0 && i < p->n + 3; i++)
+	{
+		was = *p;
+		if (ty_push(path, VA_UP, 0) < 0 ||
+		    !va_pan_until(path, p, title, -9, -1, &was, 3000, va_cap_at) ||
+		    p->foc < 0 || p->foc > was.foc || (p->foc == was.foc &&
+		    (p->foc != 2 || p->cur != was.cur - 1)))
+		{
+			p->foc = -1;
+			break;
+		}
+	}
+	ty_let = let;
+	return p->foc == 0 ? 0 : -1;
+}
+
+/* #871: back to main on 2.1.332, whose /tasks lists no main row: Down to
+** the footer, Down to the panel's rows, Up/Down to "main", Enter, then Up
+** back to the composer, the screen re-read after each key. Never Esc (in
+** an agent's view it stops the agent). 0 switched, 1 already on main (no
+** key), -1 refused (the focus given back to the composer when read). */
+static int
+va_pan_main(const char *path, const char *title)
+{
+	struct va_pan p, was;
+	const char *why = NULL;
+	size_t l;
+	int i, r = -1;
+
+	if (va_pan_read(path, &p, title) < 0)
+		return va_say(say_code[SAY_NO_SCREEN], "%s",
+		              say_why[SAY_NO_SCREEN]), -1;
+	if (p.view == 0)
+		return 1;
+	if (p.view < 0)
+		return va_say("timeout", "the view could not be read; no key "
+		              "sent"), -1;
+	if (p.foc != 0 || p.main < 0)
+		return va_say("timeout", "no agents panel with a main row under "
+		              "the composer (\"\xe2\x86\x93 to manage\"); no key "
+		              "sent"), -1;
+	if (va_key(path, VA_DOWN) < 0)
+		goto out;
+	if (!va_pan_until(path, &p, title, 1, -1, NULL, 3000, va_nav_at))
+	{
+		why = "Down did not focus the footer";
+		goto out;
+	}
+	if (va_key(path, VA_DOWN) < 0)
+		goto out;
+	if (!va_pan_until(path, &p, title, 2, -1, NULL, 3000, va_nav_at) ||
+	    p.cur < 0 || p.main < 0)
+	{
+		why = "Down did not focus the panel's rows";
+		goto out;
+	}
+	for (i = 0; p.cur != p.main; i++)
+	{
+		was = p;
+		if (i == VA_ROWS)
+		{
+			why = "the focus never reached main";
+			goto out;
+		}
+		if (va_key(path, p.cur < p.main ? VA_DOWN : VA_UP) < 0)
+			goto out;
+		if (!va_pan_until(path, &p, title, 2, -1, &was, 3000, va_nav_at) ||
+		    abs(p.cur - was.cur) != 1 || p.main < 0)
+		{
+			why = "the panel's focus did not move one row";
+			goto out;
+		}
+	}
+	if (va_key(path, "\r") < 0)
+		goto out;
+	if (!va_pan_until(path, &p, title, 2, 0, NULL, 3000, va_nav_at))
+	{
+		why = "after Enter on main the view is not main";
+		goto out;
+	}
+	r = 0;
+out:
+	if (why)
+		va_say("timeout", "%s (focus read as %d, row %d)", why, p.foc,
+		       p.cur);
+	if (va_pan_home(path, &p, title) == 0 && !r)
+		return 0;
+	if (!r)
+		va_say("timeout", "the view moved to main, but the focus did not "
+		       "come back to the composer");
+	else
+		l = strlen(va_detail), snprintf(va_detail + l, sizeof va_detail - l,
+		    "; %s", p.foc ? "the focus may not be on the composer"
+		    : "focus back on the composer");
+	return -1;
+}
+
 /* Drive /tasks to description want (NULL: main): 0 switched, 1 already on
 ** main, -1 refused (va_reason, va_detail). */
 static int
 va_drive(const char *path, const char *want, const char *ver, int busy,
-         const struct sag *sa, const int *ord, int no, int tk)
+         const struct sag *sa, const int *ord, int no, int tk,
+         const char *title)
 {
 	struct va_scr s, was;
 	int i, t, m, hit, o;
@@ -13359,6 +13557,9 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 		return va_say("unverified", "Claude Code %s is not %s, the version "
 		              "--view-agent was verified on; no key sent",
 		              ver ? ver : "(version unknown)", VA_VERIFIED), -1;
+	/* #871: 2.1.332's /tasks lists no main: back through the panel */
+	if (!want)
+		return va_pan_main(path, title);
 	va_floor = -1;
 	if (va_read(path, &s) < 0)
 		return va_say(say_code[SAY_NO_SCREEN], "%s",
@@ -13385,8 +13586,6 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 		return va_say("timeout", "no /tasks dialog seen"), -1;
 	if (s.mode == 2)
 	{
-		if (!want)
-			return va_main_close(path, ver);
 		if (!va_title(s.det, want, cut))
 		{
 			va_say("not_listed", "the one task shown is \"%s\"", s.det);
@@ -13406,12 +13605,6 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 			return va_say("timeout", "the detail pane stayed open after "
 			              "f"), -1;
 		return va_confirm(path, sa, ord, no, tk);
-	}
-	if (!want)
-	{
-		if (!s.n || strcmp(s.lab[0], "main"))
-			return va_main_close(path, ver);
-		return va_main_row(path, &s) ? -1 : 0;
 	}
 	for (i = 0; ; i++)
 	{
@@ -13644,7 +13837,7 @@ do_view_agent_verb(const char *name, const char *id, int json)
 	ag_cap = va_nav_at = va_cap_at - VA_CLOSE_MS;
 	res = va_drive(path, want, ver, strcmp(r.status, "busy") == 0 &&
 	               va_turn_runs(path, r.name), a, ord,
-	               no, k);
+	               no, k, r.name);
 	ag_cap = 0;
 	if (res != 0 && va_stop)
 		va_cut(path, ver, cap);

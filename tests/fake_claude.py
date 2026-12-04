@@ -217,9 +217,19 @@ exit_up = []         # /exit's "Background work is running" prompt, its work
 # agent its description labels the composer's top rule (#796). Every byte read
 # is logged as byte (hex) with the view and dialog; also tasks_open, view,
 # esc, kill, stop.
+# #871: "panel": true is 2.1.332 as captured: /tasks lists no main row, and
+# while subagents run an agents panel sits under the composer (busy too):
+# the mode row ends "↓ to manage", then a blank and "◯ main" plus a row per
+# agent; an agent's view has the "Message @general-purpose…" placeholder.
+# Down focuses the footer ("enter to view tasks"), Down again the rows
+# ("↑/↓ to select", "· enter to view" off the viewed row, "❯" on the
+# focused one); Up/Down move, Enter views the row, Up from the first row
+# goes back to the footer and on to the composer (Up there logs history).
+# "panel_bad": "rows" ignores the Down that would focus the rows.
 vagent = None        # the agent id the main view shows, None main
 dlg = None           # None, "list" or "detail"
 dfocus, ddet, dopen = 0, None, 0.0
+pfoc, pcur = 0, 0    # #871: 0 composer, 1 footer, 2 rows; the focused row
 
 
 def tasks():
@@ -230,6 +240,8 @@ def drows():
     t = tasks() or {}
     rows = list(t.get("rows", []))
     ma = t.get("main_after_ms")
+    if t.get("panel"):
+        return rows     # 2.1.332: Shells, Background agents, Completed
     if vagent is not None or (ma is not None and dlg and
                             time.time() - dopen >= ma / 1000.0):
         rows.insert(0, {"label": "main", "kind": "main"})
@@ -476,6 +488,40 @@ def tasks_key(k):
             dlg, ddet = "detail", dfocus
 
 
+def panel():
+    """#871: the agents panel's rows: main, then each agent."""
+    t = tasks() or {}
+    if not t.get("panel"):
+        return []
+    return [{"id": None, "label": "main"}] + [
+        {"id": a["id"], "label": "%s  %s" % (a.get("type", "general-purpose"),
+                                            a.get("desc", ""))}
+        for a in t.get("agents", [])]
+
+
+def panel_key(k):
+    global pfoc, pcur
+    rows = panel()
+    if k == "down" and pfoc == 0:
+        pfoc = 1
+    elif k == "down" and pfoc == 1:
+        if (tasks() or {}).get("panel_bad") != "rows":
+            pfoc, pcur = 2, 0
+    elif k == "down":
+        pcur = min(pcur + 1, len(rows) - 1)
+    elif k == "up" and pfoc == 2 and pcur > 0:
+        pcur -= 1
+    elif k == "up" and pfoc > 0:
+        pfoc -= 1
+    elif k == "up":
+        log(ev="history")   # Up in the composer recalls history
+    elif k == "enter" and pfoc == 2:
+        set_view(rows[pcur]["id"])
+    elif k == "enter" and pfoc == 1:
+        tasks_open()
+    log(ev="panel", text="%d %d" % (pfoc, pcur))
+
+
 def screen_up(c):
     return c.get("screen") and json.dumps(c) != dismissed
 idle_gap = 0.0       # a turn ended with a message queued: idle this long
@@ -577,6 +623,8 @@ def paint(c):
             comp = comp.replace(" ", "\033[C")
         elif queue:
             comp = "❯ \033[2mPress up to edit queued messages\033[0m"
+        elif vagent is not None and panel():
+            comp = "❯ \033[0m\033[2mMessage @general-purpose\u2026\033[0m"
         else:
             comp = "❯ \033[0m\033[2mTry \"fix the tests\"\033[0m"
         top = rule
@@ -599,17 +647,26 @@ def paint(c):
         rows += [top, comp, rule]
     # 2.1.332 on a busy turn (#831, captured): the dialog replaces the
     # composer and the mode row, its hints row the screen's last text
-    if not (dlg and status == "busy"):
+    pr = panel() if not dlg else []
+    if pr and pfoc == 2:
+        rows.append("  ↑/↓ to select" + ("" if pr[pcur]["id"] == vagent
+                                         else " · enter to view"))
+    elif not (dlg and status == "busy"):
         rows.append("  ⏵⏵ auto mode on" +
                     (" · 1 shell" if status == "shell" else "") +
                     # 2.1.332: the mode row offers esc while a turn runs
                     (" · esc to interrupt" if (status == "busy" and
                      not c.get("no_mode_esc")) or c.get("mode_esc")
-                     else ""))
+                     else "") + ("" if not pr else " · enter to view tasks"
+                                 if pfoc == 1 else " · ↓ to manage"))
         if c.get("subagents"):
             rows.append("⏺ main")
             rows += ["◯ general-purpose  digging"] * int(c["subagents"])
         rows += c.get("footer", [])
+    if pr:
+        rows.append("")
+        rows += [("❯ " if pfoc == 2 and i == pcur else "  ") + "◯ " +
+                 r["label"] for i, r in enumerate(pr)]
     n = out.write(("\033[H\033[2J" + "\r\n".join(rows) +
                    c.get("emit", "")).encode("utf-8", "surrogateescape"))
     out.flush()
@@ -763,6 +820,8 @@ while True:
                 elif dlg and seq in (b"\033[A", b"\033[B", b"\033[D"):
                     tasks_key({b"A": "up", b"B": "down",
                                b"D": "left"}[seq[2:]])
+                elif panel() and seq in (b"\033[A", b"\033[B"):
+                    panel_key({b"A": "up", b"B": "down"}[seq[2:]])
                 elif seq == b"\033[201~":
                     in_paste = False
                     collapsed = len(draft) - pstart > 800
@@ -773,6 +832,8 @@ while True:
                 draft += "\n"      # a paste keeps its line breaks
             elif dlg:
                 tasks_key(ch)
+            elif pfoc and ch == b"\r" and panel():
+                panel_key("enter")
             elif ch in (b"\x1b", b"\x03") and vagent is not None and \
                     tasks() is not None:
                 log(ev="kill", text=vagent)   # Claude Code stops the agent
@@ -855,7 +916,8 @@ while True:
         set_status(status)
     view = (status, len(transcript), len(queue), draft, json.dumps(c),
             prompt_up, collapsed, dismissed, kill_dialog, len(exit_up),
-            torn(c), bash, dlg, dfocus, len(drows()) if dlg else 0, vagent)
+            torn(c), bash, dlg, dfocus, len(drows()) if dlg else 0, vagent,
+            pfoc, pcur)
     if view != last:
         if cont_paints:
             cont_paints -= 1
