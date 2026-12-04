@@ -1826,39 +1826,104 @@ xr_config_ok(const char *cfg)
 	return 1;
 }
 
+/* xr_claude_lookup_keep's batch: on, and the one <cfg>/projects listed
+** (kdir) with its real dirs' names (kn of them; kn -1 not listed). */
+static int klk_on, klk_n = -1;
+static char klk_dir[XR_PATH_MAX + 16], **klk_v;
+
+void
+xr_claude_lookup_keep(int on)
+{
+	while (klk_n > 0)
+		free(klk_v[--klk_n]);
+	free(klk_v);
+	klk_v = NULL;
+	klk_n = -1;
+	klk_on = on;
+}
+
+/* <dir>'s next real project dir (not ".", "..", nor a symlink): the batch's
+** list when kept, else readdir and an lstat. NULL at the end. */
+static const char *
+klk_next(const char *dir, DIR *d, int *i)
+{
+	char p[XR_PATH_MAX + 400];
+	struct dirent *de;
+	struct stat s;
+
+	if (!d)
+		return *i < klk_n ? klk_v[(*i)++] : NULL;
+	/* the project dir is lstat'ed too: a symlinked one is not
+	** followed (QA 1.44 LOW-7) */
+	while ((de = readdir(d)))
+		if (strcmp(de->d_name, ".") && strcmp(de->d_name, "..") &&
+		    snprintf(p, sizeof p, "%s/%s", dir, de->d_name)
+		    < (int)sizeof p && lstat(p, &s) == 0 && S_ISDIR(s.st_mode))
+			return de->d_name;
+	return NULL;
+}
+
 int
 xr_claude_lookup(const char *cfg, const char *sid, char *path, size_t pathsz,
                  struct stat *st, char *project, size_t projectsz)
 {
 	char dir[XR_PATH_MAX + 16], p[XR_PATH_MAX + 400];
-	struct dirent *de;
+	const char *nm;
 	struct stat s;
-	DIR *d;
-	int hits = 0;
+	DIR *d = NULL;
+	int hits = 0, i = 0;
 
 	if (!xr_config_ok(cfg) || !xr_uuid_shaped(sid) ||
-	    snprintf(dir, sizeof dir, "%s/projects", cfg) >= (int)sizeof dir ||
-	    !(d = opendir(dir)))
+	    snprintf(dir, sizeof dir, "%s/projects", cfg) >= (int)sizeof dir)
 		return -1;
-	while ((de = readdir(d)) && hits < 2)
+	if (klk_on && (klk_n < 0 || strcmp(klk_dir, dir)))
 	{
-		/* the project dir is lstat'ed too: a symlinked one is not
-		** followed (QA 1.44 LOW-7) */
-		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..") ||
-		    snprintf(p, sizeof p, "%s/%s", dir, de->d_name)
-		    >= (int)sizeof p || lstat(p, &s) < 0 || !S_ISDIR(s.st_mode) ||
-		    snprintf(p, sizeof p, "%s/%s/%s.jsonl", dir, de->d_name, sid)
+		/* a batch's first lookup in dir: its real dirs, listed once */
+		xr_claude_lookup_keep(1);
+		if ((d = opendir(dir)))
+		{
+			char **nv;
+
+			klk_n = 0;
+			snprintf(klk_dir, sizeof klk_dir, "%s", dir);
+			while ((nm = klk_next(dir, d, &i)))
+			{
+				if (!(nv = realloc(klk_v, (size_t)(klk_n + 1) *
+				                   sizeof *nv)) ||
+				    !((klk_v = nv)[klk_n] = strdup(nm)))
+				{
+					xr_claude_lookup_keep(1);	/* none */
+					break;
+				}
+				klk_n++;
+			}
+			closedir(d);
+			d = NULL;
+			i = 0;
+		}
+	}
+	if (!klk_on || klk_n < 0 || strcmp(klk_dir, dir))
+	{
+		if (klk_on)
+			xr_claude_lookup_keep(1);	/* not listed: as unbatched */
+		if (!(d = opendir(dir)))
+			return -1;
+	}
+	while (hits < 2 && (nm = klk_next(dir, d, &i)))
+	{
+		if (snprintf(p, sizeof p, "%s/%s/%s.jsonl", dir, nm, sid)
 		    >= (int)sizeof p ||
 		    lstat(p, &s) < 0 || !S_ISREG(s.st_mode))
 			continue;
 		if (hits++ == 0 &&
 		    (snprintf(path, pathsz, "%s", p) >= (int)pathsz ||
-		     snprintf(project, projectsz, "%s", de->d_name)
+		     snprintf(project, projectsz, "%s", nm)
 		     >= (int)projectsz))
 			hits = 2;	/* cut short: no path beats a wrong one */
 		*st = s;
 	}
-	closedir(d);
+	if (d)
+		closedir(d);
 	if (hits != 1 && projectsz)
 		project[0] = '\0';	/* ambiguous: no one hit's dir */
 	dch_trace("xray lookup: %d hit%s", hits, hits == 1 ? "" : "s");

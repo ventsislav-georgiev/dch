@@ -3129,9 +3129,11 @@ every 250 ms:
   - `"evicted"` means one eviction changed more than 256 keys (sent at most
     once a second), or a shell chapter went while its prompt record is still
     in the ring, which no line could remove.
-  - `"full"`: a wider read replaces a narrower one. A transcript over 32 MB
-    first sends a fast snapshot of its newest 32 MB alone (`complete:
-    false`, `why: "range"`, about 0.1-0.2 s at any size), then `reset`
+  - `"full"`: a wider read replaces a narrower one. A transcript over 2 MB
+    first sends a fast snapshot of its newest 2 MB alone (`complete:
+    false`, `why: "range"`; 1.272.0, #851: about 35-40 ms from spawn at
+    any size, 32 MB and 0.2 s before; its `other_projects` is the full
+    count, worked out alongside the read), then `reset`
     `full` and the snapshot of the usual range, read in slices between
     events (1.270.0, #849), so block command answers and wakes are sent
     while it reads. A transcript past the
@@ -3157,7 +3159,7 @@ until the next snapshot. A new key still sends one.
 client needs no `--tasks` or `--memory` polls and the transcript is read
 once. A dch before this exits 2 with `dch: bad usage: --tasks and --follow`,
 which a client can use as its version probe.
-- After every snapshot (the first, the 32 MB fast one included, and each
+- After every snapshot (the first, the 2 MB fast one included, and each
   one after a `reset`): the blocks cheapest first (1.270.0, #849; before
   it tasks, memory, schedules): the `--schedules` lines, the `--tasks`
   lines, then the `--memory` lines, each block whole from its header to
@@ -3172,7 +3174,7 @@ which a client can use as its version probe.
   `partial`; the `--json` object and each snapshot carry `complete` and
   `why`. `partial: false` is the whole list as dch knows it now, an empty
   one included. `partial: true` means rows may be missing and more are on
-  the way or were cut: the 32 MB fast snapshot's blocks and a capped read's
+  the way or were cut: the 2 MB fast snapshot's blocks and a capped read's
   (the reset `full` and its whole blocks follow), a capped one-shot read,
   and a block that stands in until a `tasks_command` or `memory_command`
   first answers. A client shows `partial: true` as loading, never as "no

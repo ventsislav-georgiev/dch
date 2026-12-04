@@ -1546,16 +1546,14 @@ procargs(long pid, size_t *lenp)
 
 /* Fetch one environment value from another same-uid process. macOS uses
 ** KERN_PROCARGS2; elsewhere /proc/<pid>/environ. */
-static int
-proc_env_value(long pid, const char *key, char *out, size_t outsz)
-{
-	size_t keylen = strlen(key);
 #ifdef __APPLE__
-	size_t len, i;
-	char *buf = procargs(pid, &len);
+/* key's value in procargs' buf (len bytes) into out: 0, -1 none. */
+static int
+procargs_env(const char *buf, size_t len, const char *key, char *out,
+             size_t outsz)
+{
+	size_t keylen = strlen(key), i;
 
-	if (!buf)
-		return -1;
 	/* Layout: argc int, exec path, NULs, argv[], env[]. Entries are
 	** NUL-separated; scan each entry start for our prefix. */
 	for (i = sizeof(int); i < len; )
@@ -1572,7 +1570,19 @@ proc_env_value(long pid, const char *key, char *out, size_t outsz)
 			i++;
 	}
 	return -1;
+}
+#endif
+
+static int
+proc_env_value(long pid, const char *key, char *out, size_t outsz)
+{
+#ifdef __APPLE__
+	size_t len;
+	char *buf = procargs(pid, &len);
+
+	return buf ? procargs_env(buf, len, key, out, outsz) : -1;
 #else
+	size_t keylen = strlen(key);
 	char p[64], buf[65536];
 	int fd, r;
 	size_t off = 0, i;
@@ -1708,12 +1718,25 @@ claude_sessions_dir(long pid, char *dir, size_t dirsz)
 	static char eb[1024], hb[1024];
 	const char *base = getenv("CLAUDE_CONFIG_DIR"), *home = getenv("HOME");
 
+#ifdef __APPLE__
+	/* one read of its env for both keys (#851: a tree per live row) */
+	size_t len;
+	char *buf = pid > 0 ? procargs(pid, &len) : NULL;
+
+	if (buf && procargs_env(buf, len, "CLAUDE_CONFIG_DIR", eb,
+	                        sizeof eb) == 0 && *eb)
+		base = eb;
+	else if (buf && procargs_env(buf, len, "HOME", hb, sizeof hb) == 0 &&
+	         *hb)
+		base = NULL, home = hb;
+#else
 	if (pid > 0 && proc_env_value(pid, "CLAUDE_CONFIG_DIR", eb,
 	                              sizeof eb) == 0 && *eb)
 		base = eb;
 	else if (pid > 0 && proc_env_value(pid, "HOME", hb, sizeof hb) == 0 &&
 	         *hb)
 		base = NULL, home = hb;
+#endif
 	if ((!base || !*base) && (!home || !*home))
 		return -1;
 	return snprintf(dir, dirsz, "%s%s/sessions", base && *base ? base : home,
@@ -7220,6 +7243,28 @@ proc_fg(long root, long pid)
 	return -1;
 }
 
+/* While set, proc_depth asks each pid's parent once (#851: xr_corpus
+** joins every record to every live row; the parents of one instant). */
+static int proc_depth_keep;
+
+static long
+proc_ppid_kept(long pid)
+{
+	static long kp[256], kq[256];
+	static int kn;
+	int i;
+
+	if (!proc_depth_keep)
+		return kn = 0, proc_ppid(pid);
+	for (i = 0; i < kn; i++)
+		if (kp[i] == pid)
+			return kq[i];
+	if (kn == 256)
+		return proc_ppid(pid);
+	kp[kn] = pid;
+	return kq[kn++] = proc_ppid(pid);
+}
+
 /* Generations from `anc` down to `pid` (0 = the same process), -1 when pid
 ** does not descend from it. */
 static int
@@ -7231,7 +7276,7 @@ proc_depth(long pid, long anc)
 	{
 		if (pid == anc)
 			return d;
-		pid = proc_ppid(pid);
+		pid = proc_ppid_kept(pid);
 	}
 	return -1;
 }
@@ -7302,7 +7347,8 @@ crec_visit(const char *path, const char *body, size_t len, void *arg)
 }
 
 /* 1 opens a batch of proc_tree calls that share one process snapshot (the
-** first call takes it, 2 then reuses it); 0 closes the batch. */
+** first call takes it, 2 then reuses it; 3 on macOS: none taken, each call
+** asks the kernel); 0 closes the batch. */
 static int proc_tree_keep;
 
 /* Pids a walk collects, and a parent's children read at once (#679, #682).
@@ -7317,9 +7363,38 @@ proc_tree(long root, long *out, int max)
 	int n = 1, i;
 #ifdef __APPLE__
 	int kids[PROC_TREE_MAX], c, k;
+	/* in a batch (#851: xr_corpus, a tree per live row) one KERN_PROC_ALL
+	** read serves them all: a parent's children asked of the kernel cost
+	** a pass over every process each */
+	static long pid[4096], pp[4096];
+	static int np;
 
 	out[0] = root;
-	for (i = 0; i < n && n < max; i++)
+	if (proc_tree_keep == 1)
+	{
+		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+		struct kinfo_proc *kp = NULL;
+		size_t len = 0;
+
+		np = -1;
+		if (sysctl(mib, 4, NULL, &len, NULL, 0) == 0 &&
+		    (len += len / 8 + sizeof *kp, kp = malloc(len)) &&
+		    sysctl(mib, 4, kp, &len, NULL, 0) == 0)
+			for (np = 0; np < 4096 && (size_t)np < len / sizeof *kp;
+			     np++)
+			{
+				pid[np] = kp[np].kp_proc.p_pid;
+				pp[np] = kp[np].kp_eproc.e_ppid;
+			}
+		free(kp);
+		/* over 4096: the kernel asked per parent, as unbatched */
+		proc_tree_keep = np >= 0 && np < 4096 ? 2 : 3;
+	}
+	for (i = 0; proc_tree_keep == 2 && i < n && n < max; i++)
+		for (k = 0; k < np && n < max; k++)
+			if (pp[k] == out[i] && pid[k] > 0 && pid[k] != out[i])
+				out[n++] = pid[k];
+	for (i = 0; proc_tree_keep != 2 && i < n && n < max; i++)
 	{
 		c = proc_listpids(PROC_PPID_ONLY, (uint32_t)out[i], kids,
 		                  sizeof kids) / (int)sizeof *kids;
@@ -7442,6 +7517,58 @@ crec_visit_rows(const char *path, const char *body, size_t len, void *arg)
 
 	for (i = 0; i < m->n; i++)
 		if (m->v[i].root > 0)
+			(void)crec_visit(path, body, len, &m->v[i]);
+	return 0;
+}
+
+/* xr_corpus's join (#851): claude_find per row, each row over its own
+** tree's sessions dirs (claude_dirs), every dir read once for all rows:
+** dirs the union (by inode, at most 16), mask[k] row k's dirs in it, bit
+** the dir being visited. */
+struct crec_mask
+{
+	struct crec_scan *v;
+	unsigned *mask, bit;
+	int n, nd;
+	char dirs[16][1100];
+	struct stat st[16];
+};
+
+static void
+crec_mask_add(struct crec_mask *m, int k, long root)
+{
+	char d[8][1100];
+	struct stat s;
+	int nd = claude_dirs(root, d, 0, 8, NULL), i, j;
+
+	m->v[k].root = root;
+	m->v[k].verify = 1;
+	for (i = 0; i < nd; i++)
+	{
+		if (stat(d[i], &s) < 0)
+			continue;	/* gone since: visit_records_in reads none */
+		for (j = 0; j < m->nd && (m->st[j].st_dev != s.st_dev ||
+		                          m->st[j].st_ino != s.st_ino); j++)
+			;
+		if (j == m->nd)
+		{
+			if (j == 16)
+				continue;
+			memcpy(m->dirs[j], d[i], sizeof m->dirs[j]);
+			m->st[m->nd++] = s;
+		}
+		m->mask[k] |= 1u << j;
+	}
+}
+
+static int
+crec_visit_mask(const char *path, const char *body, size_t len, void *arg)
+{
+	struct crec_mask *m = arg;
+	int i;
+
+	for (i = 0; i < m->n; i++)
+		if (m->v[i].root > 0 && (m->mask[i] & m->bit))
 			(void)crec_visit(path, body, len, &m->v[i]);
 	return 0;
 }
@@ -18349,28 +18476,57 @@ xr_corpus(const char *self, struct xr_cand **out)
 	struct hrec *r;
 	const char *h = getenv("HOME");
 	int nr = history_load(&r), n = 0, cap = 0, k, j;
+	struct cmd_info *ci;
+	struct crec_mask cm = {0};
 
 	list_sessions(&sl);
+	ci = calloc((size_t)sl.n + 1, sizeof *ci);
+	cm.v = calloc((size_t)sl.n + 1, sizeof *cm.v);
+	cm.mask = calloc((size_t)sl.n + 1, sizeof *cm.mask);
+	if (!ci || !cm.v || !cm.mask)
+		sl.n = 0;	/* no live rows rather than none mapped right */
+	cm.n = sl.n;
+	/* #851: every row's Claude as xr_live_claude finds it (claude_find
+	** over its own tree's sessions dirs), each dir read once for all,
+	** the trees from one process snapshot */
+	proc_tree_keep = 1;
+	for (k = 0; k < sl.n; k++)
+	{
+		char sock[1100];
+
+		session_sock_path(sl.v[k], sock, sizeof sock);
+		if (cmd_query(sock, &ci[k]) != 0)
+			ci[k].pid = -1;	/* no answer: skipped */
+		else if (ci[k].pid > 0 && strcmp(ci[k].state, "held") != 0)
+			crec_mask_add(&cm, k, ci[k].pid);
+	}
+	proc_tree_keep = 0;
+	proc_depth_keep = 1;
+	for (j = 0; j < cm.nd; j++)
+	{
+		cm.bit = 1u << j;
+		(void)visit_records_in(cm.dirs[j], crec_visit_mask, &cm);
+	}
+	proc_depth_keep = 0;
+	(void)proc_ppid_kept(0);	/* the kept parents dropped */
 	for (k = 0; k < sl.n + nr; k++)
 	{
 		memset(&c, 0, sizeof c);
 		if (k < sl.n)
 		{
-			struct cmd_info ci;
 			struct crec cr;
 			struct xr_cx xc;
-			char sock[1100];
 			int ok;
 
-			session_sock_path(sl.v[k], sock, sizeof sock);
-			if (cmd_query(sock, &ci) != 0)
+			if (ci[k].pid < 0)
 				continue;
-			ok = xr_live_claude(&ci, &cr);
+			cr = cm.v[k].best;
+			ok = cm.v[k].root > 0 && cm.v[k].n == 1 &&
+			     xr_uuid_shaped(cr.sid);
 			/* else a live Codex, keyed by its cwd as for <n> (7.4) */
-			c.codex = !ok && xr_live_codex(&ci, &xc) > 0;
+			c.codex = !ok && xr_live_codex(&ci[k], &xc) > 0;
 			if (c.codex && !xc.cwd[0])
-				(void)proc_cwd(ci.pid, xc.cwd, sizeof xc.cwd);
-			cmd_info_free(&ci);
+				(void)proc_cwd(ci[k].pid, xc.cwd, sizeof xc.cwd);
 			if (!ok && !c.codex)
 				continue;
 			snprintf(c.name, sizeof c.name, "%s", sl.v[k]);
@@ -18419,6 +18575,12 @@ xr_corpus(const char *self, struct xr_cand **out)
 		}
 		v[n++] = c;
 	}
+	for (k = 0; k < sl.n; k++)
+		if (ci[k].pid >= 0)
+			cmd_info_free(&ci[k]);
+	free(ci);
+	free(cm.v);
+	free(cm.mask);
 	slist_free(&sl);
 	hrec_free(r, nr);
 	*out = v;
@@ -18455,6 +18617,7 @@ xr_mapped(const char *self, const char *project, int all,
 	struct xr_cand *v;
 	int n = xr_corpus(self, &v), m = 0, k, j;
 
+	xr_claude_lookup_keep(1);	/* #851: each projects dir listed once */
 	for (k = 0; k < n; k++)
 	{
 		if (v[k].codex ? xr_cx_lookup(v[k].cfg, v[k].sid, v[k].path,
@@ -18472,6 +18635,7 @@ xr_mapped(const char *self, const char *project, int all,
 			v[m] = v[k];
 		m++;
 	}
+	xr_claude_lookup_keep(0);
 	for (k = 0; k < m; k++)
 		for (j = 0; j < m && !v[k].same; j++)
 			if (!strcmp(v[j].project, v[k].project) &&
@@ -21091,7 +21255,7 @@ xr_clear(const struct xr_target *t)
 #define XF_EVICT_KEYS 256	/* proposal 11.6: past this, one reset ... */
 #define XF_EVICT_MS 1000	/* ... at most once a second */
 #define XF_SLICE (4u << 20)	/* the full pass: bytes between events */
-#define XF_FAST (32ull << 20)	/* the first paint's window (#447) */
+#define XF_FAST (2ull << 20)	/* the first paint's window (#447, #851) */
 #define XF_JOBBUF (4 << 20)	/* a block run's socket buffer (#849) */
 #define XF_RESET (-1)
 #define XF_TASKS_MS 5000L	/* --tasks: a tasks_command's run (#446) */
@@ -21848,6 +22012,7 @@ xf_job(struct xf *f, int b)
 	{
 		setpgid(pid, pid);	/* both sides: no race with the child's */
 		xf_jobs[b] = pid;
+		dch_trace("xray follow: job %d started", b);
 	}
 	sigprocmask(SIG_SETMASK, &omask, NULL);
 	close(p[1]);
@@ -22464,16 +22629,69 @@ xf_cl_free(struct xf_cl *s)
 	s->fd = -1;
 }
 
+/* xf_others' count, once per stream (-1 not yet), and the child counting
+** it ahead (#851): its pipe and pid, -1 none */
+static long long xf_oth_n = -1;
+static int xf_oth_fd = -1;
+static pid_t xf_oth_pid = -1;
+
+/* Start counting the stream's other_projects in a child, while the first
+** window is read (#851): the count the first snapshot prints is the same
+** one, from the same instant, just not on its path. No child: counted
+** when asked, as before. */
+static void
+xf_others_ahead(const char *self, const char *project, int conn)
+{
+	int p[2];
+
+	/* counted, or being counted: a rotation's read: again forks none */
+	if (!project[0] || xf_oth_n >= 0 || xf_oth_fd >= 0 || pipe(p) < 0)
+		return;
+	(void)fcntl(p[0], F_SETFD, FD_CLOEXEC);
+	(void)fcntl(p[1], F_SETFD, FD_CLOEXEC);
+	if ((xf_oth_pid = fork()) == 0)
+	{
+		long long n;
+
+		close(p[0]);
+		if (conn >= 0)
+			close(conn);	/* the master sees our end, not this */
+		n = xr_other_projects(self, project);
+		_exit(write(p[1], &n, sizeof n) == (ssize_t)sizeof n ? 0 : 1);
+	}
+	close(p[1]);
+	if (xf_oth_pid < 0)
+		close(p[0]);
+	else
+		xf_oth_fd = p[0];
+}
+
 /* --follow's other_projects (3.2), counted once per stream: every batch
 ** builds an answer, only a snapshot prints it */
 static long long
 xf_others(const char *self, const char *project)
 {
-	static long long n = -1;
+	long long v;
+	ssize_t r = 0;
+	size_t got = 0;
 
-	if (n < 0 && project[0])
-		n = xr_other_projects(self, project);
-	return n < 0 ? 0 : n;
+	if (xf_oth_n < 0 && xf_oth_fd >= 0)
+	{
+		while (got < sizeof v &&
+		       ((r = read(xf_oth_fd, (char *)&v + got, sizeof v - got)) > 0
+		        || (r < 0 && errno == EINTR)))
+			got += r > 0 ? (size_t)r : 0;
+		close(xf_oth_fd);
+		xf_oth_fd = -1;
+		while (waitpid(xf_oth_pid, NULL, 0) < 0 && errno == EINTR)
+			;
+		xf_oth_pid = -1;
+		if (got == sizeof v && v >= 0)
+			xf_oth_n = v;	/* else (the child failed) counted here */
+	}
+	if (xf_oth_n < 0 && project[0])
+		xf_oth_n = xr_other_projects(self, project);
+	return xf_oth_n < 0 ? 0 : xf_oth_n;
 }
 
 static void
@@ -22671,6 +22889,7 @@ xf_claude(struct xf *f, const struct crec *c, const struct xr_cx *x,
 read:
 	if (!s.project[0])
 		xr_project_key(s.label, s.project, sizeof s.project);
+	xf_others_ahead(s.sid, s.project, f->conn);	/* #851 */
 	/* #849: the commands need no transcript: their runs start now and
 	** run while it is read; an answer is read and written after the
 	** first snapshot (a run that could not start: its answer in that
@@ -25205,8 +25424,8 @@ main_run(int argc, char **argv)
 		int k;
 		/* The Claude under each session's child (the root --stop
 		** joins from, by MSG_CMD), read live: every sessions dir once
-		** for all rows, procStart verified (#079). On Linux the rows
-		** share one /proc scan (proc_tree_keep), "shells" too. */
+		** for all rows, procStart verified (#079). The rows share one
+		** process scan (proc_tree_keep), "shells" too. */
 		struct crec_rows cr = { calloc((size_t)sl.n + 1, sizeof *cr.v),
 		                        sl.n };
 		/* pty size and attached clients (#099), from the same MSG_CMD

@@ -145,6 +145,9 @@ int xr_config_ok(const char *cfg);
 int xr_claude_lookup(const char *cfg, const char *sid, char *path,
                      size_t pathsz, struct stat *st, char *project,
                      size_t projectsz);
+/* 1: the lookups that follow (one batch, #851) list <cfg>/projects' dirs
+** once and lstat only <dir>/<sid>.jsonl per lookup; 0 ends the batch. */
+void xr_claude_lookup_keep(int on);
 
 /* ---- refs (XR2a, #135): grammar, normalization, definitions ------------ */
 #define XR_KEY_MAX     1024		/* bytes of normalized text; a longer
