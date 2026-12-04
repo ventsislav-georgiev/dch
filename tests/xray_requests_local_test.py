@@ -457,6 +457,29 @@ def test_requests():
         rc = rd.p.wait(timeout=10)
         check("EOF on stdin: exit 0", rc == 0, rc)
         rd = None
+
+        # XI111: an unterminated last line is one more ask
+        for what, ask, code in (("valid", {"req": 901, "argv": [n,
+                                 "--schedules", "--json"]}, 0),
+                                ("bad", {"req": 902, "argv": 5}, 2)):
+            rd = Reader()
+            rd.p.stdin.write(json.dumps(ask).encode())
+            rd.p.stdin.close()
+            ls = []
+            while True:
+                l = rd.line()
+                if l is None:
+                    break
+                ls.append(json.loads(l))
+                if "exit" in ls[-1]:
+                    break
+            end = ls[-1] if ls else {}
+            check("no trailing newline, %s ask: answered, exit %d" %
+                  (what, code), end.get("exit") == code and
+                  end.get("req") == ask["req"], ls)
+            check("no trailing newline, %s ask: reader exits 0" % what,
+                  rd.p.wait(timeout=10) == 0)
+            rd = None
     finally:
         if rd:
             rd.p.kill()

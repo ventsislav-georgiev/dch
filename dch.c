@@ -24957,7 +24957,12 @@ xr_requests_local(void)
 		if ((r = read(STDIN_FILENO, buf, sizeof buf)) > 0)
 			xq_add(&in, buf, (size_t)r);
 		else if (r == 0 || (errno != EINTR && errno != EAGAIN))
-			eof = 1;	/* an unterminated last line is no ask */
+		{
+			eof = 1;
+			/* XI111: an unterminated last line is one more ask */
+			if (in.n && in.p[in.n - 1] != '\n')
+				xq_add(&in, "\n", 1);
+		}
 		if (in.bad)
 			return 3;
 	}
