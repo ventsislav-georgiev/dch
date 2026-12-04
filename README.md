@@ -1552,7 +1552,12 @@ answers the same ask from it, with no fork, while the session's Claude
 mtime) are unchanged; `--tasks` and `--memory` for 10 s at most (their
 commands and the memory directory change apart from the transcript). A
 kept answer costs one master query and two `stat`s; with `--perf` its perf
-line has `exec_ms` 0 and the time from the ask. Any other ask, a shell, a
+line has `exec_ms` 0 and the time from the ask. Once the transcript has
+grown, a `--schedules` ask resumes the schedules decode the reader keeps
+(or the one the last one-shot saved) and reads only the appended bytes, up
+to 4 MB, in the reader; a bigger tail, a truncated or replaced transcript
+runs the one-shot. The snapshot after a change runs the one-shot. Any
+other ask, a shell, a
 Codex or an ended session's, runs every time. End of standard input exits
 0 once the asks running have answered.
 

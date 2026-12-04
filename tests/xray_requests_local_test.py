@@ -8,6 +8,9 @@ asks on stdin, answers on stdout, on a fake Claude and a fixture transcript.
   - a warm ask (kept answer, no fork) within 3 ms times a slack (as
     xray_perf_test.py's), --perf's line on it
   - an append to the transcript: the next answer is the new one-shot's
+  - #869: --schedules after appends reads the new tail in the reader (well
+    under a cold ask's ms), the one-shot's answer; a truncation, an in-place
+    rewrite or a replaced file: a fresh read, the one-shot's answer
   - a bad ask: refused with its id, the loop goes on
   - end of stdin: exit 0
 
@@ -172,6 +175,54 @@ def test_requests():
                   % (" ".join(fm) or "snapshot"),
                   out == want.splitlines() and end["exit"] == 0, (out, want))
         check("the append changed the schedules", before != after)
+
+        # #869: a grown transcript: the reader's kept schedules decode reads
+        # only the appended bytes, in process; the answer is the one-shot's
+        # (and the unfiltered, stateless decode's)
+        nopf = dict(ENV, DCH_XRAY_NOPF="1")
+
+        def sched_same(what):
+            nonlocal req
+            req += 1
+            out, err, end, ms = rd.ask(req, [n, "--schedules", "--json"])
+            one = dch("--xray", n, "--schedules", "--json").stdout
+            raw = dch("--xray", n, "--schedules", "--json", env=nopf).stdout
+            check("%s: the one-shot's schedules" % what,
+                  out == one.splitlines() == raw.splitlines() and not err
+                  and end["exit"] == 0, (out, one, raw, err, end))
+            return ms
+
+        grown = [sched_same("grown by cron %d" % i) for i in range(3, 9)
+                 if open(tp, "a").write("".join(json.dumps(o) + "\n"
+                                                 for o in cron(i)))]
+        # cold: the fork's one-shot (--no-github: never kept, always forks)
+        fork = []
+        for _ in range(3):
+            req += 1
+            fork.append(rd.ask(req, [n, "--schedules", "--json",
+                                     "--no-github"])[3])
+        print("  schedules: cold (fork) best %.2f ms, grown warm best %.3f ms"
+              % (min(fork), min(grown)))
+        check("a grown warm ask well under a cold one (fork + one-shot)",
+              min(grown) * 2 <= min(fork), (grown, fork))
+
+        # truncated in place (shorter, then longer with another head), or
+        # replaced (another inode): a fresh read, the one-shot's answer
+        def write(path, o):
+            with open(path, "w") as f:
+                f.write("".join(json.dumps(x) + "\n" for x in o))
+        write(tp, objs[:1] + cron(4))
+        sched_same("truncated in place")
+        write(tp, [{"type": "user", "cwd": proj, "timestamp": ts(NOW),
+                    "message": {"content": "another head"}}] + cron(5) +
+              objs[3:] + cron(6))
+        sched_same("rewritten in place, longer, another head")
+        write(tp + ".new", objs + cron(7))
+        os.replace(tp + ".new", tp)
+        sched_same("replaced (another inode)")
+        with open(tp, "a") as f:
+            f.write("".join(json.dumps(o) + "\n" for o in cron(8)))
+        sched_same("the replacement grown")
 
         # bad asks: refused with the id, the loop goes on
         for raw, rq in (('{"req":%d,"argv":"x"}', 1),

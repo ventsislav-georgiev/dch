@@ -23879,8 +23879,16 @@ attach_xray_view(void)
 ** changes without the transcript) for XQ_TTL_MS more at most. A hit is a
 ** master query and two stats, no fork. Everything else (--questions with
 ** its own kept answer, #789, --ref, --search, an ended session, a shell,
-** a Codex) forks every time. */
+** a Codex) forks every time. #869: a live Claude's --schedules after its
+** transcript grew resumes the schedules decode kept here (else the one
+** #850 saved beside the socket, which a fork's one-shot writes) and reads
+** the appended bytes only, in this process: at most XQ_STEP of them (a few
+** ms prefiltered), so no ask waits long on it; more, a truncation or
+** another file: the fork, and the next ask resumes its saved decode. The
+** snapshot keeps the fork (its head + tail window and xr_claude_end's
+** chapters are not incremental). */
 #define XQ_KIDS 8
+#define XQ_STEP XF_SLICE
 #define XQ_LRU 4
 #define XQ_TTL_MS 10000LL	/* XR_QS_FRESH_S's 10 s */
 #define XQ_LINE_MAX (64 << 10)
@@ -23940,8 +23948,15 @@ struct xq_sess
 	struct crec c;
 	struct stat rst;	/* c.rec's, to know when to look again */
 	char path[2048];	/* the transcript */
+	struct stat tst;	/* its stat at the last xq_key */
 	long long used;
 	struct xq_ent e[4];	/* snapshot, tasks, memory, schedules */
+	/* #869: the schedules decode of path's first xr_claude_next(sd)
+	** bytes (inode sino, head hash shl/shh), ssc its sink; NULL none */
+	struct xr_claude *sd;
+	struct xr_scheds *ssc;
+	uint64_t sino, shl, shh;
+	uint64_t ssv;	/* where the saved decode (#850) is at, at least */
 };
 
 struct xq_kid
@@ -24064,6 +24079,8 @@ xq_sess(const char *n)
 			s = &xq_ss[k];
 	for (k = 0; k < 4; k++)
 		free(s->e[k].b);
+	xr_claude_free(s->sd);
+	xr_scheds_free(s->ssc);
 	memset(s, 0, sizeof *s);
 	snprintf(s->name, sizeof s->name, "%s", n);
 	s->used = ++xq_tick;
@@ -24120,6 +24137,7 @@ xq_key(struct xq_sess *s)
 	}
 	if (stat(s->path, &st) < 0)
 		return s->pid = 0;
+	s->tst = st;
 	h = xq_mix(h, &pid, sizeof pid);
 	h = xq_mix(h, s->c.sid, strlen(s->c.sid));
 	h = xq_mix(h, s->c.cwd, strlen(s->c.cwd) + 1);
@@ -24318,6 +24336,118 @@ xq_done(struct xq_buf *o, struct xq_kid *q)
 	memset(q, 0, sizeof *q);
 }
 
+/* an answer in process: --perf's line (no fork: exec_ms 0.0), the exit */
+static void
+xq_perf(struct xq_buf *o, long long req, int kind, int perf, long long t0)
+{
+	if (perf)
+	{
+		xq_req(o, req);
+		xq_s(o, "\"line\":{\"schema\":1,\"perf\":{\"exec_ms\":0.0,");
+		xq_s(o, kind ? "\"blocks\":{\"" : "\"snapshot_ms\":");
+		if (kind)
+		{
+			xq_s(o, kind == 1 ? "tasks" : kind == 2 ? "memory"
+			     : "schedules");
+			xq_s(o, "\":");
+		}
+		xq_ms(o, xr_pf_us() - t0);
+		xq_s(o, kind ? "}}}}\n" : "}}}\n");
+	}
+	xq_exit(o, req, 0, NULL);
+}
+
+static void
+xq_sd_free(struct xq_sess *s)
+{
+	xr_claude_free(s->sd);
+	xr_scheds_free(s->ssc);
+	s->sd = NULL;
+	s->ssc = NULL;
+}
+
+/* #869: s's --schedules (a live Claude's, its transcript s->tst) as the
+** one-shot's xr_tasks_file answers it, into e (key): the decode kept in s,
+** else #850's saved one, and the bytes past it, at most XQ_STEP. -1: none
+** usable (none saved, too far behind, truncated, another file, a read
+** failed): the fork answers. */
+static int
+xq_sched(struct xq_sess *s, struct xq_ent *e, unsigned long long key)
+{
+	const struct stat *st = &s->tst;
+	struct xr_sch_state ss;
+	char sock[1100], cwd[PATH_MAX] = "", *b = NULL;
+	uint64_t size = (uint64_t)st->st_size, ino = (uint64_t)st->st_ino;
+	uint64_t at, hl, hh;
+	long long until;
+	size_t n = 0;
+	FILE *f;
+	int fd, r;
+
+	if (size > XR_SCH_WHOLE || getenv("DCH_XRAY_NOPF") ||
+	    (fd = xr_seam_open(s->path, st)) < 0)
+		return -1;
+	session_sock_path(s->name, sock, sizeof sock);
+	xr_st_sock = sock;
+	/* the kept decode: this file still (its inode, the head it read),
+	** not past its end, not far behind */
+	if (s->sd && (ino != s->sino || (at = xr_claude_next(s->sd)) > size ||
+	              size - at > XQ_STEP || xr_sst_head(fd, at, &hl, &hh) ||
+	              hl != s->shl || hh != s->shh))
+		xq_sd_free(s);
+	if (!s->sd && (s->ssc = xr_sst_load(fd, st, &ss)))
+	{
+		if (size - ss.scanned_to <= XQ_STEP && (s->sd = xr_claude_new()))
+		{
+			xr_claude_scheds(s->sd, s->ssc, ino);
+			xr_claude_sched_pf(s->sd);
+			xr_claude_resume(s->sd, &ss);
+			s->sino = ino;
+			s->ssv = ss.scanned_to;
+		}
+		else
+			xq_sd_free(s);
+	}
+	at = s->sd ? xr_claude_next(s->sd) : 0;
+	if (!s->sd || xr_claude_tail(s->sd, fd, at, size) != 0 ||
+	    xr_sst_head(fd, xr_claude_next(s->sd), &s->shl, &s->shh))
+	{
+		xq_sd_free(s);	/* shrunk under the read: the one-shot's */
+		close(fd);
+		xr_st_sock = NULL;
+		return -1;
+	}
+	/* saved for a fork's one-shot and the follow as the one-shot saves
+	** it, but only once it is XQ_STEP behind: a save costs more than a
+	** small tail's decode */
+	if (xr_claude_next(s->sd) - s->ssv > XQ_STEP)
+	{
+		xr_sst_save(fd, st, s->sd, s->ssc);
+		s->ssv = xr_claude_next(s->sd);
+	}
+	close(fd);
+	xr_st_sock = NULL;
+	if (s->c.cwd[0])
+		snprintf(cwd, sizeof cwd, "%s", s->c.cwd);
+	else
+		(void)proc_cwd(s->pid, cwd, sizeof cwd);
+	if (!(f = open_memstream(&b, &n)))
+		return -1;
+	r = xr_scheds_print_durable(f, s->ssc, cwd, s->name, s->c.sid, 0, 1,
+	                            (long long)time(NULL), &until);
+	if (fclose(f) != 0 || r != 0)
+	{
+		free(b);
+		return -1;
+	}
+	free(e->b);
+	e->b = b;
+	e->n = n;
+	e->key = key;
+	e->at = now_ms();
+	return 0;
+}
+
 /* one stdin line */
 static void
 xq_ask(struct xq_buf *o, char *line, size_t len)
@@ -24391,22 +24521,14 @@ xq_ask(struct xq_buf *o, char *line, size_t len)
 		    ((kind != 1 && kind != 2) || now_ms() - e->at < XQ_TTL_MS))
 		{
 			xq_lines(o, req, "line", e->b, e->n);
-			if (perf)
-			{
-				xq_req(o, req);
-				xq_s(o, "\"line\":{\"schema\":1,\"perf\":"
-				     "{\"exec_ms\":0.0,");
-				xq_s(o, kind ? "\"blocks\":{\"" : "\"snapshot_ms\":");
-				if (kind)
-				{
-					xq_s(o, kind == 1 ? "tasks" : kind == 2 ? "memory"
-					     : "schedules");
-					xq_s(o, "\":");
-				}
-				xq_ms(o, xr_pf_us() - t0);
-				xq_s(o, kind ? "}}}}\n" : "}}}\n");
-			}
-			xq_exit(o, req, 0, NULL);
+			xq_perf(o, req, kind, perf, t0);
+			free(store);
+			return;
+		}
+		if (kind == 3 && key && xq_sched(s, e, key) == 0)
+		{
+			xq_lines(o, req, "line", e->b, e->n);
+			xq_perf(o, req, kind, perf, t0);
 			free(store);
 			return;
 		}
