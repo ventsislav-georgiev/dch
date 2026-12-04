@@ -12833,6 +12833,10 @@ static int va_floor = -1;
 /* #831: a busy turn; the dialog then counts only as the screen's bottom
 ** block (its hints row the last non-blank line), output streams above */
 static int va_busy;
+/* XI119: f was sent this drive (the view may have moved: no idle re-read);
+** va_bot: the last parse's last text is a hints row ("Esc to close", any
+** dialog's) or a mode row, so nothing unknown (a prompt) is the bottom */
+static int va_fsent, va_bot;
 
 /* XI112: 2.1.332's mode row ("⏵⏵ auto mode on …", "⏸ plan mode on …",
 ** "? for shortcuts"), painted under the dialog again once a busy turn ends.
@@ -12938,8 +12942,10 @@ va_parse(char *txt, struct va_scr *s)
 	** in the list's title block (title, subtitle) */
 	int in = 0, hd = 0, rule = 0, sec = 0, at = -1, pv = 0, pl = 0, x;
 	int hint = -1, last = -1;	/* lines of the hints row, the last text */
+	int wr = 0;			/* va_bot: a wrapped hints row's 2nd line next */
 	/* XI112: after the hints row, -1 not yet, 0..1 status lines seen (no
-	** rule), 2 a mode row came: the idle footer, the turn has ended */
+	** rule), 2 a mode row came: the idle footer, the turn has ended; XI117:
+	** a later full rule (a pane or list below) undoes it, -1 again */
 	int ft = -1;
 	/* the last complete pane's title, while pv (a retitle) or pl (a list
 	** after it) has not completed */
@@ -12948,6 +12954,7 @@ va_parse(char *txt, struct va_scr *s)
 	s->mode = s->n = 0;
 	s->focus = s->top = -1;
 	s->det[0] = '\0';
+	va_bot = 0;
 	for (l = txt; l && *l; l = nx)
 	{
 		nx = strchr(l, '\n');
@@ -12965,6 +12972,12 @@ va_parse(char *txt, struct va_scr *s)
 			continue;
 		}
 		last = at;
+		if (wr)
+			wr = 0;
+		else if ((va_bot = va_esc(l, w, nx)) == 2)
+			wr = 1;
+		else if (!va_bot)
+			va_bot = va_moderow(l, w);
 		if (ft == 0 || ft == 1)
 			ft = va_moderow(l, w) ? 2 : (ft || !strncmp(l, "\xe2\x94\x80",
 			     3) || !strncmp(l, "\xe2\x96\x94", 3)) ? -1 : 1;
@@ -13006,13 +13019,17 @@ va_parse(char *txt, struct va_scr *s)
 		     !strncmp(l + k, "\xe2\x96\x94", 3)); k += 3)
 			;
 		if ((rule = k == w && w >= 30))
+		{
+			if (ft == 2)
+				ft = -1;	/* XI117: not the footer, a block below */
 			continue;
+		}
 		/* the hints row; wrapped (#831), its next line is part of it */
 		x = in == 3 || (in == 1 && !hd) ? va_esc(l, w, nx) : 0;
 		if (x == 2)
 		{
 			nx = (nx = strchr(nx, '\n')) ? nx + 1 : NULL;
-			last = ++at;
+			last = ++at, wr = 0;
 		}
 		if (in == 3 && x)
 			in = 4, pv = 0, hint = at, ft = 0;	/* the pane's hints row */
@@ -13199,6 +13216,9 @@ va_key(const char *path, const char *k)
 {
 	int t = ty_push(path, k, 0);
 
+	if (!strcmp(k, "f"))
+		va_fsent = 1;
+
 	if (t == -4)
 		va_stop = 1, va_say("interrupted", "a signal came: no more keys "
 		                    "sent");
@@ -13256,7 +13276,20 @@ va_close(const char *path, const char *ver)
 		return va_stop = 1, 0;
 	if (p > 0)
 		poll(NULL, 0, (int)p);
-	if (va_read(path, &s) < 0 || !s.mode)
+	if (va_read(path, &s) < 0)
+		return 0;
+	/* XI119: a busy read that sees no dialog (two status lines over the mode
+	** row as the turn ended; a list block streamed above a pane) is re-read
+	** once by the idle rule, only before any f: no composer, so a dialog,
+	** and the bottom text a hints row or a mode row (else maybe a prompt) */
+	if (!s.mode && va_busy && !va_fsent)
+	{
+		va_busy = 0;
+		if (va_read(path, &s) < 0 || !va_bot)
+			s.mode = 0;
+		va_busy = 1;
+	}
+	if (!s.mode)
 		return 0;
 	if (s.mode == 2)
 	{
@@ -13668,6 +13701,7 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 	if (busy && (!ver || strcmp(ver, VA_VERIFIED)))
 		return va_say("busy", "Claude is mid-turn; try when idle"), -1;
 	va_busy = busy;
+	va_fsent = 0;
 	/* #832: on another version the close rule may have no Esc, so a list
 	** opened there could be left open: refused before any key */
 	if (!ver || strcmp(ver, VA_VERIFIED))

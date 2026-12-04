@@ -877,6 +877,46 @@ def main():
                                    if e["ev"] == "tasks_close"] == ["esc"],
               (rc, o, ev[-4:]))
         safe("XI112 refusal", ev, escs=1)
+        # XI117: busy, a list block and a mode-row line stream above the
+        # real detail pane (e4's), the decoy focusing the target e5: never
+        # an f, nothing viewed; refused, the pane closed by the Esc of
+        # XI119's idle re-read. Control: the decoy with no mode-row line
+        DECOY = ["▔" * 100, " Background", " 2 active", "",
+                 "   Background agents",
+                 " ❯ ● Second helper   running · opus/medium",
+                 "   ● Third helper   running · opus/medium", "",
+                 "  ↑/↓ to navigate · x to stop · f to "
+                 "foreground · Enter to view · Esc to close",
+                 "  ⏵⏵ auto mode on"]
+        for lab, dec in (("XI117 decoy", DECOY), ("XI119 decoy control",
+                                                  DECOY[:-1])):
+            n = sess("xk%d" % len(dec), {
+                "version": V, "agents": [ag("e4", "Only agent"),
+                                         ag("e5", "Second helper")],
+                "rows": [row("Only agent", "e4")]}, busy=True,
+                above_open=dec)
+            rc, o, ev = view(n, "e5")
+            after, _ = keys(ev)
+            check("%s above a busy detail pane: no f, nothing viewed, "
+                  "refused, the pane closed" % lab, rc == 1 and
+                  o.get("result") == "refused" and views(ev) == [] and
+                  not [e for e in after if e["text"] == "66"] and
+                  [e["text"] for e in ev if e["ev"] == "tasks_close"] ==
+                  ["esc"], (rc, o, [e["text"] for e in after]))
+            safe(lab, ev, escs=1)
+        # XI119: two status lines between the list and the mode row as the
+        # turn ends: switched, or refused with the list closed by Esc
+        n = sess("xt", TW, busy=True, idle_after=["key", 300],
+                 pre_mode=["  ✻ Worked for 3s", "  2 shells running"])
+        rc, o, ev = view(n, "e3")
+        sw = rc == 0 and is_(o, "switched") and views(ev) == ["e3"]
+        check("XI119: two status lines over the mode row as the turn ends: "
+              "switched, or refused and closed", sw or (
+                  rc == 1 and o.get("result") == "refused" and
+                  views(ev) == [] and [e["text"] for e in ev
+                                       if e["ev"] == "tasks_close"] ==
+                  ["esc"]), (rc, o, ev[-4:]))
+        safe("XI119 two status lines", ev, escs=0 if sw else 1)
         # XI113: a detail pane that ignores the close rule's Space: said
         n = sess("xs", {"version": V, "nospace": True,
                         "agents": [ag("e6", "Only agent"), ag("e7", "Other")],

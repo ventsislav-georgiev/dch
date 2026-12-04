@@ -209,6 +209,10 @@ exit_up = []         # /exit's "Background work is running" prompt, its work
 # ms after the first such event of a drive: "key" (any byte read), "tasks"
 # (the dialog opened) or "down" (a Down in the list).
 # XI113: "nospace": true, a detail pane ignores Space and Enter.
+# XI117/XI119 (QA 1.277): top-level "above_open": rows painted above the dialog
+# while it is open (output streamed during a busy turn), "pre_mode": status
+# lines between the dialog and the mode row, "mode_row": another mode row's
+# text ("" none).
 # 2.1.332's list: sections apart by a blank line, bare headings ("Shells" only
 # beside other kinds, "Background agents", "Completed"; none for main and for
 # a "history" row, "Earlier in this session (N)").
@@ -638,7 +642,8 @@ def paint(c):
         rows += ["❯ " + q, "  ctrl+enter to send now"]
     rule = "─" * 60
     if dlg:
-        rows += tasks_paint() + (tasks() or {}).get("below", [])
+        rows += (c.get("above_open", []) + tasks_paint() +
+                 (tasks() or {}).get("below", []))
     elif exit_up:
         # Claude Code 2.1.322's, under a ▔ rule (dch reads it as a prompt)
         rows += ["▔" * 60, "   Background work is running",
@@ -707,7 +712,13 @@ def paint(c):
         rows.append("  ↑/↓ to select" if pr[pcur]["id"] == vagent else
                     "  ↑/↓ to select · enter to view" if pcur == 0 else
                     "  enter to view · x to stop")
+    elif not (dlg and status == "busy") and c.get("mode_row") is not None:
+        rows += c.get("pre_mode", [])
+        if c["mode_row"]:
+            rows.append("  " + c["mode_row"])
+        rows += c.get("footer", [])
     elif not (dlg and status == "busy"):
+        rows += c.get("pre_mode", [])
         rows.append("  ⏵⏵ auto mode on" +
                     (" · 1 shell" if status == "shell" else "") +
                     # 2.1.332: the mode row offers esc while a turn runs
