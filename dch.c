@@ -3492,6 +3492,9 @@ usage(void)
 	    "  dch --xray host:name --requests --json     one warm connection: X-ray\n"
 	    "                                             requests as NDJSON on\n"
 	    "                                             stdin, answers on stdout\n"
+	    "  dch --xray --requests --json               the same for this host's\n"
+	    "                                             sessions, one resident\n"
+	    "                                             reader\n"
 	    "  dch --agent-list [--json]                 list native Claude peers\n"
 	    "  dch --agent-send <name> <message...>       message one native peer\n"
 	    "  dch serve [--allow-create] [--allow-user <u>]...  serve sessions to\n"
@@ -23861,6 +23864,784 @@ attach_xray_view(void)
 	return rc == 0 && xv_go[0] ? ATTACH_XRAY_OPENED : rc;
 }
 
+/* `dch --xray --requests --json` on this host (#852): one long-lived reader
+** per client. Each stdin line {"req":N,"argv":[...]} is one ask, argv what
+** follows `dch --xray` in its one-shot (the session among the flags); its
+** answer is that one-shot's stdout lines, each as {"req":N,"line":<line>},
+** its stderr lines as {"req":N,"stderr":"..."}, then one
+** {"req":N,"exit":E,"why":W}, W null or "refused". An ask runs in a fork of
+** this process (no exec, no dyld), many at once, so a command block's run
+** never holds another ask back; answers come as each ends. Warm state, per
+** session (an LRU of XQ_LRU): the last clean snapshot, --tasks, --memory
+** and --schedules answer of a live Claude session, kept while its key (the
+** Claude's pid and session id, the transcript's device, inode, size and
+** mtime) is unchanged; --tasks and --memory (commands, a memory dir that
+** changes without the transcript) for XQ_TTL_MS more at most. A hit is a
+** master query and two stats, no fork. Everything else (--questions with
+** its own kept answer, #789, --ref, --search, an ended session, a shell,
+** a Codex) forks every time. #869: a live Claude's --schedules after its
+** transcript grew resumes the schedules decode kept here (else the one
+** #850 saved beside the socket, which a fork's one-shot writes) and reads
+** the appended bytes only, in this process: at most XQ_STEP of them (a few
+** ms prefiltered), so no ask waits long on it; more, a truncation or
+** another file: the fork, and the next ask resumes its saved decode. The
+** snapshot keeps the fork (its head + tail window and xr_claude_end's
+** chapters are not incremental). */
+#define XQ_KIDS 8
+#define XQ_STEP XF_SLICE
+#define XQ_LRU 4
+#define XQ_TTL_MS 10000LL	/* XR_QS_FRESH_S's 10 s */
+#define XQ_LINE_MAX (64 << 10)
+
+static int xray_main(int argc, char **argv);
+
+struct xq_buf
+{
+	char *p;
+	size_t n, cap;
+	int bad;
+};
+
+static void
+xq_add(struct xq_buf *b, const void *s, size_t n)
+{
+	char *q;
+	size_t c;
+
+	if (b->bad || !n)
+		return;
+	if (b->n + n + 1 > b->cap)
+	{
+		for (c = b->cap ? b->cap : 4096; c < b->n + n + 1; c *= 2)
+			;
+		if (!(q = realloc(b->p, c)))
+		{
+			b->bad = 1;
+			return;
+		}
+		b->p = q;
+		b->cap = c;
+	}
+	memcpy(b->p + b->n, s, n);
+	b->n += n;
+	b->p[b->n] = '\0';
+}
+
+static void
+xq_s(struct xq_buf *b, const char *s)
+{
+	xq_add(b, s, strlen(s));
+}
+
+struct xq_ent
+{
+	char *b;	/* the one-shot's stdout, its perf line left out */
+	size_t n;
+	unsigned long long key;
+	long long at;
+};
+
+struct xq_sess
+{
+	char name[600];
+	long pid;
+	struct crec c;
+	struct stat rst;	/* c.rec's, to know when to look again */
+	char path[2048];	/* the transcript */
+	struct stat tst;	/* its stat at the last xq_key */
+	long long used;
+	struct xq_ent e[4];	/* snapshot, tasks, memory, schedules */
+	/* #869: the schedules decode of path's first xr_claude_next(sd)
+	** bytes (inode sino, head hash shl/shh), ssc its sink; NULL none */
+	struct xr_claude *sd;
+	struct xr_scheds *ssc;
+	uint64_t sino, shl, shh;
+	uint64_t ssv;	/* where the saved decode (#850) is at, at least */
+};
+
+struct xq_kid
+{
+	pid_t pid;
+	int fd[2], kind;
+	long long req;
+	unsigned long long key;
+	char name[600];
+	struct xq_buf out[2];
+};
+
+static struct xq_sess xq_ss[XQ_LRU];
+static struct xq_kid xq_kids[XQ_KIDS];
+static long long xq_tick;
+
+static void
+xq_put(struct xq_buf *b)
+{
+	size_t w = 0;
+	ssize_t k;
+
+	while (!b->bad && w < b->n)
+		if ((k = write(STDOUT_FILENO, b->p + w, b->n - w)) > 0)
+			w += (size_t)k;
+		else if (k < 0 && errno != EINTR)
+			exit(0);	/* the reader left: --follow's exit 0 */
+	b->n = 0;
+}
+
+static void
+xq_req(struct xq_buf *o, long long req)
+{
+	char v[32];
+
+	if (req > 0)
+		snprintf(v, sizeof v, "{\"req\":%lld,", req);
+	else
+		snprintf(v, sizeof v, "{\"req\":null,");
+	xq_s(o, v);
+}
+
+/* s[0..n) as a JSON string */
+static void
+xq_str(struct xq_buf *o, const char *s, size_t n)
+{
+	char *t = malloc(n + 1), *q = malloc(6 * n + 3);
+
+	if (t && q)
+	{
+		memcpy(t, s, n);
+		t[n] = '\0';
+		xq_add(o, q, dch_json_quote(q, 6 * n + 3, t));
+	}
+	else
+		o->bad = 1;
+	free(t);
+	free(q);
+}
+
+/* b's lines (n bytes) as {"req":N,"<k>":...}: a JSON object line as is,
+** anything else (stderr's) as a string */
+static void
+xq_lines(struct xq_buf *o, long long req, const char *k, const char *b,
+         size_t n)
+{
+	const char *s = b, *e = b + n, *nl;
+
+	while (s < e)
+	{
+		if (!(nl = memchr(s, '\n', (size_t)(e - s))))
+			nl = e;
+		xq_req(o, req);
+		xq_s(o, "\"");
+		xq_s(o, k);
+		xq_s(o, "\":");
+		if (*k == 'l' && *s == '{' && nl > s && nl[-1] == '}')
+			xq_add(o, s, (size_t)(nl - s));
+		else
+			xq_str(o, s, (size_t)(nl - s));
+		xq_s(o, "}\n");
+		s = nl + 1;
+	}
+}
+
+static void
+xq_exit(struct xq_buf *o, long long req, int code, const char *why)
+{
+	char v[64];
+
+	xq_req(o, req);
+	snprintf(v, sizeof v, "\"exit\":%d,\"why\":%s%s%s}\n", code,
+	         why ? "\"" : "", why ? why : "null", why ? "\"" : "");
+	xq_s(o, v);
+}
+
+static void
+xq_refuse(struct xq_buf *o, long long req, const char *msg)
+{
+	xq_lines(o, req, "stderr", msg, strlen(msg));
+	xq_exit(o, req, 2, "refused");
+}
+
+/* the session's slot, an old one reused (LRU) */
+static struct xq_sess *
+xq_sess(const char *n)
+{
+	struct xq_sess *s = &xq_ss[0];
+	int k;
+
+	for (k = 0; k < XQ_LRU; k++)
+		if (!strcmp(xq_ss[k].name, n))
+		{
+			s = &xq_ss[k];
+			s->used = ++xq_tick;
+			return s;
+		}
+	for (k = 1; k < XQ_LRU; k++)
+		if (xq_ss[k].used < s->used)
+			s = &xq_ss[k];
+	for (k = 0; k < 4; k++)
+		free(s->e[k].b);
+	xr_claude_free(s->sd);
+	xr_scheds_free(s->ssc);
+	memset(s, 0, sizeof *s);
+	snprintf(s->name, sizeof s->name, "%s", n);
+	s->used = ++xq_tick;
+	return s;
+}
+
+static unsigned long long
+xq_mix(unsigned long long h, const void *p, size_t n)
+{
+	const unsigned char *b = p;
+
+	while (n--)
+		h = (h ^ *b++) * 1099511628211ULL;
+	return h;
+}
+
+/* A live Claude session's key, 0 when it has none (not one, or gone): its
+** Claude found again only when the pid or its record changed. */
+static unsigned long long
+xq_key(struct xq_sess *s)
+{
+	char sock[1100], cfg[1400], project[1200];
+	struct cmd_info ci;
+	struct stat st;
+	unsigned long long h = 14695981039346656037ULL;
+	long pid;
+	int held;
+
+	if (xr_uuid_form(s->name) || xr_record_form(s->name) ||
+	    xr_label_id_shaped(s->name, strlen(s->name)))
+		return 0;
+	session_sock_path(s->name, sock, sizeof sock);
+	if (cmd_query(sock, &ci) != 0)
+		return s->pid = 0;
+	pid = ci.pid;
+	held = !strcmp(ci.state, "held");
+	cmd_info_free(&ci);
+	if (pid <= 0 || held)
+		return s->pid = 0;
+	if (pid != s->pid || stat(s->c.rec, &st) < 0 ||
+	    st.st_ino != s->rst.st_ino || st.st_size != s->rst.st_size ||
+	    st.st_mtime != s->rst.st_mtime)
+	{
+		s->pid = 0;
+		if (claude_find(pid, 1, &s->c) != 1 || !xr_uuid_shaped(s->c.sid) ||
+		    stat(s->c.rec, &s->rst) < 0)
+			return 0;
+		xr_crec_cfg(&s->c, cfg, sizeof cfg);
+		if (!cfg[0] || xr_claude_lookup(cfg, s->c.sid, s->path,
+		                                sizeof s->path, &st, project,
+		                                sizeof project) < 0)
+			return 0;
+		s->pid = pid;
+	}
+	if (stat(s->path, &st) < 0)
+		return s->pid = 0;
+	s->tst = st;
+	h = xq_mix(h, &pid, sizeof pid);
+	h = xq_mix(h, s->c.sid, strlen(s->c.sid));
+	h = xq_mix(h, s->c.cwd, strlen(s->c.cwd) + 1);
+	h = xq_mix(h, &st.st_dev, sizeof st.st_dev);
+	h = xq_mix(h, &st.st_ino, sizeof st.st_ino);
+	h = xq_mix(h, &st.st_size, sizeof st.st_size);
+	h = xq_mix(h, &st.st_mtime, sizeof st.st_mtime);
+	return h | 1;
+}
+
+/* the ms since t0 (us), as the perf line writes it */
+static void
+xq_ms(struct xq_buf *o, long long us)
+{
+	char v[48];
+
+	snprintf(v, sizeof v, "%lld.%lld", us / 1000, us % 1000 / 100);
+	xq_s(o, v);
+}
+
+/* An ask's argv checked: only the one-shot read forms, --json in, one
+** session word. *kind: 0 snapshot, 1 tasks, 2 memory, 3 schedules, the
+** kept ones, else -1. NULL, or the refusal. */
+static const char *
+xq_argv(char **av, int ac, const char **n, int *kind, int *perf)
+{
+	static const char *val[] = { "--ref", "--scope", "--budget-ms",
+	                             "--chapter", "--search", "--since",
+	                             "--limit", NULL };
+	static const char *one[] = { "--json", "--perf", "--tasks", "--memory",
+	                             "--schedules", "--full", "--no-github",
+	                             "--prompts", "--refs", "--questions",
+	                             NULL };
+	int k, j, json = 0, other = 0, blk = 0;
+
+	*n = NULL;
+	*kind = -1;
+	*perf = 0;
+	for (k = 0; k < ac; k++)
+	{
+		for (j = 0; val[j] && strcmp(av[k], val[j]); j++)
+			;
+		if (val[j])
+		{
+			k++;
+			other = 1;
+			continue;
+		}
+		for (j = 0; one[j] && strcmp(av[k], one[j]); j++)
+			;
+		if (one[j])
+		{
+			json |= j == 0;
+			*perf |= j == 1;
+			if (j >= 2 && j <= 4 && !blk)
+				blk = j - 1;
+			else if (j >= 2)
+				other = 1;
+			continue;
+		}
+		if (av[k][0] == '-')
+			return "dch: bad request: --requests takes the one-shot "
+			       "read forms only";
+		if (*n)
+			return "dch: bad request: one session per request";
+		*n = av[k];
+	}
+	if (!json)
+		return "dch: bad request: --json is required";
+	if (!*n)
+		return "dch: bad session";
+	if (!other)
+		*kind = blk;
+	return NULL;
+}
+
+static void
+xq_kid_close(struct xq_kid *q, int i)
+{
+	if (q->fd[i] >= 0)
+		close(q->fd[i]);
+	q->fd[i] = -1;
+}
+
+/* the ask in a fork: xray_main's one-shot, stdout and stderr to pipes */
+static int
+xq_spawn(struct xq_buf *o, long long req, char **av, int ac, int kind,
+         unsigned long long key, const char *n)
+{
+	struct xq_kid *q = NULL;
+	int po[2], pe[2], k, dn;
+
+	for (k = 0; k < XQ_KIDS && !q; k++)
+		if (!xq_kids[k].pid)
+			q = &xq_kids[k];
+	if (!q || pipe(po) < 0)
+		return -1;
+	if (pipe(pe) < 0)
+	{
+		close(po[0]);
+		close(po[1]);
+		return -1;
+	}
+	(void)fflush(NULL);
+	if ((q->pid = fork()) < 0)
+	{
+		q->pid = 0;
+		close(po[0]);
+		close(po[1]);
+		close(pe[0]);
+		close(pe[1]);
+		return -1;
+	}
+	if (q->pid == 0)
+	{
+		for (k = 0; k < XQ_KIDS; k++)
+			if (xq_kids[k].pid && &xq_kids[k] != q)
+			{
+				xq_kid_close(&xq_kids[k], 0);
+				xq_kid_close(&xq_kids[k], 1);
+			}
+		if ((dn = open("/dev/null", O_RDONLY)) >= 0)
+		{
+			(void)dup2(dn, STDIN_FILENO);
+			close(dn);
+		}
+		(void)dup2(po[1], STDOUT_FILENO);
+		(void)dup2(pe[1], STDERR_FILENO);
+		close(po[0]);
+		close(po[1]);
+		close(pe[0]);
+		close(pe[1]);
+		signal(SIGPIPE, SIG_DFL);
+		xr_pf_main = xr_pf_us();	/* exec_ms: the fork's */
+		k = xray_main(ac, av);
+		(void)fflush(NULL);
+		_exit(k);
+	}
+	close(po[1]);
+	close(pe[1]);
+	q->fd[0] = po[0];
+	q->fd[1] = pe[0];
+	q->req = req;
+	q->kind = kind;
+	q->key = key;
+	snprintf(q->name, sizeof q->name, "%s", n);
+	(void)o;
+	return 0;
+}
+
+/* a kid's pipes both shut: its answer, kept when clean */
+static void
+xq_done(struct xq_buf *o, struct xq_kid *q)
+{
+	struct xq_sess *s;
+	struct xq_ent *e;
+	int st = 0, code;
+	char *p;
+	size_t l;
+
+	while (waitpid(q->pid, &st, 0) < 0 && errno == EINTR)
+		;
+	code = WIFEXITED(st) ? WEXITSTATUS(st) : 3;
+	xq_lines(o, q->req, "line", q->out[0].p, q->out[0].n);
+	xq_lines(o, q->req, "stderr", q->out[1].p, q->out[1].n);
+	xq_exit(o, q->req, code, NULL);
+	if (q->kind >= 0 && q->key && !code && !q->out[0].bad &&
+	    !q->out[1].n)
+	{
+		s = xq_sess(q->name);
+		e = &s->e[q->kind];
+		free(e->b);
+		e->b = q->out[0].p;
+		e->n = q->out[0].n;
+		/* the perf line is the ask's, never kept */
+		for (l = 0; l < e->n;)
+		{
+			p = memchr(e->b + l, '\n', e->n - l);
+			if (!strncmp(e->b + l, "{\"schema\":1,\"perf\":", 19))
+			{
+				size_t m = p ? (size_t)(p - e->b) + 1 - l
+				             : e->n - l;
+
+				memmove(e->b + l, e->b + l + m, e->n - l - m);
+				e->n -= m;
+				continue;
+			}
+			l = p ? (size_t)(p - e->b) + 1 : e->n;
+		}
+		e->key = q->key;
+		e->at = now_ms();
+		q->out[0].p = NULL;
+	}
+	free(q->out[0].p);
+	free(q->out[1].p);
+	memset(q, 0, sizeof *q);
+}
+
+/* an answer in process: --perf's line (no fork: exec_ms 0.0), the exit */
+static void
+xq_perf(struct xq_buf *o, long long req, int kind, int perf, long long t0)
+{
+	if (perf)
+	{
+		xq_req(o, req);
+		xq_s(o, "\"line\":{\"schema\":1,\"perf\":{\"exec_ms\":0.0,");
+		xq_s(o, kind ? "\"blocks\":{\"" : "\"snapshot_ms\":");
+		if (kind)
+		{
+			xq_s(o, kind == 1 ? "tasks" : kind == 2 ? "memory"
+			     : "schedules");
+			xq_s(o, "\":");
+		}
+		xq_ms(o, xr_pf_us() - t0);
+		xq_s(o, kind ? "}}}}\n" : "}}}\n");
+	}
+	xq_exit(o, req, 0, NULL);
+}
+
+static void
+xq_sd_free(struct xq_sess *s)
+{
+	xr_claude_free(s->sd);
+	xr_scheds_free(s->ssc);
+	s->sd = NULL;
+	s->ssc = NULL;
+}
+
+/* #869: s's --schedules (a live Claude's, its transcript s->tst) as the
+** one-shot's xr_tasks_file answers it, into e (key): the decode kept in s,
+** else #850's saved one, and the bytes past it, at most XQ_STEP. -1: none
+** usable (none saved, too far behind, truncated, another file, a read
+** failed): the fork answers. */
+static int
+xq_sched(struct xq_sess *s, struct xq_ent *e, unsigned long long key)
+{
+	const struct stat *st = &s->tst;
+	struct xr_sch_state ss;
+	char sock[1100], cwd[PATH_MAX] = "", *b = NULL;
+	uint64_t size = (uint64_t)st->st_size, ino = (uint64_t)st->st_ino;
+	uint64_t at, hl, hh;
+	long long until;
+	size_t n = 0;
+	FILE *f;
+	int fd, r;
+
+	if (size > XR_SCH_WHOLE || getenv("DCH_XRAY_NOPF") ||
+	    (fd = xr_seam_open(s->path, st)) < 0)
+		return -1;
+	session_sock_path(s->name, sock, sizeof sock);
+	xr_st_sock = sock;
+	/* the kept decode: this file still (its inode, the head it read),
+	** not past its end, not far behind */
+	if (s->sd && (ino != s->sino || (at = xr_claude_next(s->sd)) > size ||
+	              size - at > XQ_STEP || xr_sst_head(fd, at, &hl, &hh) ||
+	              hl != s->shl || hh != s->shh))
+		xq_sd_free(s);
+	if (!s->sd && (s->ssc = xr_sst_load(fd, st, &ss)))
+	{
+		if (size - ss.scanned_to <= XQ_STEP && (s->sd = xr_claude_new()))
+		{
+			xr_claude_scheds(s->sd, s->ssc, ino);
+			xr_claude_sched_pf(s->sd);
+			xr_claude_resume(s->sd, &ss);
+			s->sino = ino;
+			s->ssv = ss.scanned_to;
+		}
+		else
+			xq_sd_free(s);
+	}
+	at = s->sd ? xr_claude_next(s->sd) : 0;
+	if (!s->sd || xr_claude_tail(s->sd, fd, at, size) != 0 ||
+	    xr_sst_head(fd, xr_claude_next(s->sd), &s->shl, &s->shh))
+	{
+		xq_sd_free(s);	/* shrunk under the read: the one-shot's */
+		close(fd);
+		xr_st_sock = NULL;
+		return -1;
+	}
+	/* saved for a fork's one-shot and the follow as the one-shot saves
+	** it, but only once it is XQ_STEP behind: a save costs more than a
+	** small tail's decode */
+	if (xr_claude_next(s->sd) - s->ssv > XQ_STEP)
+	{
+		xr_sst_save(fd, st, s->sd, s->ssc);
+		s->ssv = xr_claude_next(s->sd);
+	}
+	close(fd);
+	xr_st_sock = NULL;
+	if (s->c.cwd[0])
+		snprintf(cwd, sizeof cwd, "%s", s->c.cwd);
+	else
+		(void)proc_cwd(s->pid, cwd, sizeof cwd);
+	if (!(f = open_memstream(&b, &n)))
+		return -1;
+	r = xr_scheds_print_durable(f, s->ssc, cwd, s->name, s->c.sid, 0, 1,
+	                            (long long)time(NULL), &until);
+	if (fclose(f) != 0 || r != 0)
+	{
+		free(b);
+		return -1;
+	}
+	free(e->b);
+	e->b = b;
+	e->n = n;
+	e->key = key;
+	e->at = now_ms();
+	return 0;
+}
+
+/* one stdin line */
+static void
+xq_ask(struct xq_buf *o, char *line, size_t len)
+{
+	struct json_parser p;
+	char *av[32], num[24], *store = NULL;
+	const char *n, *why;
+	long long req = -1, t0 = xr_pf_us();
+	int t, a, i, ac = 0, kind, perf;
+	size_t used = 0;
+	unsigned long long key = 0;
+
+	memset(&p, 0, sizeof p);
+	if (len > XQ_LINE_MAX || dch_json_parse(&p, line) != 0 ||
+	    p.tok[0].kind != JSON_OBJECT)
+	{
+		dch_json_free(&p);
+		xq_refuse(o, -1, "dch: bad request");
+		return;
+	}
+	if ((t = dch_json_field(&p, 0, "req")) > 0 &&
+	    p.tok[t].kind == JSON_PRIMITIVE &&
+	    p.tok[t].end - p.tok[t].start < (int)sizeof num)
+	{
+		char *end;
+
+		snprintf(num, sizeof num, "%.*s", p.tok[t].end - p.tok[t].start,
+		         line + p.tok[t].start);
+		req = strtoll(num, &end, 10);
+		if (*end || !isdigit((unsigned char)num[0]) || req < 1 ||
+		    req > 2147483647)
+			req = -1;
+	}
+	a = dch_json_field(&p, 0, "argv");
+	if (req > 0 && a > 0 && p.tok[a].kind == JSON_ARRAY &&
+	    (store = malloc(len + 1)))
+	{
+		for (i = a + 1; i < p.tok[a].next && ac >= 0; i = p.tok[i].next)
+		{
+			if (ac == 31 || p.tok[i].kind != JSON_STRING ||
+			    dch_json_decode(&p, i, store + used, len + 1 - used) != 0)
+				ac = -1;
+			else
+			{
+				av[ac++] = store + used;
+				used += strlen(store + used) + 1;
+			}
+		}
+	}
+	dch_json_free(&p);
+	if (req < 0 || a <= 0 || ac < 0 || !store)
+	{
+		free(store);
+		xq_refuse(o, req, "dch: bad request");
+		return;
+	}
+	av[ac] = NULL;
+	if ((why = xq_argv(av, ac, &n, &kind, &perf)))
+	{
+		xq_refuse(o, req, why);
+		free(store);
+		return;
+	}
+	if (kind >= 0)
+	{
+		struct xq_sess *s = xq_sess(n);
+		struct xq_ent *e = &s->e[kind];
+
+		key = xq_key(s);
+		if (key && e->b && e->key == key &&
+		    ((kind != 1 && kind != 2) || now_ms() - e->at < XQ_TTL_MS))
+		{
+			xq_lines(o, req, "line", e->b, e->n);
+			xq_perf(o, req, kind, perf, t0);
+			free(store);
+			return;
+		}
+		if (kind == 3 && key && xq_sched(s, e, key) == 0)
+		{
+			xq_lines(o, req, "line", e->b, e->n);
+			xq_perf(o, req, kind, perf, t0);
+			free(store);
+			return;
+		}
+	}
+	if (xq_spawn(o, req, av, ac, kind, key, n) < 0)
+	{
+		xq_lines(o, req, "stderr", "dch: X-ray failed on this session",
+		         33);
+		xq_exit(o, req, 3, NULL);
+	}
+	free(store);
+}
+
+static int
+xq_nkids(void)
+{
+	int k, nk = 0;
+
+	for (k = 0; k < XQ_KIDS; k++)
+		nk += xq_kids[k].pid != 0;
+	return nk;
+}
+
+/* in's whole lines, while a kid is free for one */
+static void
+xq_drain(struct xq_buf *in, struct xq_buf *o)
+{
+	char *nl;
+	size_t l;
+
+	while (xq_nkids() < XQ_KIDS && (nl = memchr(in->p, '\n', in->n)))
+	{
+		*nl = '\0';
+		l = (size_t)(nl - in->p);
+		if (l && strspn(in->p, " \t\r") != l)
+			xq_ask(o, in->p, l);
+		memmove(in->p, nl + 1, in->n - l - 1);
+		in->n -= l + 1;
+		xq_put(o);
+	}
+	if (in->n > XQ_LINE_MAX && !memchr(in->p, '\n', in->n))
+	{
+		/* shortcut: its tail reads as one more bad ask */
+		xq_refuse(o, -1, "dch: bad request");
+		in->n = 0;
+	}
+}
+
+static int
+xr_requests_local(void)
+{
+	struct xq_buf in = {0}, o = {0};
+	char buf[65536];
+	int eof = 0, k, i;
+	ssize_t r;
+
+	signal(SIGPIPE, SIG_IGN);
+	xq_s(&o, "{\"schema\":1,\"ready\":{\"local\":true}}\n");
+	for (;;)
+	{
+		struct pollfd pf[1 + 2 * XQ_KIDS];
+		int np = 0;
+
+		if (in.n)
+			xq_drain(&in, &o);
+		xq_put(&o);
+		if (eof && !xq_nkids())
+			break;
+		pf[np].fd = eof || xq_nkids() == XQ_KIDS ? -1 : STDIN_FILENO;
+		pf[np].events = POLLIN;
+		pf[np++].revents = 0;
+		for (k = 0; k < XQ_KIDS; k++)
+			for (i = 0; i < 2; i++)
+			{
+				pf[np].fd = xq_kids[k].pid ? xq_kids[k].fd[i] : -1;
+				pf[np].events = POLLIN;
+				pf[np++].revents = 0;
+			}
+		if (poll(pf, (nfds_t)np, -1) < 0)
+		{
+			if (errno == EINTR)
+				continue;
+			return 3;
+		}
+		for (k = 0; k < XQ_KIDS; k++)
+		{
+			struct xq_kid *q = &xq_kids[k];
+
+			for (i = 0; i < 2; i++)
+				if (q->pid && q->fd[i] >= 0 && pf[1 + 2 * k + i].revents)
+				{
+					if ((r = read(q->fd[i], buf, sizeof buf)) > 0)
+						xq_add(&q->out[i], buf, (size_t)r);
+					else if (r == 0 || (errno != EINTR && errno != EAGAIN))
+						xq_kid_close(q, i);
+				}
+			if (q->pid && q->fd[0] < 0 && q->fd[1] < 0)
+				xq_done(&o, q);
+		}
+		if (!pf[0].revents)
+			continue;
+		if ((r = read(STDIN_FILENO, buf, sizeof buf)) > 0)
+			xq_add(&in, buf, (size_t)r);
+		else if (r == 0 || (errno != EINTR && errno != EAGAIN))
+			eof = 1;	/* an unterminated last line is no ask */
+		if (in.bad)
+			return 3;
+	}
+	free(in.p);
+	free(o.p);
+	return 0;
+}
+
 /* `dch --xray <n> [--json] [--clear|--follow]`, `--ref <text> [--scope
 ** session|project|all] [--full] [--budget-ms <ms>] --json`, `--search <text>
 ** --json` (#297), `--memory --json` (#322) and `--chapter <anchor> --json`
@@ -24146,6 +24927,17 @@ xray_main(int argc, char **argv)
 		fprintf(stderr, "dch: bad usage: --chapter and %s\n",
 		        ref ? "--ref" : clear ? "--clear" : "--follow");
 		return 2;
+	}
+	/* #852: no session, this host's sessions, each ask naming its own */
+	if (requests && !n)
+	{
+		if (!json || argc != 2 || xr_pf.on)
+		{
+			fputs("dch: bad usage: --requests takes host:name and --json, "
+			      "or --json alone\n", stderr);
+			return 2;
+		}
+		return xr_requests_local();
 	}
 	if (!n || !name_ok(n))
 	{
