@@ -22,6 +22,9 @@ its saved state <sock>.schedules.state, over fake transcripts only.
     an agent seen before the resume point known after it; an open call's
     id with a '-' its result writes as \u002d; the state goes with the
     session (dch -k, the agent's exit)
+  - #877 (NIT-XI110): a truncate past the 4 KiB head regrown past the
+    resume point with other rows: the fresh decode's; a pure append still
+    resumes (--perf's bytes are the tail's)
   - #872 (MED-XI103): a Bash call the prefilter skips past a step, its
     result between two queued prompts: paired, the prompts merge; the
     row's chapter is a --json chapter
@@ -305,6 +308,63 @@ def test_open_call(n, path, proj, sp):
     same("#866 an open call's result, a fresh prefiltered read", n)
 
 
+def perf(n):
+    """the one-shot's (rows, perf) with --perf"""
+    r = dch("--xray", n, "--schedules", "--json", "--perf")
+    ls = ref_lines(r.stdout) or [{}]
+    return ([l["schedule"]["id"] for l in ls if "schedule" in l],
+            ([l["perf"] for l in ls if "perf" in l] or [{}])[0])
+
+
+def test_regrow(n, path, proj, sp):
+    """#877 (NIT-XI110): a truncate past the 4 KiB head, regrown past the
+    kept offset with other rows: a fresh decode, not the state's; a pure
+    append still resumes (--perf's bytes: the tail only)"""
+    old = lambda i: [json.dumps(o) for o in xs.cron(
+        B + 10 + i, "tu_o%d" % i, "01d0%04d" % i, "old %d" % i, True,
+        nxt=xs.NOW + 600)]
+    new = lambda i: [json.dumps(o) for o in xs.cron(
+        B + 40 + i, "tu_n%d" % i, "0e10%04d" % i, "new %d" % i, True,
+        nxt=xs.NOW + 600)]
+    L = [json.dumps(xs.ask(B, "p" * 6000, proj))] + noise(B + 1, 1)
+    keep = sum(len(l) + 1 for l in L)
+    for i in range(4):
+        L += old(i)
+    put_new(path, L)
+    if os.path.exists(sp):
+        os.unlink(sp)
+    xs.scheds(n)
+    size0 = os.path.getsize(path)
+    check("#877: a state saved, the cut past the head's 4 KiB",
+          os.path.exists(sp) and 4096 < keep < size0, (keep, size0))
+    with open(path, "r+b") as f:
+        f.truncate(keep)
+    M = []
+    for i in range(3):
+        M += new(i)
+    k = 2
+    while keep + sum(len(l) + 1 for l in M) <= size0:
+        M += noise(B + 50 + k, k)
+        k += 1
+    put(path, M, "a")
+    a = same("#877 truncated past the head, regrown past the offset", n)
+    ids = [r["id"] for r in a[2] if r]
+    check("#877: the cut rows gone, the new rows there",
+          ids == ["0e10%04d" % i for i in range(3)], ids)
+    os.unlink(sp)
+    fr = xs.scheds(n)
+    check("#877: == a fresh decode (no state)", fr[5] == a[5], (fr[5], a[5]))
+    # a pure append resumes: --perf's bytes are the appended ones only
+    xs.scheds(n)
+    size1 = os.path.getsize(path)
+    put(path, new(7), "a")
+    ids, p = perf(n)
+    b = xs.scheds(n, env=NOPF)
+    check("#877: an append resumes (bytes: the tail), the unfiltered rows",
+          p.get("bytes") == os.path.getsize(path) - size1 and
+          ids == [r["id"] for r in b[2] if r], (p, ids, b[5]))
+
+
 def test_gone():
     """#859 (LOW-XI94): <sock>.schedules.state goes with its session"""
     for how in ("-k", "exit"):
@@ -447,6 +507,7 @@ def test_state():
         test_sidechain(n, path, proj, sp)
         test_open_call(n, path, proj, sp)
         test_pend_order(n, path, proj, sp)
+        test_regrow(n, path, proj, sp)
     finally:
         dch("-k", n)
 

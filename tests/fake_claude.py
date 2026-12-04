@@ -204,6 +204,10 @@ exit_up = []         # /exit's "Background work is running" prompt, its work
 # opens nothing (a busy turn queues it), "hints": false leaves the list's
 # "Esc to close" hints row out, "stuck": true ignores Up and Down, "below":
 # rows painted under the dialog only while it is open}.
+# XI112: "idle_after": [event, ms] ends a busy turn (as "busy": false would)
+# ms after the first such event of a drive: "key" (any byte read), "tasks"
+# (the dialog opened) or "down" (a Down in the list).
+# XI113: "nospace": true, a detail pane ignores Space and Enter.
 # 2.1.332's list: sections apart by a blank line, bare headings ("Shells" only
 # beside other kinds, "Background agents", "Completed"; none for main and for
 # a "history" row, "Earlier in this session (N)").
@@ -241,6 +245,28 @@ vagent = None        # the agent id the main view shows, None main
 dlg = None           # None, "list" or "detail"
 dfocus, ddet, dopen = 0, None, 0.0
 pfoc, pcur = 0, 0    # #871: 0 composer, 1 footer, 2 rows; the focused row
+idle_at = None       # XI112: when "idle_after" ends the busy turn
+
+
+def idle_arm(ev):
+    """XI112: start the "idle_after" clock on its event, once, while busy."""
+    global idle_at
+    k = ctl().get("idle_after")
+    if idle_at is None and k and k[0] == ev and status == "busy":
+        idle_at = time.time() + k[1] / 1000.0
+        log(ev="idle_arm", text=ev)
+
+
+def pane_cols():
+    try:
+        return os.get_terminal_size(0).columns
+    except OSError:
+        return 80
+
+
+def label_rule(lab):
+    """2.1.332's titled rule, "──── <label> ─", the pane's width (XI114)."""
+    return "\u2500" * max(pane_cols() - len(lab) - 3, 4) + " %s \u2500" % lab
 
 
 def tasks():
@@ -388,10 +414,7 @@ def tasks_paint():
     the same frame titled with the task's label."""
     rows = drows()
     hints = (tasks() or {}).get("hints", True)
-    try:
-        cols = os.get_terminal_size(0).columns
-    except OSError:
-        cols = 80
+    cols = pane_cols()
 
     def wrap(h):
         """#831: a hints row word-wrapped at the pane's width less 4."""
@@ -401,7 +424,7 @@ def tasks_paint():
     if dlg == "detail":
         r = rows[ddet] if ddet is not None and ddet < len(rows) else {}
         ag = r.get("kind", "agent") == "agent"
-        return ["\u2594" * 60, " " + r.get("label", "?"),
+        return ["\u2594" * cols, " " + r.get("label", "?"),
                 " general-purpose \u00b7 3s" if ag else " running", "",
                 " Prompt", "  p", ""] + (wrap(
                 "\u2190 to go back \u00b7 x to stop \u00b7 " +
@@ -409,7 +432,7 @@ def tasks_paint():
                 "Enter/Space to close \u00b7 Esc to close") if hints else [])
     width = cols - 2 - 3
     cells = row_cells(rows, width)
-    out = ["\u2594" * 60, " Background", " %d active" % len(rows), ""]
+    out = ["\u2594" * cols, " Background", " %d active" % len(rows), ""]
     kinds = set(r.get("kind", "agent") for r in rows) - {"main", "history"}
     heads = {"shell": "Shells" if len(kinds) > 1 else None,
              "agent": "Background agents", "completed": "Completed"}
@@ -440,6 +463,7 @@ def tasks_open():
     if vagent is None and len(rows) == 1 and rows[0].get("kind") != "main":
         dlg, ddet = "detail", 0
     log(ev="tasks_open", text=dlg)
+    idle_arm("tasks")
 
 
 def tasks_close(why):
@@ -474,7 +498,7 @@ def tasks_key(k):
         r = rows[ddet] if ddet is not None and ddet < len(rows) else {}
         if k == b"f":
             tasks_take(r)
-        elif k in (b" ", b"\r"):
+        elif k in (b" ", b"\r") and not (tasks() or {}).get("nospace"):
             tasks_close("space")
         elif k == b"\x1b":
             log(ev="esc", text="detail", vagent=vagent)
@@ -490,6 +514,7 @@ def tasks_key(k):
         dfocus = max(dfocus - 1, 0)
     elif k == "down":
         dfocus = min(dfocus + 1, len(rows) - 1)
+        idle_arm("down")
     elif k == b"\x1b":
         log(ev="esc", text="list", vagent=vagent)
         tasks_close("esc")
@@ -658,7 +683,7 @@ def paint(c):
             comp = "❯ \033[0m\033[2mTry \"fix the tests\"\033[0m"
         top = rule
         if c.get("name"):
-            top = "─" * 50 + " %s ─" % c["name"]
+            top = label_rule(c["name"])
         if vagent is not None:
             # 2.1.332 (#796): the viewed subagent's description takes the
             # rule's label (the session title's place), "──── <desc> ─"
@@ -668,7 +693,7 @@ def paint(c):
             vc = (tasks() or {}).get("vcut")
             if vc and len(lab) > vc:
                 lab = lab[:vc] + "\u2026"
-            top = "─" * 50 + " %s ─" % lab
+            top = label_rule(lab)
         if torn(c):
             n = out.write(("\033[H\033[2J" + "\r\n".join(rows)).encode())
             out.flush()
@@ -836,6 +861,7 @@ while True:
         if tasks() is not None:
             for bt in chunk:
                 log(ev="byte", text="%02x" % bt, view=vagent, dlg=dlg)
+        idle_arm("key")
         while buf:
             if buf.startswith(b"\033["):          # paste marker / key
                 end = 2
@@ -927,6 +953,8 @@ while True:
             elif ch >= b" ":
                 draft += ch.decode("latin-1")
     now = time.time()
+    if idle_at is not None and now >= idle_at:
+        c["busy"] = False       # XI112: the turn ended mid-drive
     if c.get("busy") and status != "busy":
         set_status("busy")
         turn_end = float("inf")

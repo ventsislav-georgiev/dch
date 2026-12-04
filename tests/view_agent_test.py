@@ -21,6 +21,9 @@ the reads (f on it, not Esc), DCH_NO_DETECT, and the text-mode shape.
 column cut at 50), a reply's "Background" line above a busy line, only a
 line's top-level "version" (C1, C2), descriptions over 200 bytes shown
 whole (ASCII, CJK), a shell row equal to the description.
+#879 (QA 1.275.0): a busy turn that ends mid-drive (0.1, 0.5, 1 s in,
+between two Downs, in a detail pane: switched; a refusal then: closed),
+a Space the detail pane ignores (dialog_open), list and pane at 56-80 columns.
 Every row: no Ctrl-C (03) and no x (78) byte after /tasks, Esc only where
 the close rule allows it and never while the fake views an agent. On
 dch-lite: every Claude row is refused no_screen, nothing typed.
@@ -836,6 +839,74 @@ def main():
                   rc == 0 and is_(o, "switched") and views(ev) == ["w3"],
                   (rc, o, views(ev)))
             safe("#831 wrapped list " + sz, ev)
+        # XI112: the busy turn ends mid-drive; 2.1.332 then paints the mode
+        # row under the open dialog again: still read, switched
+        TW = {"version": V, "agents": [ag("e1", "First helper"),
+                                       ag("e2", "Second helper"),
+                                       ag("e3", "Third helper")],
+              "rows": [row("First helper", "e1"), row("Second helper", "e2"),
+                       row("Third helper", "e3")]}
+        for i, (ev_, ms) in enumerate((("key", 100), ("key", 500),
+                                       ("key", 1000), ("down", 0))):
+            n = sess("xe%d" % i, TW, busy=True, idle_after=[ev_, ms])
+            rc, o, ev = view(n, "e3")
+            check("XI112: busy list drive, the turn ends %s %d ms: switched"
+                  % ("into the drive" if ev_ == "key" else
+                     "between two Downs", ms),
+                  rc == 0 and is_(o, "switched") and views(ev) == ["e3"] and
+                  [e for e in ev if e["ev"] == "idle_arm"], (rc, o, views(ev)))
+            safe("XI112 %s %d" % (ev_, ms), ev)
+        for i, (ev_, ms) in enumerate((("key", 100), ("tasks", 0))):
+            n = sess("xd%d" % i, {"version": V,
+                                  "agents": [ag("e4", "Only agent")],
+                                  "rows": [row("Only agent", "e4")]},
+                     busy=True, idle_after=[ev_, ms])
+            rc, o, ev = view(n, "e4")
+            check("XI112: busy detail-pane drive, the turn ends (%s %d ms): "
+                  "switched" % (ev_, ms), rc == 0 and is_(o, "switched") and
+                  views(ev) == ["e4"] and
+                  [e["text"] for e in ev if e["ev"] == "tasks_open"] ==
+                  ["detail"], (rc, o, views(ev)))
+            safe("XI112 detail %s" % ev_, ev)
+        # a refusal after /tasks while the turn ends: the list closed by Esc
+        n = sess("xr", dict(BZ, version=V), busy=True, idle_after=["key", 300])
+        rc, o, ev = view(n, "i0")
+        check("XI112: not_listed as the turn ends: the list closed by Esc",
+              rc == 1 and is_(o, "refused", "not_listed") and
+              views(ev) == [] and [e["text"] for e in ev
+                                   if e["ev"] == "tasks_close"] == ["esc"],
+              (rc, o, ev[-4:]))
+        safe("XI112 refusal", ev, escs=1)
+        # XI113: a detail pane that ignores the close rule's Space: said
+        n = sess("xs", {"version": V, "nospace": True,
+                        "agents": [ag("e6", "Only agent"), ag("e7", "Other")],
+                        "rows": [row("Only agent", "e6")]})
+        rc, o, ev = view(n, "e7")
+        check("XI113: Space left the detail pane open: not_listed, "
+              "dialog_open", rc == 1 and is_(o, "refused", "not_listed") and
+              o["detail"].endswith("; dialog_open") and views(ev) == [],
+              (rc, o))
+        safe("XI113", ev)
+        # XI114: the fake's rules at the pane's width; every width switches
+        for cols in (56, 60, 64, 72, 80):
+            for b in (True, False):
+                n = sess("xc%d%s" % (cols, "b" if b else "i"), TW, busy=b,
+                         size="%dx30" % cols)
+                rc, o, ev = view(n, "e2")
+                check("XI114: %d columns, %s list: switched" % (
+                      cols, "busy" if b else "idle"), rc == 0 and
+                      is_(o, "switched") and views(ev) == ["e2"],
+                      (rc, o, views(ev)))
+                safe("XI114 list %d %s" % (cols, b), ev)
+            n = sess("xp%d" % cols, {"version": V,
+                                     "agents": [ag("e5", "Only agent")],
+                                     "rows": [row("Only agent", "e5")]},
+                     busy=True, size="%dx30" % cols)
+            rc, o, ev = view(n, "e5")
+            check("XI114: %d columns, busy detail pane: switched" % cols,
+                  rc == 0 and is_(o, "switched") and views(ev) == ["e5"],
+                  (rc, o, views(ev)))
+            safe("XI114 detail %d" % cols, ev)
         # another version: busy stays the refusal, before any key
         n = sess("bv", dict(BZ, version="2.1.300"), busy=True)
         rc, o, ev = view(n, "i1")

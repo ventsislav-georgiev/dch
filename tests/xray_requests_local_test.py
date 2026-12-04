@@ -10,7 +10,9 @@ asks on stdin, answers on stdout, on a fake Claude and a fixture transcript.
   - an append to the transcript: the next answer is the new one-shot's
   - #869: --schedules after appends reads the new tail in the reader (well
     under a cold ask's ms), the one-shot's answer; a truncation, an in-place
-    rewrite or a replaced file: a fresh read, the one-shot's answer
+    rewrite or a replaced file: a fresh read, the one-shot's answer;
+    #877 (NIT-XI110): a truncate past the 4 KiB head regrown past the kept
+    offset too, and an append after it still read in the reader
   - XI106: --schedules follows the clock (a cron expiring while warm) and
     the durable file (rewritten, lastFiredAt) as the one-shot does
   - XI107: a kept snapshot's other_projects after its 10 s
@@ -237,11 +239,59 @@ def test_requests():
             f.write("".join(json.dumps(o) + "\n" for o in cron(8)))
         sched_same("the replacement grown")
 
+        # #877 (NIT-XI110): truncated past the head's 4 KiB, regrown past
+        # the kept offset with other rows: a fresh read, not the kept one
+        def sched_ids(what):
+            nonlocal req
+            req += 1
+            out, err, end, _ = rd.ask(req, [n, "--schedules", "--json",
+                                            "--perf"])
+            pf = [json.loads(l)["perf"] for l in out if '"perf"' in l]
+            return [json.loads(l)["schedule"]["id"] for l in out
+                    if '"schedule"' in l], pf[0] if pf else {}
+
+        head = [{"type": "user", "cwd": proj, "timestamp": ts(NOW),
+                 "message": {"content": "h" * 6000}}]
+        write(tp, head + cron(10))
+        keep = os.path.getsize(tp)
+        sched_same("#877 a long head")
+        with open(tp, "a") as f:
+            f.write("".join(json.dumps(o) + "\n"
+                            for i in (11, 12, 13) for o in cron(i)))
+        sched_same("#877 grown, the kept decode")
+        size0 = os.path.getsize(tp)
+        with open(tp, "r+b") as f:
+            f.truncate(keep)
+        with open(tp, "a") as f:
+            k = 20
+            while os.path.getsize(tp) <= size0:
+                f.write("".join(json.dumps(o) + "\n" for o in cron(k)))
+                f.flush()
+                k += 1
+        got, _ = sched_ids("#877 regrown")
+        sched_same("#877 truncated past the head, regrown past the offset")
+        check("#877: the reader's rows are the regrown file's",
+              got == ["eeee00010"] + ["eeee000%d" % i
+                                      for i in range(20, k)], got)
+        # a pure append still reads in the reader (no fork: no resolve_ms)
+        with open(tp, "a") as f:
+            f.write("".join(json.dumps(o) + "\n" for o in cron(40)))
+        got, pf = sched_ids("#877 appended")
+        check("#877: an append after it resumes in the reader",
+              pf and "resolve_ms" not in pf and "eeee00040" in got,
+              (pf, got))
+        sched_same("#877 appended")
+        write(tp + ".new", objs + cron(7) + cron(8))	# the file before #877's
+        os.replace(tp + ".new", tp)
+        sched_same("#877 the earlier file back")
+
         # XI106: --schedules is printed again on each ask, so a kept one
         # follows the clock and <cwd>/.claude/scheduled_tasks.json as the
-        # one-shot does. A recurring cron that expires 2 s from now
-        # (created 7 d before that) and a durable one the file lists.
-        exp = int(time.time()) + 2
+        # one-shot does. A recurring cron that expires 8 s from now
+        # (created 7 d before that) and a durable one the file lists. 8 s:
+        # the spawn below lands well before it on a slow runner (XI116),
+        # and the 10 s TTL wait after it is the longer one anyway.
+        exp = int(time.time()) + 8
         with open(tp, "a") as f:
             f.write("".join(json.dumps(o) + "\n" for o in [
                 {"type": "assistant", "timestamp": ts(exp - 7 * 86400),
@@ -372,6 +422,29 @@ def test_requests():
                   not out and err and end == {"req": req if rq else None,
                                               "exit": 2, "why": "refused"},
                   (out, err, end))
+        # XI109: asks the one-shot refuses: the reader answers as it does,
+        # cold (first) and warm (after the session is kept)
+        for rnd in ("cold", "warm"):
+            if rnd == "warm":
+                req += 1
+                rd.ask(req, [n, "--schedules", "--json"])
+            for av in (["./r2", "--schedules", "--json"],
+                       ["./r2", "--json"], ["a/b", "--tasks", "--json"],
+                       [n, "--json", "--json"], [n, "--json", "--perf",
+                                                 "--perf"],
+                       [n, "--schedules", "--schedules", "--json"],
+                       [n, "--tasks", "--tasks", "--json"]):
+                req += 1
+                out, err, end, ms = rd.ask(req, av)
+                one = dch("--xray", *av)
+                check("XI109 %s %s: the one-shot's stdout, stderr, exit"
+                      % (rnd, av),
+                      out == one.stdout.splitlines() and
+                      err == one.stderr.splitlines() and
+                      end and end["exit"] == one.returncode,
+                      (out, err, end, one.stdout, one.stderr,
+                       one.returncode))
+
         req += 1
         out, err, end, ms = rd.ask(req, ["nosuch", "--json"])
         check("no such session: the one-shot's stderr and exit 1",
@@ -386,6 +459,29 @@ def test_requests():
         rc = rd.p.wait(timeout=10)
         check("EOF on stdin: exit 0", rc == 0, rc)
         rd = None
+
+        # XI111: an unterminated last line is one more ask
+        for what, ask, code in (("valid", {"req": 901, "argv": [n,
+                                 "--schedules", "--json"]}, 0),
+                                ("bad", {"req": 902, "argv": 5}, 2)):
+            rd = Reader()
+            rd.p.stdin.write(json.dumps(ask).encode())
+            rd.p.stdin.close()
+            ls = []
+            while True:
+                l = rd.line()
+                if l is None:
+                    break
+                ls.append(json.loads(l))
+                if "exit" in ls[-1]:
+                    break
+            end = ls[-1] if ls else {}
+            check("no trailing newline, %s ask: answered, exit %d" %
+                  (what, code), end.get("exit") == code and
+                  end.get("req") == ask["req"], ls)
+            check("no trailing newline, %s ask: reader exits 0" % what,
+                  rd.p.wait(timeout=10) == 0)
+            rd = None
     finally:
         if rd:
             rd.p.kill()

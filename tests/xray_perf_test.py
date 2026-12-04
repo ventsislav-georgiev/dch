@@ -77,7 +77,7 @@ def test_perf():
         os.makedirs(pdir, exist_ok=True)
         tp = os.path.join(pdir, sid + ".jsonl")
         objs = [{"type": "user", "cwd": proj, "timestamp": ts(NOW),
-                 "message": {"content": "jobs"}},
+                 "message": {"content": "jobs, see #831"}},
                 {"type": "assistant", "timestamp": ts(NOW), "message": {
                     "content": [{"type": "tool_use", "id": "tu1",
                                  "name": "CronCreate",
@@ -144,6 +144,24 @@ def test_perf():
               "snapshot" not in got[-1] and p.get("bytes") == size and
               p["exec_ms"] <= p["resolve_ms"] <= p["load_ms"] <=
               p["snapshot_ms"] and "blocks" not in p, (got[-1:], p))
+
+        # #874 (XI105): every form that reads the transcript stamps load_ms
+        # and bytes; --schedules without its state reads the whole file
+        nopf = dict(ENV, DCH_XRAY_NOPF="1")
+        anchor = (xray(n, "--json")[1]["chapters"][-1])["anchor"]
+        for form, fenv in ((["--tasks"], None), (["--search", "fixture"], None),
+                           (["--chapter", anchor], None),
+                           (["--since", "1d"], None),
+                           (["--ref", "#831", "--scope", "session"], None),
+                           (["--schedules"], nopf)):
+            r = dch("--xray", n, *form, "--json", "--perf", env=fenv)
+            p = (perf_of(lines(r)) or [{}])[0]
+            check("%s --perf: load_ms and bytes %s" % (form[0], p.get("bytes")),
+                  "load_ms" in p and 0 < p.get("bytes", 0) <= size,
+                  (r.returncode, r.stdout[-300:], r.stderr))
+            if form[0] in ("--tasks", "--schedules"):
+                check("%s bytes is the whole fixture" % form[0],
+                      p.get("bytes") == size, (p, size))
 
         r = dch("--xray", n, "--perf")
         check("--perf without --json: bad usage", r.returncode == 2 and
