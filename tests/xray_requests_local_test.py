@@ -11,6 +11,10 @@ asks on stdin, answers on stdout, on a fake Claude and a fixture transcript.
   - #869: --schedules after appends reads the new tail in the reader (well
     under a cold ask's ms), the one-shot's answer; a truncation, an in-place
     rewrite or a replaced file: a fresh read, the one-shot's answer
+  - XI106: --schedules follows the clock (a cron expiring while warm) and
+    the durable file (rewritten, lastFiredAt) as the one-shot does
+  - XI107: a kept snapshot's other_projects after its 10 s
+  - XI108: a same-size rewrite in the same second (ns mtime)
   - a bad ask: refused with its id, the loop goes on
   - end of stdin: exit 0
 
@@ -233,6 +237,129 @@ def test_requests():
             f.write("".join(json.dumps(o) + "\n" for o in cron(8)))
         sched_same("the replacement grown")
 
+        # XI106: --schedules is printed again on each ask, so a kept one
+        # follows the clock and <cwd>/.claude/scheduled_tasks.json as the
+        # one-shot does. A recurring cron that expires 2 s from now
+        # (created 7 d before that) and a durable one the file lists.
+        exp = int(time.time()) + 2
+        with open(tp, "a") as f:
+            f.write("".join(json.dumps(o) + "\n" for o in [
+                {"type": "assistant", "timestamp": ts(exp - 7 * 86400),
+                 "message": {"content": [{"type": "tool_use", "id": "tx1",
+                             "name": "CronCreate", "input": {
+                                 "cron": "*/7 * * * *", "prompt": "ages",
+                                 "recurring": True}}]}},
+                {"type": "user", "timestamp": ts(exp - 7 * 86400),
+                 "toolUseResult": {"id": "abcd0001", "humanSchedule": "x",
+                                   "recurring": True, "durable": False},
+                 "message": {"content": [{"type": "tool_result",
+                                          "tool_use_id": "tx1",
+                                          "content": "ok"}]}},
+                {"type": "assistant", "timestamp": ts(NOW - 60),
+                 "message": {"content": [{"type": "tool_use", "id": "td1",
+                             "name": "CronCreate", "input": {
+                                 "cron": "*/10 * * * *", "prompt": "durable",
+                                 "recurring": True, "durable": True}}]}},
+                {"type": "user", "timestamp": ts(NOW - 60),
+                 "toolUseResult": {"id": "dddd0001", "humanSchedule": "x",
+                                   "recurring": True, "durable": True},
+                 "message": {"content": [{"type": "tool_result",
+                                          "tool_use_id": "td1",
+                                          "content": "ok"}]}}]))
+        os.makedirs(os.path.join(proj, ".claude"), exist_ok=True)
+        dfile = os.path.join(proj, ".claude", "scheduled_tasks.json")
+        task = {"id": "dddd0001", "cron": "*/10 * * * *", "prompt": "durable",
+                "createdAt": (NOW - 60) * 1000, "recurring": True}
+
+        def durable(tasks):
+            with open(dfile, "w") as f:
+                f.write(json.dumps({"tasks": tasks}))
+
+        def rows(what):
+            """the reader's schedules == the one-shot's: {id: row}"""
+            nonlocal req
+            req += 1
+            out, err, end, _ = rd.ask(req, [n, "--schedules", "--json"])
+            one = dch("--xray", n, "--schedules", "--json").stdout
+            check("%s: the one-shot's schedules" % what,
+                  out == one.splitlines() and not err and end["exit"] == 0,
+                  (out, one, err, end))
+            return {o["schedule"]["id"]: o["schedule"] for o in
+                    map(json.loads, out) if "schedule" in o}
+
+        durable([task])
+
+        # XI107: the kept snapshot lives 10 s at most (other_projects counts
+        # other sessions): kept now, another project's session started, then
+        # (after the schedules rows) asked past the 10 s
+        req += 1
+        out0 = rd.ask(req, [n, "--json"])[0]
+        kept_at = time.time()
+        oth0 = json.loads(out0[0]).get("other_projects")
+        proj2 = os.path.realpath(os.path.join(T, "proj2"))
+        os.makedirs(proj2, exist_ok=True)
+        had2 = set(os.listdir(sdir))
+        r = subprocess.run([DCH, "--spawn", n + "2", "--size", "80x24",
+                            "--cwd", proj2, "claude"], capture_output=True,
+                           text=True, timeout=30, env=env)
+        check("another project's claude spawned", r.returncode == 0, r.stderr)
+        rec2 = wait_for(lambda: [f for f in os.listdir(sdir)
+                                 if f.endswith(".json") and f not in had2], 10)
+        sid2 = json.load(open(os.path.join(sdir, rec2[0])))["sessionId"]
+        pdir2 = os.path.join(HOME, ".claude", "projects", key(proj2))
+        os.makedirs(pdir2, exist_ok=True)
+        with open(os.path.join(pdir2, sid2 + ".jsonl"), "w") as f:
+            f.write(json.dumps(objs[0]).replace(proj, proj2) + "\n")
+
+        v = [rows("warm, the durable cron listed") for _ in range(2)][1]
+        check("both crons pending while warm",
+              v.get("abcd0001", {}).get("status") == "pending" and
+              v.get("dddd0001", {}).get("status") == "pending", v)
+        durable([])
+        v = rows("the durable file rewritten without it")
+        check("the durable cron the file dropped: ended",
+              v.get("dddd0001", {}).get("status") == "ended", v)
+        durable([dict(task, lastFiredAt=(int(time.time()) - 5) * 1000)])
+        v = rows("the durable file's lastFiredAt written")
+        check("its last_fired: the file's",
+              v.get("dddd0001", {}).get("last_fired") not in (None, ""), v)
+        time.sleep(max(0, exp + 0.3 - time.time()))
+        v = rows("a cron past its 7 days while warm")
+        check("the aged cron: expired",
+              v.get("abcd0001", {}).get("status") == "expired", v)
+
+        time.sleep(max(0, kept_at + 10.3 - time.time()))
+        req += 1
+        out = rd.ask(req, [n, "--json"])[0]
+        one = dch("--xray", n, "--json").stdout
+        check("other_projects past the 10 s: the one-shot's snapshot",
+              out == one.splitlines(), (out, one))
+        check("another project's session counted",
+              json.loads(out[0]).get("other_projects") == (oth0 or 0) + 1,
+              (oth0, out[0][:300]))
+
+        # XI108: a same-size rewrite within the same second (ns mtime)
+        b0 = open(tp, "rb").read()
+        sec = int(time.time()) * 10 ** 9
+        outs = []
+        for i, (title, cr) in enumerate(((b"jobX", b"*/12"),
+                                         (b"jobY", b"*/13"))):
+            with open(tp, "r+b") as f:
+                f.write(b0.replace(b'"content": "jobs"', b'"content": "' +
+                                   title + b'"', 1)
+                        .replace(b"*/10", cr, 1))
+            os.utime(tp, ns=(sec + 1000 * (i + 1), sec + 1000 * (i + 1)))
+            for fm in ([], ["--schedules"]):
+                req += 1
+                out = rd.ask(req, [n] + fm + ["--json"])[0]
+                one = dch("--xray", n, *fm, "--json").stdout
+                outs.append(out)
+                check("same size, same second, write %d, %s: the one-shot's"
+                      % (i + 1, " ".join(fm) or "snapshot"),
+                      out == one.splitlines(), (out, one))
+        check("the two writes answer differently", outs[0] != outs[2] and
+              outs[1] != outs[3], outs)
+
         # bad asks: refused with the id, the loop goes on
         for raw, rq in (('{"req":%d,"argv":"x"}', 1),
                         ('{"req":%d,"argv":["%s","--follow","--json"]}', 2),
@@ -264,6 +391,7 @@ def test_requests():
             rd.p.kill()
             rd.p.wait()
         dch("-k", n)
+        dch("-k", n + "2")
 
 
 def main():

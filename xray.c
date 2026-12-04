@@ -6870,6 +6870,11 @@ tool_use(struct xr_claude *d, const char *agent, const char *id, int quiet)
 	{
 		if (!(c = strdup(id)))
 			return;
+		if (d->npend >= XR_PENDING + 1)	/* #873: never past the array */
+		{
+			free(c);
+			return;
+		}
 		k = d->npend++;
 		d->pend[k].id = c;
 	}
@@ -18086,6 +18091,7 @@ xr_scheds_unpack(const char *b, size_t len, struct xr_sch_state *st)
 	struct xr_scheds *s;
 	uint64_t n, no, nt;
 	size_t r, h;
+	int i;
 
 	if (len < 8 || memcmp(b, "dch-schs", 8) || sld_u(&u) != XR_SST_VER ||
 	    !(s = xr_scheds_new()))
@@ -18144,6 +18150,15 @@ xr_scheds_unpack(const char *b, size_t len, struct xr_sch_state *st)
 			s->nord++;
 		else
 			u.err = 1;
+	/* #873: every open call is in the order (tool_use trims by it) */
+	for (i = 0; i < s->npend && !u.err; i++)
+	{
+		int j;
+
+		for (j = 0; j < s->nord && strcmp(s->ord[j], s->pend[i].id); j++)
+			;
+		u.err = j == s->nord;
+	}
 	if (u.err || n > XR_SCHEDS || no > XR_PENDING || st->hlen > 4096 ||
 	    st->hlen > st->scanned_to ||
 	    (n && !(s->v = calloc((size_t)n, sizeof *s->v))))

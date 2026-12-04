@@ -329,6 +329,37 @@ def test_gone():
         dch("-k", n)
 
 
+def test_pend_order(n, path, proj, sp):
+    """#873 (LOW-XI104): a state with more open calls than its order is
+    refused; resumed, it must not overrun the decoder's open-call array"""
+    ids = ["toolu_%04d" % i for i in range(256)]
+    L = [json.dumps(xs.ask(B, "p1", proj))]
+    for i, k in enumerate(ids):
+        L.append(json.dumps(xs.cron(B + 2 + i, k, "%08x" % (0x1000 + i),
+                                    "open %d" % i, True,
+                                    nxt=xs.NOW + 600)[0]))
+    put_new(path, L)
+    if os.path.exists(sp):
+        os.unlink(sp)
+    xs.scheds(n)
+    good = open(sp, "rb").read()
+    at = good.index(ids[0].encode(), good.index(ids[0].encode()) + 10) - 16
+    one = 8 + len(ids[0])
+    ok = (good[at:at + 8] == (256).to_bytes(8, sys.byteorder) and
+          good[at + 8 + 255 * one:at + 8 + 256 * one].endswith(
+              ids[255].encode()))
+    check("#873: the state's order found", ok, good[at:at + 8])
+    with open(sp, "wb") as f:
+        f.write(good[:at] + (0).to_bytes(8, sys.byteorder) +
+                good[at + 8 + 256 * one:])
+    # past the array's 257 slots, so an unbounded append shows
+    put(path, [json.dumps(xs.cron(B + 400 + i, "toolu_x%d" % i,
+                                  "%08x" % (0x2000 + i), "new", True,
+                                  nxt=xs.NOW + 600)[0])
+               for i in range(300)], "a")
+    same("#873 more open calls than the order, ignored", n)
+
+
 def test_state():
     n = "xp-live"
     path, proj = spawn(n)
@@ -415,6 +446,7 @@ def test_state():
         miss("a state past the file's end")
         test_sidechain(n, path, proj, sp)
         test_open_call(n, path, proj, sp)
+        test_pend_order(n, path, proj, sp)
     finally:
         dch("-k", n)
 
