@@ -10757,8 +10757,9 @@ squeeze(const char *s, size_t n, size_t cap)
 	if (!o)
 		return NULL;
 	for (i = 0; i < n && k < cap; i++)
-		if (strncmp(s + i, "\xc2\xa0", 2) == 0)
-			i++;
+		if (i + 1 < n && (unsigned char)s[i] == 0xc2 &&
+		    (unsigned char)s[i + 1] == 0xa0)
+			i++;	/* an NBSP, never read past n */
 		else if (s[i] != ' ' && s[i] != '\n' && s[i] != '\t')
 			o[k++] = s[i];
 	o[k] = '\0';
