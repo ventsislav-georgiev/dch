@@ -272,6 +272,17 @@ def test_follow_claude():
               s[0]["snapshot"]["session_id"] == sid3 and
               [c["title"] for c in s[0]["snapshot"]["chapters"]] ==
               ["cleared ask #16"], (early, fl.objs(k4)))
+        # #851: other_projects is counted once per stream (a child at the
+        # start): the rotations' reads fork no new counter, none is left
+        time.sleep(0.5)
+        # ps, not pgrep: macOS pgrep skips a zombie (an unreaped child)
+        ps = subprocess.run(["ps", "-A", "-o", "pid=,ppid="],
+                            capture_output=True, text=True).stdout
+        kids = [l.split()[0] for l in ps.splitlines()
+                if len(l.split()) == 2 and l.split()[1] == str(fl.p.pid)]
+        check("follow: after three rotations no child of the follow is "
+              "left (no counter forked again, none unreaped)", kids == [],
+              kids)
 
         # the reader leaves: exit 0 at once, idle
         rd, wr = os.pipe()

@@ -22629,8 +22629,9 @@ xf_cl_free(struct xf_cl *s)
 	s->fd = -1;
 }
 
-/* xf_others' count, counted ahead in a child (#851): its pipe and pid,
-** -1 none */
+/* xf_others' count, once per stream (-1 not yet), and the child counting
+** it ahead (#851): its pipe and pid, -1 none */
+static long long xf_oth_n = -1;
 static int xf_oth_fd = -1;
 static pid_t xf_oth_pid = -1;
 
@@ -22643,7 +22644,8 @@ xf_others_ahead(const char *self, const char *project, int conn)
 {
 	int p[2];
 
-	if (!project[0] || xf_oth_fd >= 0 || pipe(p) < 0)
+	/* counted, or being counted: a rotation's read: again forks none */
+	if (!project[0] || xf_oth_n >= 0 || xf_oth_fd >= 0 || pipe(p) < 0)
 		return;
 	(void)fcntl(p[0], F_SETFD, FD_CLOEXEC);
 	(void)fcntl(p[1], F_SETFD, FD_CLOEXEC);
@@ -22669,12 +22671,11 @@ xf_others_ahead(const char *self, const char *project, int conn)
 static long long
 xf_others(const char *self, const char *project)
 {
-	static long long n = -1;
 	long long v;
 	ssize_t r = 0;
 	size_t got = 0;
 
-	if (n < 0 && xf_oth_fd >= 0)
+	if (xf_oth_n < 0 && xf_oth_fd >= 0)
 	{
 		while (got < sizeof v &&
 		       ((r = read(xf_oth_fd, (char *)&v + got, sizeof v - got)) > 0
@@ -22684,12 +22685,13 @@ xf_others(const char *self, const char *project)
 		xf_oth_fd = -1;
 		while (waitpid(xf_oth_pid, NULL, 0) < 0 && errno == EINTR)
 			;
+		xf_oth_pid = -1;
 		if (got == sizeof v && v >= 0)
-			n = v;	/* else (the child failed) counted here */
+			xf_oth_n = v;	/* else (the child failed) counted here */
 	}
-	if (n < 0 && project[0])
-		n = xr_other_projects(self, project);
-	return n < 0 ? 0 : n;
+	if (xf_oth_n < 0 && project[0])
+		xf_oth_n = xr_other_projects(self, project);
+	return xf_oth_n < 0 ? 0 : xf_oth_n;
 }
 
 static void
