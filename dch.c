@@ -20171,22 +20171,31 @@ static const char *xr_st_sock;
 ** 1.4 GB */
 #define XR_SCH_WHOLE	((uint64_t)16 * (xr_lim.head + xr_lim.tail))
 
-/* the FNV-1a of fd's first min(upto, 4096) bytes; -1 a short read */
+/* the FNV-1a of fd's first min(upto, 4096) bytes, then (#877, XI110) of
+** the 4096 before upto past those: a truncate past the head regrown past
+** upto reads as another file; *hl the head's length; -1 a short read */
 static int
 xr_sst_head(int fd, uint64_t upto, uint64_t *hl, uint64_t *hh)
 {
 	char b[4096];
 	size_t n = upto < sizeof b ? (size_t)upto : sizeof b, i;
-	uint64_t h = 0xcbf29ce484222325ULL;
+	uint64_t h = 0xcbf29ce484222325ULL, at = 0;
 	ssize_t got;
 
-	while ((got = pread(fd, b, n, 0)) < 0 && errno == EINTR)
-		;
-	if (got != (ssize_t)n)
-		return -1;
-	for (i = 0; i < n; i++)
-		h = (h ^ (unsigned char)b[i]) * 0x100000001b3ULL;
 	*hl = n;
+	for (;;)
+	{
+		while ((got = pread(fd, b, n, (off_t)at)) < 0 && errno == EINTR)
+			;
+		if (got != (ssize_t)n)
+			return -1;
+		for (i = 0; i < n; i++)
+			h = (h ^ (unsigned char)b[i]) * 0x100000001b3ULL;
+		if (at || upto <= sizeof b)
+			break;
+		at = upto - sizeof b < sizeof b ? sizeof b : upto - sizeof b;
+		n = (size_t)(upto - at);
+	}
 	*hh = h;
 	return 0;
 }
@@ -20303,6 +20312,11 @@ xr_tasks_file(const char *path, const struct stat *st, int codex,
 				xr_claude_resume(d, &ss);
 			rc = xr_claude_tail(d, fd, hit ? ss.scanned_to : 0,
 			                    (uint64_t)st->st_size);
+			/* #877: --perf's bytes: the tail a resume read, the
+			** whole file a fresh one; none read, none */
+			if (rc == 0 && (uint64_t)st->st_size > (hit ? ss.scanned_to : 0))
+				xr_pf_read((uint64_t)st->st_size -
+				           (hit ? ss.scanned_to : 0));
 			if (rc == 1)	/* shrank under the read */
 				capped = 1, rc = 0;
 			else if (rc == 0 && pf && (!hit ||

@@ -789,7 +789,8 @@ int xr_scheds_print_durable(FILE *f, struct xr_scheds *s, const char *cwd,
 ** (the decode's answer is the same, faster). */
 void xr_claude_sched_pf(struct xr_claude *d);
 /* #850: a schedules decode saved and resumed: the file (inode, the first
-** hlen <= 4096 bytes' FNV-1a), the line start the decode reached and the
+** hlen <= 4096 bytes' FNV-1a, then the 4096 before scanned_to's, #877),
+** the line start the decode reached and the
 ** open chapter, the sidechain threads seen (#859), the open tool calls
 ** (#866). xr_claude_mark after a read (fills all but ino, hlen, hhash;
 ** threads and calls borrowed from d, for xr_scheds_pack); xr_claude_resume

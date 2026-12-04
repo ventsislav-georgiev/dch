@@ -17890,8 +17890,9 @@ xr_claude_resume(struct xr_claude *d, const struct xr_sch_state *st)
 /* The state: "dch-schs", the version, then every field as a 64-bit little-
 ** or native-endian word (the file never leaves this host), a string as its
 ** length (XR_SST_NULL: none) and its bytes; "end." last. */
-#define XR_SST_VER      3	/* 2: the threads (#859); 3: the open calls
-				** (#866) */
+#define XR_SST_VER      4	/* 2: the threads (#859); 3: the open calls
+				** (#866); 4: hhash covers the 4 KiB before
+				** scanned_to too (#877) */
 #define XR_SST_NULL     UINT64_MAX
 #define XR_SST_STR      (1u << 20)	/* a string's bytes, at most */
 

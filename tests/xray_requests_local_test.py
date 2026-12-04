@@ -10,7 +10,9 @@ asks on stdin, answers on stdout, on a fake Claude and a fixture transcript.
   - an append to the transcript: the next answer is the new one-shot's
   - #869: --schedules after appends reads the new tail in the reader (well
     under a cold ask's ms), the one-shot's answer; a truncation, an in-place
-    rewrite or a replaced file: a fresh read, the one-shot's answer
+    rewrite or a replaced file: a fresh read, the one-shot's answer;
+    #877 (NIT-XI110): a truncate past the 4 KiB head regrown past the kept
+    offset too, and an append after it still read in the reader
   - XI106: --schedules follows the clock (a cron expiring while warm) and
     the durable file (rewritten, lastFiredAt) as the one-shot does
   - XI107: a kept snapshot's other_projects after its 10 s
@@ -236,6 +238,52 @@ def test_requests():
         with open(tp, "a") as f:
             f.write("".join(json.dumps(o) + "\n" for o in cron(8)))
         sched_same("the replacement grown")
+
+        # #877 (NIT-XI110): truncated past the head's 4 KiB, regrown past
+        # the kept offset with other rows: a fresh read, not the kept one
+        def sched_ids(what):
+            nonlocal req
+            req += 1
+            out, err, end, _ = rd.ask(req, [n, "--schedules", "--json",
+                                            "--perf"])
+            pf = [json.loads(l)["perf"] for l in out if '"perf"' in l]
+            return [json.loads(l)["schedule"]["id"] for l in out
+                    if '"schedule"' in l], pf[0] if pf else {}
+
+        head = [{"type": "user", "cwd": proj, "timestamp": ts(NOW),
+                 "message": {"content": "h" * 6000}}]
+        write(tp, head + cron(10))
+        keep = os.path.getsize(tp)
+        sched_same("#877 a long head")
+        with open(tp, "a") as f:
+            f.write("".join(json.dumps(o) + "\n"
+                            for i in (11, 12, 13) for o in cron(i)))
+        sched_same("#877 grown, the kept decode")
+        size0 = os.path.getsize(tp)
+        with open(tp, "r+b") as f:
+            f.truncate(keep)
+        with open(tp, "a") as f:
+            k = 20
+            while os.path.getsize(tp) <= size0:
+                f.write("".join(json.dumps(o) + "\n" for o in cron(k)))
+                f.flush()
+                k += 1
+        got, _ = sched_ids("#877 regrown")
+        sched_same("#877 truncated past the head, regrown past the offset")
+        check("#877: the reader's rows are the regrown file's",
+              got == ["eeee00010"] + ["eeee000%d" % i
+                                      for i in range(20, k)], got)
+        # a pure append still reads in the reader (no fork: no resolve_ms)
+        with open(tp, "a") as f:
+            f.write("".join(json.dumps(o) + "\n" for o in cron(40)))
+        got, pf = sched_ids("#877 appended")
+        check("#877: an append after it resumes in the reader",
+              pf and "resolve_ms" not in pf and "eeee00040" in got,
+              (pf, got))
+        sched_same("#877 appended")
+        write(tp + ".new", objs + cron(7) + cron(8))	# the file before #877's
+        os.replace(tp + ".new", tp)
+        sched_same("#877 the earlier file back")
 
         # XI106: --schedules is printed again on each ask, so a kept one
         # follows the clock and <cwd>/.claude/scheduled_tasks.json as the
