@@ -128,7 +128,7 @@ def test_follow_claude():
         time.sleep(1.0)
         idle = trace_from(trace, off)
         check("follow: a small transcript gets one snapshot, no reset "
-              "(#447: no fast pass under 32 MB)",
+              "(#447: no fast pass under 2 MB, #851)",
               fl.kinds().count("snapshot") == 1 and
               "reset" not in fl.kinds(), fl.kinds())
         check("follow: idle, no deadline armed and no wake (no timer)",
@@ -1378,10 +1378,10 @@ def test_follow_slow_cmd():
 
 
 def test_follow_fast():
-    """A fast first paint (#447): past 32 MB, the newest 32 MB's snapshot
+    """A fast first paint (#447): past 2 MB (#851), the newest 2 MB's snapshot
     (why range, the tail's chapters only) and its blocks first, then reset
     full and the one-shot's snapshot and blocks; a line written meanwhile
-    comes after it. Under 32 MB the one snapshot stays (test_follow_claude,
+    comes after it. Under 2 MB the one snapshot stays (test_follow_claude,
     the small-transcript row)."""
     n = "xc-ff"
     bindir = os.path.join(T, "bin")
@@ -1464,12 +1464,17 @@ def test_follow_fast():
         f0 = (objs[0] if objs else {}).get("snapshot") or {}
         offs = [c["offset"] for c in f0.get("chapters", [])]
         keys0 = [x["key"] for x in f0.get("refs", [])]
-        check("fast: past 32 MB the first line is a snapshot of the newest "
-              "32 MB, complete false, why range, the tail's chapters only",
-              ks[:1] == ["snapshot"] and f0.get("complete") is False and
-              f0.get("why") == "range" and offs and
-              min(offs) >= size - (32 << 20) and "issue:#72" in keys0 and
+        check("fast: past 2 MB the first line is a snapshot of the newest "
+              "2 MB (#851), complete false, why range, the tail's chapters "
+              "only", ks[:1] == ["snapshot"] and f0.get("complete") is False
+              and f0.get("why") == "range" and offs and
+              min(offs) >= size - (2 << 20) and "issue:#72" in keys0 and
               "issue:#71" not in keys0, (ks[:6], f0.get("why"), keys0))
+        check("fast: the small window's other_projects is the one-shot's "
+              "(#851: counted ahead, same meaning)",
+              "other_projects" in f0 and
+              f0.get("other_projects") == one.get("other_projects"),
+              (f0.get("other_projects"), one.get("other_projects")))
         # a wall-clock bound, skipped under sanitizers (1.7 s on CI's
         # ASan runner); the window rows above hold there too
         # a slow runner scales the full read with the first line (0.57 s
@@ -1614,8 +1619,11 @@ def test_follow_fast():
         # no transcript), its answer the first snapshot's or right after
         os.unlink(mark)
         os.unlink(mark + ".first")
+        jtr = os.path.join(T, "trace-ff-job")
+        open(jtr, "w").close()
         t0 = time.time()
-        fl = Follow(n, dict(ENV, DCH_CONFIG=cp), ["--tasks", "--memory"])
+        fl = Follow(n, dict(ENV, DCH_CONFIG=cp, DCH_DEBUG=jtr),
+                    ["--tasks", "--memory"])
         fl.wait(lambda o: o.get("snapshot", {}).get("complete") is True,
                 60)
         fl.wait(lambda o: "done" in o and
@@ -1624,15 +1632,17 @@ def test_follow_fast():
         took, ran = time.time() - t0, nruns()
         objs = fl.objs()
         ks = fl.kinds()
-        first = fl.got[0][0] if fl.got else 0
-        began = (os.path.getmtime(mark + ".first")
-                 if os.path.exists(mark + ".first") else 1e18)
         check("fast: the window's snapshot and the full one, the "
               "tasks_command ran once (%d runs in %.1f s; #849)" %
               (ran, took), 1 <= ran <= 1 + int(took // 5), (ran, took))
+        # #851: the 2 MB window's snapshot can be out before the command's
+        # own first write (a shell's start): its run's fork is the start
+        jt = trace_from(jtr, 0)
+        js, sn = (jt.find("xray follow: job 0 started"),
+                  jt.find("xray follow: snapshot"))
         check("fast: the tasks_command's run starts before the first "
-              "snapshot is out (%.3f s before; #849)" % (first - began),
-              began < first, (began, first))
+              "snapshot is out (its fork traced first; #849)",
+              0 <= js < sn, (js, sn))
         rs = ks.index("reset") if "reset" in ks else len(objs)
         cmd = [i for i, o in enumerate(objs[:rs]) if o.get("block") ==
                "tasks" and o.get("source") == "command"]
@@ -2032,7 +2042,7 @@ def test_follow_cap():
         keys = [[x["key"] for x in o["snapshot"]["refs"]]
                 for o in fl.objs() if "snapshot" in o]
         o = fl.objs()
-        check("follow: past the cap, the newest 32 MB's snapshot (#447: "
+        check("follow: past the cap, the newest 2 MB's snapshot (#447: "
               "tail #63 alone), reset full, the capped one (no middle #62), "
               "then exactly one more reset full and the whole file's",
               ks == ["snapshot", "reset", "snapshot", "reset",
