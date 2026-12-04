@@ -23022,8 +23022,9 @@ xf_cl_sst(const struct xf *f, struct xf_cl *s, const struct stat *st)
 		xr_claude_scheds(s->ds, s->ssc, s->ino);
 		xr_claude_sched_pf(s->ds);
 		xr_claude_resume(s->ds, &ss);
-		if (xr_claude_tail(s->ds, s->fd, ss.scanned_to,
-		                   (uint64_t)st->st_size) == 0)
+		/* the unwrapped read: --perf's load is the snapshot's (#874) */
+		if ((xr_claude_tail)(s->ds, s->fd, ss.scanned_to,
+		                     (uint64_t)st->st_size) == 0)
 		{
 			if (xr_claude_next(s->ds) != ss.scanned_to)
 				xr_sst_save(s->fd, st, s->ds, s->ssc);
