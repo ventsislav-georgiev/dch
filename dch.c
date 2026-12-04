@@ -21871,6 +21871,7 @@ struct xf
 				** answer up to 6x xf_tasks_ms (#532), 0 unset */
 	pid_t job[2];		/* the command's run, a child of ours, 0 none */
 	unsigned long long jkey[2];	/* #849: xf_key of the last answer's args */
+	unsigned long long rkey[2];	/* #865: xf_key of the run in flight's */
 	int jfd[2];		/* its answer's pipe, -1 none (#461) */
 	char *jbuf[2];		/* the answer read so far */
 	size_t jn[2];
@@ -21906,6 +21907,14 @@ xf_watch_open(struct xf *f)
 		EV_SET(&ev, 1, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, NULL);
 		(void)kevent(f->q, &ev, 1, NULL, 0, NULL);
 		(void)fcntl(f->q, F_SETFD, FD_CLOEXEC);
+		/* #865: a run kept over a reset wakes the new queue */
+		for (int b = 0; b < 2; b++)
+			if (f->jfd[b] >= 0)
+			{
+				EV_SET(&ev, f->jfd[b], EVFILT_READ, EV_ADD, 0, 0,
+				       NULL);
+				(void)kevent(f->q, &ev, 1, NULL, 0, NULL);
+			}
 	}
 #endif
 	return f->q < 0 ? -1 : 0;
@@ -21956,11 +21965,11 @@ xf_job_kill(struct xf *f, int b)
 	f->jn[b] = 0;
 }
 
+/* #865: a reset keeps the runs in flight (the follow's end kills them);
+** xf_job_stale ends one whose args the reset changed */
 static void
 xf_watch_close(struct xf *f)
 {
-	xf_job_kill(f, 0);	/* an exit or a reset: no run left behind */
-	xf_job_kill(f, 1);
 	if (f->conn >= 0)
 		close(f->conn);
 #ifndef __linux__
@@ -22497,14 +22506,26 @@ xf_cmd(struct xf *f, int b)
 	free(old);
 }
 
-/* #849: block b's command runs now: none in flight, and no answer yet,
-** its timer due, or the last answer was for other args (a reset kills
-** a run in flight, its answer never comes). A snapshot alone is no
-** reason: its block is the last answer again (one run an open, as when
-** the load kept the first run's answer unread until the full snapshot). */
-static int
-xf_want(const struct xf *f, int b)
+/* #865: block b's run in flight was for other args (a reset to a new
+** session, a shell after the Claude): killed, its answer never comes. A
+** reset with the args unchanged keeps it: its answer serves the new
+** snapshot. */
+static void
+xf_job_stale(struct xf *f, int b)
 {
+	if (f->job[b] && f->rkey[b] != xf_key(f, b))
+		xf_job_kill(f, b);
+}
+
+/* #849: block b's command runs now: none in flight, and no answer yet,
+** its timer due, or the last answer was for other args (xf_job_stale).
+** A snapshot alone is no reason: its block is the last answer again (one
+** run an open, as when the load kept the first run's answer unread until
+** the full snapshot). */
+static int
+xf_want(struct xf *f, int b)
+{
+	xf_job_stale(f, b);
 	return (b ? f->memory : f->tasks) && f->cmd[b] && !f->job[b] &&
 	       (!f->ran[b] || xr_now_ms() >= f->at[b] ||
 	        f->jkey[b] != xf_key(f, b));
@@ -22589,6 +22610,7 @@ xf_job(struct xf *f, int b)
 	fcntl(p[0], F_SETFL, O_NONBLOCK);
 	f->job[b] = pid;
 	f->jfd[b] = p[0];
+	f->rkey[b] = xf_key(f, b);
 #ifndef __linux__
 	{
 		struct kevent ev;
@@ -22609,6 +22631,9 @@ xf_job_read(struct xf *f, int b)
 	char buf[16384], *nb, *old;
 	ssize_t n;
 
+	xf_job_stale(f, b);	/* #865: no answer for other args */
+	if (f->jfd[b] < 0)
+		return 0;
 	while ((n = read(f->jfd[b], buf, sizeof buf)) > 0)
 	{
 		if (!(nb = realloc(f->jbuf[b], f->jn[b] + (size_t)n + 1)))
@@ -22634,7 +22659,7 @@ xf_job_read(struct xf *f, int b)
 		snprintf(f->warn[b], sizeof f->warn[b], "%s", f->jbuf[b] + 1);
 	xf_job_kill(f, b);	/* exited already: reaped */
 	f->ran[b] = 1;
-	f->jkey[b] = xf_key(f, b);	/* a reset kills a run: its args stay */
+	f->jkey[b] = f->rkey[b];	/* the args it ran for (#865) */
 	xf_cadence(f, b, old);
 	free(old);
 	return 1;
@@ -24111,6 +24136,8 @@ xr_follow(const struct xr_target *t, int tasks, int memory, int schedules)
 			break;
 		dch_trace("xray follow: reset %s", f.why);
 	}
+	xf_job_kill(&f, 0);	/* the follow's end: no run left behind */
+	xf_job_kill(&f, 1);
 	dch_trace("xray follow: end rc=%d woke=%lu deadlines=%lu", rc, f.woke,
 	          f.timed);
 	xr_sent_free(f.sent);

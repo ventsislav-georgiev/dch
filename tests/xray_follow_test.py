@@ -1297,6 +1297,33 @@ def test_follow_slow_cmd():
                          for o in ob[j - 2:j + 4]]))
         fl.stop()
 
+        # 6b. #865: a reset (shrunk) with the args unchanged keeps the run
+        # in flight: its answer serves the new snapshot, no second start
+        # (1.277 killed it and the snapshot started a fresh one)
+        with open(rows, "w") as f:
+            f.write(json.dumps({"id": "k1", "title": "Kept"}) + "\n")
+        kst = os.path.join(T, "sc-keep-starts")
+        open(kst, "w").close()
+        e6b = cfg("keep", "echo run >> %s; sleep 3.5; cat %s" % (kst, rows))
+        fl = Follow(n, e6b, ["--tasks"])
+        fl.wait(lambda o: "done" in o, 15)
+        wait_for(lambda: open(kst).read().strip(), 10)
+        k6b = len(fl.got)
+        with open(tp) as f:
+            first = len(f.readline())
+        os.truncate(tp, first)
+        fl.wait(lambda o: "snapshot" in o, 10, frm=k6b)
+        kept = fl.wait(lambda o: "task" in o and o["task"]["id"] == "k1", 10,
+                       frm=k6b)
+        time.sleep(0.5)
+        with open(kst) as f:
+            nst = len(f.readlines())
+        check("slow command (#865): a reset with unchanged args keeps the "
+              "run in flight: its answer after the reset's snapshot, one "
+              "start", kept and fl.kinds(k6b)[:2] == ["reset", "snapshot"]
+              and nst == 1, (nst, fl.kinds(k6b)[:8]))
+        fl.stop()
+
         # 7. SIGTERM, then SIGKILL, of the follow mid-run: the run's job,
         # shell and command go with it (NIT-UB3); the second run, so a
         # job's on any dch (1.93.0 ran the first in the follow itself)
