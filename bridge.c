@@ -35,6 +35,7 @@ static int sidecar_life_fd = -1;
 static long long request_deadline;
 static int random_bytes(unsigned char *out, size_t len);
 static int process_start(long pid, char *out, size_t cap);
+static int process_start_is(long pid, const char *recorded);
 static int receipt_status(const char *status);
 static int monotonic_ms(long long *out);
 struct peer;
@@ -421,8 +422,7 @@ static int load_peer_record(const char *path, const char *record_body,
 #endif
   p->marker[0] = '\0';
   (void)json_string(b, "dchBridgeMarker", p->marker, sizeof p->marker, 1);
-  if (verify_ps && (process_start(p->pid, actual, sizeof actual) < 0 ||
-                    strcmp(actual, p->proc_start)))
+  if (verify_ps && !process_start_is(p->pid, p->proc_start))
     return -1;
   sha_hex(p->socket, strlen(p->socket), hash);
   if (snprintf(num, sizeof num, "%ld", p->pid) >= (int)sizeof num ||
@@ -647,6 +647,40 @@ static int process_start(long pid, char *out, size_t cap) {
                   tm.tm_sec, tm.tm_year + 1900) < (int)cap
              ? 0
              : -1;
+}
+
+/* Seconds since the epoch of a procStart string ("%a %b %e %T %Y", UTC),
+   -1 when it does not parse. */
+static long long lstart_secs(const char *s) {
+  static const char mon[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  char m[4];
+  const char *p;
+  struct tm tm;
+  memset(&tm, 0, sizeof tm);
+  if (sscanf(s, "%*s %3s %d %d:%d:%d %d", m, &tm.tm_mday, &tm.tm_hour,
+             &tm.tm_min, &tm.tm_sec, &tm.tm_year) != 6 ||
+      strlen(m) != 3 || !(p = strstr(mon, m)) || (p - mon) % 3)
+    return -1;
+  tm.tm_mon = (int)(p - mon) / 3;
+  tm.tm_year -= 1900;
+  return (long long)timegm(&tm);
+}
+
+/* 1 when a record's procStart names pid's process. Exact, or within 1 s:
+   on Linux the start is btime + ticks/HZ, and btime (wall clock minus
+   boot-clock at read time) moves by a second when the clock is stepped or
+   slewed, so a procStart written by ps (or Claude Code) earlier can read one
+   second off later (#868). A recycled pid within a second is not a case. */
+static int process_start_is(long pid, const char *recorded) {
+  char actual[128];
+  long long a, r;
+  if (process_start(pid, actual, sizeof actual) < 0)
+    return 0;
+  if (!strcmp(recorded, actual))
+    return 1;
+  a = lstart_secs(actual);
+  r = lstart_secs(recorded);
+  return a >= 0 && r >= 0 && a - r <= 1 && r - a <= 1;
 }
 
 /* Peek, then consume exactly up to and including the newline, so the next
@@ -1117,10 +1151,7 @@ static int send_receipt(const struct peer *target, const char *own_socket,
 /* ps is forked only for records that already match; a full verified scan
    would fork once per live Claude session on every inbound frame. */
 static int peer_live(const struct peer *p) {
-  char actual[128];
-  return kill((pid_t)p->pid, 0) == 0 &&
-         process_start(p->pid, actual, sizeof actual) == 0 &&
-         !strcmp(actual, p->proc_start);
+  return kill((pid_t)p->pid, 0) == 0 && process_start_is(p->pid, p->proc_start);
 }
 
 static int peer_by_socket(const char *address, struct peer *out) {
@@ -2210,38 +2241,8 @@ int dch_process_start(long pid, char *out, size_t cap) {
   return process_start(pid, out, cap);
 }
 
-/* Seconds since the epoch of a procStart string ("%a %b %e %T %Y", UTC),
-   -1 when it does not parse. */
-static long long lstart_secs(const char *s) {
-  static const char mon[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
-  char m[4];
-  const char *p;
-  struct tm tm;
-  memset(&tm, 0, sizeof tm);
-  if (sscanf(s, "%*s %3s %d %d:%d:%d %d", m, &tm.tm_mday, &tm.tm_hour,
-             &tm.tm_min, &tm.tm_sec, &tm.tm_year) != 6 ||
-      strlen(m) != 3 || !(p = strstr(mon, m)) || (p - mon) % 3)
-    return -1;
-  tm.tm_mon = (int)(p - mon) / 3;
-  tm.tm_year -= 1900;
-  return (long long)timegm(&tm);
-}
-
-/* 1 when a record's procStart names pid's process. Exact, or within 1 s:
-   on Linux the start is btime + ticks/HZ, and btime (wall clock minus
-   boot-clock at read time) moves by a second when the clock is stepped or
-   slewed, so a procStart written by ps (or Claude Code) earlier can read one
-   second off later (#868). A recycled pid within a second is not a case. */
 int dch_process_start_is(long pid, const char *recorded) {
-  char actual[128];
-  long long a, r;
-  if (process_start(pid, actual, sizeof actual) < 0)
-    return 0;
-  if (!strcmp(recorded, actual))
-    return 1;
-  a = lstart_secs(actual);
-  r = lstart_secs(recorded);
-  return a >= 0 && r >= 0 && a - r <= 1 && r - a <= 1;
+  return process_start_is(pid, recorded);
 }
 
 /* A --meta object's "prs" (README) for the picker: the open PRs as
