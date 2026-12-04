@@ -203,8 +203,17 @@ def test_requests():
                                      "--no-github"])[3])
         print("  schedules: cold (fork) best %.2f ms, grown warm best %.3f ms"
               % (min(fork), min(grown)))
-        check("a grown warm ask well under a cold one (fork + one-shot)",
-              min(grown) * 2 <= min(fork), (grown, fork))
+        # in process, not a fork: the reader's own perf line has no
+        # resolve_ms (a fork's one-shot always has one); a timing ratio is
+        # noise where a fork costs ~0.3 ms (Linux CI)
+        open(tp, "a").write("".join(json.dumps(o) + "\n" for o in cron(9)))
+        req += 1
+        out, err, end, _ = rd.ask(req, [n, "--schedules", "--json", "--perf"])
+        pf = [json.loads(l)["perf"] for l in out if '"perf"' in l]
+        check("a grown ask is answered in the reader, no fork",
+              len(pf) == 1 and "resolve_ms" not in pf[0] and
+              "schedules" in pf[0].get("blocks", {}) and
+              end["exit"] == 0, (out, err, end))
 
         # truncated in place (shorter, then longer with another head), or
         # replaced (another inode): a fresh read, the one-shot's answer
