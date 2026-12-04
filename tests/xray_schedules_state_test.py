@@ -14,6 +14,9 @@ its saved state <sock>.schedules.state, over fake transcripts only.
     matches the unfiltered answer; a changed head, a new inode, a shorter
     file, a truncated, garbage or other-version state, a symlink: ignored,
     the answer is the unfiltered one, a symlink's target untouched
+  - #866 (LOW-XI100): a result of a call made before the resume point,
+    between two queued prompts and before a session_cron_carry: paired
+    with its call, as in the full decode
   - #859: sidechain lines in the main transcript (older Claude Code): a
     tool_use-only one the prefilter must read (its agent is known later),
     an agent seen before the resume point known after it; an open call's
@@ -231,6 +234,41 @@ def test_sidechain(n, path, proj, sp):
     same("#859 sidechain, a fresh prefiltered read", n)
 
 
+def queued(t, text):
+    return json.dumps({"type": "attachment", "timestamp": xs.ts(t),
+                       "attachment": {"type": "queued_command",
+                                      "prompt": text}})
+
+
+def test_open_call(n, path, proj, sp):
+    """#866 (LOW-XI100): the state carries the open calls"""
+    c = xs.cron(B + 2, "toolu_oc1", "0c0c0c0c", "open across", True,
+                nxt=xs.NOW + 600)
+    L = [json.dumps(xs.ask(B, "p1", proj))] + noise(B + 1, 1)
+    L += [json.dumps(c[0])] + noise(B + 3, 2)
+    L += [json.dumps(xs.ask(B + 4, "p2", proj))]
+    L += [json.dumps(o) for o in xs.cron(B + 4, "toolu_oc2", "0d0d0d0d",
+                                         "done", True, nxt=xs.NOW + 600)]
+    put_new(path, L)
+    if os.path.exists(sp):
+        os.unlink(sp)
+    xs.scheds(n)		# the state, toolu_oc1 open
+    check("#866: a state saved", os.path.exists(sp))
+    carry = {"type": "attachment", "timestamp": xs.ts(B + 9), "attachment": {
+        "type": "session_cron_carry",
+        "tasks": [{"id": "0e0e0e0e", "cron": "*/10 * * * *",
+                   "prompt": "carried", "createdAt": (B + 2) * 1000,
+                   "recurring": True}], "ended": []}}
+    put(path, [queued(B + 5, "q1"), json.dumps(c[1]), queued(B + 7, "q2"),
+               json.dumps(carry)], "a")
+    a = same("#866 an open call's result, resumed", n)
+    b = xs.scheds(n, env=NOPF)
+    check("#866: resumed, the rows' chapters are the full decode's",
+          chapters(a) == chapters(b), (chapters(a), chapters(b)))
+    os.unlink(sp)
+    same("#866 an open call's result, a fresh prefiltered read", n)
+
+
 def test_gone():
     """#859 (LOW-XI94): <sock>.schedules.state goes with its session"""
     for how in ("-k", "exit"):
@@ -340,6 +378,7 @@ def test_state():
         put(path, L[:len(L) // 2])
         miss("a state past the file's end")
         test_sidechain(n, path, proj, sp)
+        test_open_call(n, path, proj, sp)
     finally:
         dch("-k", n)
 

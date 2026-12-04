@@ -16830,6 +16830,10 @@ struct xr_scheds
 	char **thr;		/* #859: unpacked sidechain threads, until
 				** xr_claude_resume takes them */
 	int nthr;
+	struct pend *pend;	/* #866: unpacked open calls and their order,
+				** until xr_claude_resume takes them */
+	char **ord;
+	int npend, nord;
 };
 
 struct xr_scheds *
@@ -16876,6 +16880,12 @@ xr_scheds_free(struct xr_scheds *s)
 	for (i = 0; i < s->nthr; i++)
 		free(s->thr[i]);
 	free(s->thr);
+	for (i = 0; i < s->npend; i++)
+		free(s->pend[i].id);
+	free(s->pend);
+	for (i = 0; i < s->nord; i++)
+		free(s->ord[i]);
+	free(s->ord);
 	free(s->v);
 	free(s);
 }
@@ -17723,6 +17733,7 @@ xr_claude_mark(struct xr_claude *d, struct xr_sch_state *st)
 	st->threads = d->threads;
 	st->nthreads = d->nthreads;
 	st->threads_full = d->threads_full;
+	st->calls = d;
 }
 
 void
@@ -17744,6 +17755,24 @@ xr_claude_resume(struct xr_claude *d, const struct xr_sch_state *st)
 		d->sc->thr = NULL;
 		d->sc->nthr = 0;
 	}
+	/* #866: a result of a call before the saved offset pairs, as in the
+	** full decode (not a step of its own) */
+	if (d->sc && !d->npend && !d->norder)
+	{
+		if (d->sc->npend)
+			memcpy(d->pend, d->sc->pend,
+			       (size_t)d->sc->npend * sizeof *d->pend);
+		if (d->sc->nord)
+			memcpy(d->order, d->sc->ord,
+			       (size_t)d->sc->nord * sizeof *d->order);
+		d->npend = d->sc->npend;
+		d->norder = d->sc->nord;
+		free(d->sc->pend);
+		free(d->sc->ord);
+		d->sc->pend = NULL;
+		d->sc->ord = NULL;
+		d->sc->npend = d->sc->nord = 0;
+	}
 	d->threads_full = !!st->threads_full;
 	d->next = st->scanned_to;
 }
@@ -17751,7 +17780,8 @@ xr_claude_resume(struct xr_claude *d, const struct xr_sch_state *st)
 /* The state: "dch-schs", the version, then every field as a 64-bit little-
 ** or native-endian word (the file never leaves this host), a string as its
 ** length (XR_SST_NULL: none) and its bytes; "end." last. */
-#define XR_SST_VER      2	/* 2: the threads (#859) */
+#define XR_SST_VER      3	/* 2: the threads (#859); 3: the open calls
+				** (#866) */
 #define XR_SST_NULL     UINT64_MAX
 #define XR_SST_STR      (1u << 20)	/* a string's bytes, at most */
 
@@ -17807,6 +17837,7 @@ xr_scheds_pack(const struct xr_scheds *s, const struct xr_sch_state *st,
                size_t *len)
 {
 	struct sst k = { NULL, 0, 0, 0 };
+	const struct xr_claude *d;
 	size_t r;
 	int i;
 
@@ -17827,6 +17858,20 @@ xr_scheds_pack(const struct xr_scheds *s, const struct xr_sch_state *st,
 	sst_u(&k, (uint64_t)st->threads_full);
 	for (i = 0; i < st->nthreads; i++)
 		sst_s(&k, st->threads[i]);
+	/* #866: each open call: its id, 0 a thread's, 1 the open chapter's,
+	** 2 an older one's; quiet; then pendingOrder */
+	d = st->calls;
+	sst_u(&k, d ? (uint64_t)d->npend : 0);
+	for (i = 0; d && i < d->npend; i++)
+	{
+		sst_s(&k, d->pend[i].id);
+		sst_u(&k, d->pend[i].ord < 0 ? 0 : d->turn &&
+		      d->pend[i].ord == (long long)d->ch.total - 1 ? 1 : 2);
+		sst_u(&k, (uint64_t)d->pend[i].quiet);
+	}
+	sst_u(&k, d ? (uint64_t)d->norder : 0);
+	for (i = 0; d && i < d->norder; i++)
+		sst_s(&k, d->order[i]);
 	for (r = 0; r < s->n; r++)
 	{
 		const struct sch_row *w = &s->v[r];
@@ -17961,6 +18006,37 @@ xr_scheds_unpack(const char *b, size_t len, struct xr_sch_state *st)
 	for (r = 0; r < nt && !u.err; r++)
 		if ((s->thr[s->nthr] = sld_s(&u)))
 			s->nthr++;
+		else
+			u.err = 1;
+	/* #866: the open calls (ords: a thread's -1, the resumed open
+	** chapter's 0, an older one's -3, none here) */
+	nt = sld_u(&u);
+	if (u.err || nt > XR_PENDING ||
+	    (nt && !(s->pend = calloc((size_t)nt, sizeof *s->pend))))
+		goto bad;
+	for (r = 0; r < nt && !u.err; r++)
+	{
+		struct pend *c = &s->pend[s->npend];
+		int cl;
+
+		if (!(c->id = sld_s(&u)))
+		{
+			u.err = 1;
+			break;
+		}
+		s->npend++;
+		cl = sld_i(&u, 0, 2);
+		c->ord = cl == 0 ? -1 : cl == 1 ? 0 : -3;
+		c->quiet = sld_i(&u, 0, 1);
+		c->tn = -1;
+	}
+	nt = sld_u(&u);
+	if (u.err || nt > XR_PENDING ||
+	    (nt && !(s->ord = calloc((size_t)nt, sizeof *s->ord))))
+		goto bad;
+	for (r = 0; r < nt && !u.err; r++)
+		if ((s->ord[s->nord] = sld_s(&u)))
+			s->nord++;
 		else
 			u.err = 1;
 	if (u.err || n > XR_SCHEDS || no > XR_PENDING || st->hlen > 4096 ||

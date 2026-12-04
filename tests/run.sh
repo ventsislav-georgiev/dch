@@ -1436,6 +1436,7 @@ pyrun "xray --schedules: prefilter, saved state, resume (#850)" xray_schedules_s
 pyrun "xray --follow --schedules: the saved state first (#854)" xray_follow_schedules_state_test.py
 pyrun "xray --prompts/--refs: light reads, newest first, --limit (#767)" xray_light_test.py
 pyrun "xray --follow --schedules: block [2], ended when the Claude leaves (#686)" xray_follow_schedules_test.py
+pyrun "xray --perf: the perf line and the budget rows (#853)" xray_perf_test.py
 # the file window's guard (#178): QA's repro with FAKE files, local and over
 # a loopback dch serve, through ended sessions so lite runs it too
 pyrun "xray file windows: no wide root, the deny list, hard links" xray_deny_test.py

@@ -565,9 +565,9 @@ for i in range(int(mode)):
         rc2, h2, rows2, r2 = read()
         wait_bg(side)
         check("#861: a 1.269.0 seconds-only .questions.refresh: now, none "
-              "starts; 11 s ago, one does",
-              b5 == 5 and h.get("refreshing") is True and
-              "stale" not in h and h2.get("refreshing") is True and
+              "starts, stale (XI101: no lock held, not refreshing); 11 s ago, one does",
+              b5 == 5 and "refreshing" not in h and
+              h.get("stale") is True and h2.get("refreshing") is True and
               nbg() == 6, (b5, nbg(), r.stdout, r2.stdout))
         age_by(200)
         # #856: a read while one runs starts none (its flock, whatever
