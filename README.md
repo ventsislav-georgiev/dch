@@ -1546,17 +1546,19 @@ back: answers come as each ends, not in ask order. A `--questions` ask is
 the one-shot's, its kept answer and `"stale"`/`"refreshing"` keys included.
 
 The reader keeps, for the last 4 sessions asked, a live Claude session's
-last clean snapshot, `--tasks`, `--memory` and `--schedules` answers, and
-answers the same ask from it, with no fork, while the session's Claude
-(its pid and session id) and its transcript (device, inode, size and
-mtime) are unchanged; `--tasks` and `--memory` for 10 s at most (their
-commands and the memory directory change apart from the transcript). A
-kept answer costs one master query and two `stat`s; with `--perf` its perf
-line has `exec_ms` 0 and the time from the ask. Once the transcript has
-grown, a `--schedules` ask resumes the schedules decode the reader keeps
-(or the one the last one-shot saved) and reads only the appended bytes, up
-to 4 MB, in the reader; a bigger tail, a truncated or replaced transcript
-runs the one-shot. The snapshot after a change runs the one-shot. Any
+last clean snapshot, `--tasks` and `--memory` answers, and answers the same
+ask from it, with no fork, while the session's Claude (its pid and session
+id) and its transcript (device, inode, size and mtime in nanoseconds) are
+unchanged, for 10 s at most (the commands, the memory directory and the
+snapshot's `other_projects`, other sessions' count, change apart from the
+transcript). A kept answer costs one master query and two `stat`s; with
+`--perf` its perf line has `exec_ms` 0 and the time from the ask. A
+`--schedules` ask resumes the schedules decode the reader keeps (or the
+one the last one-shot saved), reads only the bytes appended since, up to
+4 MB, and prints the block again in the reader, so
+`.claude/scheduled_tasks.json` and expiry are as of the ask; a bigger
+tail, a truncated or replaced transcript runs the one-shot. The snapshot
+after a change runs the one-shot. Any
 other ask, a shell, a
 Codex or an ended session's, runs every time. End of standard input exits
 0 once the asks running have answered.

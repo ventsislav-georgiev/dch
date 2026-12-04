@@ -24166,19 +24166,22 @@ attach_xray_view(void)
 ** {"req":N,"exit":E,"why":W}, W null or "refused". An ask runs in a fork of
 ** this process (no exec, no dyld), many at once, so a command block's run
 ** never holds another ask back; answers come as each ends. Warm state, per
-** session (an LRU of XQ_LRU): the last clean snapshot, --tasks, --memory
-** and --schedules answer of a live Claude session, kept while its key (the
+** session (an LRU of XQ_LRU): the last clean snapshot, --tasks and
+** --memory answer of a live Claude session, kept while its key (the
 ** Claude's pid and session id, the transcript's device, inode, size and
-** mtime) is unchanged; --tasks and --memory (commands, a memory dir that
-** changes without the transcript) for XQ_TTL_MS more at most. A hit is a
-** master query and two stats, no fork. Everything else (--questions with
+** ns mtime) is unchanged, for XQ_TTL_MS at most (commands, a memory dir,
+** other sessions' other_projects change without the transcript). A hit is
+** a master query and two stats, no fork. --schedules is printed again on
+** every ask from its kept decode (below): the durable file and the clock
+** are read as the one-shot reads them. Everything else (--questions with
 ** its own kept answer, #789, --ref, --search, an ended session, a shell,
 ** a Codex) forks every time. #869: a live Claude's --schedules after its
 ** transcript grew resumes the schedules decode kept here (else the one
 ** #850 saved beside the socket, which a fork's one-shot writes) and reads
 ** the appended bytes only, in this process: at most XQ_STEP of them (a few
 ** ms prefiltered), so no ask waits long on it; more, a truncation or
-** another file: the fork, and the next ask resumes its saved decode. The
+** another file (or the whole read's size): the fork, and the next ask
+** resumes its saved decode. The
 ** snapshot keeps the fork (its head + tail window and xr_claude_end's
 ** chapters are not incremental). */
 #define XQ_KIDS 8
@@ -24416,7 +24419,8 @@ xq_key(struct xq_sess *s)
 		return s->pid = 0;
 	if (pid != s->pid || stat(s->c.rec, &st) < 0 ||
 	    st.st_ino != s->rst.st_ino || st.st_size != s->rst.st_size ||
-	    st.st_mtime != s->rst.st_mtime)
+	    SD_MT(st).tv_sec != SD_MT(s->rst).tv_sec ||
+	    SD_MT(st).tv_nsec != SD_MT(s->rst).tv_nsec)
 	{
 		s->pid = 0;
 		if (claude_find(pid, 1, &s->c) != 1 || !xr_uuid_shaped(s->c.sid) ||
@@ -24438,7 +24442,8 @@ xq_key(struct xq_sess *s)
 	h = xq_mix(h, &st.st_dev, sizeof st.st_dev);
 	h = xq_mix(h, &st.st_ino, sizeof st.st_ino);
 	h = xq_mix(h, &st.st_size, sizeof st.st_size);
-	h = xq_mix(h, &st.st_mtime, sizeof st.st_mtime);
+	/* XI108: in ns, a same-size rewrite in the same second is a change */
+	h = xq_mix(h, &SD_MT(st), sizeof SD_MT(st));
 	return h | 1;
 }
 
@@ -24811,8 +24816,12 @@ xq_ask(struct xq_buf *o, char *line, size_t len)
 		struct xq_ent *e = &s->e[kind];
 
 		key = xq_key(s);
-		if (key && e->b && e->key == key &&
-		    ((kind != 1 && kind != 2) || now_ms() - e->at < XQ_TTL_MS))
+		/* XI107: a snapshot's other_projects counts other sessions, so
+		** it is kept 10 s too; XI106: a --schedules answer is never
+		** reused as printed, xq_sched prints it again (the durable file
+		** and the clock as of now) from the kept decode */
+		if (key && e->b && e->key == key && kind != 3 &&
+		    now_ms() - e->at < XQ_TTL_MS)
 		{
 			xq_lines(o, req, "line", e->b, e->n);
 			xq_perf(o, req, kind, perf, t0);
