@@ -452,6 +452,48 @@ def test_live_claude():
         dch("-k", n)
 
 
+def test_many_dirs():
+    """LOW-XI102: 20 live Claudes, each its own CLAUDE_CONFIG_DIR (past the
+    join's 16 dirs per pass), are all mapped: other_projects counts them."""
+    bindir = os.path.join(T, "bin")
+    fdir = os.path.join(T, "fake")
+    env = dict(ENV, PATH=bindir + ":" + ENV.get("PATH", "/usr/bin:/bin"),
+               FAKE_CLAUDE_DIR=fdir)
+    names = ["xres-md%d" % i for i in range(21)]
+    try:
+        for i, n in enumerate(names):
+            cwd = os.path.join(T, "md%d" % i)
+            cfg = os.path.join(T, "mdcfg%d" % i)
+            os.makedirs(cwd)
+            r = subprocess.run(
+                [DCH, "--spawn", n, "--size", "80x24", "--cwd", cwd, "env",
+                 "CLAUDE_CONFIG_DIR=" + cfg, "claude"], capture_output=True,
+                text=True, timeout=30, env=env)
+            check("many dirs: spawned %d" % i, r.returncode == 0, r.stderr)
+            sdir = os.path.join(cfg, "sessions")
+            rec = wait_for(lambda: [f for f in os.listdir(sdir)
+                                    if f.endswith(".json")]
+                           if os.path.isdir(sdir) else None, 10)
+            sid = json.load(open(os.path.join(sdir, rec[0])))["sessionId"]
+            pdir = os.path.join(cfg, "projects", "-md%d" % i)
+            os.makedirs(pdir)
+            with open(os.path.join(pdir, sid + ".jsonl"), "w") as f:
+                f.write(json.dumps({"type": "user", "cwd": cwd,
+                                    "timestamp": "2026-11-10T10:00:00Z",
+                                    "message": {"content": "hi"}}) + "\n")
+        r = dch("--xray", names[0], "--json", env=env)
+        try:
+            o = json.loads(r.stdout)
+        except ValueError:
+            o = {}
+        check("many dirs: all 20 other sessions are mapped (>= 20: an earlier "
+              "test's ended one counts too)",
+              (o.get("other_projects") or 0) >= 20, (o.get("other_projects"), r.stderr))
+    finally:
+        for n in names:
+            dch("-k", n)
+
+
 # ---- #502: the light stream's built-in commit resolver, and the card -------
 
 def card_text(n, text, want, secs=20.0):
@@ -1486,6 +1528,7 @@ def main():
             test_shell()
             test_ended()
             test_live_claude()
+            test_many_dirs()
             test_hostile()
             test_git_error()
             test_worktree()

@@ -22,6 +22,9 @@ its saved state <sock>.schedules.state, over fake transcripts only.
     an agent seen before the resume point known after it; an open call's
     id with a '-' its result writes as \u002d; the state goes with the
     session (dch -k, the agent's exit)
+  - #872 (MED-XI103): a Bash call the prefilter skips past a step, its
+    result between two queued prompts: paired, the prompts merge; the
+    row's chapter is a --json chapter
 
 Run:  python3 tests/xray_schedules_state_test.py    (uses ./dch)
 """
@@ -106,7 +109,33 @@ def lines(cwd):
     c = xs.cron(B + 1590, "tu9", "cdcd0009", "after queued", False,
                 cr="20 5 * * *", human="at 05:20", nxt=xs.NOW + 5000)
     L += [json.dumps(o) for o in c]
+    L += xi103(B + 1592)
     return L
+
+
+def xi103(t):
+    """#872 (MED-XI103): past a step, a Bash call the prefilter skips, a
+    queued prompt, the call's result, a second queued prompt: the result
+    pairs (no step), so the second merges into the first's chapter (#615),
+    where the CronCreate after it sits"""
+    q = lambda t, p: json.dumps({"type": "attachment", "timestamp": xs.ts(t),
+                                 "attachment": {"type": "queued_command",
+                                                "prompt": p}})
+    L = [json.dumps({"type": "assistant", "timestamp": xs.ts(t),
+                     "message": {"content": [{"type": "text",
+                                              "text": "looking"}]}}),
+         json.dumps(xs.use(t + 1, "toolu_xb", "Bash",
+                           {"command": "make test"})),
+         q(t + 2, "queued two"),
+         json.dumps({"type": "user", "timestamp": xs.ts(t + 3),
+                     "message": {"content": [{"type": "tool_result",
+                                              "tool_use_id": "toolu_xb",
+                                              "content": "ok"}]}}),
+         q(t + 4, "queued three")]
+    c = xs.cron(t + 5, "tu10", "abcd0010", "after the merge", True,
+                cr="*/20 * * * *", human="every 20 minutes",
+                nxt=xs.NOW + 1200)
+    return L + [json.dumps(o) for o in c]
 
 
 def put(path, L, mode="w"):
@@ -141,6 +170,13 @@ def test_prefilter():
              ("ffff0006", "abab0008", "cdcd0009", "aaaa0001"))
     check("prefilter: rows past the hidden prompts sit in 4 chapters",
           len(ch) == 4 and None not in ch, ch)
+    # #872: the row's chapter is the merged queued prompts', a --json one
+    rc, one, _ = xray("xp-hist", "--json")
+    anchors = [c.get("anchor") for c in one.get("chapters", [])]
+    check("#872: the row after a call's result between queued prompts sits "
+          "in a --json chapter", "abcd0010" in ids and
+          ids["abcd0010"]["chapter"] in anchors, (ids.get("abcd0010"),
+                                                  anchors))
 
 
 def spawn(n):

@@ -13,7 +13,8 @@ viewing-agent with f on main and the detail saying so), prompt_not_empty
 (no byte after the gate), not_claude, main from viewing-agent,
 already_main (Esc), rows outside "Background agents" (a Completed row, the
 "Earlier in this session" row; #832), one task straight into its detail pane (the target: f;
-another: Space), a busy Claude, another Claude Code version (refused
+another: Space), a busy Claude (#831: switched, the dialog the screen's
+bottom block; refused busy on another version), another Claude Code version (refused
 unverified before /tasks, no key at all; #832), a main row that appears between
 the reads (f on it, not Esc), DCH_NO_DETECT, and the text-mode shape.
 #724 (QA 1.200.0): rows painted as icon + name column + facts (and a name
@@ -337,7 +338,102 @@ def main():
               is_(o, "refused", "not_claude"), (rc, o))
 
         # --- main from viewing-agent, already_main -------------------------
-        n = sess("mv", {"version": V, "view": "f1",
+        # #871: 2.1.332's /tasks lists no main; back through the agents
+        # panel under the composer: Down, Down, Enter on main, Up, Up
+        def pan(ev):
+            return [e["text"] for e in ev if e["ev"] == "panel"]
+
+        def nokey(ev):
+            return not [e for e in ev if e["ev"] in (
+                "byte", "line", "tasks_open", "view", "kill", "stop")]
+
+        def pan_ok(what, ev):
+            b = [e["text"] for e in ev if e["ev"] == "byte"]
+            esc = [k for k, t in enumerate(b) if t == "1b" and
+                   not (k + 1 < len(b) and b[k + 1] == "5b")]
+            check("%s: no /tasks, no Esc, no history recall, focus back on "
+                  "the composer" % what, not esc and not [
+                      e for e in ev if e["ev"] in ("tasks_open", "history",
+                                                   "kill", "stop")] and
+                  pan(ev)[-1:] in ([], ["0 0"]), (pan(ev), esc))
+        # both shapes captured: with shells listed the first Down focuses
+        # the footer, the second the rows on main; with none (live, 80
+        # columns) the first Down goes straight to the rows, the cursor on
+        # the viewed agent, and Up from the first row to the composer
+        for ft in (True, False):
+            for b in (False, True):
+                what = "%s, %s" % ("busy" if b else "idle",
+                                   "footer step" if ft else "no footer step")
+                n = sess("p%s%s" % ("f" if ft else "n", "b" if b else "i"), {
+                    "version": V, "view": "p2", "panel": True,
+                    "panel_footer": ft, "agents": [ag("p1", "Other one"),
+                                                   ag("p2", "Viewed one")],
+                    "rows": ([SHELL] if ft else []) + [
+                        row("Other one", "p1"), row("Viewed one", "p2")]},
+                    busy=b)
+                rc, o, ev = view(n, "main")
+                check("#871 %s: main from an agent's view through the panel: "
+                      "switched" % what, rc == 0 and is_(o, "switched") and
+                      views(ev) == ["main"] and pan(ev) == (
+                          ["1 0", "2 0", "2 0", "1 0", "0 0"] if ft else
+                          ["2 2", "2 1", "2 0", "2 0", "0 0"]),
+                      (rc, o, views(ev), pan(ev)))
+                pan_ok("#871 main " + what, ev)
+                v = until(lambda: viewing(n) == "main", 5)
+                check("#871 %s: after the panel switch: viewing main" % what,
+                      v, viewing(n))
+                rc, o, ev = view(n, "main")
+                check("#871 %s: then main again: already_main, no key" %
+                      what, rc == 0 and is_(o, "already_main") and nokey(ev),
+                      (rc, o))
+        # live: idle, viewing a finished agent; once main is viewed the
+        # panel is gone ("/tasks to see subagents"), the focus on the
+        # composer: switched with no Up
+        n = sess("pg", {"version": V, "view": "g9", "panel": True,
+                        "panel_gone": True,
+                        "agents": [ag("g9", "Done one", state="done")],
+                        "rows": [row("Done one", "g9", kind="completed")]})
+        rc, o, ev = view(n, "main")
+        check("#871: the panel gone after Enter on main: switched, no Up",
+              rc == 0 and is_(o, "switched") and views(ev) == ["main"] and
+              pan(ev) == ["2 1", "2 0", "0 0"], (rc, o, views(ev), pan(ev)))
+        pan_ok("#871 panel gone", ev)
+        rc, o, ev = view(n, "main")
+        check("#871: the panel gone, main again: already_main, no key",
+              rc == 0 and is_(o, "already_main") and nokey(ev), (rc, o))
+        n = sess("pb", {"version": V, "view": "q2", "panel": True,
+                        "panel_footer": True, "panel_bad": "rows",
+                        "agents": [ag("q2", "Viewed one")],
+                        "rows": [row("Viewed one", "q2")]})
+        rc, o, ev = view(n, "main")
+        check("#871: the rows never take the focus: refused timeout, the "
+              "focus given back, the view untouched", rc == 1 and
+              is_(o, "refused", "timeout") and not views(ev) and
+              o["detail"].startswith("Down did not focus the panel's rows")
+              and o["detail"].endswith("; focus back on the composer") and
+              pan(ev) == ["1 0", "1 0", "0 0"], (rc, o, pan(ev)))
+        pan_ok("#871 refused", ev)
+        n = sess("pc", {"version": V, "view": "q2", "panel": True,
+                        "panel_bad": "rows",
+                        "agents": [ag("q2", "Viewed one")],
+                        "rows": [row("Viewed one", "q2")]})
+        rc, o, ev = view(n, "main")
+        check("#871: Down leaves the focus on the composer: refused timeout, "
+              "no Up, the view untouched", rc == 1 and
+              is_(o, "refused", "timeout") and not views(ev) and
+              o["detail"].startswith("Down did not move the focus off the "
+                                     "composer") and
+              o["detail"].endswith("; focus back on the composer") and
+              pan(ev) == ["0 0"], (rc, o, pan(ev)))
+        pan_ok("#871 refused, no footer", ev)
+        n = sess("pz", {"version": V, "view": "q3",
+                        "agents": [ag("q3", "Viewed one")],
+                        "rows": [row("Viewed one", "q3")]})
+        rc, o, ev = view(n, "main")
+        check("#871: an agent's view, no agents panel: refused timeout, no "
+              "key", rc == 1 and is_(o, "refused", "timeout") and
+              nokey(ev), (rc, o))
+        n = sess("mv", {"version": V, "view": "f1", "panel": True,
                         "agents": [ag("f1", "Viewed one")],
                         "rows": [row("Viewed one", "f1")]})
         check("#796: viewing at start: its id", viewing(n) == "f1",
@@ -351,6 +447,7 @@ def main():
         v = until(lambda: viewing(n) == "main", 5)
         check("#796: after switching back: main", v, viewing(n))
         safe("main from viewing", ev)
+        pan_ok("main from viewing", ev)
         # #797: a titled session's rule holds its title on main, as live
         n = sess("tm", {"version": V, "agents": [ag("h1", "Other one")],
                         "rows": [row("Other one", "h1")]},
@@ -379,10 +476,9 @@ def main():
                                                   ag("g2", "Two")],
                          "rows": [SHELL, row("One", "g1"), row("Two", "g2")]})
         rc, o, ev = view(n, "main")
-        check("main while on main: already_main, exit 0, closed with Esc",
-              rc == 0 and is_(o, "already_main") and views(ev) == [],
+        check("main while on main: already_main, exit 0, no key (#871)",
+              rc == 0 and is_(o, "already_main") and nokey(ev),
               (rc, o, views(ev)))
-        safe("already_main", ev, escs=1)
 
         # --- one task: straight into its detail pane -----------------------
         n = sess("dt", {"version": V, "agents": [ag("h1", "Only agent")],
@@ -674,11 +770,9 @@ def main():
               "reads as another agent too" in o.get("detail", ""), o)
         safe("X10a", ev, escs=1)
 
-        # --- a busy Claude -------------------------------------------------
-        n = sess("bz", {"version": V, "agents": [ag("i1", "Busy helper")],
-                        "rows": [SHELL, row("Busy helper", "i1")]},
-                 busy=True)
-        rc, o, ev = view(n, "i1")
+        # --- a busy Claude (#831) -----------------------------------------
+        # 2.1.332 busy: /tasks replaces the composer, the dialog the bottom
+        # block, the spinner and output above its rule (captured)
         def no_keys(ev):
             return not [e for e in ev if e["ev"] in (
                 "byte", "line", "tasks_open", "view", "kill", "stop")]
@@ -686,7 +780,66 @@ def main():
         def busy_refused(o):
             return is_(o, "refused", "busy") and \
                 o["detail"] == "Claude is mid-turn; try when idle"
-        check("busy Claude: refused busy before /tasks, no key sent",
+        BZ = {"agents": [ag("i1", "Busy helper"), ag("i0", "Gone one")],
+              "rows": [SHELL, row("Busy helper", "i1")]}
+        for b in (True, False):
+            n = sess("bz" if b else "bi", dict(BZ, version=V), busy=b)
+            rc, o, ev = view(n, "i1")
+            check("#831 %s turn: switched" % ("busy" if b else "idle"),
+                  rc == 0 and is_(o, "switched") and views(ev) == ["i1"],
+                  (rc, o, views(ev)))
+            safe("#831 %s switch" % b, ev)
+        # a decoy list naming the target streamed above the real list's
+        # rule: the real one is read, not_listed, closed with Esc
+        n = sess("bd", dict(BZ, version=V), busy=True, above=[
+            "\u2594" * 60, " Background", " 1 active", "",
+            "   Background agents", " \u276f \u25cf Gone one   running", "",
+            " Esc to close"])
+        rc, o, ev = view(n, "i0")
+        check("#831 busy: a decoy above the rule: not_listed, closed by Esc",
+              rc == 1 and is_(o, "refused", "not_listed") and
+              views(ev) == [] and [e["text"] for e in ev
+                                   if e["ev"] == "tasks_close"] == ["esc"],
+              (rc, o, ev[-4:]))
+        safe("#831 busy decoy", ev, escs=1)
+        # text under the dialog: not the bottom block, never read, no key
+        n = sess("bb", dict(BZ, version=V, below=["\u23fa output"]),
+                 busy=True)
+        rc, o, ev = view(n, "i1")
+        check("#831 busy: text under the dialog: timeout, no f, no Esc",
+              rc == 1 and is_(o, "refused", "timeout") and views(ev) == []
+              and not keys(ev)[1], (rc, o, ev[-4:]))
+        # #831 live (80 columns): the hints row wraps, "Esc to" / "close";
+        # 76 columns: "Esc" / "to close". The detail pane, busy and idle
+        for i, (sz, b) in enumerate((("80x30", True), ("76x30", True),
+                                     ("80x30", False))):
+            n = sess("wd%d" % i, {"version": V,
+                                  "agents": [ag("w1", "Only agent")],
+                                  "rows": [row("Only agent", "w1")]},
+                     busy=b, size=sz)
+            rc, o, ev = view(n, "w1")
+            check("#831 %s, %s: a wrapped detail pane's hints row: f, "
+                  "switched" % (sz, "busy" if b else "idle"), rc == 0 and
+                  is_(o, "switched") and views(ev) == ["w1"] and
+                  [e["text"] for e in ev if e["ev"] == "tasks_open"] ==
+                  ["detail"], (rc, o, views(ev)))
+            safe("#831 wrapped detail " + sz, ev)
+        # the list's hints row: 78 columns "Esc to" / "close", 72 "Esc" /
+        # "to close"; busy, a move then f
+        for sz in ("78x30", "72x30"):
+            n = sess("wl" + sz[:2], {"version": V, "agents": [
+                ag("w2", "First helper"), ag("w3", "Second helper")],
+                "rows": [row("First helper", "w2"),
+                         row("Second helper", "w3")]}, busy=True, size=sz)
+            rc, o, ev = view(n, "w3")
+            check("#831 %s busy: a wrapped list's hints row: switched" % sz,
+                  rc == 0 and is_(o, "switched") and views(ev) == ["w3"],
+                  (rc, o, views(ev)))
+            safe("#831 wrapped list " + sz, ev)
+        # another version: busy stays the refusal, before any key
+        n = sess("bv", dict(BZ, version="2.1.300"), busy=True)
+        rc, o, ev = view(n, "i1")
+        check("busy Claude 2.1.300: refused busy before /tasks, no key sent",
               rc == 1 and busy_refused(o) and no_keys(ev), (rc, o, ev))
         # a background agent running, Claude's own turn idle: its record
         # reads busy, the screen shows no turn spinner (civ2, 2026-12-03)
@@ -710,7 +863,7 @@ def main():
                 "Overloaded · retrying in 5s · attempt 2/10",
                 "✻ Thinking… (esc to interrupt)",
                 "  ✻ Working… (3s)")):
-            n = sess("sp%d" % k, {"version": V,
+            n = sess("sp%d" % k, {"version": "2.1.300",
                                   "agents": [ag("i8", "Spin helper")],
                                   "rows": [SHELL, row("Spin helper", "i8")]},
                      busy=True, spin=spin)
@@ -742,7 +895,7 @@ def main():
               views(ev) == ["i6"], (rc, o, views(ev)))
         safe("marks above", ev)
         # ... but a spinner with three status rows under it still is busy
-        n = sess("hb", {"version": V, "agents": [ag("i5", "Spin four")],
+        n = sess("hb", {"version": "2.1.300", "agents": [ag("i5", "Spin four")],
                         "rows": [SHELL, row("Spin four", "i5")]},
                  busy=True, spin="✻ Working… (3s · esc to interrupt)\r\n"
                  "  ⎿  Tip: one\r\n  ⎿  two\r\n  ⎿  three")
@@ -751,7 +904,7 @@ def main():
               rc == 1 and busy_refused(o) and no_keys(ev), (rc, o, ev))
         # #843: a todo list under the spinner (indented rows) pushes it far
         # above the composer; the turn still reads busy
-        n = sess("ht", {"version": V, "agents": [ag("i4", "Spin five")],
+        n = sess("ht", {"version": "2.1.300", "agents": [ag("i4", "Spin five")],
                         "rows": [SHELL, row("Spin five", "i4")]},
                  busy=True, spin="✻ Working… (3s · esc to interrupt)\r\n"
                  "  ⎿  ☐ todo 1\r\n" + "".join(
@@ -762,7 +915,7 @@ def main():
               (rc, o, ev))
         # #844 (QA NIT-XI90): an unindented row under the spinner hides it
         # from the window; the mode row's "esc to interrupt" still reads busy
-        n = sess("hm", {"version": V, "agents": [ag("i3", "Spin six")],
+        n = sess("hm", {"version": "2.1.300", "agents": [ag("i3", "Spin six")],
                         "rows": [SHELL, row("Spin six", "i3")]},
                  busy=True, spin="✻ Working… (3s)\r\nTip: an unindented row")
         rc, o, ev = view(n, "i3")
@@ -782,7 +935,7 @@ def main():
         safe("panel esc", ev)
         # #845: viewing a running agent, the mode row may offer esc for its
         # turn; main idle, the switch back to main is not refused busy
-        n = sess("hv", {"version": V, "view": "i1",
+        n = sess("hv", {"version": V, "view": "i1", "panel": True,
                         "agents": [ag("i1", "Viewed one")],
                         "rows": [SHELL, row("Viewed one", "i1")]},
                  bgbusy=True, mode_esc=True)
@@ -944,13 +1097,16 @@ def main():
                 "view": "r31", "shut": True}, above=above, busy=True)
             rc, o, ev = view(n, "main")
             check("XI7 %s: the shape%s above a busy composer while viewing "
-                  "an agent: refused busy, no key, nothing stopped" %
+                  "an agent (#831: /tasks queued): timeout, no Esc, no f, "
+                  "nothing stopped" %
                   (tag, "" if tag == "R3" else " without its rule"),
-                  rc == 1 and busy_refused(o) and no_keys(ev),
+                  rc == 1 and is_(o, "refused", "timeout") and
+                  not lone_esc(ev) and not views(ev) and not [
+                      e for e in ev if e["ev"] in ("kill", "stop")],
                   (rc, o, lone_esc(ev), [e["ev"] for e in ev][-6:]))
-        # LOW-XI13: a decoy streamed in after /tasks was typed. Busy turn:
-        # refused before typing (D1, D1t); idle turn: it sits above a live
-        # composer, so it is not the dialog (timeout, no Esc)
+        # LOW-XI13: a decoy streamed in after /tasks was typed (busy: D1,
+        # D1t, /tasks queued; idle: I1) sits above a live composer, so it is
+        # not the dialog (timeout, no Esc)
         def late_decoy(n):
             def go():
                 k = len(events(n))
@@ -966,8 +1122,7 @@ def main():
             th = threading.Thread(target=go)
             th.start()
             return th
-        for tag, tgt, busy in (("D1", "main", True), ("D1t", "r52", True),
-                               ("I1", "main", False)):
+        for tag, tgt, busy in (("D1t", "r52", True), ("I1", "r52", False)):
             n = sess(tag.lower(), {"version": V, "agents": [
                 ag("r51", "Explore"), ag("r52", "Decoy")],
                 "rows": [row("Explore", "r51")], "view": "r51",
@@ -975,20 +1130,14 @@ def main():
             th = late_decoy(n)
             rc, o, ev = view(n, tgt)
             th.join()
-            if busy:
-                check("XI13 %s: busy turn, refused busy before typing, no "
-                      "key, nothing stopped" % tag,
-                      rc == 1 and busy_refused(o) and no_keys(ev),
-                      (rc, o, [e["ev"] for e in ev][-6:]))
-            else:
-                check("XI13 %s: a decoy streamed in above the live "
-                      "composer: timeout, no Esc, no f, nothing stopped" %
-                      tag, rc == 1 and is_(o, "refused", "timeout") and
-                      "no /tasks dialog" in o["detail"] and
-                      not lone_esc(ev) and not views(ev) and
-                      not [e for e in ev if e["ev"] in ("kill", "stop") or
-                           (e["ev"] == "byte" and e["text"] == "66")],
-                      (rc, o, lone_esc(ev), [e["ev"] for e in ev][-6:]))
+            check("XI13 %s: a decoy streamed in above the live "
+                  "composer: timeout, no Esc, no f, nothing stopped" %
+                  tag, rc == 1 and is_(o, "refused", "timeout") and
+                  "no /tasks dialog" in o["detail"] and
+                  not lone_esc(ev) and not views(ev) and
+                  not [e for e in ev if e["ev"] in ("kill", "stop") or
+                       (e["ev"] == "byte" and e["text"] == "66")],
+                  (rc, o, lone_esc(ev), [e["ev"] for e in ev][-6:]))
         n = sess("r4", {"version": V, "agents": [ag("r41", "Explore")],
                         "rows": [SHELL, row("Explore", "r41")],
                         "hints": False})
@@ -1007,9 +1156,9 @@ def main():
                          "input": {"version": "1.0.0"}}]}})
         rc, o, ev = view(n, "main")
         check("XI3 C1: on %s a later tool input's version 1.0.0 is not the "
-              "version: already_main (Esc)" % V, rc == 0 and
-              is_(o, "already_main"), (rc, o))
-        safe("XI3 C1", ev, escs=1)
+              "version: already_main (no key, #871)" % V, rc == 0 and
+              is_(o, "already_main") and not [
+                  e for e in ev if e["ev"] == "byte"], (rc, o))
         n = sess("x4", {"version": "2.1.999", "agents": [
             ag("x41", "Write it")], "rows": [row("Write it", "x41"), SHELL]})
         append_line({"type": "assistant", "version": "2.1.999", "message": {
