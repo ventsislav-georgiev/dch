@@ -12815,6 +12815,58 @@ va_cpy(char *out, const char *s, size_t n)
 	out[n] = '\0';
 }
 
+/* Line *l..e less the dialog's padding and border at both ends: *l moved
+** past the left ones, the width left returned. */
+static size_t
+va_trim(char **l, const char *e)
+{
+	size_t w;
+
+	for (;;)
+		if (**l == ' ' || **l == '\t')
+			(*l)++;
+		else if (!strncmp(*l, "\xc2\xa0", 2))
+			*l += 2;
+		else if (!strncmp(*l, "\xe2\x94\x82", 3))
+			*l += 3;
+		else
+			break;
+	for (w = *l < e ? (size_t)(e - *l) : 0; w; w--)
+		if ((*l)[w - 1] == ' ' || (*l)[w - 1] == '\r')
+			;
+		else if (w >= 3 && !strncmp(*l + w - 3, "\xe2\x94\x82", 3))
+			w -= 2;
+		else
+			break;
+	return w;
+}
+
+/* #831: does a hints row end "Esc to close" on line l (w wide), 1, or,
+** in a pane too narrow for it, wrapped at a word onto the next line nx
+** (80 columns, captured: "… · Esc to" / "close"; or "… · Esc" / "to
+** close"), 2: nx is then the row's last line. 0 neither. */
+static int
+va_esc(char *l, size_t w, char *nx)
+{
+	static const char *const cut[] = { "Esc to", "Esc" }, *const rest[] = {
+		"close", "to close" };
+	size_t i, n, m, r;
+	char *e;
+
+	if (mem_find(l, l + w, "Esc to close", 12))
+		return 1;
+	if (!nx)
+		return 0;
+	e = (e = strchr(nx, '\n')) ? e : nx + strlen(nx);
+	m = va_trim(&nx, e);
+	for (i = 0; i < 2; i++)
+		if ((n = strlen(cut[i])) <= w && !memcmp(l + w - n, cut[i], n) &&
+		    (n == w || l[w - n - 1] == ' ') && (r = strlen(rest[i])) <= m &&
+		    !memcmp(nx, rest[i], r) && (r == m || nx[r] == ' '))
+			return 2;
+	return 0;
+}
+
 /* The /tasks dialog on screen txt (2.1.332's Ye frame): mode 1 its list
 ** (the "Background" title on the line under the overlay pane's "▔" rule
 ** (2.1.322: the dialog's "─"), the last such on screen and below va_floor, its subtitle down to a blank
@@ -12843,7 +12895,7 @@ va_parse(char *txt, struct va_scr *s)
 	size_t w, k, h, hl;
 	/* in: 1 the list, 2 it ended, 3 a detail pane, 4 it ended; hd: still
 	** in the list's title block (title, subtitle) */
-	int in = 0, hd = 0, rule = 0, sec = 0, at = -1, pv = 0, pl = 0;
+	int in = 0, hd = 0, rule = 0, sec = 0, at = -1, pv = 0, pl = 0, x;
 	int hint = -1, last = -1;	/* lines of the hints row, the last text */
 	/* the last complete pane's title, while pv (a retitle) or pl (a list
 	** after it) has not completed */
@@ -12860,23 +12912,7 @@ va_parse(char *txt, struct va_scr *s)
 			nx++;
 		at++;
 		/* the dialog's padding and border, both ends */
-		for (;;)
-			if (*l == ' ' || *l == '\t')
-				l++;
-			else if (!strncmp(l, "\xc2\xa0", 2))
-				l += 2;
-			else if (!strncmp(l, "\xe2\x94\x82", 3))
-				l += 3;
-			else
-				break;
-		for (w = l < e ? (size_t)(e - l) : 0; w; w--)
-			if (l[w - 1] == ' ' || l[w - 1] == '\r')
-				;
-			else if (w >= 3 && !strncmp(l + w - 3, "\xe2\x94\x82", 3))
-				w -= 2;
-			else
-				break;
-		if (!w)
+		if (!(w = va_trim(&l, e)))
 		{
 			if (in == 1 && hd)
 				hd = 0;		/* the title block is over */
@@ -12924,11 +12960,18 @@ va_parse(char *txt, struct va_scr *s)
 			;
 		if ((rule = k == w && w >= 30))
 			continue;
-		if (in == 3 && mem_find(l, l + w, "Esc to close", 12))
+		/* the hints row; wrapped (#831), its next line is part of it */
+		x = in == 3 || (in == 1 && !hd) ? va_esc(l, w, nx) : 0;
+		if (x == 2)
+		{
+			nx = (nx = strchr(nx, '\n')) ? nx + 1 : NULL;
+			last = ++at;
+		}
+		if (in == 3 && x)
 			in = 4, pv = 0, hint = at;	/* the detail pane's hints row */
 		if (in != 1 || hd)
 			continue;
-		if (mem_find(l, l + w, "Esc to close", 12))
+		if (x)
 		{
 			in = 2, hint = at;	/* the hints row: the list is over */
 			continue;
@@ -13316,13 +13359,15 @@ va_turn_runs(const char *path, const char *title)
 }
 
 /* #871: Claude Code 2.1.332's agents panel under the composer (captured):
-** the footer block under the composer's bottom rule, its hints row saying
-** where the focus is ("↓ to manage": the composer; "enter to view tasks":
-** the footer; "↑/↓ to select": the panel's rows), a blank, then one row per
-** view ("◯ main", "◯ general-purpose …"), the focused one led by "❯".
+** the footer block under the composer's bottom rule, a blank, then one row
+** per view ("◯ main", "◯ general-purpose <its activity>"), the viewed one's
+** glyph "⏺". foc: 2 the rows (a row led by "❯"; the hints vary with it:
+** "↑/↓ to select", "… · enter to view", "enter to view · x to stop"), else
+** the footer's hints: 1 the footer ("enter to view tasks", a step seen
+** only with shells listed), 0 the composer ("↓ to manage"), -1 unread.
 ** view: 0 main (a bare rule or the session's title, #796/#797, and no
-** "Message @…" composer), 1 an agent, -1 unread; cur the focused row,
-** main the "main" row, -1 none. */
+** "Message @…" composer), 1 an agent, -1 unread or the "⏺" row disagrees;
+** cur the focused row, main the "main" row, -1 none. */
 struct va_pan { int foc, cur, main, n, view; };
 
 #define VA_UP "\x1b[A"
@@ -13332,7 +13377,7 @@ static int
 va_pan_read(const char *path, struct va_pan *p, const char *title)
 {
 	char *txt, *dim, *comp, *end, *l, *e, *nx, *c;
-	int err, blk = 0, k;
+	int err, blk = 0, k, hf = -1, vw = -1;
 
 	p->foc = p->cur = p->main = p->view = -1;
 	p->n = 0;
@@ -13363,17 +13408,18 @@ va_pan_read(const char *path, struct va_pan *p, const char *title)
 				break;	/* the blank after the rows */
 			if (l == e)
 				continue;
-			if (!blk && p->foc < 0)
-				p->foc = mem_find(l, e, "\xe2\x86\x91/\xe2\x86\x93 to "
-				                  "select", 15) ? 2
-				         : mem_find(l, e, "enter to view tasks", 19) ? 1
-				         : mem_find(l, e, "\xe2\x86\x93 to manage", 13)
-				         ? 0 : -1;
+			/* "enter to view" alone is the rows' hint */
+			if (!blk && hf < 0)
+				hf = mem_find(l, e, "enter to view tasks", 19) ? 1
+				     : mem_find(l, e, "\xe2\x86\x93 to manage", 13) ? 0
+				     : -1;
 			if (!blk)
 				continue;
 			if ((k = !strncmp(l, "\xe2\x9d\xaf", 3)))	/* "❯" */
 				for (l += 3; l < e && *l == ' '; l++)
 					;
+			if (!strncmp(l, "\xe2\x8f\xba", 3))	/* "⏺": viewed */
+				vw = p->n;
 			/* the row's glyph, one character, then the name */
 			for (l++; l < e && (*l & 0xC0) == 0x80; l++)
 				;
@@ -13385,15 +13431,20 @@ va_pan_read(const char *path, struct va_pan *p, const char *title)
 				p->main = p->n;
 			p->n++;
 		}
+		p->foc = p->cur >= 0 ? 2 : hf;
+		if (vw >= 0 && p->view >= 0 && p->main >= 0 &&
+		    (vw == p->main) != (p->view == 0))
+			p->view = -1;	/* the composer and the panel disagree */
 	}
 	free(txt);
 	free(dim);
 	return 0;
 }
 
-/* Re-read the panel until the focus is foc (-9: any) and the view is view
-** (-1: any), and with was, until the focus or its row moved off was's; 1
-** when seen within ms, never past cap. */
+/* Re-read the panel until the focus is foc (-9: any, -1: off the composer,
+** the footer or the rows) and the view is view (-1: any), and with was,
+** until the focus or its row moved off was's; 1 when seen within ms, never
+** past cap. */
 static int
 va_pan_until(const char *path, struct va_pan *p, const char *title, int foc,
              int view, const struct va_pan *was, long ms, long long cap)
@@ -13405,7 +13456,8 @@ va_pan_until(const char *path, struct va_pan *p, const char *title, int foc,
 	for (;;)
 	{
 		if (va_pan_read(path, p, title) == 0 &&
-		    (foc == -9 || p->foc == foc) && (view < 0 || p->view == view) &&
+		    (foc == -9 || p->foc == foc || (foc == -1 && p->foc > 0)) &&
+		    (view < 0 || p->view == view) &&
 		    (!was || p->foc != was->foc || p->cur != was->cur))
 			return 1;
 		if ((ty_sig && !ty_let) || wall_ms() >= end)
@@ -13416,7 +13468,9 @@ va_pan_until(const char *path, struct va_pan *p, const char *title, int foc,
 
 /* Up, each press re-read, until the focus is back on the composer: only
 ** from a focus read on the footer or the rows (Up in the composer recalls
-** history), each press one step back. 0 back, -1 not. */
+** history), each press one step back: a row to the one above, the first
+** row to the footer or (no footer step, captured) the composer, the footer
+** to the composer. 0 back, -1 not. */
 static int
 va_pan_home(const char *path, struct va_pan *p, const char *title)
 {
@@ -13441,10 +13495,12 @@ va_pan_home(const char *path, struct va_pan *p, const char *title)
 }
 
 /* #871: back to main on 2.1.332, whose /tasks lists no main row: Down to
-** the footer, Down to the panel's rows, Up/Down to "main", Enter, then Up
-** back to the composer, the screen re-read after each key. Never Esc (in
-** an agent's view it stops the agent). 0 switched, 1 already on main (no
-** key), -1 refused (the focus given back to the composer when read). */
+** the panel's rows (captured both ways: straight there, or with shells
+** listed first to the footer and a second Down), Up/Down to "main", Enter
+** (the focus stays on the rows), then Up back to the composer, the screen
+** re-read after each key. Never Esc (in an agent's view it stops the
+** agent). 0 switched, 1 already on main (no key), -1 refused (the focus
+** given back to the composer when read). */
 static int
 va_pan_main(const char *path, const char *title)
 {
@@ -13467,15 +13523,15 @@ va_pan_main(const char *path, const char *title)
 		              "sent"), -1;
 	if (va_key(path, VA_DOWN) < 0)
 		goto out;
-	if (!va_pan_until(path, &p, title, 1, -1, NULL, 3000, va_nav_at))
+	if (!va_pan_until(path, &p, title, -1, -1, NULL, 3000, va_nav_at))
 	{
-		why = "Down did not focus the footer";
+		why = "Down did not move the focus off the composer";
 		goto out;
 	}
-	if (va_key(path, VA_DOWN) < 0)
+	if (p.foc == 1 && va_key(path, VA_DOWN) < 0)
 		goto out;
 	if (!va_pan_until(path, &p, title, 2, -1, NULL, 3000, va_nav_at) ||
-	    p.cur < 0 || p.main < 0)
+	    p.main < 0)
 	{
 		why = "Down did not focus the panel's rows";
 		goto out;
@@ -13499,7 +13555,7 @@ va_pan_main(const char *path, const char *title)
 	}
 	if (va_key(path, "\r") < 0)
 		goto out;
-	if (!va_pan_until(path, &p, title, 2, 0, NULL, 3000, va_nav_at))
+	if (!va_pan_until(path, &p, title, -9, 0, NULL, 3000, va_nav_at))
 	{
 		why = "after Enter on main the view is not main";
 		goto out;

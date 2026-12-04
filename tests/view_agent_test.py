@@ -356,28 +356,38 @@ def main():
                       e for e in ev if e["ev"] in ("tasks_open", "history",
                                                    "kill", "stop")] and
                   pan(ev)[-1:] in ([], ["0 0"]), (pan(ev), esc))
-        for b in (False, True):
-            n = sess("pm" if b else "pi", {"version": V, "view": "p2",
-                     "panel": True, "agents": [ag("p1", "Other one"),
-                                               ag("p2", "Viewed one")],
-                     "rows": [SHELL, row("Other one", "p1"),
-                              row("Viewed one", "p2")]}, busy=b)
-            rc, o, ev = view(n, "main")
-            check("#871 %s: main from an agent's view through the panel: "
-                  "switched" % ("busy" if b else "idle"), rc == 0 and
-                  is_(o, "switched") and views(ev) == ["main"] and
-                  pan(ev) == ["1 0", "2 0", "2 0", "1 0", "0 0"],
-                  (rc, o, views(ev), pan(ev)))
-            pan_ok("#871 main " + ("busy" if b else "idle"), ev)
-            v = until(lambda: viewing(n) == "main", 5)
-            check("#871: after the panel switch: viewing main", v,
-                  viewing(n))
-            rc, o, ev = view(n, "main")
-            check("#871 %s: then main again: already_main, no key" %
-                  ("busy" if b else "idle"), rc == 0 and
-                  is_(o, "already_main") and nokey(ev), (rc, o))
+        # both shapes captured: with shells listed the first Down focuses
+        # the footer, the second the rows on main; with none (live, 80
+        # columns) the first Down goes straight to the rows, the cursor on
+        # the viewed agent, and Up from the first row to the composer
+        for ft in (True, False):
+            for b in (False, True):
+                what = "%s, %s" % ("busy" if b else "idle",
+                                   "footer step" if ft else "no footer step")
+                n = sess("p%s%s" % ("f" if ft else "n", "b" if b else "i"), {
+                    "version": V, "view": "p2", "panel": True,
+                    "panel_footer": ft, "agents": [ag("p1", "Other one"),
+                                                   ag("p2", "Viewed one")],
+                    "rows": ([SHELL] if ft else []) + [
+                        row("Other one", "p1"), row("Viewed one", "p2")]},
+                    busy=b)
+                rc, o, ev = view(n, "main")
+                check("#871 %s: main from an agent's view through the panel: "
+                      "switched" % what, rc == 0 and is_(o, "switched") and
+                      views(ev) == ["main"] and pan(ev) == (
+                          ["1 0", "2 0", "2 0", "1 0", "0 0"] if ft else
+                          ["2 2", "2 1", "2 0", "2 0", "0 0"]),
+                      (rc, o, views(ev), pan(ev)))
+                pan_ok("#871 main " + what, ev)
+                v = until(lambda: viewing(n) == "main", 5)
+                check("#871 %s: after the panel switch: viewing main" % what,
+                      v, viewing(n))
+                rc, o, ev = view(n, "main")
+                check("#871 %s: then main again: already_main, no key" %
+                      what, rc == 0 and is_(o, "already_main") and nokey(ev),
+                      (rc, o))
         n = sess("pb", {"version": V, "view": "q2", "panel": True,
-                        "panel_bad": "rows",
+                        "panel_footer": True, "panel_bad": "rows",
                         "agents": [ag("q2", "Viewed one")],
                         "rows": [row("Viewed one", "q2")]})
         rc, o, ev = view(n, "main")
@@ -388,6 +398,19 @@ def main():
               and o["detail"].endswith("; focus back on the composer") and
               pan(ev) == ["1 0", "1 0", "0 0"], (rc, o, pan(ev)))
         pan_ok("#871 refused", ev)
+        n = sess("pc", {"version": V, "view": "q2", "panel": True,
+                        "panel_bad": "rows",
+                        "agents": [ag("q2", "Viewed one")],
+                        "rows": [row("Viewed one", "q2")]})
+        rc, o, ev = view(n, "main")
+        check("#871: Down leaves the focus on the composer: refused timeout, "
+              "no Up, the view untouched", rc == 1 and
+              is_(o, "refused", "timeout") and not views(ev) and
+              o["detail"].startswith("Down did not move the focus off the "
+                                     "composer") and
+              o["detail"].endswith("; focus back on the composer") and
+              pan(ev) == ["0 0"], (rc, o, pan(ev)))
+        pan_ok("#871 refused, no footer", ev)
         n = sess("pz", {"version": V, "view": "q3",
                         "agents": [ag("q3", "Viewed one")],
                         "rows": [row("Viewed one", "q3")]})
@@ -771,6 +794,33 @@ def main():
         check("#831 busy: text under the dialog: timeout, no f, no Esc",
               rc == 1 and is_(o, "refused", "timeout") and views(ev) == []
               and not keys(ev)[1], (rc, o, ev[-4:]))
+        # #831 live (80 columns): the hints row wraps, "Esc to" / "close";
+        # 76 columns: "Esc" / "to close". The detail pane, busy and idle
+        for i, (sz, b) in enumerate((("80x30", True), ("76x30", True),
+                                     ("80x30", False))):
+            n = sess("wd%d" % i, {"version": V,
+                                  "agents": [ag("w1", "Only agent")],
+                                  "rows": [row("Only agent", "w1")]},
+                     busy=b, size=sz)
+            rc, o, ev = view(n, "w1")
+            check("#831 %s, %s: a wrapped detail pane's hints row: f, "
+                  "switched" % (sz, "busy" if b else "idle"), rc == 0 and
+                  is_(o, "switched") and views(ev) == ["w1"] and
+                  [e["text"] for e in ev if e["ev"] == "tasks_open"] ==
+                  ["detail"], (rc, o, views(ev)))
+            safe("#831 wrapped detail " + sz, ev)
+        # the list's hints row: 78 columns "Esc to" / "close", 72 "Esc" /
+        # "to close"; busy, a move then f
+        for sz in ("78x30", "72x30"):
+            n = sess("wl" + sz[:2], {"version": V, "agents": [
+                ag("w2", "First helper"), ag("w3", "Second helper")],
+                "rows": [row("First helper", "w2"),
+                         row("Second helper", "w3")]}, busy=True, size=sz)
+            rc, o, ev = view(n, "w3")
+            check("#831 %s busy: a wrapped list's hints row: switched" % sz,
+                  rc == 0 and is_(o, "switched") and views(ev) == ["w3"],
+                  (rc, o, views(ev)))
+            safe("#831 wrapped list " + sz, ev)
         # another version: busy stays the refusal, before any key
         n = sess("bv", dict(BZ, version="2.1.300"), busy=True)
         rc, o, ev = view(n, "i1")

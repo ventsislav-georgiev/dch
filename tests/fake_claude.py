@@ -78,7 +78,7 @@ State lives in $FAKE_CLAUDE_DIR:
 <session> is DCH_SESSION, which the master sets for its child.
 """
 import json, os, select, signal, subprocess, sys, termios, time
-import tty, unicodedata, uuid
+import textwrap, tty, unicodedata, uuid
 
 D = os.environ["FAKE_CLAUDE_DIR"]
 SESS = os.environ.get("DCH_SESSION", "nosession")
@@ -219,13 +219,21 @@ exit_up = []         # /exit's "Background work is running" prompt, its work
 # esc, kill, stop.
 # #871: "panel": true is 2.1.332 as captured: /tasks lists no main row, and
 # while subagents run an agents panel sits under the composer (busy too):
-# the mode row ends "↓ to manage", then a blank and "◯ main" plus a row per
-# agent; an agent's view has the "Message @general-purpose…" placeholder.
-# Down focuses the footer ("enter to view tasks"), Down again the rows
-# ("↑/↓ to select", "· enter to view" off the viewed row, "❯" on the
-# focused one); Up/Down move, Enter views the row, Up from the first row
-# goes back to the footer and on to the composer (Up there logs history).
+# the mode row ends "↓ to manage", then a blank and "main" plus a row per
+# agent showing its activity, the viewed row's glyph "⏺", the others "◯";
+# an agent's view has the "Message @general-purpose…" placeholder. Down
+# focuses the rows, the cursor ("❯") on the viewed row (captured with no
+# shells), or with "panel_footer": true (captured with shells) the footer
+# first ("enter to view tasks"), Down again the rows, the cursor on main.
+# The hints row then varies with the cursor (captured): on the viewed row
+# "↑/↓ to select", on main not viewed "↑/↓ to select · enter to view", on
+# an agent not viewed "enter to view · x to stop". Up/Down move, Enter views
+# the row and the focus stays on the rows, x logs stop, Up from the first
+# row goes to the footer (panel_footer) or the composer, Up on the footer
+# to the composer (Up there logs history).
 # "panel_bad": "rows" ignores the Down that would focus the rows.
+# Narrow panes (#831, captured at 80 columns): the list's and the detail
+# pane's hints rows word-wrap at the pane's width less 4.
 vagent = None        # the agent id the main view shows, None main
 dlg = None           # None, "list" or "detail"
 dfocus, ddet, dopen = 0, None, 0.0
@@ -377,19 +385,26 @@ def tasks_paint():
     the same frame titled with the task's label."""
     rows = drows()
     hints = (tasks() or {}).get("hints", True)
+    try:
+        cols = os.get_terminal_size(0).columns
+    except OSError:
+        cols = 80
+
+    def wrap(h):
+        """#831: a hints row word-wrapped at the pane's width less 4."""
+        return [" " + x for x in textwrap.wrap(h, cols - 4,
+                                               break_long_words=False,
+                                               break_on_hyphens=False)]
     if dlg == "detail":
         r = rows[ddet] if ddet is not None and ddet < len(rows) else {}
         ag = r.get("kind", "agent") == "agent"
         return ["\u2594" * 60, " " + r.get("label", "?"),
                 " general-purpose \u00b7 3s" if ag else " running", "",
-                " Prompt", "  p", ""] + ([
-                " \u2190 to go back \u00b7 x to stop \u00b7 " +
+                " Prompt", "  p", ""] + (wrap(
+                "\u2190 to go back \u00b7 x to stop \u00b7 " +
                 ("f to foreground \u00b7 " if ag else "") +
-                "Enter/Space to close \u00b7 Esc to close"] if hints else [])
-    try:
-        width = os.get_terminal_size(0).columns - 2 - 3
-    except OSError:
-        width = 75
+                "Enter/Space to close \u00b7 Esc to close") if hints else [])
+    width = cols - 2 - 3
     cells = row_cells(rows, width)
     out = ["\u2594" * 60, " Background", " %d active" % len(rows), ""]
     kinds = set(r.get("kind", "agent") for r in rows) - {"main", "history"}
@@ -407,9 +422,10 @@ def tasks_paint():
         out.append(" %s %s" % ("\u276f" if i == dfocus else " ", cells[i]))
     if hints:
         f = rows[dfocus].get("kind", "agent") == "agent" if rows else False
-        out += ["", " \u2191/\u2193 to navigate \u00b7 x to stop \u00b7 " +
-                ("f to foreground \u00b7 " if f else "") +
-                "Enter to view \u00b7 Esc to close"]
+        out += [""] + wrap("\u2191/\u2193 to navigate \u00b7 x to stop "
+                           "\u00b7 " + ("f to foreground \u00b7 " if f
+                                        else "") +
+                           "Enter to view \u00b7 Esc to close")
     return out
 
 
@@ -494,29 +510,36 @@ def panel():
     if not t.get("panel"):
         return []
     return [{"id": None, "label": "main"}] + [
-        {"id": a["id"], "label": "%s  %s" % (a.get("type", "general-purpose"),
-                                            a.get("desc", ""))}
+        {"id": a["id"], "label": "%s  Running a tool… 1m 2s · "
+         "↓ 1.2k tokens" % a.get("type", "general-purpose")}
         for a in t.get("agents", [])]
 
 
 def panel_key(k):
     global pfoc, pcur
     rows = panel()
-    if k == "down" and pfoc == 0:
+    t = tasks() or {}
+    foot = t.get("panel_footer")
+    if k == "down" and pfoc == 0 and foot:
         pfoc = 1
-    elif k == "down" and pfoc == 1:
-        if (tasks() or {}).get("panel_bad") != "rows":
-            pfoc, pcur = 2, 0
+    elif k == "down" and pfoc < 2:
+        if t.get("panel_bad") != "rows":
+            pfoc = 2
+            pcur = 0 if foot else [r["id"] for r in rows].index(vagent)
     elif k == "down":
         pcur = min(pcur + 1, len(rows) - 1)
     elif k == "up" and pfoc == 2 and pcur > 0:
         pcur -= 1
+    elif k == "up" and pfoc == 2:
+        pfoc = 1 if foot else 0
     elif k == "up" and pfoc > 0:
-        pfoc -= 1
+        pfoc = 0
     elif k == "up":
         log(ev="history")   # Up in the composer recalls history
     elif k == "enter" and pfoc == 2:
         set_view(rows[pcur]["id"])
+    elif k == "x" and pfoc == 2:
+        log(ev="stop", text=rows[pcur]["label"])
     elif k == "enter" and pfoc == 1:
         tasks_open()
     log(ev="panel", text="%d %d" % (pfoc, pcur))
@@ -649,8 +672,9 @@ def paint(c):
     # composer and the mode row, its hints row the screen's last text
     pr = panel() if not dlg else []
     if pr and pfoc == 2:
-        rows.append("  ↑/↓ to select" + ("" if pr[pcur]["id"] == vagent
-                                         else " · enter to view"))
+        rows.append("  ↑/↓ to select" if pr[pcur]["id"] == vagent else
+                    "  ↑/↓ to select · enter to view" if pcur == 0 else
+                    "  enter to view · x to stop")
     elif not (dlg and status == "busy"):
         rows.append("  ⏵⏵ auto mode on" +
                     (" · 1 shell" if status == "shell" else "") +
@@ -665,8 +689,9 @@ def paint(c):
         rows += c.get("footer", [])
     if pr:
         rows.append("")
-        rows += [("❯ " if pfoc == 2 and i == pcur else "  ") + "◯ " +
-                 r["label"] for i, r in enumerate(pr)]
+        rows += [("❯ " if pfoc == 2 and i == pcur else "  ") +
+                 ("⏺ " if r["id"] == vagent else "◯ ") + r["label"]
+                 for i, r in enumerate(pr)]
     n = out.write(("\033[H\033[2J" + "\r\n".join(rows) +
                    c.get("emit", "")).encode("utf-8", "surrogateescape"))
     out.flush()
@@ -832,8 +857,8 @@ while True:
                 draft += "\n"      # a paste keeps its line breaks
             elif dlg:
                 tasks_key(ch)
-            elif pfoc and ch == b"\r" and panel():
-                panel_key("enter")
+            elif pfoc and ch in (b"\r", b"x") and panel():
+                panel_key("enter" if ch == b"\r" else "x")
             elif ch in (b"\x1b", b"\x03") and vagent is not None and \
                     tasks() is not None:
                 log(ev="kill", text=vagent)   # Claude Code stops the agent
