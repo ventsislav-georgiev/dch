@@ -10774,6 +10774,16 @@ composer_text(char *comp)
 	return comp + (*comp == '!' ? 0 : 3);
 }
 
+/* The composer's text from comp to end, squeezed (none when the "❯ " runs
+** past end). */
+static char *
+composer_squeeze(char *comp, const char *end)
+{
+	char *t = composer_text(comp);
+
+	return squeeze(t, end > t ? (size_t)(end - t) : 0, (size_t)-1);
+}
+
 /* Did `text` land in the composer? Evidence counts only inside the composer
 ** rows — the transcript above routinely shows "[Pasted text #1 +3 lines]"
 ** and earlier messages: our text, or the placeholder Claude Code collapses
@@ -10795,8 +10805,7 @@ composer_holds_at(const char *path, const char *text)
 	else if (!(comp = ty_codex ? codex_composer_find(txt, &end)
 	                           : composer_find(txt, &end)))
 		ok = -1;
-	else if ((have = squeeze(composer_text(comp),
-	                         (size_t)(end - composer_text(comp)), (size_t)-1)) &&
+	else if ((have = composer_squeeze(comp, end)) &&
 	         (want = squeeze(text, strlen(text), 32)))
 		ok = *want && (strncmp(have, want, strlen(want)) == 0 ||
 		               strncmp(have, "[Pastedtext#", 12) == 0 ||
@@ -10834,8 +10843,7 @@ composer_left(const char *path, const char *text)
 		res = 0;
 	else if (g == CG_DRAFT && (comp = ty_codex ? codex_composer_find(txt, &end)
 	                                           : composer_find(txt, &end)) &&
-	         (have = squeeze(composer_text(comp),
-	                         (size_t)(end - composer_text(comp)), (size_t)-1)) &&
+	         (have = composer_squeeze(comp, end)) &&
 	         (want = squeeze(text, strlen(text), (size_t)-1)) &&
 	         (strncmp(want, have, strlen(have)) == 0 ||
 	          strncmp(have, "[Pastedtext#", 12) == 0 ||
