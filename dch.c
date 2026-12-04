@@ -6873,10 +6873,11 @@ xr_pf_claude_read(struct xr_claude *d, int fd, uint64_t size, int *capped)
 static int
 cmd_query(const char *path, struct cmd_info *ci)
 {
-	int rc = cmd_query_f(path, ci, 0);
+	int rc = cmd_query_f(path, ci, 0), e = errno;
 
 	if (xr_pf.res >= 0)	/* the master's answer after the resolve */
 		xr_pf_at(&xr_pf.query);
+	errno = e;	/* callers read cmd_query's errno (EAGAIN: stuck) */
 	return rc;
 }
 
