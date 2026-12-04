@@ -6719,10 +6719,165 @@ passive_clients_on(const char *path)
 	return n;
 }
 
+/* --xray --perf (#853): one {"schema":1,"perf":{...}} line, each value
+** ms from this process's exec (the kernel's start time, so a caller's
+** spawn cost counts); -1 is a point this verb did not reach. */
+static struct
+{
+	int on, sent;
+	long long base;	/* the exec, CLOCK_MONOTONIC us */
+	long long exec, res, query, load, snap, blk[3];	/* us from base */
+	unsigned long long bytes;
+} xr_pf;
+static long long xr_pf_main;	/* main()'s entry, CLOCK_MONOTONIC us */
+
+static long long
+xr_pf_us(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+/* the exec's age now in us, from the kernel; -1 unknown */
+static long long
+xr_pf_age(void)
+{
+	struct timespec ts;
+#ifdef __APPLE__
+	struct proc_bsdinfo bi;
+
+	if (proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &bi, sizeof bi) !=
+	    (int)sizeof bi)
+		return -1;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	return ((long long)ts.tv_sec - (long long)bi.pbi_start_tvsec) * 1000000 +
+	       ts.tv_nsec / 1000 - (long long)bi.pbi_start_tvusec;
+#elif defined(__linux__)
+	char b[1024], *p;
+	unsigned long long st = 0;
+	long hz = sysconf(_SC_CLK_TCK);
+	FILE *fp = fopen("/proc/self/stat", "r");
+	size_t n = fp ? fread(b, 1, sizeof b - 1, fp) : 0;
+	int k;
+
+	if (fp)
+		fclose(fp);
+	b[n] = '\0';
+	/* field 22, counted after the comm's closing ")" (field 2) */
+	if (!(p = strrchr(b, ')')) || hz <= 0)
+		return -1;
+	for (k = 2; k < 22 && p; k++)
+		p = strchr(p + 1, ' ');
+	if (!p || sscanf(p + 1, "%llu", &st) != 1)
+		return -1;
+	clock_gettime(CLOCK_BOOTTIME, &ts);
+	return (long long)ts.tv_sec * 1000000 + ts.tv_nsec / 1000 -
+	       (long long)(st * 1000000ULL / (unsigned long long)hz);
+#else
+	(void)ts;
+	return -1;
+#endif
+}
+
+static void
+xr_pf_init(void)
+{
+	long long now = xr_pf_us(), age = xr_pf_age();
+	int b;
+
+	xr_pf.on = 1;
+	/* no kernel start, or one past main's (a tick's rounding): main's */
+	xr_pf.base = age < 0 || now - age > xr_pf_main ? xr_pf_main : now - age;
+	xr_pf.exec = xr_pf_main - xr_pf.base;
+	xr_pf.res = xr_pf.query = xr_pf.load = xr_pf.snap = -1;
+	for (b = 0; b < 3; b++)
+		xr_pf.blk[b] = -1;
+}
+
+/* *v, once: now */
+static void
+xr_pf_at(long long *v)
+{
+	if (xr_pf.on && *v < 0)
+		*v = xr_pf_us() - xr_pf.base;
+}
+
+static void
+xr_pf_put(FILE *o, const char *k, long long v, int *first)
+{
+	if (v >= 0)
+		fprintf(o, "%s\"%s\":%lld.%lld", *first ? "" : ",", k, v / 1000,
+		        v % 1000 / 100);
+	if (v >= 0)
+		*first = 0;
+}
+
+/* the line, once; fields only for the points reached */
+static void
+xr_pf_print(void)
+{
+	static const char *bn[3] = { "tasks", "memory", "schedules" };
+	static const int order[3] = { 2, 0, 1 };
+	int first = 1, bf = 1, i;
+
+	if (!xr_pf.on || xr_pf.sent)
+		return;
+	xr_pf.sent = 1;
+	fputs("{\"schema\":1,\"perf\":{", stdout);
+	xr_pf_put(stdout, "exec_ms", xr_pf.exec, &first);
+	xr_pf_put(stdout, "resolve_ms", xr_pf.res, &first);
+	xr_pf_put(stdout, "query_ms", xr_pf.query, &first);
+	xr_pf_put(stdout, "load_ms", xr_pf.load, &first);
+	if (xr_pf.load >= 0)
+		printf(",\"bytes\":%llu", xr_pf.bytes);
+	for (i = 0; i < 3; i++)
+	{
+		if (xr_pf.blk[order[i]] < 0)
+			continue;
+		if (bf)
+			printf("%s\"blocks\":{", first ? "" : ",");
+		xr_pf_put(stdout, bn[order[i]], xr_pf.blk[order[i]], &bf);
+		first = 0;
+	}
+	if (!bf)
+		putchar('}');
+	xr_pf_put(stdout, "snapshot_ms", xr_pf.snap, &first);
+	fputs("}}\n", stdout);
+	(void)fflush(stdout);
+}
+
+/* a transcript read's end: the first one's ms and bytes */
+static void
+xr_pf_read(uint64_t bytes)
+{
+	if (xr_pf.on && xr_pf.load < 0)
+		xr_pf.bytes = bytes;
+	xr_pf_at(&xr_pf.load);
+}
+
+/* every whole read below stamps the perf line's load (3.8's range) */
+static int
+xr_pf_claude_read(struct xr_claude *d, int fd, uint64_t size, int *capped)
+{
+	int rc = xr_claude_read(d, fd, size, capped);
+	uint64_t r = xr_lim.head + xr_lim.tail;
+
+	if (rc == 0)
+		xr_pf_read(size < r ? size : r);
+	return rc;
+}
+#define xr_claude_read xr_pf_claude_read
+
 static int
 cmd_query(const char *path, struct cmd_info *ci)
 {
-	return cmd_query_f(path, ci, 0);
+	int rc = cmd_query_f(path, ci, 0);
+
+	if (xr_pf.res >= 0)	/* the master's answer after the resolve */
+		xr_pf_at(&xr_pf.query);
+	return rc;
 }
 
 /* `dch --cmd`: what the session is running right now, as one JSON object:
@@ -21752,6 +21907,23 @@ xf_line(struct xf *f, const char *what, const char *v)
 
 static int xf_blocks(struct xf *f, int all);
 
+/* --perf (#853): block b's first whole answer (a command's, when one is
+** set) stamped; the line once the snapshot and every block asked for
+** have one, between blocks (each is written whole) */
+static int
+xf_pf(struct xf *f, int b)
+{
+	if (!xr_pf.on || xr_pf.sent)
+		return 0;
+	if (b >= 0 && (b == 2 || !f->cmd[b] || f->ran[b] || f->cmdout[b]))
+		xr_pf_at(&xr_pf.blk[b]);
+	if (xr_pf.snap < 0 || (f->tasks && xr_pf.blk[0] < 0) ||
+	    (f->memory && xr_pf.blk[1] < 0) || (f->schedules && xr_pf.blk[2] < 0))
+		return 0;
+	xr_pf_print();
+	return xf_out(f);
+}
+
 /* The reset (when set) and a's snapshot; what was written is all of a.
 ** --tasks and --memory: their blocks again, whole, after it. */
 static int
@@ -21774,6 +21946,7 @@ xf_snapshot(struct xf *f, struct xr_answer *a, const char *reset)
 	}
 	if (xf_out(f))
 		return 1;
+	xr_pf_at(&xr_pf.snap);
 	if (xr_sent_take(f->sent, a) != 0)
 	{
 		f->rc = xr_failed();
@@ -21782,7 +21955,9 @@ xf_snapshot(struct xf *f, struct xr_answer *a, const char *reset)
 	f->last = xr_now_ms();
 	dch_trace("xray follow: snapshot%s%s keys=%zu", reset ? " after " : "",
 	          reset ? reset : "", a->refs ? xr_index_keys(a->refs) : 0);
-	return (f->tasks || f->memory || f->schedules) && xf_blocks(f, 1);
+	if ((f->tasks || f->memory || f->schedules) && xf_blocks(f, 1))
+		return 1;
+	return xf_pf(f, -1);
 }
 
 static int
@@ -22278,7 +22453,7 @@ xf_blk(struct xf *f, int b, int all)
 	if (!all && old && !strcmp(old, now))
 	{
 		free(now);
-		return 0;
+		return xf_pf(f, b);	/* already out whole */
 	}
 	h = strcspn(now, "\n");
 	if (all || !old || strncmp(old, now, h + 1) ||
@@ -22292,7 +22467,7 @@ xf_blk(struct xf *f, int b, int all)
 	}
 	free(old);
 	f->blk[b] = now;
-	return xf_out(f);
+	return xf_out(f) || xf_pf(f, b);
 }
 
 /* After a snapshot (all): the blocks whole now, cheapest first (#849:
@@ -22461,7 +22636,10 @@ xf_cl_load(const struct xf *f, struct xf_cl *s, uint64_t size, uint64_t win)
 	if (!win)
 		return xr_claude_read(s->d, s->fd, size, &s->capped);
 	s->capped = 1;
-	return xr_claude_window(s->d, s->fd, size, win) < 0 ? -1 : 0;
+	if (xr_claude_window(s->d, s->fd, size, win) < 0)
+		return -1;
+	xr_pf_read(win < size ? win : size);
+	return 0;
 }
 
 /* #854: s's schedules state applies: a Claude transcript of size, read
@@ -23766,6 +23944,8 @@ xray_main(int argc, char **argv)
 			prompts = 1;
 		else if (!strcmp(argv[k], "--refs") && !refs)
 			refs = 1;
+		else if (!strcmp(argv[k], "--perf") && !xr_pf.on)
+			xr_pf_init();
 		else if (!strcmp(argv[k], "--answer") && !qid)
 		{
 			/* the qid, then "-": the text only ever on stdin, never in
@@ -23795,6 +23975,7 @@ xray_main(int argc, char **argv)
 			           !strcmp(argv[k], "--schedules") ||
 			           !strcmp(argv[k], "--prompts") ||
 			           !strcmp(argv[k], "--refs") ||
+			           !strcmp(argv[k], "--perf") ||
 			           !strcmp(argv[k], "--answer")) ? " twice"
 			        : " is not an --xray flag of this dch");
 			return 2;
@@ -24122,7 +24303,7 @@ xray_main(int argc, char **argv)
 	/* the view (#175): `--xray <n>` alone */
 	if (!json && (ref || chapter || clear || follow || (search && !q.txt) ||
 	              tasks || memory || questions || schedules || since ||
-	              prompts || refs))
+	              prompts || refs || xr_pf.on))
 	{
 		fputs("dch: bad usage: --json is required (the --xray view takes "
 		      "no flag)\n", stderr);
@@ -24153,6 +24334,7 @@ xray_main(int argc, char **argv)
 	write_fail_line = "dch: no such session\n";
 	nr = -1;	/* loaded by xr_resolve when it needs it */
 	rc = xr_resolve(n, &r, &nr, clear, &t);
+	xr_pf_at(&xr_pf.res);
 	live = rc == 0;
 	if (rc == 0)
 		rc = clear ? xr_clear(&t) : follow ? xr_follow(&t, tasks, memory, schedules)
@@ -24163,6 +24345,17 @@ xray_main(int argc, char **argv)
 		     : qid ? xr_list_q(&t, XCMD_ANSWER, 0)
 		     : memory ? xr_memory(&t)
 		     : xr_json(&t, ref || search || since ? &q : NULL, 0);
+	/* --perf (#853): a one-shot's line after its answer; the follow's
+	** came after its first round */
+	if (rc == 0 && !follow)
+	{
+		if (tasks || memory || schedules)
+			xr_pf_at(&xr_pf.blk[tasks ? 0 : memory ? 1 : 2]);
+		else if (!(questions || qid || clear || chapter || ref || search ||
+		           since || prompts || refs))
+			xr_pf_at(&xr_pf.snap);
+		xr_pf_print();
+	}
 	/* #766: the master's pass counts its schedules in the same run; their
 	** lines go nowhere, the exit stays --questions' */
 	if (questions && live && t.kind == XR_LIVE && getenv("DCH_LIST_PASS") &&
@@ -24194,6 +24387,7 @@ main(int argc, char **argv)
 {
 	int rc;
 
+	xr_pf_main = xr_pf_us();	/* --xray --perf's exec_ms (#853) */
 	ts_ms();	/* DCH_TS_MS read once, then gone from every child (tests only) */
 	unsetenv("DCH_TS_MS");
 	focus_hold_ms();	/* DCH_FOCUS_HOLD_MS cached; master_main unsets it (tests only) */

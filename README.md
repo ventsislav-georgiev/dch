@@ -440,6 +440,7 @@ dch --xray <n> --json                           # a session's chapters (prompts 
 dch --xray <n> --clear --json                   # empty a shell session's X-ray ring
 dch --xray <n> --follow --json                  # the same object, then its deltas as NDJSON until the session ends
 dch --xray <n> --follow --tasks --memory --schedules --json # that stream with the task, memory and schedule blocks and their deltas
+dch --xray <n> --follow --schedules --json --perf # ...plus one perf line: ms from exec to each step (any --json form takes --perf)
 dch --xray <n> --ref <ref|-> [--scope session|project|all] [--full] [--budget-ms <ms>] [--no-github] --json  # one ref's mentions and definitions, NDJSON
 dch --xray <n> --search <text|-> --json         # where a word or phrase was said in the newest 50 turns (- reads it from stdin)
 dch --xray <n> --search <text> --scope all --json  # the same over every session with a corpus, hits grouped by session (project: <n>'s project only; no --json: text)
@@ -3257,6 +3258,26 @@ its version probe.
 - Time sends nothing: a recurring cron passing its 7 days (`expired`), a
   `next` that passes. A client counts down from `next` and turns a row
   expired at `expires` itself; a later batch's block agrees.
+
+**Perf line (`--perf`, #853).** Opt-in: without it no line changes. With
+it, `--follow --json` and the `--json` one-shots (the object, `--schedules`,
+`--tasks`, `--memory`, `--questions` and the other `--json` forms) also print
+one line:
+`{"schema":1,"perf":{"exec_ms":…,"resolve_ms":…,"query_ms":…,"load_ms":…,"bytes":…,"blocks":{"schedules":…,"tasks":…,"memory":…},"snapshot_ms":…}}`.
+Each value is ms (0.1 ms steps) from the process's exec, as the kernel
+records it (`proc_pidinfo` on macOS, `/proc/self/stat` on Linux), so the
+caller's spawn cost counts: `exec_ms` reaching `main`, `resolve_ms` the name
+resolved, `query_ms` the master's first answer after it, `load_ms` and
+`bytes` the first transcript read (the follow's: its fast window when it
+has one), `blocks` each block's first whole answer (a configured command's
+answer, not the stand-in before it), `snapshot_ms` the first snapshot. Only
+the points the verb reached are there: a `--schedules` read from its saved
+state has no `load_ms`. A one-shot prints it last, after its answer; the
+follow once, after the first snapshot and the first whole answer of every
+block it asked for, always between blocks (after a `done` line). A dch
+before this exits 2 on `--perf`. `tests/xray_perf_test.py` holds the
+budgets on a small fixture, from `main` (`exec_ms` off): schedules from its
+state <= 10 ms, the first follow snapshot <= 30 ms, blocks cheapest first.
 
 Nothing runs on a timer:
 - a Claude Code transcript is watched with kqueue (inotify on Linux);
