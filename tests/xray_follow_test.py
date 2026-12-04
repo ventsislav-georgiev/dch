@@ -1074,7 +1074,17 @@ def test_follow_slow_cmd():
             return out
 
         def prompt(lat):
-            return all(d is not None and d < 0.6 for d in lat)
+            # #883: a loaded CI runner can hold one build off the CPU (or
+            # in a disk wait) for 0.6 s: that one delta is late, through no
+            # fault of the follow. So one delta may take up to 1.3 s; every
+            # other must come within 0.6 s. A stall of the loop (a command
+            # run blocking it, or a build's wait doubled into the batch
+            # gap, as before #883's CPU-time took) holds several deltas
+            # and still fails.
+            if any(d is None for d in lat):
+                return False
+            slow = [d for d in lat if d >= 0.6]
+            return len(slow) <= 1 and all(d < 1.3 for d in slow)
 
         # 1. 4.9 s, under the clock: refs prompt, its moved answer sent
         e1 = cfg("slow", "sleep 4.9; cat %s" % rows)

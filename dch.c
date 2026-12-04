@@ -22436,8 +22436,23 @@ xf_due(const struct xf *f)
 	return left > 0 ? (long)left : 0;
 }
 
-/* took: the build alone, measured before its lines were written (time
-** blocked on a slow reader is no build time: QA 1.52.0 LOW-8) */
+/* The follow's CPU time, ms: a build's cost for xf_built (#883: wall time
+** counts the waits a loaded machine adds, off the CPU, and the doubling
+** below made one 0.6 s wait hold the next deltas 1.2 s) */
+static long long
+xf_cpu_ms(void)
+{
+	struct rusage ru;
+
+	if (getrusage(RUSAGE_SELF, &ru) != 0)
+		return 0;
+	return ((long long)ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000 +
+	       (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1000;
+}
+
+/* took: the build alone, in CPU ms (xf_cpu_ms), measured before its lines
+** were written (time blocked on a slow reader is no build time: QA 1.52.0
+** LOW-8) */
 static void
 xf_built(struct xf *f, long long took)
 {
@@ -23691,7 +23706,7 @@ read:
 		** comes first, the lines meanwhile after it */
 		if (f->pending && s.fd >= 0 && !s.ld && xf_due(f) == 0)
 		{
-			long long t0 = xr_now_ms(), took;
+			long long t0 = xf_cpu_ms(), took;
 			uint64_t from = xr_claude_next(s.d);
 			size_t nref;
 			int lost;
@@ -23734,7 +23749,7 @@ read:
 				rc = xr_failed();
 				break;
 			}
-			took = xr_now_ms() - t0;	/* before the write */
+			took = xf_cpu_ms() - t0;	/* before the write */
 			if (xf_deltas(f, &a) || xf_blocks(f, 0))
 			{
 				rc = f->rc;
@@ -23982,7 +23997,7 @@ xf_shell(struct xf *f, const char *label, int first)
 	wc = a.agent ? a.claudes : -1;
 	for (;;)
 	{
-		long long t0, took;
+		long long t0, c0, took;
 		size_t nref = 0;
 		int lost = 0, evict = 0;
 		long due = xf_min(xf_due(f), xf_side_ms(f));
@@ -24015,6 +24030,7 @@ xf_shell(struct xf *f, const char *label, int first)
 		if (!f->pending || xf_due(f) != 0)
 			continue;
 		t0 = xr_now_ms();
+		c0 = xf_cpu_ms();
 		f->pending = 0;
 		if ((fr = xf_sb_build(f, b, label)) != 0)
 		{
@@ -24047,10 +24063,10 @@ xf_shell(struct xf *f, const char *label, int first)
 		}
 		if (b->rs.status & XF_MODE)
 		{
-			xf_built(f, xr_now_ms() - t0);
+			xf_built(f, xf_cpu_ms() - c0);
 			continue;	/* no ring: nothing to diff */
 		}
-		took = xr_now_ms() - t0;	/* before the write (LOW-8) */
+		took = xf_cpu_ms() - c0;	/* before the write (LOW-8) */
 		if (b->rs.epoch != was.epoch)
 		{
 			/* ED 3, RIS or --clear: always, never evict (T9g) */
@@ -24068,7 +24084,7 @@ xf_shell(struct xf *f, const char *label, int first)
 				rc = xr_failed();
 				break;
 			}
-			took = xr_now_ms() - t0;
+			took = xf_cpu_ms() - c0;
 			if (evict)
 			{
 				/* 3.3: the step's first line, before its counts */
