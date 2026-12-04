@@ -22550,7 +22550,9 @@ xf_job(struct xf *f, int b)
 		return 1;
 	}
 	/* #849: room for an answer whole, so it lands in one wake, not 8 KB
-	** a loop turn (best effort: a smaller cap still works) */
+	** a loop turn (best effort: a smaller cap still works; Linux caps
+	** the request at wmem_max/rmem_max, about 416 KB by default, so
+	** there a larger answer takes several wakes) */
 	for (k = 0; k < 2; k++)
 	{
 		int sz = XF_JOBBUF;
