@@ -24499,13 +24499,17 @@ xq_lines(struct xq_buf *o, long long req, const char *k, const char *b,
 }
 
 static void
-xq_exit(struct xq_buf *o, long long req, int code, const char *why)
+xq_exit(struct xq_buf *o, long long req, int code, const char *why,
+        long long kept)
 {
-	char v[64];
+	char v[96], k[40] = "";
 
+	/* #886: a kept answer's end frame says how old it is */
+	if (kept >= 0)
+		snprintf(k, sizeof k, ",\"kept_ms\":%lld", kept);
 	xq_req(o, req);
-	snprintf(v, sizeof v, "\"exit\":%d,\"why\":%s%s%s}\n", code,
-	         why ? "\"" : "", why ? why : "null", why ? "\"" : "");
+	snprintf(v, sizeof v, "\"exit\":%d,\"why\":%s%s%s%s}\n", code,
+	         why ? "\"" : "", why ? why : "null", why ? "\"" : "", k);
 	xq_s(o, v);
 }
 
@@ -24513,7 +24517,7 @@ static void
 xq_refuse(struct xq_buf *o, long long req, const char *msg)
 {
 	xq_lines(o, req, "stderr", msg, strlen(msg));
-	xq_exit(o, req, 2, "refused");
+	xq_exit(o, req, 2, "refused", -1);
 }
 
 /* the session's slot, an old one reused (LRU) */
@@ -24768,7 +24772,7 @@ xq_done(struct xq_buf *o, struct xq_kid *q)
 	code = WIFEXITED(st) ? WEXITSTATUS(st) : 3;
 	xq_lines(o, q->req, "line", q->out[0].p, q->out[0].n);
 	xq_lines(o, q->req, "stderr", q->out[1].p, q->out[1].n);
-	xq_exit(o, q->req, code, NULL);
+	xq_exit(o, q->req, code, NULL, -1);
 	if (q->kind >= 0 && q->key && !code && !q->out[0].bad &&
 	    !q->out[1].n)
 	{
@@ -24803,7 +24807,8 @@ xq_done(struct xq_buf *o, struct xq_kid *q)
 
 /* an answer in process: --perf's line (no fork: exec_ms 0.0), the exit */
 static void
-xq_perf(struct xq_buf *o, long long req, int kind, int perf, long long t0)
+xq_perf(struct xq_buf *o, long long req, int kind, int perf, long long t0,
+        long long kept)
 {
 	if (perf)
 	{
@@ -24819,7 +24824,7 @@ xq_perf(struct xq_buf *o, long long req, int kind, int perf, long long t0)
 		xq_ms(o, xr_pf_us() - t0);
 		xq_s(o, kind ? "}}}}\n" : "}}}\n");
 	}
-	xq_exit(o, req, 0, NULL);
+	xq_exit(o, req, 0, NULL, kept);
 }
 
 static void
@@ -24990,14 +24995,15 @@ xq_ask(struct xq_buf *o, char *line, size_t len)
 		    now_ms() - e->at < XQ_TTL_MS)
 		{
 			xq_lines(o, req, "line", e->b, e->n);
-			xq_perf(o, req, kind, perf, t0);
+			xq_perf(o, req, kind, perf, t0,
+			        now_ms() - e->at);
 			free(store);
 			return;
 		}
 		if (kind == 3 && key && xq_sched(s, e, key) == 0)
 		{
 			xq_lines(o, req, "line", e->b, e->n);
-			xq_perf(o, req, kind, perf, t0);
+			xq_perf(o, req, kind, perf, t0, -1);
 			free(store);
 			return;
 		}
@@ -25006,7 +25012,7 @@ xq_ask(struct xq_buf *o, char *line, size_t len)
 	{
 		xq_lines(o, req, "stderr", "dch: X-ray failed on this session",
 		         33);
-		xq_exit(o, req, 3, NULL);
+		xq_exit(o, req, 3, NULL, -1);
 	}
 	free(store);
 }

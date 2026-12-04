@@ -1552,7 +1552,13 @@ id) and its transcript (device, inode, size and mtime in nanoseconds) are
 unchanged, for 10 s at most (the commands, the memory directory and the
 snapshot's `other_projects`, other sessions' count, change apart from the
 transcript). A kept answer costs one master query and two `stat`s; with
-`--perf` its perf line has `exec_ms` 0 and the time from the ask. A
+`--perf` its perf line has `exec_ms` 0 and the time from the ask
+(`exec_ms` 0 is not the contract for telling a kept answer: use `kept_ms`).
+A kept answer's end frame carries `"kept_ms":A`, `A` the whole
+milliseconds since the answer was produced (`{"req":N,"exit":0,"why":null,
+"kept_ms":3120}`); the key is only on a kept answer and is absent on a fresh
+one (a fork, or a `--schedules` ask, which is never kept); the `line` and
+`stderr` frames are the one-shot's either way. A
 `--schedules` ask resumes the schedules decode the reader keeps (or the
 one the last one-shot saved), reads only the bytes appended since, up to
 4 MB, and prints the block again in the reader, so
