@@ -9495,14 +9495,26 @@ cx_line(struct xr_claude *d, const struct json_parser *p)
 
 static void tk_line(struct xr_claude *d, const struct json_parser *p);
 static void sch_line(struct xr_claude *d, const struct json_parser *p);
+/* #872: a skipped line's calls and results (raw ids in the line) */
+#define PF_IDS 32
+struct pf_ids
+{
+	int n;
+	struct
+	{
+		size_t at, len;
+		int call;
+	} v[PF_IDS];
+};
 static int sch_pf_skip(const struct xr_scheds *s, const char *line,
-                       size_t len);
+                       size_t len, struct pf_ids *ids);
 
 void
 xr_claude_line(struct xr_claude *d, const char *line, size_t len,
                uint64_t off, int oversized)
 {
 	struct json_parser p;
+	struct pf_ids ids;
 	char *type = NULL, *agent = NULL, *s;
 	const char *ag = NULL;
 	size_t n;
@@ -9513,10 +9525,27 @@ xr_claude_line(struct xr_claude *d, const char *line, size_t len,
 	if (d->want)
 		d->want->off = (long long)off;
 	d->at = -1;
-	/* #850: past a step in an open turn only a prompt moves the chapter */
+	/* #850: past a step in an open turn only a prompt moves the chapter;
+	** #872: the skipped line's calls and results still pair (a result
+	** decoded later must not read as an orphan, a step) */
 	if (d->schpf && d->sc && !d->codex && d->turn && !d->lead &&
-	    !oversized && sch_pf_skip(d->sc, line, len))
+	    !oversized && sch_pf_skip(d->sc, line, len, &ids))
+	{
+		int k;
+
+		for (k = 0; k < ids.n; k++)
+			if ((s = malloc(ids.v[k].len + 1)))
+			{
+				memcpy(s, line + ids.v[k].at, ids.v[k].len);
+				s[ids.v[k].len] = '\0';
+				if (ids.v[k].call)
+					tool_use(d, NULL, s, 0);
+				else
+					tool_result(d, NULL, s, 0);
+				free(s);
+			}
 		return;
+	}
 	memset(&p, 0, sizeof p);
 	/* shortcut: a line past XR_LINE_TOKENS is one failed step, as an
 	** oversized one; upgrade to a streaming tokenizer if real lines do */
@@ -17614,13 +17643,30 @@ pf_key(const char *s, size_t k, size_t kl, const char *key)
 	return kl == strlen(key) && !memcmp(s + k, key, kl);
 }
 
-/* 1: content's value at s[v] may make a prompt (a string, an array with a
-** part any type alias of which is "text"), or is malformed */
+/* 1: [v, e) is the JSON null */
 static int
-pf_prompty(const char *s, size_t v, size_t n)
+pf_null(const char *s, size_t v, size_t e)
 {
-	size_t i, k, kl, w;
-	int r;
+	return e - v == 4 && !memcmp(s + v, "null", 4);
+}
+
+/* 1: [v, e) is the JSON string "<w>" */
+static int
+pf_streq(const char *s, size_t v, size_t e, const char *w)
+{
+	return e - v == strlen(w) + 2 && s[v] == '"' &&
+	       !memcmp(s + v + 1, w, e - v - 2);
+}
+
+/* 1: content's value at s[v] may make a prompt (a string, an array with a
+** part any type alias of which is "text"), or is malformed; #872: else
+** its parts' calls and results go to ids (1 when they do not fit or a part
+** reads other than k_str would) */
+static int
+pf_prompty(const char *s, size_t v, size_t n, struct pf_ids *ids)
+{
+	size_t i, k, kl, w, t = 0, id = 0, tu = 0;
+	int r, nt, ni, nu;
 
 	if (s[v] == '"')
 		return 1;
@@ -17637,26 +17683,66 @@ pf_prompty(const char *s, size_t v, size_t n)
 		}
 		else
 		{
-			for (i++; (r = pf_next(s, &i, n, &k, &kl, &w)) > 0;)
-				if ((pf_key(s, k, kl, "type") ||
-				     pf_key(s, k, kl, "entryType") ||
-				     pf_key(s, k, kl, "entry_type")) &&
-				    n - w >= 6 && !memcmp(s + w, "\"text\"", 6))
-					return 1;
-			if (r < 0)
+			/* the part's type, id and tool_use_id (non-null; each
+			** alias group at most once) */
+			for (i++, nt = ni = nu = 0;
+			     (r = pf_next(s, &i, n, &k, &kl, &w)) > 0;)
+			{
+				if (pf_null(s, w, i))
+					continue;
+				if (pf_key(s, k, kl, "type") ||
+				    pf_key(s, k, kl, "entryType") ||
+				    pf_key(s, k, kl, "entry_type"))
+				{
+					if (pf_streq(s, w, i, "text"))
+						return 1;
+					nt++, t = w;
+				}
+				else if (pf_key(s, k, kl, "id"))
+					ni++, id = w;
+				else if (pf_key(s, k, kl, "tool_use_id") ||
+				         pf_key(s, k, kl, "toolUseId") ||
+				         pf_key(s, k, kl, "tool_use_ID"))
+					nu++, tu = w;
+			}
+			if (r < 0 || nt > 1 || ni > 1 || nu > 1)
 				return 1;
+			if (!nt)
+				continue;
+			w = pf_val(s, t, n);
+			if (pf_streq(s, t, w, "tool_use") ||
+			    pf_streq(s, t, w, "server_tool_use"))
+				r = 1, k = id, kl = ni;
+			else if (pf_streq(s, t, w, "tool_result"))
+				r = 0, k = tu, kl = nu;
+			else
+				continue;
+			if (!kl)	/* no id: no pairing */
+				continue;
+			w = pf_val(s, k, n);
+			if (s[k] != '"' || w < k + 2 || memchr(s + k, '\\', w - k) ||
+			    ids->n == PF_IDS)
+				return 1;
+			ids->v[ids->n].at = k + 1;
+			ids->v[ids->n].len = w - k - 2;
+			ids->v[ids->n++].call = r;
 		}
 	}
 	return i >= n;
 }
 
-/* 1: the line cannot change s's rows or the open chapter (see above) */
+/* 1: the line cannot change s's rows or the open chapter (see above);
+** #872: ids then holds its main-thread calls and results, for the caller
+** to pair as the full decode does */
 static int
-sch_pf_skip(const struct xr_scheds *s, const char *l, size_t n)
+sch_pf_skip(const struct xr_scheds *s, const char *l, size_t n,
+            struct pf_ids *ids)
 {
 	const char *q, *e = l + n;
-	size_t i, k, kl, v, m, mk, mkl, mv;
-	int r, j, u;
+	size_t i, k, kl, v, m, mk, mkl, mv, tv = 0;
+	int r, j, u, nty = 0, meta = 0, walks = 0, calls;
+
+	ids->n = 0;
 
 	for (q = l; (q = memchr(q, 'C', (size_t)(e - q))); q++)
 		if (e - q >= 4 && !memcmp(q, "Cron", 4))
@@ -17706,15 +17792,34 @@ sch_pf_skip(const struct xr_scheds *s, const char *l, size_t n)
 		    !(i - v == 5 && !memcmp(l + v, "false", 5)) &&
 		    !(i - v == 4 && !memcmp(l + v, "null", 4)))
 			return 0;
-		if (!pf_key(l, k, kl, "message") || l[v] != '{')
+		if ((pf_key(l, k, kl, "type") || pf_key(l, k, kl, "entryType") ||
+		     pf_key(l, k, kl, "entry_type")) && !pf_null(l, v, i))
+			nty++, tv = v;
+		if ((pf_key(l, k, kl, "isMeta") || pf_key(l, k, kl, "is_meta")) &&
+		    !pf_null(l, v, i) && !(i - v == 5 && !memcmp(l + v, "false", 5)))
+			meta = 1;
+		if (!pf_key(l, k, kl, "message") || (walks++, l[v] != '{'))
 			continue;
 		for (m = v + 1; (r = pf_next(l, &m, n, &mk, &mkl, &mv)) > 0;)
-			if (pf_key(l, mk, mkl, "content") && pf_prompty(l, mv, n))
+			if (pf_key(l, mk, mkl, "content") && (walks++,
+			    pf_prompty(l, mv, n, ids)))
 				return 0;
 		if (r < 0)
 			return 0;
 	}
-	return r == 0;
+	if (r || !ids->n)
+		return r == 0;
+	/* #872: entry_assistant pairs only calls, entry_user (not meta) only
+	** results; a key the decode may read otherwise: decode the line */
+	if (walks > 2 || nty > 1 || meta)	/* one message, one content */
+		return 0;
+	calls = nty && pf_streq(l, tv, pf_val(l, tv, n), "assistant") ? 1
+	        : nty && pf_streq(l, tv, pf_val(l, tv, n), "user") ? 0 : -1;
+	for (j = u = 0; j < ids->n; j++)
+		if (ids->v[j].call == calls)
+			ids->v[u++] = ids->v[j];
+	ids->n = u;
+	return 1;
 }
 
 void
