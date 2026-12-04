@@ -1249,6 +1249,52 @@ def main():
                   not [e for e in ev if e["ev"] in ("kill", "stop") or
                        (e["ev"] == "byte" and e["text"] == "66")],
                   (rc, o, lone_esc(ev), [e["ev"] for e in ev][-6:]))
+        # LOW-XI121: busy, /tasks opens nothing; 0.3 s after dch's Enter a
+        # permission prompt comes up under a list look-alike (P2: the mode
+        # row painted under the prompt). XI119's idle re-read must not send
+        # its Esc into the prompt. Controls: P1 the composer kept, P3 no
+        # mode row, P4 the prompt alone
+        dec = ["▔" * 100, " Background", " 2 active", "",
+                            "   Background agents",
+                            " ❯ ● Second helper   running · opus/medium",
+                            "   ● Third helper   running · opus/medium", "",
+                            "  ↑/↓ to navigate · x to stop · f to foreground"
+                            " · Enter to view · Esc to close"]
+        for tag, add in (("P1", {"above": dec}),
+                         ("P2", {"above": dec, "dialog": True}),
+                         ("P3", {"above": dec, "dialog": True,
+                                 "mode_row": ""}),
+                         ("P4", {"dialog": True})):
+            n = sess("x121" + tag.lower(), {
+                "version": V, "shut": True, "agents": [
+                    ag("e4", "Only agent"), ag("e5", "Second helper")],
+                "rows": [row("Only agent", "e4")]}, busy=True)
+
+            def prompt_after_enter(n=n, add=add):
+                if until(lambda: [e for e in events(n) if e["ev"] == "byte"
+                                  and e["text"] == "0d"], 8):
+                    time.sleep(0.3)
+                    p = os.path.join(fc, n + ".ctl")
+                    with open(p) as f:
+                        c = json.load(f)
+                    c.update(add)
+                    with open(p + ".t", "w") as f:
+                        json.dump(c, f)
+                    os.replace(p + ".t", p)
+            th = threading.Thread(target=prompt_after_enter)
+            th.start()
+            rc, o, ev = view(n, "e5", env={"DCH_VIEW_MS": "2000"})
+            th.join()
+            check("XI121 %s: a permission prompt after /tasks%s: refused, "
+                  "no Esc, nothing viewed" % (tag, {
+                      "P1": " (control: the composer kept, look-alike "
+                            "above)", "P2": ", look-alike above, the mode "
+                            "row under it", "P3": ", look-alike above, no "
+                            "mode row", "P4": " alone"}[tag]),
+                  rc == 1 and o.get("result") == "refused" and
+                  not lone_esc(ev) and not views(ev) and
+                  not [e for e in ev if e["ev"] in ("kill", "stop")],
+                  (rc, o, [e["text"] for e in ev if e["ev"] == "byte"][-6:]))
         n = sess("r4", {"version": V, "agents": [ag("r41", "Explore")],
                         "rows": [SHELL, row("Explore", "r41")],
                         "hints": False})
