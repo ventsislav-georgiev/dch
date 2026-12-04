@@ -14,6 +14,7 @@ import json, os, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.environ.get("DCH", os.path.join(HERE, "..", "dch"))
 SESS = "restartnewer-%d" % os.getpid()
+SESS2 = SESS + "b"
 fails = 0
 
 
@@ -104,6 +105,22 @@ def main():
         check("text --all: the summary does not claim all current (%r)" % r.stdout,
               "already on" not in r.stdout)
 
+        # mixed: a second session on an older master is restarted, SESS is
+        # skipped as newer: the summary counts the skipped ones
+        run("--spawn", SESS2, "sh")
+        sock2 = sock().replace(SESS, SESS2)
+        with open(sock2 + ".ver", "w") as f:
+            f.write(older + "\n")
+        r = run("--restart", "--all")
+        line = "skipped: 1 session on a newer dch; -f moves them down"
+        check("mixed text --all: summary line on stdout (%r)" % r.stdout,
+              line in r.stdout.splitlines())
+        check("... the older one was restarted, the newer left (%r)" % r.stdout,
+              SESS2 in r.stdout and stamped() == newer)
+        r = run("--restart", "--all", "--json")
+        check("mixed json: no summary line, only objects",
+              all(l.startswith("{") for l in r.stdout.splitlines() if l))
+
         r = run("--restart", SESS, "--json")
         j = mine(r)
         check("--restart <name> refuses a newer master (%r, rc %d)" % (j, r.returncode),
@@ -126,6 +143,7 @@ def main():
         check("an older master is restarted by name (%r)" % j, j.get("result") == "ok")
     finally:
         run("-k", SESS)
+        run("-k", SESS2)
     print("FAIL" if fails else "PASS: --restart never moves a master down.")
     return 1 if fails else 0
 

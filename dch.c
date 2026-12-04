@@ -20991,6 +20991,7 @@ xr_clear(const struct xr_target *t)
 #define XF_EVICT_MS 1000	/* ... at most once a second */
 #define XF_SLICE (4u << 20)	/* the full pass: bytes between events */
 #define XF_FAST (32ull << 20)	/* the first paint's window (#447) */
+#define XF_JOBBUF (4 << 20)	/* a block run's socket buffer (#849) */
 #define XF_RESET (-1)
 #define XF_TASKS_MS 5000L	/* --tasks: a tasks_command's run (#446) */
 #define XF_MEM_MS 30000L	/* --memory: the rows listed, memory_command */
@@ -21061,6 +21062,7 @@ struct xf
 	long tms;		/* the tasks command's cadence: doubled per same
 				** answer up to 6x xf_tasks_ms (#532), 0 unset */
 	pid_t job[2];		/* the command's run, a child of ours, 0 none */
+	unsigned long long jkey[2];	/* #849: xf_key of the last answer's args */
 	int jfd[2];		/* its answer's pipe, -1 none (#461) */
 	char *jbuf[2];		/* the answer read so far */
 	size_t jn[2];
@@ -21579,6 +21581,11 @@ struct xf_cl
 	** of its own: the block complete before d2 catches up; NULL none */
 	struct xr_claude *ds;
 	struct xr_scheds *ssc;
+	/* #849: d2 is the full load, read in slices between events (1 its
+	** head range, 2 its tail's first slice, 3 the tail on), not the
+	** whole pass; ldcap: the load's capped. hit, base: xf_slice's */
+	int ld, ldcap, hit;
+	uint64_t base;
 };
 
 /* ---- --tasks, --memory (#446): blocks [0] and [1] ---- */
@@ -21626,6 +21633,27 @@ xf_cadence(struct xf *f, int b, const char *old)
 	f->at[0] = xr_now_ms() + f->tms;
 }
 
+/* #849: block b's command's args (xf_cmd_run's), FNV-1a: an answer for
+** other args (a new session, a shell after the Claude) is no answer */
+static unsigned long long
+xf_key(const struct xf *f, int b)
+{
+	const char *v[5] = { f->t->name, b ? "" : f->sid, f->cwd, f->agent,
+	                     f->cl ? f->sid : "" };
+	unsigned long long h = 1469598103934665603ULL;
+	const char *c;
+	int k;
+
+	for (k = 0; k < 5; k++)
+		for (c = v[k] ? v[k] : "";; c++)
+		{
+			h = (h ^ (unsigned char)*c) * 1099511628211ULL;
+			if (!*c)
+				break;
+		}
+	return h;
+}
+
 /* A run that could not start as a job: the command now, in the loop; the
 ** next run its cadence after this one's end (#461). */
 static void
@@ -21636,8 +21664,22 @@ xf_cmd(struct xf *f, int b)
 	xf_job_kill(f, b);
 	(void)xf_cmd_run(f, b, &f->cmdout[b]);
 	f->ran[b] = 1;
+	f->jkey[b] = xf_key(f, b);
 	xf_cadence(f, b, old);
 	free(old);
+}
+
+/* #849: block b's command runs now: none in flight, and no answer yet,
+** its timer due, or the last answer was for other args (a reset kills
+** a run in flight, its answer never comes). A snapshot alone is no
+** reason: its block is the last answer again (one run an open, as when
+** the load kept the first run's answer unread until the full snapshot). */
+static int
+xf_want(const struct xf *f, int b)
+{
+	return (b ? f->memory : f->tasks) && f->cmd[b] && !f->job[b] &&
+	       (!f->ran[b] || xr_now_ms() >= f->at[b] ||
+	        f->jkey[b] != xf_key(f, b));
 }
 
 /* A timed run (#461): in a child of ours, its answer back on a pipe the
@@ -21657,6 +21699,15 @@ xf_job(struct xf *f, int b)
 	{
 		xf_cmd(f, b);
 		return 1;
+	}
+	/* #849: room for an answer whole, so it lands in one wake, not 8 KB
+	** a loop turn (best effort: a smaller cap still works) */
+	for (k = 0; k < 2; k++)
+	{
+		int sz = XF_JOBBUF;
+
+		(void)setsockopt(p[k], SOL_SOCKET, k ? SO_SNDBUF : SO_RCVBUF,
+		                 &sz, sizeof sz);
 	}
 	sigemptyset(&set);
 	for (k = 0; k < 3; k++)
@@ -21754,6 +21805,7 @@ xf_job_read(struct xf *f, int b)
 		snprintf(f->warn[b], sizeof f->warn[b], "%s", f->jbuf[b] + 1);
 	xf_job_kill(f, b);	/* exited already: reaped */
 	f->ran[b] = 1;
+	f->jkey[b] = xf_key(f, b);	/* a reset kills a run: its args stay */
 	xf_cadence(f, b, old);
 	free(old);
 	return 1;
@@ -21976,19 +22028,26 @@ xf_blk(struct xf *f, int b, int all)
 	return xf_out(f);
 }
 
-/* After a snapshot (all): both blocks whole now, a command's last answer
-** or the built-in one (none yet), then its run as a job whose answer
-** comes whole when it lands (#468). After a batch: a built-in block's
-** moved rows (the tasks and schedules every batch;
+/* After a snapshot (all): the blocks whole now, cheapest first (#849:
+** schedules, tasks, memory), a command's last answer (a run's that has
+** ended read first) or the built-in one (none yet), then its run as a
+** job whose answer comes whole when it lands (#468), when xf_want. After
+** a batch: a built-in block's moved rows (the tasks and schedules every
+** batch;
 ** shortcut: the whole list printed to diff it, upgrade with a change
 ** count in xr_tasks if lists of thousands show in the CPU). */
 static int
 xf_blocks(struct xf *f, int all)
 {
-	int b;
+	static const int order[3] = { 2, 0, 1 };
+	int i, b;
 
-	for (b = 0; b < 3; b++)
+	for (b = 0; all && b < 2; b++)
+		if (f->jfd[b] >= 0)
+			(void)xf_job_read(f, b);
+	for (i = 0; i < 3; i++)
 	{
+		b = order[i];
 		if (b == 2)	/* --schedules: no command, no timer (#686) */
 		{
 			if (f->schedules && xf_blk(f, b, all))
@@ -22006,8 +22065,7 @@ xf_blocks(struct xf *f, int all)
 			return 1;
 	}
 	for (b = 0; all && b < 2; b++)	/* both blocks out first: their order */
-		if ((b ? f->memory : f->tasks) && f->cmd[b] && !f->job[b] &&
-		    xf_job(f, b) && xf_blk(f, b, 0))
+		if (xf_want(f, b) && xf_job(f, b) && xf_blk(f, b, 0))
 			return 1;
 	return 0;
 }
@@ -22049,13 +22107,14 @@ xf_side(struct xf *f)
 	long long now = xr_now_ms();
 	int b, due;
 
+	/* cheapest first (#849): schedules, then each run's whole answer */
+	if (f->schedules && f->sc_at && now >= f->sc_at && xf_blk(f, 2, 0))
+		return 1;
 	for (b = 0; b < 2; b++)
 		if (f->jfd[b] >= 0 && xf_job_read(f, b) && xf_blk(f, b, 0))
 			return 1;
 	if (f->tasks && f->cmd[0] && !f->job[0] && now >= f->at[0] &&
 	    xf_job(f, 0) && xf_blk(f, 0, 0))
-		return 1;
-	if (f->schedules && f->sc_at && now >= f->sc_at && xf_blk(f, 2, 0))
 		return 1;
 	if (f->mretry && now >= f->mretry)
 		f->mretry = 0, f->mdirty = 1;
@@ -22192,11 +22251,89 @@ xf_cl_sst_save(const struct xf *f, struct xf_cl *s)
 		xr_sst_save(s->fd, &st, s->d, s->sc);
 }
 
+/* d2's tick (ctx its xf_cl): a slice is XF_SLICE bytes past base */
 static int
 xf_slice(void *ctx, uint64_t bytes)
 {
-	(void)ctx;
-	return bytes >= XF_SLICE;
+	struct xf_cl *s = ctx;
+
+	return s->hit = bytes - s->base >= XF_SLICE;
+}
+
+/* s's second decoder d2, its index and sinks, read a slice at a time */
+static int
+xf_cl_new2(const struct xf *f, struct xf_cl *s)
+{
+	struct xr_sink k;
+
+	if (!(s->d2 = xr_claude_new()) || !(s->ix2 = xr_index_new()))
+		return -1;
+	if (s->cx)
+		xr_claude_codex(s->d2);
+	xr_index_sink(s->ix2, &k);
+	xr_claude_refs(s->d2, &k, s->ino, xf_slice, s);
+	return xf_cl_sinks(f, s, s->d2, &s->tk2, &s->xm2, &s->sc2);
+}
+
+/* #849: the full load's next slice, the range xr_claude_read reads of
+** fd's first size bytes: its head (the whole file when it fits), then
+** its tail from the tail's first line; *done at its end. The read's rc
+** (1: shrunk under us). */
+static int
+xf_cl_step(struct xf_cl *s, uint64_t size, int *done)
+{
+	int whole = size <= xr_lim.head + xr_lim.tail, r;
+
+	*done = 0;
+	s->hit = 0;
+	s->base = 0;
+	if (s->ld == 1)
+	{
+		r = xr_claude_tail(s->d2, s->fd, xr_claude_next(s->d2),
+		                   whole ? size : xr_lim.head);
+		if (r || s->hit)
+			return r;
+		s->ldcap = !whole;
+		*done = whole;
+		s->ld = 2;
+		return 0;
+	}
+	if (s->ld == 2)
+	{
+		s->base = xr_lim.head;	/* the window's tick counts the head */
+		r = xr_claude_window(s->d2, s->fd, size, xr_lim.tail);
+		s->base = 0;	/* the whole pass's tick after it counts from 0 */
+		s->ld = 3;
+	}
+	else
+		r = xr_claude_tail(s->d2, s->fd, xr_claude_next(s->d2), size);
+	*done = !r && !s->hit;
+	return r;
+}
+
+/* d2, read: s's live decoder, refs and sinks, with no tick */
+static void
+xf_cl_swap(struct xf_cl *s)
+{
+	struct xr_sink k;
+
+	xr_claude_free(s->d);
+	xr_index_free(s->ix);
+	xr_tasks_free(s->tk);
+	xm_live_free(s->xm);
+	xr_scheds_free(s->sc);
+	s->d = s->d2;
+	s->ix = s->ix2;
+	s->tk = s->tk2;
+	s->xm = s->xm2;
+	s->sc = s->sc2;
+	s->d2 = NULL;
+	s->ix2 = NULL;
+	s->tk2 = NULL;
+	s->xm2 = NULL;
+	s->sc2 = NULL;
+	xr_index_sink(s->ix, &k);
+	xr_claude_refs(s->d, &k, s->ino, NULL, NULL);
 }
 
 static void
@@ -22365,7 +22502,6 @@ xf_claude(struct xf *f, const struct crec *c, const struct xr_cx *x,
 	const struct xr_target *t = f->t;
 	struct xf_cl s;
 	struct xr_answer a;
-	struct xr_sink k;
 	struct ring_snap rs;
 	struct stat st;
 	char dir[2048] = "", kd[2048];
@@ -22434,9 +22570,18 @@ xf_claude(struct xf *f, const struct crec *c, const struct xr_cx *x,
 read:
 	if (!s.project[0])
 		xr_project_key(s.label, s.project, sizeof s.project);
+	/* #849: the commands need no transcript: their runs start now and
+	** run while it is read; an answer is read and written after the
+	** first snapshot (a run that could not start: its answer in that
+	** snapshot's blocks) */
+	for (r = 0; r < 2; r++)
+		if (xf_want(f, r))
+			(void)xf_job(f, r);
 	/* a fast first paint (#447): past XF_FAST, its newest XF_FAST alone
-	** and its blocks, then reset full and the snapshot below, read to
-	** the same size (what comes meanwhile is pending after it) */
+	** and its blocks, then (#849) the full load in slices between events,
+	** so block runs and wakes are served meanwhile; at its end reset full
+	** and its snapshot, read to the same size (what comes meanwhile is
+	** pending after it) */
 	if (s.fd >= 0 && size > XF_FAST && XF_FAST < xr_lim.tail)
 	{
 		if (xf_cl_load(f, &s, size, XF_FAST) < 0)
@@ -22451,38 +22596,29 @@ read:
 			return f->rc;
 		}
 		f->why = "full";
+		s.ld = 1;
 	}
-	if (s.fd >= 0 ? xf_cl_load(f, &s, size, 0) < 0
-	              : xf_cl_sinks(f, &s, NULL, &s.tk, &s.xm, &s.sc) < 0)
+	else if (s.fd >= 0 ? xf_cl_load(f, &s, size, 0) < 0
+	                   : xf_cl_sinks(f, &s, NULL, &s.tk, &s.xm, &s.sc) < 0)
 	{
 		xf_cl_free(&s);
 		return xr_failed();
 	}
-	if (s.fd >= 0 && !s.capped && !s.ds)
-		xf_cl_sst_save(f, &s);	/* #854: read whole, no state */
-	xf_cl_answer(t, &s, &a);
-	if (xf_snapshot(f, &a, f->why))
+	else
 	{
-		xf_cl_free(&s);
-		return f->rc;
-	}
-	if (s.capped && (!(s.d2 = xr_claude_new()) ||
-	                 !(s.ix2 = xr_index_new())))
-	{
-		xf_cl_free(&s);
-		return xr_failed();
-	}
-	if (s.d2 && x)
-		xr_claude_codex(s.d2);
-	if (s.d2)
-	{
-		xr_index_sink(s.ix2, &k);
-		xr_claude_refs(s.d2, &k, s.ino, xf_slice, NULL);
-		if (xf_cl_sinks(f, &s, s.d2, &s.tk2, &s.xm2, &s.sc2) < 0)
+		if (s.fd >= 0 && !s.capped && !s.ds)
+			xf_cl_sst_save(f, &s);	/* #854: read whole, no state */
+		xf_cl_answer(t, &s, &a);
+		if (xf_snapshot(f, &a, f->why))
 		{
 			xf_cl_free(&s);
-			return xr_failed();
+			return f->rc;
 		}
+	}
+	if ((s.ld || s.capped) && xf_cl_new2(f, &s) < 0)
+	{
+		xf_cl_free(&s);
+		return xr_failed();
 	}
 	/* the master's connection: its EOF is the session's end, its wake the
 	** ring resuming after the agent left (no slot is no failure here) */
@@ -22588,7 +22724,9 @@ read:
 		}
 		if ((ev & XE_FILE) && s.fd >= 0)
 			f->pending = 1;
-		if (f->pending && s.fd >= 0 && xf_due(f) == 0)
+		/* #849: no batch while the full load reads: its snapshot
+		** comes first, the lines meanwhile after it */
+		if (f->pending && s.fd >= 0 && !s.ld && xf_due(f) == 0)
 		{
 			long long t0 = xr_now_ms(), took;
 			uint64_t from = xr_claude_next(s.d);
@@ -22643,7 +22781,37 @@ read:
 			dch_trace("xray follow: batch keys=%zu changed=%zu",
 			          xr_index_keys(s.ix), nref);
 		}
-		if (s.d2)
+		if (s.d2 && s.ld)
+		{
+			int done;
+
+			if ((r = xf_cl_step(&s, size, &done)) != 0)
+			{
+				f->why = "shrunk";
+				rc = r < 0 ? xr_failed() : XF_RESET;
+				break;
+			}
+			if (done)
+			{
+				xf_cl_swap(&s);
+				s.ld = 0;
+				s.capped = s.ldcap;
+				if (!s.capped && !s.ds)
+					xf_cl_sst_save(f, &s);	/* #854 */
+				xf_cl_answer(t, &s, &a);
+				if (xf_snapshot(f, &a, f->why))
+				{
+					rc = f->rc;
+					break;
+				}
+				if (s.capped && xf_cl_new2(f, &s) < 0)
+				{
+					rc = xr_failed();
+					break;
+				}
+			}
+		}
+		else if (s.d2)
 		{
 			uint64_t to = xr_claude_next(s.d);
 
@@ -22658,21 +22826,7 @@ read:
 			{
 				/* caught up: the whole file's index replaces the
 				** capped one in one step (3.3 item 1) */
-				xr_claude_free(s.d);
-				xr_index_free(s.ix);
-				xr_tasks_free(s.tk);
-				xm_live_free(s.xm);
-				xr_scheds_free(s.sc);
-				s.d = s.d2;
-				s.ix = s.ix2;
-				s.tk = s.tk2;
-				s.xm = s.xm2;
-				s.sc = s.sc2;
-				s.d2 = NULL;
-				s.ix2 = NULL;
-				s.tk2 = NULL;
-				s.xm2 = NULL;
-				s.sc2 = NULL;
+				xf_cl_swap(&s);
 				s.capped = 0;
 				/* #854: the whole file's decode: its schedules
 				** replace the saved one's, and are saved */
@@ -22681,8 +22835,6 @@ read:
 				s.ds = NULL;
 				s.ssc = NULL;
 				xf_cl_sst_save(f, &s);
-				xr_index_sink(s.ix, &k);
-				xr_claude_refs(s.d, &k, s.ino, NULL, NULL);
 				xf_cl_answer(t, &s, &a);
 				f->why = "full";
 				if (xf_snapshot(f, &a, f->why))
@@ -24882,6 +25034,9 @@ main_run(int argc, char **argv)
 		else if (!did && !opt_json)
 			printf("nothing to restart: %d session%s too old\n",
 			       old, old == 1 ? " is" : "s are");
+		else if (did && newer && !opt_json)
+			printf("skipped: %d session%s on a newer dch; -f moves them down\n",
+			       newer, newer == 1 ? "" : "s");
 		fflush(stdout);
 		/* Then the agents, on masters that now speak --respawn. */
 		if (opt_agents && restart_agents(force, NULL, opt_json))
