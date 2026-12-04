@@ -7693,7 +7693,7 @@ struct crec_mask
 	struct stat st[16];
 };
 
-static void
+static int
 crec_mask_add(struct crec_mask *m, int k, long root)
 {
 	char d[8][1100];
@@ -7712,12 +7712,16 @@ crec_mask_add(struct crec_mask *m, int k, long root)
 		if (j == m->nd)
 		{
 			if (j == 16)
-				continue;
+			{
+				m->mask[k] = 0;	/* no room: a later round */
+				return 1;
+			}
 			memcpy(m->dirs[j], d[i], sizeof m->dirs[j]);
 			m->st[m->nd++] = s;
 		}
 		m->mask[k] |= 1u << j;
 	}
+	return 0;
 }
 
 static int
@@ -18914,12 +18918,15 @@ xr_corpus(const char *self, struct xr_cand **out)
 	int nr = history_load(&r), n = 0, cap = 0, k, j;
 	struct cmd_info *ci;
 	struct crec_mask cm = {0};
+	char *todo;
+	int again;
 
 	list_sessions(&sl);
 	ci = calloc((size_t)sl.n + 1, sizeof *ci);
 	cm.v = calloc((size_t)sl.n + 1, sizeof *cm.v);
 	cm.mask = calloc((size_t)sl.n + 1, sizeof *cm.mask);
-	if (!ci || !cm.v || !cm.mask)
+	todo = calloc((size_t)sl.n + 1, 1);
+	if (!ci || !cm.v || !cm.mask || !todo)
 		sl.n = 0;	/* no live rows rather than none mapped right */
 	cm.n = sl.n;
 	/* #851: every row's Claude as xr_live_claude finds it (claude_find
@@ -18934,16 +18941,34 @@ xr_corpus(const char *self, struct xr_cand **out)
 		if (cmd_query(sock, &ci[k]) != 0)
 			ci[k].pid = -1;	/* no answer: skipped */
 		else if (ci[k].pid > 0 && strcmp(ci[k].state, "held") != 0)
-			crec_mask_add(&cm, k, ci[k].pid);
+			todo[k] = 1;
 	}
-	proc_tree_keep = 0;
-	proc_depth_keep = 1;
-	for (j = 0; j < cm.nd; j++)
+	/* a round per 16 dirs: a row whose dirs did not fit waits for the
+	** next, whose union starts empty (each row's own are at most 8) */
+	for (again = 1; again;)
 	{
-		cm.bit = 1u << j;
-		(void)visit_records_in(cm.dirs[j], crec_visit_mask, &cm);
+		again = 0;
+		cm.nd = 0;
+		for (k = 0; k < sl.n; k++)
+			if (!todo[k])
+				continue;
+			else if (crec_mask_add(&cm, k, ci[k].pid))
+				again = 1;
+			else
+				todo[k] = 2;
+		proc_tree_keep = 0;
+		proc_depth_keep = 1;
+		for (j = 0; j < cm.nd; j++)
+		{
+			cm.bit = 1u << j;
+			(void)visit_records_in(cm.dirs[j], crec_visit_mask, &cm);
+		}
+		proc_depth_keep = 0;
+		for (k = 0; k < sl.n; k++)
+			if (todo[k] == 2)
+				todo[k] = cm.mask[k] = 0;
+		proc_tree_keep = again;
 	}
-	proc_depth_keep = 0;
 	(void)proc_ppid_kept(0);	/* the kept parents dropped */
 	for (k = 0; k < sl.n + nr; k++)
 	{
@@ -19017,6 +19042,7 @@ xr_corpus(const char *self, struct xr_cand **out)
 	free(ci);
 	free(cm.v);
 	free(cm.mask);
+	free(todo);
 	slist_free(&sl);
 	hrec_free(r, nr);
 	*out = v;
