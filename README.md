@@ -1470,8 +1470,8 @@ ends. There is no `--host` form.
 `dch --xray host:name --requests --json` holds one warm connection to the
 host for many requests, one at a time: it is how a client such as Prosper
 asks a remote session one question after another without dialling each
-time. It takes `host:name` and `--json` only; a local name exits 2 (run one
-`dch --xray` per request there). On connect it writes
+time. It takes `host:name` and `--json` only; a local name exits 2 (see
+`dch --xray --requests --json` below for this host's sessions). On connect it writes
 `{"schema":1,"ready":{"ops":[...]}}`, the host's ops. Then each line on
 standard input is a request, as NDJSON:
 - `{"req":N,"argv":["--ref","#831","--full","--json"]}`: the flags after
@@ -1518,6 +1518,43 @@ exits 0; a request still running then ends `"why":"cancel"`. With no
 connection at the start, dch writes one `{"schema":1,"exit":E,"stderr":...}`
 line, prints the message on standard error and exits `E`: 6 for a host
 without `xray`, 7 unreachable, 4 refused by the gate.
+
+`dch --xray --requests --json`, with no session, is the same for this
+host's sessions: one resident reader (one per client, such as Prosper's
+drawer) that answers without a `dch` spawn per ask. It takes `--json` only
+(anything else exits 2). It writes `{"schema":1,"ready":{"local":true}}`,
+then reads asks, one JSON object per line on standard input:
+- `{"req":N,"argv":["<n>","--schedules","--json"]}`: `argv` is what would
+  follow `dch --xray` in the one-shot, the session among the flags, `N` from
+  1 to 2147483647. The read forms only: the snapshot (`["<n>","--json"]`),
+  `--tasks`, `--memory`, `--schedules`, `--questions`, `--ref`, `--search`,
+  `--since`, `--chapter`, `--prompts`, `--refs`, with their own flags and
+  `--perf`; `--json` required. `--follow`, `--clear`, `--answer`,
+  `--requests`, an unknown flag, a second session, a bad line or a line over
+  64 KiB is answered `{"req":N,"stderr":"dch: bad request..."}` and
+  `{"req":N,"exit":2,"why":"refused"}` (`"req":null` when the line has no
+  valid `req`), and the reader goes on.
+
+Each ask's answer is its one-shot's standard output, each line as
+`{"req":N,"line":<the line>}` (byte for byte; a line that is not one JSON
+object as a JSON string), then its standard-error lines as
+`{"req":N,"stderr":"..."}`, then one `{"req":N,"exit":E,"why":null}`, `E`
+the one-shot's exit status. Asks run at once, up to 8 at a time (past that,
+standard input waits), each in a fork of the reader (no exec), so a slow
+one (a `tasks_command`, a big transcript's first read) holds no other ask
+back: answers come as each ends, not in ask order. A `--questions` ask is
+the one-shot's, its kept answer and `"stale"`/`"refreshing"` keys included.
+
+The reader keeps, for the last 4 sessions asked, a live Claude session's
+last clean snapshot, `--tasks`, `--memory` and `--schedules` answers, and
+answers the same ask from it, with no fork, while the session's Claude
+(its pid and session id) and its transcript (device, inode, size and
+mtime) are unchanged; `--tasks` and `--memory` for 10 s at most (their
+commands and the memory directory change apart from the transcript). A
+kept answer costs one master query and two `stat`s; with `--perf` its perf
+line has `exec_ms` 0 and the time from the ask. Any other ask, a shell, a
+Codex or an ended session's, runs every time. End of standard input exits
+0 once the asks running have answered.
 
 The corpus:
 - **Claude Code.** The chapters come from the session's transcript
