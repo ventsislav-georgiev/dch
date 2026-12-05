@@ -61,8 +61,8 @@ char **dch_argv;
 static char sock_dir[1024];
 static char sock_path[1100];
 
-/* The slow-operation log (#894, ring.h): the machine-wide ring's prefix,
-** "<sock_dir>/", for <sock_dir>/.perf */
+/* The slow-operation log (#894, ring.h): the machine-wide rings' prefix,
+** "<sock_dir>/", for <sock_dir>/.<op>.perf */
 static const char *
 pl_dir(void)
 {
@@ -27166,10 +27166,11 @@ perf_log_verb(int json)
 	{
 		size_t l = strlen(de->d_name);
 
-		/* ".perf", or "<name>.sock.perf" */
-		if (l < 5 || strcmp(de->d_name + l - 5, ".perf") != 0 ||
-		    (l > 5 && (l < 11 || strncmp(de->d_name + l - 10, ".sock",
-		                                 5) != 0)))
+		/* "<name>.sock.perf", or a machine-wide ".<op>.perf" */
+		int ses = l > 10 && !strcmp(de->d_name + l - 10, ".sock.perf");
+
+		if (!ses && (l < 7 || de->d_name[0] != '.' ||
+		             strcmp(de->d_name + l - 5, ".perf") != 0))
 			continue;
 		snprintf(path, sizeof path, "%s/%s", sock_dir, de->d_name);
 		if ((c = pl_read(path, buf)) <= 0 ||
@@ -27181,7 +27182,7 @@ perf_log_verb(int json)
 			v[n].r = buf[k];
 			v[n].seq = n;
 			snprintf(v[n].s, sizeof v[n].s, "%.*s",
-			         l > 5 ? (int)(l - 10) : 0, de->d_name);
+			         ses ? (int)(l - 10) : 0, de->d_name);
 		}
 	}
 	if (d)

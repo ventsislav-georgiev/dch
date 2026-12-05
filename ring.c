@@ -592,9 +592,14 @@ pl_log(const char *sock, const char *op, long long us, long long bytes)
 	struct pl_head h;
 	struct pl_rec r;
 	struct timespec ts;
-	int fd, e = errno;
+	int fd, n, e = errno;
 
-	if (snprintf(path, sizeof path, "%s.perf", sock) >= (int)sizeof path ||
+	/* "<dir>/": the machine-wide ring of this op, <dir>/.<op>.perf, so a
+	** frequent op never evicts a rare one */
+	n = *sock && sock[strlen(sock) - 1] == '/'
+	    ? snprintf(path, sizeof path, "%s.%s.perf", sock, op)
+	    : snprintf(path, sizeof path, "%s.perf", sock);
+	if (n < 0 || n >= (int)sizeof path ||
 	    (fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK |
 	               O_CLOEXEC, 0600)) < 0)
 	{

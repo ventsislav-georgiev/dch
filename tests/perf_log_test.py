@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The slow-operation log (#894): masters and clients append a record for a
 hot-path op over the threshold (20 ms; DCH_PERF_MS=0 here logs every one) to
-<sock>.perf, a 256-slot ring, or the machine-wide <sock dir>/.perf;
+<sock>.perf, a 256-slot ring, or the machine-wide <sock dir>/.<op>.perf;
 `dch --perf-log [--json]` reads every ring, newest first.
 
 Checks: --ls-json logs "ls_json" (no session), "ls_row" and the master's
@@ -84,6 +84,7 @@ def main():
     expect("ls_row" in ops(rows, "p1"), "--ls-json logs ls_row for p1")
     expect("cmd" in ops(rows, "p1"), "the master logs its cmd round trip")
 
+    dch("--xray", "nosuch", "--json")     # no session: the machine's .xray.perf
     dch("--xray", "p1", "--json")
     dch("--say", "p1", "--", "hello")
     rows = log() or []
@@ -121,10 +122,19 @@ def main():
     expect(text.returncode == 0 and " say " in text.stdout and " p1\n" in text.stdout,
            "plain --perf-log prints op and session per line")
 
-    # the ring: --ls-json adds ls_row + cmd to p1's, so 140 calls wrap it
-    for _ in range(140):
+    # the ring: --ls-json adds ls_row + cmd to p1's, so 140 calls wrap it;
+    # 260 wrap the machine's .ls_json.perf too
+    for _ in range(260):
         dch("--ls-json")
     rows = log() or []
+    expect(ops(rows, None).count("ls_json") == 256,
+           "the machine's ls_json ring holds the last 256 (%d)"
+           % ops(rows, None).count("ls_json"))
+    expect("xray" in ops(rows, None),
+           "an earlier machine-wide xray survives the ls_json flood")
+    expect(os.path.exists(os.path.join(SOCKDIR, ".ls_json.perf")) and
+           os.path.exists(os.path.join(SOCKDIR, ".xray.perf")),
+           "one machine-wide ring per op: .ls_json.perf, .xray.perf")
     expect(len(ops(rows, "p1")) == 256, "p1's ring holds the last 256 (%d)"
            % len(ops(rows, "p1")))
     expect(ops(rows, "p1")[-1] in ("ls_row", "cmd"),
@@ -141,8 +151,8 @@ def main():
     expect(os.path.getsize(ring) <= 16 + 256 * 48, "the ring never grows past 256 slots")
     dch("-k", "p1")
     expect(not os.path.exists(ring), "-k removes <sock>.perf")
-    expect(os.path.exists(os.path.join(SOCKDIR, ".perf")),
-           "the machine-wide ring stays")
+    expect(os.path.exists(os.path.join(SOCKDIR, ".ls_json.perf")),
+           "the machine-wide rings stay")
 
 
 try:

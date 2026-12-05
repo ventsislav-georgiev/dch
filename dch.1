@@ -394,8 +394,8 @@ and
 one-shots and follow start) that took 20 ms or more, newest first. Each
 session keeps the last 256 in
 .IR <sock>.perf ,
-removed with the session; the rest go to
-.I .perf
+removed with the session; the rest go to one ring per op,
+.IR .<op>.perf ,
 in the socket directory. Plain: one line per record; with
 .BR \-\-json :
 .BR [{session,ts,op,ms,bytes}] ,

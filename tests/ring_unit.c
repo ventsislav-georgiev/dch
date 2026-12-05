@@ -1556,6 +1556,17 @@ test_perflog(void)
 	CHECK("perflog: a write restarts it", pl_read(path, r) == 1 &&
 	      !strcmp(r[0].op, "fresh") && r[0].ts > 0);
 	unlink(path);
+	snprintf(pre, sizeof pre, "%s/", dir);	/* machine-wide: per op */
+	pl_end(pl_now(), pre, "ls_json", 1);
+	pl_end(pl_now(), pre, "say", 2);
+	snprintf(path, sizeof path, "%s/.say.perf", dir);
+	CHECK("perflog: a dir prefix writes <dir>/.<op>.perf",
+	      pl_read(path, r) == 1 && !strcmp(r[0].op, "say"));
+	unlink(path);
+	snprintf(path, sizeof path, "%s/.ls_json.perf", dir);
+	CHECK("perflog: each op its own ring", pl_read(path, r) == 1 &&
+	      r[0].bytes == 1);
+	unlink(path);
 	rmdir(dir);
 }
 

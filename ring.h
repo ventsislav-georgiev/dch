@@ -106,7 +106,8 @@ int ring_check(const struct dch_ring *r);
 /* ---- The slow-operation log (#894) -------------------------------------
 ** Masters and clients time a few hot paths; one over the threshold (20 ms,
 ** DCH_PERF_MS=<ms> for tests) appends a record to `<sock>.perf`, the
-** machine-wide one being `<sock dir>/.perf` (pass "<dir>/"). The file is a
+** machine-wide ones `<sock dir>/.<op>.perf`, one per op (pass "<dir>/"),
+** so a frequent op never evicts a rare one. The file is a
 ** fixed ring: a 16-byte header (magic, u32 next = records ever written)
 ** and PL_N 48-byte slots, each written in place by pwrite under a
 ** non-blocking flock (a writer that meets another skips its record). No
