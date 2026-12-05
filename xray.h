@@ -833,6 +833,11 @@ int xr_result_unpack(const char *b, size_t len, const char *key, int *capped,
 /* #897: the key b (a xr_result_write's, its head is enough) was written
 ** under, into k: 0, else -1 */
 int xr_result_key(const char *b, size_t len, char *k, size_t cap);
+/* pre: the offset, xr_sst_head's two hashes of it, then (#899) the
+** file's size and mtime (ns) at the save */
+#define XR_DEC_PRE 5
+int xr_dec_pre(const char *b, size_t len, const char *key,
+               uint64_t pre[XR_DEC_PRE]);
 
 /* #896: a follow's whole decode (d, its index, its tasks and schedules
 ** sinks, each NULL for none) written to f under key, with pre (the
@@ -840,11 +845,11 @@ int xr_result_key(const char *b, size_t len, char *k, size_t cap);
 ** caller's part follows: 0, -1. Back: the bytes it took (0: not one for
 ** key), *dp a decoder with no sinks attached (xr_claude_refs, _tasks,
 ** _scheds, _calls again), ix filled (a fresh xr_index_new), *tkp, *scp. */
-int xr_dec_write(FILE *f, const char *key, const uint64_t pre[3],
+int xr_dec_write(FILE *f, const char *key, const uint64_t pre[XR_DEC_PRE],
                  const struct xr_claude *d, const struct xr_index *ix,
                  const struct xr_tasks *tk, const struct xr_scheds *sc);
 size_t xr_dec_unpack(const char *b, size_t len, const char *key,
-                     uint64_t pre[3], struct xr_claude **dp,
+                     uint64_t pre[XR_DEC_PRE], struct xr_claude **dp,
                      struct xr_index *ix, struct xr_tasks **tkp,
                      struct xr_scheds **scp);
 

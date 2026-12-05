@@ -16247,7 +16247,8 @@ void
 xr_claude_tasks(struct xr_claude *d, struct xr_tasks *t, uint64_t ino)
 {
 	d->tk = t;
-	t->ino = ino;
+	if (t)	/* NULL: detached (#899) */
+		t->ino = ino;
 }
 
 static char *
@@ -17034,8 +17035,11 @@ void
 xr_claude_scheds(struct xr_claude *d, struct xr_scheds *s, uint64_t ino)
 {
 	d->sc = s;
-	s->ino = ino;
-	s->codex = d->codex;
+	if (s)	/* NULL: detached (#899) */
+	{
+		s->ino = ino;
+		s->codex = d->codex;
+	}
 }
 
 static size_t
@@ -18573,7 +18577,31 @@ xr_result_key(const char *b, size_t len, char *k, size_t cap)
 ** (its rows by ord, the list, the open creates, the id hash); the
 ** schedules sink (xr_scheds_pack). No end mark: the caller's part follows
 ** (the memory sink's), then its own. */
-#define XR_XDEC_VER     1
+#define XR_XDEC_VER     2	/* #899: pre holds the size and mtime too */
+
+/* #899: pre of a xr_dec_write's b under key, from its head alone (the
+** caller reads the rest only when pre still holds): 0, else -1 */
+int
+xr_dec_pre(const char *b, size_t len, const char *key, uint64_t pre[XR_DEC_PRE])
+{
+	struct sld u = { b, len, 8, 0 };
+	char *s;
+	int i, ok;
+
+	if (len < 8 || memcmp(b, "dch-xdec", 8) || sld_u(&u) != XR_XDEC_VER ||
+	    sld_u(&u) != sizeof(struct xr_claude) ||
+	    sld_u(&u) != sizeof(struct xr_tasks) ||
+	    sld_u(&u) != sizeof(struct tk_row) ||
+	    sld_u(&u) != sizeof(struct rcall) ||
+	    sld_u(&u) != sizeof(struct tally))
+		return -1;
+	s = sld_s(&u);
+	ok = s && !strcmp(s, key);
+	free(s);
+	for (i = 0; i < XR_DEC_PRE; i++)
+		pre[i] = sld_u(&u);
+	return ok && !u.err ? 0 : -1;
+}
 
 static void
 xdec_row(struct sst *k, const struct tk_row *r)
@@ -18592,7 +18620,7 @@ xdec_row(struct sst *k, const struct tk_row *r)
 }
 
 int
-xr_dec_write(FILE *f, const char *key, const uint64_t pre[3],
+xr_dec_write(FILE *f, const char *key, const uint64_t pre[XR_DEC_PRE],
              const struct xr_claude *d, const struct xr_index *ix,
              const struct xr_tasks *tk, const struct xr_scheds *sc)
 {
@@ -18610,7 +18638,7 @@ xr_dec_write(FILE *f, const char *key, const uint64_t pre[3],
 	sst_u(&k, sizeof(struct rcall));
 	sst_u(&k, sizeof(struct tally));
 	sst_s(&k, key);
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < XR_DEC_PRE; i++)
 		sst_u(&k, pre[i]);
 	sst_put(&k, d, sizeof *d);
 	xres_put(&k, &d->ch, ix);
@@ -18732,7 +18760,7 @@ bad:
 }
 
 size_t
-xr_dec_unpack(const char *b, size_t len, const char *key, uint64_t pre[3],
+xr_dec_unpack(const char *b, size_t len, const char *key, uint64_t pre[XR_DEC_PRE],
               struct xr_claude **dp, struct xr_index *ix,
               struct xr_tasks **tkp, struct xr_scheds **scp)
 {
@@ -18760,7 +18788,7 @@ xr_dec_unpack(const char *b, size_t len, const char *key, uint64_t pre[3],
 	free(s);
 	if (!ok || !(d = xr_claude_new()))
 		return 0;
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < XR_DEC_PRE; i++)
 		pre[i] = sld_u(&u);
 	sld_raw(&u, d, sizeof *d);
 	np = d->npend;

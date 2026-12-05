@@ -16,6 +16,14 @@ from xray_cli_lib import X  # noqa: E402,F401
 
 # ---- --follow (#136, XR2b; spec 3.3, 9.5's tail row) ---------------------
 
+def no_dec(n):
+    """#899: the one-shot's saved decode gone, so the follow reads cold"""
+    for m in range(8):
+        p = sock(n) + ".xray.dec.%d" % m
+        if os.path.lexists(p):
+            os.unlink(p)
+
+
 class Follow:
     """`dch --xray <n> --follow --json`, its lines read off as they come,
     each with its arrival time."""
@@ -1500,6 +1508,7 @@ def test_follow_fast():
         wait_for(lambda: (xray(n, "--json")[1] or {}).get("corpus") ==
                  "claude", 20)
         _, one, _ = xray(n, "--json")
+        no_dec(n)  # #899: the fast path is a follow with no saved decode
         t0 = time.time()
         fl = Follow(n)
         fl.wait(lambda o: True, 10)
@@ -1551,6 +1560,7 @@ def test_follow_fast():
         _, one, _ = xray(n, "--json")
         _, tk1, _ = lines(n, "--tasks", "--json")
         _, mm1, _ = lines(n, "--memory", "--json")
+        no_dec(n)
         fl = Follow(n, extra=["--tasks", "--memory"])
         fl.wait(lambda o: "done" in o and
                 sum("done" in x for x in fl.objs()) >= 4, 20)

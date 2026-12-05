@@ -53,8 +53,10 @@ def run(n):
 
 
 def cold(n, sp):
-    if os.path.exists(sp):
-        os.unlink(sp)
+    # #899: the saved decode too, else the read resumes from it
+    for p in [sp] + [sock(n) + ".xray.dec.%d" % m for m in range(8)]:
+        if os.path.exists(p):
+            os.unlink(p)
     return run(n)
 
 
@@ -117,7 +119,10 @@ def test_state():
     ss.put_new(path, body(proj, 5, 30))
     same("another file", n, sp, False)
     same("another file, then", n, sp, True)
-    # a garbage state: ignored
+    # a garbage state: ignored (#899: its decode gone too, else that serves)
+    for m in range(8):
+        if os.path.exists(sock(n) + ".xray.dec.%d" % m):
+            os.unlink(sock(n) + ".xray.dec.%d" % m)
     with open(sp, "wb") as f:
         f.write(b"dch-xres" + os.urandom(4096))
     same("garbage state", n, sp, False)

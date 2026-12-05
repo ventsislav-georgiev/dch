@@ -122,6 +122,13 @@ def warm(n, what):
     check("%s: one snapshot, no reset" % what, ok and
           kinds.count("snapshot") == 1 and "reset" not in kinds, kinds)
     o = fl.objs()
+    # #899: Prosper's readiness is the snapshot's complete flag: a warm
+    # start (no reset full after it) must say complete, never "range"
+    sn = [x["snapshot"] for x in o if "snapshot" in x]
+    check("%s: the snapshot is complete, no why range" % what,
+          sn and all(x.get("complete") is True and x.get("why") != "range"
+                     for x in sn), [(x.get("complete"), x.get("why"))
+                                    for x in sn])
     check("%s: each block sent once" % what,
           all(sum(1 for x in o if x.get("block") == b and "source" in x) == 1
               for b in BLOCKS), kinds)
@@ -169,13 +176,42 @@ def test_dec():
         check("warm: the blocks are the cold follow's",
               wblk == cblk, (wblk, cblk))
 
-        # a follow asking for other blocks keeps its own state
+        # #899: a follow asking for fewer blocks, no state of its own,
+        # starts from the every-block one (its extra sinks dropped): one
+        # snapshot, no reset; the same as its cold follow
+        def sched_blocks(f):
+            return any(x.get("block") == "schedules" and "source" in x
+                       for x in f.objs()) and \
+                any("done" in x for x in f.objs())
+        o = Follow(n, env=CAPS, extra=["--schedules"])
+        wait_for(lambda: o.objs() and sched_blocks(o), 15)
+        time.sleep(1.5)
+        ok, osnap = o.kinds(), unit(o.objs(), 0)
+        o.stop()
+        check("fewer blocks: the snapshot is complete, no why range",
+              osnap[0] and osnap[0][0].get("snapshot", {}).get("complete")
+              is True and osnap[0][0]["snapshot"].get("why") != "range",
+              osnap[0][:1] and {k: osnap[0][0]["snapshot"].get(k)
+                                for k in ("complete", "why")})
+        check("fewer blocks: from the every-block state, one snapshot, "
+              "no reset", ok.count("snapshot") == 1 and "reset" not in ok and
+              not os.path.exists(sock(n) + ".xray.dec.4"), ok)
+        os.rename(dp, dp + ".keep")
         o = Follow(n, env=CAPS, extra=["--schedules"])
         o.wait(lambda x: x.get("reset") == {"why": "full"}, 15)
+        wait_for(lambda: sched_blocks(o) and
+                 os.path.exists(sock(n) + ".xray.dec.4"), 15)
+        oo = o.objs()
+        csnap4 = unit(oo, last_snap(oo))
         o.stop()
+        os.rename(dp + ".keep", dp)
+        check("fewer blocks: the snapshot and block are its cold follow's",
+              [strip(x) for x in osnap[0]] == [strip(x) for x in csnap4[0]]
+              and osnap[1] == csnap4[1] and "schedules" in osnap[1],
+              (len(osnap[0]), len(csnap4[0]), list(osnap[1])))
         check("other blocks: their own state, this one kept",
-              wait_for(lambda: os.path.exists(sock(n) + ".xray.dec.4"), 5)
-              and os.path.exists(dp), os.listdir(os.path.dirname(dp)))
+              os.path.exists(sock(n) + ".xray.dec.4") and os.path.exists(dp),
+              os.listdir(os.path.dirname(dp)))
 
         # the deltas: a warm and a cold follow over the same append
         c = cold(n, dp, "deltas")

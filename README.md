@@ -3388,14 +3388,28 @@ about 70 ms of CPU and 1 snapshot after with `--tasks --schedules`, about
 200 ms with `--memory` too (most of it reading the memory files; about
 90 ms with the kept bodies, #898). `<n>` is the blocks asked for (tasks 1, memory 2,
 schedules 4), so follows that ask for other blocks keep their own. The key
-is this build, `HOME`, the read's limits, the blocks and the transcript's
-device and inode; the file also holds the offset reached and the FNV-1a of
-the transcript's first 4 KiB and of the 4 KiB before that offset, so an
-append resumes and a truncate or rewrite reads whole. Same bounds as the
+is this build, `HOME`, the read's limits, the blocks, the config
+directory and cwd (the memory sink's rows) and the transcript's device and
+inode; the file also holds the offset reached and the FNV-1a of
+the transcript's first 4 KiB and of the 4 KiB before that offset, and
+(#899) the transcript's size and mtime at the save, so an append resumes
+and a truncate or a rewrite (the same size, another mtime) reads whole. Same bounds as the
 saved read (64 MiB, 0600, only while the socket is there, removed with the
-session). Not used by a Codex follow or the one-shot yet.
+session). Not used by a Codex follow.
 `tests/xray_follow_dec_test.py` compares a warm start's snapshot, blocks
 and deltas with a cold follow's.
+
+**One decode for both (#899).** A live session's `--xray <n> --json` that
+reads the transcript whole (within the 272 MiB window) reads it with every
+sink and saves `<sock>.xray.dec.7`, and on a `.xray.state` miss it resumes
+from that file, decoding only the bytes past it (`--perf` `bytes` is the
+appended bytes). A follow with no file for its own blocks starts from
+`.xray.dec.7` and drops the sinks it did not ask for. So the first follow
+after a one-shot reads no transcript, and a follow's saved decode serves the
+next one-shot. A one-shot past the window reads the range cut, which no
+follow can start from: there the first follow still reads the transcript
+whole once. `tests/xray_shared_dec_test.py` covers both directions and the
+append.
 
 Nothing runs on a timer:
 - a Claude Code transcript is watched with kqueue (inotify on Linux);

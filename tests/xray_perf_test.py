@@ -20,7 +20,7 @@ Run:  python3 tests/xray_perf_test.py   (uses ./dch; run.sh isolates)
 import json, os, shutil, subprocess, sys, time
 
 from xray_cli_lib import *  # noqa: E402,F401,F403
-from xray_follow_test import Follow  # noqa: E402
+from xray_follow_test import Follow, no_dec  # noqa: E402
 
 NOW = int(time.time())
 
@@ -136,8 +136,9 @@ def test_perf():
         # one-shot snapshot: load and bytes of the fixture (#891: its saved
         # read removed, so this one reads)
         xs_state = sock(n) + ".xray.state"
-        if os.path.exists(xs_state):
-            os.unlink(xs_state)
+        for xp in [xs_state, sock(n) + ".xray.dec.7"]:  # #899: its decode
+            if os.path.exists(xp):
+                os.unlink(xp)
         r = dch("--xray", n, "--json", "--perf")
         got = lines(r)
         p = perf_of(got)
@@ -184,6 +185,7 @@ def test_perf():
 
         # the follow: one line after the first round, never in a block
         best_snap, firsts = None, []
+        no_dec(n)  # #899: the one-shots' saved decode: the first reads cold
         for k in range(3):
             fl = Follow(n, extra=["--tasks", "--memory", "--schedules",
                                   "--perf"])
@@ -232,6 +234,7 @@ def test_perf():
         with open(tp, "a") as f:
             f.write(grow)
         size2 = os.path.getsize(tp)
+        no_dec(n)  # #899: else it resumes from the one-shot's decode
         fl = Follow(n, extra=["--schedules", "--perf"])
         fl.wait(lambda o: "perf" in o)
         got = fl.objs()
