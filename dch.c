@@ -7327,6 +7327,30 @@ env_ms(const char *key, long dflt)
 ** redacts for platform binaries. -1 when the process is gone. With tpgid,
 ** also the foreground process group of its controlling terminal (<= 0:
 ** none), and with tdev that terminal's device number. */
+#ifdef __APPLE__
+/* #892: a batch's process snapshot (proc_tree's KERN_PROC_ALL read), by
+** pid, so proc_stat in that batch costs no syscall: an --ls-json asked
+** the kernel once per pid per generation of every proc_depth, about 1000
+** sysctls for 24 rows. Valid while proc_tree_keep is 2; a pid not in it
+** (born since) is asked of the kernel. */
+struct psnap
+{
+	long pid, ppid, tpgid, tdev;
+};
+static struct psnap *psnap;
+static int npsnap;
+static int proc_tree_keep;
+
+static int
+psnap_cmp(const void *a, const void *b)
+{
+	long x = ((const struct psnap *)a)->pid,
+	     y = ((const struct psnap *)b)->pid;
+
+	return (x > y) - (x < y);
+}
+#endif
+
 static long
 proc_stat(long pid, long *tpgid, long *tdev)
 {
@@ -7334,7 +7358,18 @@ proc_stat(long pid, long *tpgid, long *tdev)
 	struct kinfo_proc kp;
 	size_t len = sizeof kp;
 	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+	struct psnap key = { pid, 0, 0, 0 }, *hit;
 
+	if (proc_tree_keep == 2 && psnap &&
+	    (hit = bsearch(&key, psnap, (size_t)npsnap, sizeof *psnap,
+	                   psnap_cmp)))
+	{
+		if (tpgid)
+			*tpgid = hit->tpgid;
+		if (tdev)
+			*tdev = hit->tdev;
+		return hit->ppid;
+	}
 	if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len == 0)
 		return -1;
 	if (tpgid)
@@ -7488,54 +7523,69 @@ proc_depth(long pid, long anc)
 ** by a dead Claude whose pid was recycled never joins. Claudes below
 ** another (a test's fake Claude under a supervisor's tool call, #253) count
 ** as that one: n is 1 while the shallowest is the ancestor of all. */
+/* A record's row-independent facts (#892: an --ls-json joined every record
+** to every row, parsing and asking the kernel 24 times per record): 0 with
+** c filled (depth unset) when it is a live interactive Claude's, -1 not.
+** len 0, a record caught mid-rewrite (visit_records_in): its live pid's
+** Claude, sid "" (#274). */
 static int
-crec_visit(const char *path, const char *body, size_t len, void *arg)
+crec_parse(const char *path, const char *body, size_t len, struct crec *c)
 {
-	struct crec_scan *cs = arg;
-	struct crec c;
 	const char *base = strrchr(path, '/');
-	char kind[32], start[128], *endp;
+	char kind[32], *endp;
 	long jpid;
-	int i, self, nested;
 
-	memset(&c, 0, sizeof c);
+	memset(c, 0, sizeof *c);
 	base = base ? base + 1 : path;
-	c.pid = strtol(base, &endp, 10);
-	/* len 0, a record caught mid-rewrite (visit_records_in): its live
-	** pid's Claude, sid "" (#274) */
-	if (c.pid <= 0 || strcmp(endp, ".json") ||
-	    (len && (dch_json_long(body, "pid", &jpid) < 0 || jpid != c.pid ||
+	c->pid = strtol(base, &endp, 10);
+	if (c->pid <= 0 || strcmp(endp, ".json") ||
+	    (len && (dch_json_long(body, "pid", &jpid) < 0 || jpid != c->pid ||
 	             dch_json_string(body, "kind", kind, sizeof kind) < 0 ||
 	             strcmp(kind, "interactive"))) ||
-	    kill((pid_t)c.pid, 0) < 0 ||
-	    (c.depth = proc_depth(c.pid, cs->root)) < 0 ||
-	    (len && (dch_json_string(body, "sessionId", c.sid,
-	                             sizeof c.sid) < 0 ||
-	             dch_json_string(body, "version", c.ver, sizeof c.ver) < 0 ||
-	             dch_json_string(body, "status", c.status,
-	                             sizeof c.status) < 0)))
-		return 0;
-	if (dch_json_string(body, "cwd", c.cwd, sizeof c.cwd) < 0)
-		c.cwd[0] = '\0';
-	if (dch_json_string(body, "name", c.name, sizeof c.name) < 0)
-		c.name[0] = '\0';
-	if (dch_json_string(body, "nameSource", c.nsrc, sizeof c.nsrc) < 0)
-		c.nsrc[0] = '\0';
-	if (dch_json_long(body, "statusUpdatedAt", &c.upd) < 0)
-		c.upd = 0;
-	if (dch_json_string(body, "waitingFor", c.wait, sizeof c.wait) < 0)
-		c.wait[0] = '\0';
-	if (cs->verify && len &&
-	    (dch_json_string(body, "procStart", start, sizeof start) < 0 ||
-	     !dch_process_start_is(c.pid, start)))
-		return 0;
-	snprintf(c.rec, sizeof c.rec, "%s", path);
-	if (cs->want && !strcmp(c.sid, cs->want))
+	    kill((pid_t)c->pid, 0) < 0 ||
+	    (len && (dch_json_string(body, "sessionId", c->sid,
+	                             sizeof c->sid) < 0 ||
+	             dch_json_string(body, "version", c->ver, sizeof c->ver) < 0 ||
+	             dch_json_string(body, "status", c->status,
+	                             sizeof c->status) < 0)))
+		return -1;
+	if (dch_json_string(body, "cwd", c->cwd, sizeof c->cwd) < 0)
+		c->cwd[0] = '\0';
+	if (dch_json_string(body, "name", c->name, sizeof c->name) < 0)
+		c->name[0] = '\0';
+	if (dch_json_string(body, "nameSource", c->nsrc, sizeof c->nsrc) < 0)
+		c->nsrc[0] = '\0';
+	if (dch_json_long(body, "statusUpdatedAt", &c->upd) < 0)
+		c->upd = 0;
+	if (dch_json_string(body, "waitingFor", c->wait, sizeof c->wait) < 0)
+		c->wait[0] = '\0';
+	snprintf(c->rec, sizeof c->rec, "%s", path);
+	return 0;
+}
+
+/* The record's procStart names its pid's process: 1 yes, 0 no. */
+static int
+crec_started(const struct crec *c, const char *body, size_t len)
+{
+	char start[128];
+
+	return !len || (dch_json_string(body, "procStart", start,
+	                                sizeof start) == 0 &&
+	                dch_process_start_is(c->pid, start));
+}
+
+/* Parsed record c (depth set, verified when cs->verify) joins cs. */
+static void
+crec_join(struct crec_scan *cs, const struct crec *c)
+{
+	int i, self, nested;
+
+	if (cs->want && !strcmp(c->sid, cs->want))
 		cs->held = 1;
 	if (cs->all < 16)
-		cs->pid[cs->all] = c.pid;
-	if (cs->all++ == 0 || c.depth < cs->best.depth)
-		cs->best = c;
+		cs->pid[cs->all] = c->pid;
+	if (cs->all++ == 0 || c->depth < cs->best.depth)
+		cs->best = *c;
 	/* over all of them, every time: records come in readdir order. The
 	** best's pid twice (two config dirs) is two answers, not a nesting. */
 	for (i = self = 0, nested = cs->all <= 16; nested && i < cs->all &&
@@ -7543,13 +7593,34 @@ crec_visit(const char *path, const char *body, size_t len, void *arg)
 		nested = cs->pid[i] == cs->best.pid ? ++self == 1
 		         : proc_depth(cs->pid[i], cs->best.pid) > 0;
 	cs->n = nested ? 1 : cs->all;
+}
+
+/* dch_visit_claude_records callback: count the live interactive records
+** whose pid descends from cs->root, keep the shallowest. With verify, the
+** record's procStart must match the process's start time, so a record left
+** by a dead Claude whose pid was recycled never joins. Claudes below
+** another (a test's fake Claude under a supervisor's tool call, #253) count
+** as that one: n is 1 while the shallowest is the ancestor of all. */
+static int
+crec_visit(const char *path, const char *body, size_t len, void *arg)
+{
+	struct crec_scan *cs = arg;
+	struct crec c;
+
+	if (crec_parse(path, body, len, &c) < 0 ||
+	    (c.depth = proc_depth(c.pid, cs->root)) < 0 ||
+	    (cs->verify && !crec_started(&c, body, len)))
+		return 0;
+	crec_join(cs, &c);
 	return 0;
 }
 
 /* 1 opens a batch of proc_tree calls that share one process snapshot (the
 ** first call takes it, 2 then reuses it; 3 on macOS: none taken, each call
 ** asks the kernel); 0 closes the batch. */
+#ifndef __APPLE__
 static int proc_tree_keep;
+#endif
 
 /* Pids a walk collects, and a parent's children read at once (#679, #682).
 ** shortcut: a session with over 1024 processes can still hide an agent;
@@ -7577,15 +7648,31 @@ proc_tree(long root, long *out, int max)
 		size_t len = 0;
 
 		np = -1;
+		npsnap = 0;
 		if (sysctl(mib, 4, NULL, &len, NULL, 0) == 0 &&
 		    (len += len / 8 + sizeof *kp, kp = malloc(len)) &&
 		    sysctl(mib, 4, kp, &len, NULL, 0) == 0)
+		{
+			struct psnap *g = realloc(psnap, (len / sizeof *kp + 1) *
+			                                 sizeof *psnap);
+
+			if (g)
+				psnap = g;
 			for (np = 0; np < 4096 && (size_t)np < len / sizeof *kp;
 			     np++)
 			{
 				pid[np] = kp[np].kp_proc.p_pid;
 				pp[np] = kp[np].kp_eproc.e_ppid;
+				if (g)
+					psnap[npsnap++] = (struct psnap){
+						pid[np], pp[np],
+						kp[np].kp_eproc.e_tpgid,
+						kp[np].kp_eproc.e_tdev };
 			}
+			if (np >= 4096)
+				npsnap = 0;
+			qsort(psnap, (size_t)npsnap, sizeof *psnap, psnap_cmp);
+		}
 		free(kp);
 		/* over 4096: the kernel asked per parent, as unbatched */
 		proc_tree_keep = np >= 0 && np < 4096 ? 2 : 3;
@@ -7715,9 +7802,17 @@ crec_visit_rows(const char *path, const char *body, size_t len, void *arg)
 	struct crec_rows *m = arg;
 	int i;
 
+	struct crec c;
+	int ok = -1;	/* procStart checked: -1 not yet */
+
+	if (crec_parse(path, body, len, &c) < 0)
+		return 0;
 	for (i = 0; i < m->n; i++)
-		if (m->v[i].root > 0)
-			(void)crec_visit(path, body, len, &m->v[i]);
+		if (m->v[i].root > 0 &&
+		    (c.depth = proc_depth(c.pid, m->v[i].root)) >= 0 &&
+		    (!m->v[i].verify ||
+		     (ok < 0 ? (ok = crec_started(&c, body, len)) != 0 : ok)))
+			crec_join(&m->v[i], &c);
 	return 0;
 }
 
