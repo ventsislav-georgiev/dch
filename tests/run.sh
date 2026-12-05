@@ -4,6 +4,10 @@
 set -u
 
 DCH=${DCH:-./dch}
+# the slow-operation log (#894) off for the suite: an op over 20 ms on a
+# loaded runner would add a <sock dir>/.<op>.perf the "nothing written"
+# rows see; perf_log_test.py sets its own threshold
+DCH_PERF_MS=${DCH_PERF_MS:-3600000}; export DCH_PERF_MS
 fail=0
 pass=0
 
