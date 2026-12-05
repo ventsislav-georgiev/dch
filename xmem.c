@@ -1299,6 +1299,69 @@ xm_live_attach(struct xm_live *l, struct xr_claude *d, uint64_t ino)
 	xr_claude_calls(d, xm_call, &l->s, ino);
 }
 
+int
+xm_live_write(FILE *f, const struct xm_live *l)
+{
+	uint64_t w[3] = { 0, 0, 0 }, m[2];
+	size_t k;
+
+	if (l)
+		w[0] = l->touched, w[1] = l->s.seq, w[2] = l->tn;
+	if (fwrite(w, sizeof w, 1, f) != 1)
+		return -1;
+	for (k = 0; l && k < l->tn; k++)
+	{
+		m[0] = (uint64_t)l->t[k].how;
+		m[1] = strlen(l->t[k].path);
+		if (fwrite(m, sizeof m, 1, f) != 1 ||
+		    fwrite(&l->t[k].seq, sizeof l->t[k].seq, 1, f) != 1 ||
+		    fwrite(l->t[k].chapter, sizeof l->t[k].chapter, 1, f) != 1 ||
+		    fwrite(l->t[k].path, 1, m[1], f) != m[1])
+			return -1;
+	}
+	return 0;
+}
+
+size_t
+xm_live_read(struct xm_live *l, const char *b, size_t len)
+{
+	uint64_t w[3], m[2];
+	size_t at = sizeof w, k;
+	struct xm_tch *t;
+
+	if (len < at)
+		return 0;
+	memcpy(w, b, sizeof w);
+	if (w[2] > XM_TOUCHES || l->tn ||
+	    (w[2] && !(l->t = calloc((size_t)w[2], sizeof *l->t))))
+		return 0;
+	l->tcap = (size_t)w[2];
+	for (k = 0; k < w[2]; k++)
+	{
+		t = &l->t[k];
+		if (len - at < sizeof m + sizeof t->seq + sizeof t->chapter)
+			return 0;
+		memcpy(m, b + at, sizeof m);
+		at += sizeof m;
+		memcpy(&t->seq, b + at, sizeof t->seq);
+		at += sizeof t->seq;
+		memcpy(t->chapter, b + at, sizeof t->chapter);
+		at += sizeof t->chapter;
+		t->chapter[sizeof t->chapter - 1] = '\0';
+		t->how = (int)m[0];
+		if (m[1] >= PATH_MAX || m[1] > len - at ||
+		    !(t->path = malloc((size_t)m[1] + 1)))
+			return 0;
+		memcpy(t->path, b + at, (size_t)m[1]);
+		t->path[m[1]] = '\0';
+		at += (size_t)m[1];
+		l->tn++;	/* freed with l */
+	}
+	l->touched = (unsigned long)w[0];
+	l->s.seq = w[1];
+	return at;
+}
+
 unsigned long
 xm_live_touched(const struct xm_live *l)
 {

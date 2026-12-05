@@ -133,7 +133,11 @@ def test_perf():
               "block %.1f ms from main <= %.1f" % (best, 10 * M),
               len(hit) == len(runs) and best <= 10 * M, runs)
 
-        # one-shot snapshot: load and bytes of the fixture
+        # one-shot snapshot: load and bytes of the fixture (#891: its saved
+        # read removed, so this one reads)
+        xs_state = sock(n) + ".xray.state"
+        if os.path.exists(xs_state):
+            os.unlink(xs_state)
         r = dch("--xray", n, "--json", "--perf")
         got = lines(r)
         p = perf_of(got)
@@ -144,6 +148,17 @@ def test_perf():
               "snapshot" not in got[-1] and p.get("bytes") == size and
               p["exec_ms"] <= p["resolve_ms"] <= p["load_ms"] <=
               p["snapshot_ms"] and "blocks" not in p, (got[-1:], p))
+        # #891: the next one loads the saved read: no load_ms, the same
+        # answer, its snapshot within budget
+        runs = [dch("--xray", n, "--json", "--perf") for _ in range(3)]
+        pr = [(perf_of(lines(x)) or [{}])[0] for x in runs]
+        best = min(q.get("snapshot_ms", 1e9) - q.get("exec_ms", 0)
+                   for q in pr)
+        check("--json saved read: no load_ms, the same answer, the snapshot "
+              "%.1f ms from main <= %.1f" % (best, 30 * M),
+              all("load_ms" not in q for q in pr) and
+              all(x.stdout.split("\n")[:-2] == r.stdout.split("\n")[:-2]
+                  for x in runs) and best <= 30 * M, pr)
 
         # #874 (XI105): every form that reads the transcript stamps load_ms
         # and bytes; --schedules without its state reads the whole file

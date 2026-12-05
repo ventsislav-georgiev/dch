@@ -49,6 +49,10 @@ unsigned long xm_live_touched(const struct xm_live *l);
 ** partial 1: the transcript capped, said with rows only; 2: said always
 ** (more rows to come, #783) */
 int xm_live_print(FILE *f, struct xm_live *l, int partial, const char *warn);
+/* #896: l's touches (none for NULL) as raw words to f: 0, -1; back into a
+** fresh l from b: the bytes taken, 0 when b is not one */
+int xm_live_write(FILE *f, const struct xm_live *l);
+size_t xm_live_read(struct xm_live *l, const char *b, size_t len);
 
 /* The parsers (the units and fuzz_xmem). A span is bytes [s, s + n) of
 ** the input; n 0 for none. */

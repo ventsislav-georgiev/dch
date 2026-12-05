@@ -460,6 +460,9 @@ struct xr_answer
 					** its cap left out, for xr_sent_take */
 	long long lines;		/* < 0 prints null */
 	long long other_projects;	/* 3.2: counted from names only */
+	/* set: other_projects is this, asked once the body is rendered
+	** (#895: a count started ahead runs alongside the render) */
+	long long (*others)(const struct xr_answer *);
 	const struct xr_chapters *ch;
 	struct xr_index *refs;		/* NULL prints [] */
 };
@@ -816,5 +819,30 @@ char *xr_scheds_pack(const struct xr_scheds *s, const struct xr_sch_state *st,
                      size_t *len);
 struct xr_scheds *xr_scheds_unpack(const char *b, size_t len,
                                    struct xr_sch_state *st);
+
+/* #891: a Claude read's result (capped, the label, the chapters, the
+** index) written to f under key: 0, or -1 a write error or past what it
+** can name (a chapter kind it does not know); back into ch (zeroed first)
+** and ix (a fresh xr_index_new): 0, or -1 when b is not one for key
+** (another build, key, short or corrupt; ch freed, ix to be freed). */
+int xr_result_write(FILE *f, const char *key, int capped, const char *label,
+                    const struct xr_chapters *ch, const struct xr_index *ix);
+int xr_result_unpack(const char *b, size_t len, const char *key, int *capped,
+                     char *label, size_t labelsz, struct xr_chapters *ch,
+                     struct xr_index *ix);
+
+/* #896: a follow's whole decode (d, its index, its tasks and schedules
+** sinks, each NULL for none) written to f under key, with pre (the
+** caller's: the offset decoded to and its file's hashes); no end mark, the
+** caller's part follows: 0, -1. Back: the bytes it took (0: not one for
+** key), *dp a decoder with no sinks attached (xr_claude_refs, _tasks,
+** _scheds, _calls again), ix filled (a fresh xr_index_new), *tkp, *scp. */
+int xr_dec_write(FILE *f, const char *key, const uint64_t pre[3],
+                 const struct xr_claude *d, const struct xr_index *ix,
+                 const struct xr_tasks *tk, const struct xr_scheds *sc);
+size_t xr_dec_unpack(const char *b, size_t len, const char *key,
+                     uint64_t pre[3], struct xr_claude **dp,
+                     struct xr_index *ix, struct xr_tasks **tkp,
+                     struct xr_scheds **scp);
 
 #endif /* DCH_XRAY_H */

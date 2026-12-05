@@ -182,10 +182,10 @@ def test_prefilter():
                                                   anchors))
 
 
-def spawn(n):
+def spawn(n, pname="projst"):
     bindir = os.path.join(T, "bin")
     fdir = os.path.join(T, "fake")
-    proj = os.path.join(T, "projst")
+    proj = os.path.join(T, pname)
     for d in (bindir, fdir, proj):
         os.makedirs(d, exist_ok=True)
     shutil.copy(os.path.join(HERE, "fake_claude.py"),

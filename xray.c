@@ -11448,10 +11448,11 @@ put_response(FILE *m, const struct xr_chapters *ch, size_t k)
 		        c->response_cut);
 }
 
-/* Chapter k; resp: with the response text (put_response) */
+/* Chapter k; resp: with the response text (put_response); rp, when set:
+** m's offsets before and after that text (#895) */
 static void
 put_chapter(FILE *m, const struct xr_chapters *ch, size_t k, uint64_t i,
-            int comma, int resp)
+            int comma, int resp, long *rp)
 {
 	const struct xr_chapter *c = xr_chapter_at(ch, k), *r = resp_src(ch, k);
 
@@ -11469,8 +11470,12 @@ put_chapter(FILE *m, const struct xr_chapters *ch, size_t k, uint64_t i,
 	        c->kind, c->partial ? "true" : "false",
 	        c->error ? "true" : "false");
 	put_auto(m, c);
+	if (rp)
+		rp[0] = ftell(m);
 	if (resp)
 		put_response(m, ch, k);
+	if (rp)
+		rp[1] = ftell(m);
 	if (r->responded)
 		fprintf(m, ",\"response_offset\":%llu",
 		        (unsigned long long)r->response_offset);
@@ -11554,40 +11559,99 @@ put_ref(FILE *m, const struct xr_index *x, const struct xr_ent *e,
 
 static int sent_cut(struct xr_sent *s, const size_t *ix, size_t n);
 
-/* Two passes: each chapter's size first (one at a time, so no 4 MiB body is
-** held: QA 1.44 LOW-8), then the kept ones straight to f. */
+/* xr_print's rendered body: an unlinked temp file read back through a
+** window (so no 4 MiB body is held: QA 1.44 LOW-8), else, with no temp
+** file, in memory */
+struct xr_pbody
+{
+	FILE *m;
+	char *mem, *win;
+	long wo, wl;
+};
+
+/* body bytes [off, off + len) to f; 0, -1 a read failed */
+static int
+span_put(FILE *f, struct xr_pbody *b, long off, long len)
+{
+	long c;
+
+	if (b->mem)
+		return fwrite(b->mem + off, 1, (size_t)len, f) == (size_t)len
+		       ? 0 : -1;
+	for (; len > 0; off += c, len -= c)
+	{
+		if (off < b->wo || off >= b->wo + b->wl)
+		{
+			ssize_t r;
+
+			while ((r = pread(fileno(b->m), b->win, 1 << 18, off)) < 0
+			       && errno == EINTR)
+				;
+			if (r <= 0)
+				return -1;
+			b->wo = off;
+			b->wl = (long)r;
+		}
+		c = b->wo + b->wl - off < len ? b->wo + b->wl - off : len;
+		fwrite(b->win + (off - b->wo), 1, (size_t)c, f);
+	}
+	return 0;
+}
+
+/* The piece rendered into w appended to the body m at *off, w rewound for
+** the next; its length, -1 a write failed */
+static long
+piece_out(FILE *w, char *const *wb, FILE *m, long *off)
+{
+	long len;
+
+	if (fflush(w) != 0 || (len = ftell(w)) < 0 ||
+	    fwrite(*wb, 1, (size_t)len, m) != (size_t)len ||
+	    fseek(w, 0, SEEK_SET) != 0)
+		return -1;
+	*off += len;
+	return len;
+}
+
+/* One pass (#895): every chapter, its response and every ref rendered once,
+** with no comma, into the body, their offsets kept; the cap is worked out
+** from those sizes, then the kept pieces are copied out with their commas. */
 int
 xr_print(FILE *f, const struct xr_answer *a)
 {
 	char *body = NULL, *head = NULL;
 	size_t bl = 0, hl = 0, k, cut = 0, n = a->ch ? a->ch->n : 0, slack;
+	struct xr_pbody sp = { NULL, NULL, NULL, 0, 0 };
+	FILE *w = NULL;		/* one piece of the body at a time */
+	char *wb = NULL;
+	size_t wl = 0;
+	long off = 0, len;
 	size_t *at = calloc(n + 1, sizeof *at), *rs = calloc(n + 1, sizeof *rs);
 	size_t r, rd = 0, rb = 0;	/* #296: each chapter's response, their sum;
 					** rd: how many dropped (rs SIZE_MAX) */
+	long *co = NULL, *ro = NULL, *fo = NULL;	/* in body: chapter k at
+					** co[k], its response ro[2k]..ro[2k+1];
+					** ord[k]'s ref at fo[k] */
 	uint64_t first = a->ch ? a->ch->total - a->ch->n : 0;
-	FILE *m;
+	FILE *m = NULL;
 	int complete = a->complete, rc = 0;
 	const char *why = a->why;
 	const char *proj = a->project ? a->project : "";
 	size_t nr = a->refs ? a->refs->n : 0, keep, *ord = NULL, *rat = NULL;
 	size_t *drop = NULL, rl, j;
 	uint64_t dropped = a->refs ? a->refs->dropped : 0;
+	long long others = a->other_projects;
 	char *gone = NULL;
 
 	/* rat: each ref's size by index, with its comma; drop: the cap's order */
-	if (!(rat = calloc(nr + 1, sizeof *rat)) ||
+	if (!at || !rs || !(rat = calloc(nr + 1, sizeof *rat)) ||
 	    !(gone = calloc(nr + 1, 1)) ||
+	    !(co = calloc(n + 1, sizeof *co)) ||
+	    !(ro = calloc(2 * n + 1, sizeof *ro)) ||
+	    !(fo = calloc(nr + 1, sizeof *fo)) ||
 	    (nr && (!(ord = malloc(nr * sizeof *ord)) ||
 	            !(drop = malloc(nr * sizeof *drop)))))
-	{
-		free(rat);
-		free(gone);
-		free(ord);
-		free(drop);
-		free(at);
-		free(rs);
-		return -1;
-	}
+		goto fail;
 	/* nr from here: the refs written (#460: no one-turn name) */
 	for (k = j = 0; k < nr; k++)
 		if (ix_shown(a->refs, &a->refs->v[k]))
@@ -11599,53 +11663,52 @@ xr_print(FILE *f, const struct xr_answer *a)
 		qsort(ord, nr, sizeof *ord, ref_cmp);
 		qsort(drop, nr, sizeof *drop, ref_drop_cmp);
 	}
-	/* each ref's size, as chapters' below */
-	if (nr && !(m = open_memstream(&body, &bl)))
+	/* each piece rendered into w, then appended to the body m: a temp
+	** file's ftell would seek */
+	if (!(w = open_memstream(&wb, &wl)))
 		goto fail;
-	for (k = 0, rl = 0; k < nr && fseek(m, 0, SEEK_SET) == 0; k++)
+	if (!(m = sp.m = tmpfile()) || !(sp.win = malloc(1 << 18)) ||
+	    setvbuf(m, NULL, _IOFBF, 1 << 20) != 0)
 	{
-		put_ref(m, a->refs, &a->refs->v[ord[k]], proj, 1);
-		rat[ord[k]] = (size_t)ftell(m);
-		rl += rat[ord[k]];
+		if (sp.m)
+			fclose(sp.m);
+		sp.m = NULL;
+		if (!(m = open_memstream(&body, &bl)))
+			goto fail;
 	}
-	if (nr && (fclose(m) != 0 || k < nr))
+	for (k = 0; k < n; k++)
+	{
+		co[k] = off;
+		put_chapter(w, a->ch, k, first + k + 1, 0, 1, ro + 2 * k);
+		if ((len = piece_out(w, &wb, m, &off)) < 0)
+			goto fail;
+		ro[2 * k] += co[k];
+		ro[2 * k + 1] += co[k];
+		rb += rs[k] = (size_t)(ro[2 * k + 1] - ro[2 * k]);
+		at[k + 1] = at[k] + (size_t)len + (k > 0) - rs[k];
+	}
+	co[n] = off;
+	for (k = 0, rl = 0; k < nr; k++)
+	{
+		fo[k] = off;
+		put_ref(w, a->refs, &a->refs->v[ord[k]], proj, 0);
+		if ((len = piece_out(w, &wb, m, &off)) < 0)
+			goto fail;
+		rl += rat[ord[k]] = (size_t)len + 1;
+	}
+	fo[nr] = off;
+	rc = fclose(w);
+	w = NULL;
+	if (rc != 0 || (sp.m ? fflush(m) : fclose(m)) != 0)
+	{
+		m = sp.m ? NULL : m;
 		goto fail;
-	free(body);
-	body = NULL;
-	if (!at || !rs || !(m = open_memstream(&body, &bl)))
-	{
-fail:
-		free(body);
-		free(ord);
-		free(drop);
-		free(gone);
-		free(rat);
-		free(at);
-		free(rs);
-		return -1;
 	}
-	for (k = 0; k < n && fseek(m, 0, SEEK_SET) == 0; k++)
-	{
-		put_chapter(m, a->ch, k, first + k + 1, k > 0, 0);
-		at[k + 1] = at[k] + (size_t)ftell(m);
-		if (fseek(m, 0, SEEK_SET) != 0)
-			break;
-		put_response(m, a->ch, k);
-		rb += rs[k] = (size_t)ftell(m);
-	}
-	if (fclose(m) != 0 || k < n)
-	{
-		free(body);
-		free(ord);
-		free(drop);
-		free(gone);
-		free(rat);
-		free(at);
-		free(rs);
-		return -1;
-	}
-	free(body);
-	body = NULL;
+	m = NULL;
+	sp.mem = body;
+	/* the count started ahead (#895), done while the body rendered */
+	if (a->others)
+		others = a->others(a);
 	bl = at[n] + rb;
 	/* 4 MiB: the oldest mid-turn sharers' copies of a response go first
 	** (#619: response_from stays), then the oldest chapters' own responses
@@ -11681,10 +11744,7 @@ fail:
 	if (a->sent && sent_cut(a->sent, drop, nr - keep) != 0)
 		goto fail;
 	if (!(m = open_memstream(&head, &hl)))
-	{
-		body = NULL;
 		goto fail;
-	}
 	fputs(a->snapshot ? "{\"schema\":1,\"snapshot\":{\"schema\":1,\"session\":"
 	      : "{\"schema\":1,\"session\":", m);
 	xr_put_str(m, a->session);
@@ -11709,27 +11769,56 @@ fail:
 	xr_put_str(m, a->project ? a->project : "");
 	fputs(",\"project_label\":", m);
 	xr_put_str(m, a->project_label ? a->project_label : "");
-	fprintf(m, ",\"other_projects\":%lld,\"chapters\":[", a->other_projects);
-	if (fclose(m) != 0)
-		rc = -1;
+	fprintf(m, ",\"other_projects\":%lld,\"chapters\":[", others);
+	rc = fclose(m) != 0 ? -1 : 0;
+	m = NULL;
 	if (rc == 0)
 	{
 		fputs(head, f);
 		for (k = cut; k < n; k++)	/* the first kept one: no comma */
-			put_chapter(f, a->ch, k, first + k + 1,
-			            k > cut, rs[k] != SIZE_MAX);
+		{
+			long e = rs[k] == SIZE_MAX ? ro[2 * k] : ro[2 * k + 1];
+
+			if (k > cut)
+				fputc(',', f);
+			if (span_put(f, &sp, co[k], e - co[k]) != 0 ||
+			    span_put(f, &sp, ro[2 * k + 1],
+			             co[k + 1] - ro[2 * k + 1]) != 0)
+				rc = -1;
+		}
 		fprintf(f, "],\"chapters_evicted\":%s,\"refs\":[",
 		        a->chapters_evicted ? "true" : "false");
 		for (k = j = 0; k < nr; k++)	/* j: refs written */
 			if (!gone[ord[k]])
-				put_ref(f, a->refs, &a->refs->v[ord[k]], proj,
-				        j++ > 0);
+			{
+				if (j++ > 0)
+					fputc(',', f);
+				if (span_put(f, &sp, fo[k], fo[k + 1] - fo[k]) != 0)
+					rc = -1;
+			}
 		fprintf(f, "],\"dropped_keys\":%llu}%s\n",
 		        (unsigned long long)dropped, a->snapshot ? "}" : "");
 		if (fflush(f) != 0 || ferror(f))
 			rc = -1;
 	}
+	if (0)
+	{
+fail:
+		if (m && m != sp.m)
+			fclose(m);
+		if (w)
+			fclose(w);
+		rc = -1;
+	}
+	free(wb);
+	if (sp.m)
+		fclose(sp.m);
+	free(sp.win);
+	free(body);
 	free(head);
+	free(co);
+	free(ro);
+	free(fo);
 	free(at);
 	free(rs);
 	free(ord);
@@ -11876,7 +11965,7 @@ stab_build(const struct xr_answer *a, struct stab *t)
 		const struct xr_chapter *x = xr_chapter_at(a->ch, k);
 		struct sch *c = &t->c[k];
 
-		put_chapter(m, a->ch, k, 0, 0, 1);	/* i is display only */
+		put_chapter(m, a->ch, k, 0, 0, 1, NULL);	/* i is display only */
 		if (fflush(m) != 0)
 			break;
 		snprintf(c->anchor, sizeof c->anchor, "%s", x->anchor);
@@ -12014,7 +12103,7 @@ xr_delta_write(FILE *f, struct xr_sent *s, const struct xr_answer *a)
 		if (chg[nr + k])
 		{
 			fputs("{\"schema\":1,\"chapter\":", f);
-			put_chapter(f, a->ch, k, first + k + 1, 0, 1);
+			put_chapter(f, a->ch, k, first + k + 1, 0, 1, NULL);
 			fputs("}\n", f);
 		}
 	for (k = 0; k < nr; k++)
@@ -17918,6 +18007,7 @@ struct sst
 	char *b;
 	size_t n, cap;
 	int err;
+	FILE *f;	/* #891: written here, not into b */
 };
 
 static void
@@ -17925,6 +18015,13 @@ sst_put(struct sst *k, const void *v, size_t n)
 {
 	if (k->err)
 		return;
+	if (k->f)
+	{
+		if (fwrite(v, 1, n, k->f) != n)
+			k->err = 1;
+		k->n += n;
+		return;
+	}
 	if (k->n + n > k->cap)
 	{
 		size_t nc = k->cap ? k->cap : 4096;
@@ -17964,7 +18061,7 @@ char *
 xr_scheds_pack(const struct xr_scheds *s, const struct xr_sch_state *st,
                size_t *len)
 {
-	struct sst k = { NULL, 0, 0, 0 };
+	struct sst k = { NULL, 0, 0, 0, NULL };
 	const struct xr_claude *d;
 	size_t r;
 	int i;
@@ -18237,6 +18334,487 @@ xr_scheds_unpack(const char *b, size_t len, struct xr_sch_state *st)
 bad:
 	xr_scheds_free(s);
 	return NULL;
+}
+
+/* ---- #891: a Claude read's result, saved -------------------------------- */
+
+/* "dch-xres", the version, the key, then the read: capped, the label, the
+** chapters (each its struct as this build lays it out, then its strings),
+** the index (its struct, its entries, their strings, the drop set and the
+** low words). Raw structs: the file never leaves this host, and the key
+** holds the build's version and the structs' sizes. */
+#define XR_XRES_VER     1
+static const char *const xres_kind[] = { "prompt", "command", "compact" };
+
+/* the chapters ch, then the index ix (#896: shared with the decode) */
+static void
+xres_put(struct sst *k, const struct xr_chapters *ch, const struct xr_index *ix)
+{
+	size_t i;
+	int j;
+
+	sst_u(k, ch->n);
+	sst_u(k, ch->total);
+	sst_u(k, ch->sumheld);
+	sst_u(k, ch->sumord);
+	sst_u(k, ch->resheld);
+	sst_u(k, ch->resord);
+	for (i = 0; i < ch->n; i++)
+	{
+		const struct xr_chapter *x = xr_chapter_at(ch, i);
+
+		for (j = 0; j < 3 && strcmp(x->kind, xres_kind[j]); j++)
+			;
+		if (j == 3)	/* a kind this cannot name: not saved */
+			k->err = 1;
+		sst_put(k, x, sizeof *x);
+		sst_u(k, (uint64_t)j);
+		sst_u(k, x->summary == nosum ? 1 : 0);
+		sst_s(k, x->summary == nosum ? NULL : x->summary);
+		sst_s(k, x->response);
+		sst_s(k, x->tools);
+		sst_s(k, x->peer);
+	}
+	sst_put(k, ix, sizeof *ix);
+	for (i = 0; i < ix->n; i++)
+	{
+		sst_put(k, &ix->v[i], sizeof ix->v[i]);
+		sst_s(k, ix->v[i].key);
+		sst_s(k, ix->v[i].title);
+	}
+	sst_u(k, ix->drop ? 1 : 0);
+	if (ix->drop)
+		sst_put(k, ix->drop, XR_DROPSET * sizeof *ix->drop);
+	if (ix->low)
+		sst_put(k, ix->low, ix->lowcap * sizeof *ix->low);
+}
+
+int
+xr_result_write(FILE *f, const char *key, int capped, const char *label,
+                const struct xr_chapters *ch, const struct xr_index *ix)
+{
+	struct sst k = { NULL, 0, 0, 0, NULL };
+
+	k.f = f;
+	sst_put(&k, "dch-xres", 8);
+	sst_u(&k, XR_XRES_VER);
+	sst_u(&k, sizeof(struct xr_chapter));
+	sst_u(&k, sizeof(struct xr_ent));
+	sst_u(&k, sizeof(struct xr_index));
+	sst_s(&k, key);
+	sst_u(&k, (uint64_t)!!capped);
+	sst_s(&k, label);
+	xres_put(&k, ch, ix);
+	sst_put(&k, "end.", 4);
+	return k.err ? -1 : 0;
+}
+
+/* raw bytes n into v */
+static void
+sld_raw(struct sld *u, void *v, size_t n)
+{
+	if (u->err || u->n - u->at < n)
+		u->err = 1;
+	else
+	{
+		memcpy(v, u->b + u->at, n);
+		u->at += n;
+	}
+}
+
+/* xres_put's chapters into ch (zeroed first), its index into ix: 0, -1
+** (ch freed, ix to be freed) */
+static int
+xres_get(struct sld *u, struct xr_chapters *ch, struct xr_index *ix)
+{
+	struct xr_index h;
+	uint64_t n, i;
+
+	memset(ch, 0, sizeof *ch);
+	n = sld_u(u);
+	if (u->err || n > XR_CHAPTERS ||
+	    (n && !(ch->v = calloc(XR_CHAPTERS, sizeof *ch->v))))
+		return -1;
+	ch->total = sld_u(u);
+	ch->sumheld = (size_t)sld_u(u);
+	ch->sumord = sld_u(u);
+	ch->resheld = (size_t)sld_u(u);
+	ch->resord = sld_u(u);
+	for (i = 0; i < n && !u->err; i++)
+	{
+		struct xr_chapter *x = &ch->v[i];
+		int kd, ns;
+
+		sld_raw(u, x, sizeof *x);
+		x->summary = x->response = x->tools = x->peer = NULL;
+		x->kind = "prompt";
+		ch->n++;	/* its strings are freed with ch */
+		kd = sld_i(u, 0, 2);
+		ns = sld_i(u, 0, 1);
+		x->kind = xres_kind[kd];
+		x->summary = sld_s(u);
+		if (ns && !u->err)
+			x->summary = nosum;
+		x->response = sld_s(u);
+		x->tools = sld_s(u);
+		x->peer = sld_s(u);
+	}
+	sld_raw(u, &h, sizeof h);
+	if (u->err || h.n > XR_KEYS)
+		goto bad;
+	{
+		struct xr_ent *v = ix->v;
+		uint64_t *drop = ix->drop;
+		struct low *low = ix->low;
+
+		*ix = h;
+		ix->v = v;
+		ix->drop = drop;
+		ix->low = low;
+		ix->n = 0;
+	}
+	for (i = 0; i < h.n && !u->err; i++)
+	{
+		struct xr_ent *e = &ix->v[i];
+
+		sld_raw(u, e, sizeof *e);
+		e->key = e->title = NULL;
+		ix->n++;	/* freed with ix */
+		e->key = sld_s(u);
+		e->title = sld_s(u);
+		if (!e->key)
+			u->err = 1;
+	}
+	if (sld_u(u))
+	{
+		if (!ix->drop && !(ix->drop = calloc(XR_DROPSET, sizeof *ix->drop)))
+			goto bad;
+		sld_raw(u, ix->drop, XR_DROPSET * sizeof *ix->drop);
+	}
+	if (h.low)
+	{
+		if (h.lowcap > XR_DROPSET * 2 || !h.lowcap ||
+		    !(ix->low = calloc(h.lowcap, sizeof *ix->low)))
+			goto bad;
+		sld_raw(u, ix->low, h.lowcap * sizeof *ix->low);
+	}
+	else
+		ix->lowcap = ix->nlow = 0;
+	if (!u->err)
+		return 0;
+bad:
+	xr_chapters_free(ch);
+	return -1;
+}
+
+int
+xr_result_unpack(const char *b, size_t len, const char *key, int *capped,
+                 char *label, size_t labelsz, struct xr_chapters *ch,
+                 struct xr_index *ix)
+{
+	struct sld u = { b, len, 8, 0 };
+	char *s;
+	int ok;
+
+	memset(ch, 0, sizeof *ch);
+	if (len < 8 || memcmp(b, "dch-xres", 8) || sld_u(&u) != XR_XRES_VER ||
+	    sld_u(&u) != sizeof(struct xr_chapter) ||
+	    sld_u(&u) != sizeof(struct xr_ent) ||
+	    sld_u(&u) != sizeof(struct xr_index))
+		return -1;
+	s = sld_s(&u);
+	ok = s && !strcmp(s, key);
+	free(s);
+	if (!ok)
+		return -1;
+	*capped = (int)sld_u(&u);
+	if (!(s = sld_s(&u)))
+		return -1;
+	snprintf(label, labelsz, "%s", s);
+	free(s);
+	if (xres_get(&u, ch, ix) < 0)
+		return -1;
+	if (u.err || u.n - u.at != 4 || memcmp(u.b + u.at, "end.", 4))
+	{
+		xr_chapters_free(ch);
+		return -1;
+	}
+	return 0;
+}
+
+/* ---- #896: a follow's whole decode, saved ------------------------------- */
+
+/* "dch-xdec", the version, the struct sizes, the key, pre (the caller's
+** offset and its file's hashes), then the decoder as raw structs: d (its
+** pointers rebuilt on the way back), its chapters and index (xres_put),
+** its open calls, order, threads, calls ring and tally; the tasks sink
+** (its rows by ord, the list, the open creates, the id hash); the
+** schedules sink (xr_scheds_pack). No end mark: the caller's part follows
+** (the memory sink's), then its own. */
+#define XR_XDEC_VER     1
+
+static void
+xdec_row(struct sst *k, const struct tk_row *r)
+{
+	int i;
+
+	sst_put(k, r, sizeof *r);
+	sst_s(k, r->id);
+	sst_s(k, r->title);
+	sst_s(k, r->label);
+	sst_s(k, r->active);
+	sst_s(k, r->note);
+	sst_s(k, r->desc);
+	for (i = 0; i < r->ndep; i++)
+		sst_s(k, r->dep[i]);
+}
+
+int
+xr_dec_write(FILE *f, const char *key, const uint64_t pre[3],
+             const struct xr_claude *d, const struct xr_index *ix,
+             const struct xr_tasks *tk, const struct xr_scheds *sc)
+{
+	struct sst k = { NULL, 0, 0, 0, NULL };
+	struct xr_sch_state st;
+	size_t i, n;
+	char *b;
+
+	k.f = f;
+	sst_put(&k, "dch-xdec", 8);
+	sst_u(&k, XR_XDEC_VER);
+	sst_u(&k, sizeof(struct xr_claude));
+	sst_u(&k, sizeof(struct xr_tasks));
+	sst_u(&k, sizeof(struct tk_row));
+	sst_u(&k, sizeof(struct rcall));
+	sst_u(&k, sizeof(struct tally));
+	sst_s(&k, key);
+	for (i = 0; i < 3; i++)
+		sst_u(&k, pre[i]);
+	sst_put(&k, d, sizeof *d);
+	xres_put(&k, &d->ch, ix);
+	for (i = 0; i < (size_t)d->npend; i++)
+		sst_s(&k, d->pend[i].id);
+	for (i = 0; i < (size_t)d->norder; i++)
+		sst_s(&k, d->order[i]);
+	for (i = 0; i < (size_t)d->nthreads; i++)
+		sst_s(&k, d->threads[i]);
+	for (i = 0; i < (size_t)d->ncalls; i++)
+	{
+		sst_put(&k, &d->calls[i], sizeof *d->calls);
+		sst_s(&k, d->calls[i].cmd);
+	}
+	if (d->tl)
+		sst_put(&k, d->tl, sizeof *d->tl);
+	sst_u(&k, tk ? 1 : 0);
+	if (tk)
+	{
+		sst_put(&k, tk, sizeof *tk);
+		for (i = 0; i < tk->n; i++)
+			xdec_row(&k, &tk->v[(tk->total - tk->n + i) % tk->cap]);
+		for (i = 0; i < tk->wn; i++)
+			xdec_row(&k, &tk->w[i]);
+		for (i = 0; i < (size_t)tk->nopen; i++)
+			sst_s(&k, tk->open[i].tuid);
+		if (tk->bucket)
+			sst_put(&k, tk->bucket, TK_BUCKETS * sizeof *tk->bucket);
+	}
+	sst_u(&k, sc ? 1 : 0);
+	if (sc)
+	{
+		memset(&st, 0, sizeof st);
+		if (!(b = xr_scheds_pack(sc, &st, &n)))
+			return -1;
+		sst_u(&k, n);
+		sst_put(&k, b, n);
+		free(b);
+	}
+	return k.err ? -1 : 0;
+}
+
+/* a row xdec_row wrote, into r: 0, -1 (r's strings to be freed) */
+static int
+xdec_get_row(struct sld *u, struct tk_row *r)
+{
+	int i, nd;
+
+	sld_raw(u, r, sizeof *r);
+	nd = r->ndep;
+	r->id = r->title = r->label = r->active = r->note = r->desc = NULL;
+	r->dep = NULL;
+	r->ndep = 0;
+	if (u->err || nd < 0 || nd > XR_TASK_DEPS)
+		return u->err = 1, -1;
+	r->id = sld_s(u);
+	r->title = sld_s(u);
+	r->label = sld_s(u);
+	r->active = sld_s(u);
+	r->note = sld_s(u);
+	r->desc = sld_s(u);
+	if (nd && !u->err && !(r->dep = calloc((size_t)nd, sizeof *r->dep)))
+		u->err = 1;
+	for (i = 0; i < nd && !u->err; i++)
+		if ((r->dep[r->ndep] = sld_s(u)))
+			r->ndep++;
+		else
+			u->err = 1;
+	return u->err ? -1 : 0;
+}
+
+static struct xr_tasks *
+xdec_tasks(struct sld *u)
+{
+	struct xr_tasks *t = xr_tasks_new();
+	size_t n, wn, cap, i;
+	int no, hb;
+
+	if (!t)
+		return NULL;
+	sld_raw(u, t, sizeof *t);
+	n = t->n;
+	wn = t->wn;
+	cap = t->cap;
+	no = t->nopen;
+	hb = !!t->bucket;
+	t->v = t->w = NULL;
+	t->bucket = NULL;
+	t->n = t->wn = 0;
+	t->nopen = 0;
+	if (u->err || cap > XR_TASKS || n > cap || (n && t->total < n) ||
+	    wn > XR_TASKS || no < 0 || no > XR_PENDING ||
+	    (cap && !(t->v = calloc(cap, sizeof *t->v))) ||
+	    (wn && !(t->w = calloc(wn, sizeof *t->w))))
+		goto bad;
+	for (i = 0; i < n; i++)
+	{
+		t->n++;		/* its strings are freed with t */
+		if (xdec_get_row(u, &t->v[(t->total - n + i) % cap]) < 0)
+			goto bad;
+	}
+	for (i = 0; i < wn; i++)
+	{
+		t->wn++;
+		if (xdec_get_row(u, &t->w[i]) < 0)
+			goto bad;
+	}
+	for (; t->nopen < no; t->nopen++)
+		if (!(t->open[t->nopen].tuid = sld_s(u)))
+			goto bad;
+	if (hb && (!(t->bucket = malloc(TK_BUCKETS * sizeof *t->bucket)) ||
+	           (sld_raw(u, t->bucket, TK_BUCKETS * sizeof *t->bucket),
+	            u->err)))
+		goto bad;
+	return t;
+bad:
+	xr_tasks_free(t);
+	return NULL;
+}
+
+size_t
+xr_dec_unpack(const char *b, size_t len, const char *key, uint64_t pre[3],
+              struct xr_claude **dp, struct xr_index *ix,
+              struct xr_tasks **tkp, struct xr_scheds **scp)
+{
+	struct sld u = { b, len, 8, 0 };
+	struct xr_claude *d = NULL;
+	struct xr_tasks *tk = NULL;
+	struct xr_scheds *sc = NULL;
+	struct xr_sch_state st;
+	char *s;
+	int i, np, no, nt, nc, ok;
+	uint64_t n;
+
+	*dp = NULL;
+	*tkp = NULL;
+	*scp = NULL;
+	if (len < 8 || memcmp(b, "dch-xdec", 8) || sld_u(&u) != XR_XDEC_VER ||
+	    sld_u(&u) != sizeof(struct xr_claude) ||
+	    sld_u(&u) != sizeof(struct xr_tasks) ||
+	    sld_u(&u) != sizeof(struct tk_row) ||
+	    sld_u(&u) != sizeof(struct rcall) ||
+	    sld_u(&u) != sizeof(struct tally))
+		return 0;
+	s = sld_s(&u);
+	ok = s && !strcmp(s, key);
+	free(s);
+	if (!ok || !(d = xr_claude_new()))
+		return 0;
+	for (i = 0; i < 3; i++)
+		pre[i] = sld_u(&u);
+	sld_raw(&u, d, sizeof *d);
+	np = d->npend;
+	no = d->norder;
+	nt = d->nthreads;
+	nc = d->ncalls;
+	ok = !!d->tl;
+	/* every pointer: none until rebuilt (the sinks: the caller's) */
+	memset(&d->ch, 0, sizeof d->ch);
+	d->harness = d->peer = d->peersum = d->who = d->tool = d->read = NULL;
+	d->npend = d->norder = d->nthreads = d->ncalls = 0;
+	d->threads = NULL;
+	memset(&d->rk, 0, sizeof d->rk);
+	d->tick = NULL;
+	d->tctx = NULL;
+	d->calls = NULL;
+	d->want = NULL;
+	d->tl = NULL;
+	d->tk = NULL;
+	d->sc = NULL;
+	d->call = NULL;
+	d->cctx = NULL;
+	if (u.err || np < 0 || np > XR_PENDING + 1 || no < 0 ||
+	    no > XR_PENDING + 2 || nt < 0 || nt > XR_THREADS || nc < 0 ||
+	    nc > XR_CALLS || xres_get(&u, &d->ch, ix) < 0)
+		goto bad;
+	for (; d->npend < np; d->npend++)
+		if (!(d->pend[d->npend].id = sld_s(&u)))
+			goto bad;
+	for (; d->norder < no; d->norder++)
+		if (!(d->order[d->norder] = sld_s(&u)))
+			goto bad;
+	if (nt && !(d->threads = calloc((size_t)nt, sizeof *d->threads)))
+		goto bad;
+	for (; d->nthreads < nt; d->nthreads++)
+		if (!(d->threads[d->nthreads] = sld_s(&u)))
+			goto bad;
+	if (nc && !(d->calls = calloc(XR_CALLS, sizeof *d->calls)))
+		goto bad;
+	for (; d->ncalls < nc; d->ncalls++)
+	{
+		struct rcall *c = &d->calls[d->ncalls];
+
+		sld_raw(&u, c, sizeof *c);
+		c->cmd = NULL;
+		if (u.err)
+			goto bad;
+		c->cmd = sld_s(&u);
+		if (u.err)
+			goto bad;
+	}
+	if (ok && (!(d->tl = malloc(sizeof *d->tl)) ||
+	           (sld_raw(&u, d->tl, sizeof *d->tl), u.err)))
+		goto bad;
+	if (sld_u(&u) && !(tk = xdec_tasks(&u)))
+		goto bad;
+	if (sld_u(&u))
+	{
+		n = sld_u(&u);
+		memset(&st, 0, sizeof st);
+		if (u.err || n > u.n - u.at ||
+		    !(sc = xr_scheds_unpack(u.b + u.at, (size_t)n, &st)))
+			goto bad;
+		u.at += (size_t)n;
+	}
+	if (u.err)
+		goto bad;
+	*dp = d;
+	*tkp = tk;
+	*scp = sc;
+	return u.at;
+bad:
+	xr_claude_free(d);
+	xr_tasks_free(tk);
+	xr_scheds_free(sc);
+	return 0;
 }
 
 #define SCH_FILE_MAX (1L << 20)	/* Claude Code's own cap on the file */
