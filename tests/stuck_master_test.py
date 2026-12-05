@@ -432,8 +432,11 @@ def dead_nodes():
                 scans = f.read().count("master scan:")
         except OSError:
             scans = 0
-        # at most one pass per CTL_CONNECT_MS (500 ms), not one per node
-        expect(1 <= scans <= 1 + int(dt / 0.5),
+        # at most one pass per CTL_CONNECT_MS (500 ms) in each row-building
+        # child (#892: up to LS_W = 8, no more than the cores), not one per
+        # node
+        nw = min(8, os.cpu_count() or 1)
+        expect(1 <= scans <= nw * (1 + int(dt / 0.5)),
                "  ... with %d pass(es) over every process" % scans)
 
 

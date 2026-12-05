@@ -219,6 +219,10 @@ ENV.update(XDG_RUNTIME_DIR=T, XDG_STATE_HOME=os.path.join(T, "state"),
 # #406: agent rows start hidden; the view tests that are about something else
 # find them shown (hide_agents=0), the peer test sets its own
 os.makedirs(os.path.join(T, "state", "dch", "sessions"))
+# #897: an ended session's read is saved in this store, a cache by design;
+# made here so its first save changes no other dir, and left out of files()
+XSTORE = os.path.join(T, "state", "dch", "xray")
+os.makedirs(XSTORE, 0o700)
 with open(os.path.join(T, "state", "dch", "xray-view"), "w") as f:
     f.write("hide_agents=0\n")
 RESTORE = b"\033[?1049l"
@@ -377,6 +381,8 @@ def files(root):
             # the master's questions/schedules pass (#755, #766), not the read
             if re.search(r"(^\.questions\.lock|\.sock\.(questions|schedules)"
                          r"(\.\d+)?)$", f):
+                continue
+            if p == XSTORE or p.startswith(XSTORE + "/"):
                 continue
             st = os.lstat(p)
             if not p.endswith(".sock"):

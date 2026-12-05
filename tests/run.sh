@@ -4,6 +4,10 @@
 set -u
 
 DCH=${DCH:-./dch}
+# the slow-operation log (#894) off for the suite: an op over 20 ms on a
+# loaded runner would add a <sock dir>/.<op>.perf the "nothing written"
+# rows see; perf_log_test.py sets its own threshold
+DCH_PERF_MS=${DCH_PERF_MS:-3600000}; export DCH_PERF_MS
 fail=0
 pass=0
 
@@ -515,6 +519,7 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
     pyrun "Codex 0.167 screens: blocked, working, suppressed (#654)" detect_codex_test.py
     pyrun "--ls-json claude_session_id and transcript_path" transcript_test.py
     pyrun "--ls-json cols, rows and attached clients" ls_json_size_test.py
+    pyrun "the slow-operation log: rings, --perf-log, wrap, -k (#894)" perf_log_test.py
     pyrun "--ls-json agent: claude, codex or null, typed or the program (#677)" ls_json_agent_test.py
     pyrun "state of a Claude: idle through redraws, record and screen, state_source (#806)" agent_state_test.py
     pyrun "state of a Codex: its rollout's last turn event, state_source codex (#807)" codex_state_test.py
@@ -1434,6 +1439,7 @@ pyrun "xray --memory: memories, instruction files, Claude, Codex, serve" xray_me
 pyrun "xray --schedules: crons, wake-up, heartbeats, live and ended (#685)" xray_schedules_test.py
 pyrun "xray --schedules: prefilter, saved state, resume (#850)" xray_schedules_state_test.py
 pyrun "xray --json: saved read, invalidation (#891)" xray_result_state_test.py
+pyrun "xray --json: ended sessions' saved reads, the store (#897)" xray_ended_state_test.py
 pyrun "xray --follow: saved decode, one snapshot (#896)" xray_follow_dec_test.py
 pyrun "xray --follow --schedules: the saved state first (#854)" xray_follow_schedules_state_test.py
 pyrun "xray --prompts/--refs: light reads, newest first, --limit (#767)" xray_light_test.py

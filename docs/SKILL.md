@@ -20,6 +20,7 @@ dch --read  <name> [--ansi] [--recent [N]]      # print rendered screen (stdout)
 dch --read  <name> --cursor                     # + "cursor row col visible wrap" (stderr)
 dch --wait  <name> --match <str> [--timeout ms] # block until screen shows <str>
 dch --ls-json                                   # sessions as JSON (incl. version)
+dch --perf-log [--json]                         # slow operations (> 20 ms), newest first
 dch --restart <name>|--all [-f]                 # re-exec the master onto this
                                                 # dch binary; session keeps running
 dch -k <name>                                   # kill session when done

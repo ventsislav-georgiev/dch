@@ -60,6 +60,17 @@ char **dch_argv;
 /* dch-local state. */
 static char sock_dir[1024];
 static char sock_path[1100];
+
+/* The slow-operation log (#894, ring.h): the machine-wide rings' prefix,
+** "<sock_dir>/", for <sock_dir>/.<op>.perf */
+static const char *
+pl_dir(void)
+{
+	static char b[sizeof sock_dir + 1];
+
+	snprintf(b, sizeof b, "%s/", sock_dir);
+	return b;
+}
 static char session_name[512];
 static char client_pidfile[1200];
 static pid_t client_pid;	/* the process that file names */
@@ -3215,7 +3226,8 @@ end_session(const char *name, const char *mark)
 	** ended session); #859: the saved schedules decode. */
 	static const char *const more[] = { ".title", ".ver", ".allowed",
 	                                    ".memdir", ".questions.refresh",
-	                                    ".schedules.state", ".xray.state" };
+	                                    ".schedules.state", ".xray.state",
+	                                    ".xray.mem", ".perf" };
 	for (size_t mi = 0; mi < sizeof more / sizeof more[0]; mi++)
 		if (snprintf(side, sizeof side, "%s/%s.sock%s", sock_dir, name,
 		             more[mi]) > 0)
@@ -3441,6 +3453,10 @@ usage(void)
 	    "  dch --ls-json    like -lj but JSON, adds \"state\"; --remote\n"
 	    "                   adds remote rows, each with a \"host\";\n"
 	    "                   --follow: again, one line, on each change\n"
+	    "  dch --perf-log [--json]                    slow operations (over\n"
+	    "                                             20 ms) the masters and\n"
+	    "                                             clients logged, newest\n"
+	    "                                             first\n"
 	    "  dch --config [<key> [<value>|--unset]]     show the config file\n"
 	    "                                             (path, then each key),\n"
 	    "                                             one key, or set/remove\n"
@@ -6765,6 +6781,7 @@ static struct
 	unsigned long long bytes;
 } xr_pf;
 static long long xr_pf_main;	/* main()'s entry, CLOCK_MONOTONIC us */
+static unsigned long long xr_rd_bytes;	/* every transcript read's (#894) */
 
 static long long
 xr_pf_us(void)
@@ -6889,6 +6906,7 @@ xr_pf_read(uint64_t bytes)
 {
 	if (xr_pf.on && xr_pf.load < 0)
 		xr_pf.bytes = bytes;
+	xr_rd_bytes += bytes;
 	xr_pf_at(&xr_pf.load);
 }
 
@@ -7368,6 +7386,7 @@ env_ms(const char *key, long dflt)
 struct psnap
 {
 	long pid, ppid, tpgid, tdev;
+	char comm[MAXCOMLEN + 1];	/* p_comm */
 };
 static struct psnap *psnap;
 static int npsnap;
@@ -7390,7 +7409,7 @@ proc_stat(long pid, long *tpgid, long *tdev)
 	struct kinfo_proc kp;
 	size_t len = sizeof kp;
 	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
-	struct psnap key = { pid, 0, 0, 0 }, *hit;
+	struct psnap key = { pid, 0, 0, 0, "" }, *hit;
 
 	if (proc_tree_keep == 2 && psnap &&
 	    (hit = bsearch(&key, psnap, (size_t)npsnap, sizeof *psnap,
@@ -7696,10 +7715,14 @@ proc_tree(long root, long *out, int max)
 				pid[np] = kp[np].kp_proc.p_pid;
 				pp[np] = kp[np].kp_eproc.e_ppid;
 				if (g)
-					psnap[npsnap++] = (struct psnap){
+				{
+					psnap[npsnap] = (struct psnap){
 						pid[np], pp[np],
 						kp[np].kp_eproc.e_tpgid,
-						kp[np].kp_eproc.e_tdev };
+						kp[np].kp_eproc.e_tdev, "" };
+					memcpy(psnap[npsnap++].comm,
+					       kp[np].kp_proc.p_comm, MAXCOMLEN);
+				}
 			}
 			if (np >= 4096)
 				npsnap = 0;
@@ -7754,6 +7777,23 @@ proc_tree(long root, long *out, int max)
 	return n;
 }
 
+/* Could pid be a Codex (proc_is_codex)? In a batch (#892) only one whose
+** p_comm starts "codex" is asked for its path, as in load_codex_names. */
+static int
+proc_maybe_codex(long pid)
+{
+#ifdef __APPLE__
+	struct psnap key = { pid, 0, 0, 0, "" }, *hit;
+
+	if (proc_tree_keep == 2 && psnap &&
+	    (hit = bsearch(&key, psnap, (size_t)npsnap, sizeof *psnap,
+	                   psnap_cmp)))
+		return !strncmp(hit->comm, "codex", 5);
+#endif
+	(void)pid;
+	return 1;
+}
+
 /* The sessions dirs to search for Claudes at or below `root`, added to
 ** dirs[nd..max) once each: ours first, then each process's in the tree,
 ** which may run under its own CLAUDE_CONFIG_DIR or HOME
@@ -7770,7 +7810,7 @@ claude_dirs(long root, char (*dirs)[1100], int nd, int max, long *cx)
 
 	if (cx)
 		for (*cx = 0, i = 0; !*cx && i < n; i++)
-			if (proc_is_codex(tree[i]))
+			if (proc_maybe_codex(tree[i]) && proc_is_codex(tree[i]))
 				*cx = tree[i];
 	for (j = 0; j < nd && j < 16; j++)
 		if (stat(dirs[j], &st[j]) < 0)
@@ -7828,23 +7868,58 @@ struct crec_rows
 	int n;
 };
 
+static void
+crec_rows_join(struct crec_rows *m, struct crec *c, const char *body,
+               size_t len)
+{
+	int i, ok = -1;	/* procStart checked: -1 not yet */
+
+	for (i = 0; i < m->n; i++)
+		if (m->v[i].root > 0 &&
+		    (c->depth = proc_depth(c->pid, m->v[i].root)) >= 0 &&
+		    (!m->v[i].verify ||
+		     (ok < 0 ? (ok = crec_started(c, body, len)) != 0 : ok)))
+			crec_join(&m->v[i], c);
+}
+
 static int
 crec_visit_rows(const char *path, const char *body, size_t len, void *arg)
 {
-	struct crec_rows *m = arg;
-	int i;
-
 	struct crec c;
-	int ok = -1;	/* procStart checked: -1 not yet */
 
-	if (crec_parse(path, body, len, &c) < 0)
+	if (crec_parse(path, body, len, &c) == 0)
+		crec_rows_join(arg, &c, body, len);
+	return 0;
+}
+
+/* #892: our own sessions dir's records, read once before --ls-json's rows
+** fork (load_harness_names' pass) and parsed, with the body crec_started
+** reads; lsr_st the dir (st_ino 0: none). */
+struct lsrec
+{
+	struct crec c;
+	char *body;
+	size_t len;
+};
+static struct lsrec *lsr;
+static int nlsr;
+static struct stat lsr_st;
+
+static int
+lsr_visit(const char *path, const char *body, size_t len, void *arg)
+{
+	struct lsrec *g = realloc(lsr, (size_t)(nlsr + 1) * sizeof *lsr);
+
+	(void)load_harness_record(path, body, len, arg);
+	if (!g)
 		return 0;
-	for (i = 0; i < m->n; i++)
-		if (m->v[i].root > 0 &&
-		    (c.depth = proc_depth(c.pid, m->v[i].root)) >= 0 &&
-		    (!m->v[i].verify ||
-		     (ok < 0 ? (ok = crec_started(&c, body, len)) != 0 : ok)))
-			crec_join(&m->v[i], &c);
+	lsr = g;
+	if (crec_parse(path, body, len, &lsr[nlsr].c) == 0 &&
+	    (lsr[nlsr].body = malloc(len + 1)))
+	{
+		memcpy(lsr[nlsr].body, body, len + 1);
+		lsr[nlsr++].len = len;
+	}
 	return 0;
 }
 
@@ -8475,6 +8550,9 @@ shell_eval(char **v, int *ev)
 	char *j, *s, *w;
 	int k;
 
+	*ev = 0;
+	if (!v[0])	/* an empty argv (a zombie's /proc cmdline): "" */
+		return strdup("");
 	for (k = 0; v[k]; k++)
 		len += strlen(v[k]) + 1;
 	if (!(j = malloc(len + 1)))
@@ -8842,8 +8920,21 @@ static size_t sub_read0, *sub_readp = &sub_read0;	/* #892: shared */
 ** --ls-json stats a dir once: sub_list and sub_collect share it (a
 ** longer-lived caller, the picker, stats it on every call). The file
 ** is only trusted as a regular file of ours, no symlink, under SD_MAX;
-** anything it does not parse as is dropped whole (a full scan). */
-struct sfile { char id[64]; time_t mt, bt; int ok, reg; };
+** anything it does not parse as is dropped whole (a full scan).
+** #892: a file is "cold" when its meta says the agent finished (or was
+** stopped) and both were last written over SD_COLD s ago. Claude Code
+** writes a meta by rename (the dir's times change), and a finished agent
+** revived gets "revivedAt" in its meta, "finished" dropped, before it
+** writes again; its last lines land within ms of the finished meta. So
+** while the dir key is unchanged every cold file is as last stat'ed: its
+** facts (its line "id mt bt ino size mmt") are kept with its name, and it
+** is stat'ed again only once its dir changes; then a cold one whose meta
+** has the same mtime (mmt) stays cold on that stat alone, any other old
+** one has its meta read. The file is .subdirs2, so a build still writing
+** .subdirs (format 1) does not undo it. */
+enum { SD_COLD = 660 };
+struct sfile { char id[64]; time_t mt, bt, mmt; long long ino, sz;
+               int ok, reg, cold; };
 struct sdir { char *path; long long key[6]; int n, used, stat, keep, ld, wr,
               rs; struct sfile *f; };	/* rs: read in this process */
 /* SD_NAMES caps the names of one load (88 bytes each: 23 MB); a file
@@ -8861,6 +8952,52 @@ static int sd_pass;	/* in one --ls-json: a dir's stats are reused */
 #define SD_CT(s) (s).st_ctim
 #endif
 
+/* a name line of .subdirs2 and of sd_send: "id", a cold one "id mt bt
+** ino size mmt" (SD_COLD) */
+static void
+sd_fput(FILE *f, const struct sfile *x)
+{
+	if (x->cold)
+		fprintf(f, "%s %lld %lld %lld %lld %lld\n", x->id, (long long)x->mt,
+		        (long long)x->bt, x->ino, x->sz, (long long)x->mmt);
+	else
+		fprintf(f, "%s\n", x->id);
+}
+
+/* the name line [s, nl) into x: 0, or -1 malformed */
+static int
+sd_fget(char *s, char *nl, struct sfile *x)
+{
+	char *sp = memchr(s, ' ', (size_t)(nl - s)), *ie = sp ? sp : nl, *q;
+
+	if (ie == s || ie - s >= (int)sizeof x->id ||
+	    memchr(s, '/', (size_t)(ie - s)))
+		return -1;
+	memset(x, 0, sizeof *x);
+	memcpy(x->id, s, (size_t)(ie - s));
+	if (!sp)
+		return 0;
+	x->mt = (time_t)strtoll(sp, &q, 10);
+	x->bt = (time_t)strtoll(q, &q, 10);
+	x->ino = strtoll(q, &q, 10);
+	x->sz = strtoll(q, &q, 10);
+	x->mmt = (time_t)strtoll(q, &q, 10);
+	x->cold = x->ok = x->reg = 1;
+	return q == nl ? 0 : -1;
+}
+
+/* a dir no name line can carry (a newline in its path, a blank or newline
+** in a name): never kept nor sent */
+static int
+sd_odd(const struct sdir *d)
+{
+	int j;
+
+	for (j = 0; j < d->n && !strpbrk(d->f[j].id, " \n"); j++)
+		;
+	return j < d->n || strchr(d->path, '\n');
+}
+
 static void
 sd_load(void)
 {
@@ -8870,7 +9007,7 @@ sd_load(void)
 
 	sd_state = 2;
 	if (!*sock_dir ||
-	    snprintf(p, sizeof p, "%s/.subdirs", sock_dir) >= (int)sizeof p ||
+	    snprintf(p, sizeof p, "%s/.subdirs2", sock_dir) >= (int)sizeof p ||
 	    (fd = open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) < 0)
 		return;
 	if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
@@ -8880,7 +9017,7 @@ sd_load(void)
 	{
 		b[st.st_size] = '\0';
 		e = b + st.st_size;
-		bad = strncmp(b, "dch-subdirs 1\n", 14) != 0;
+		bad = strncmp(b, "dch-subdirs 2\n", 14) != 0;
 		for (s = b + 14; !bad && s < e; )
 		{
 			struct sdir d = { 0 }, *nv;
@@ -8909,14 +9046,11 @@ sd_load(void)
 				bad = 1;
 			/* s moves only past a good line: nl is NULL on a missing one */
 			for (s = nl + 1, i = 0; !bad && i < d.n; i++)
-				if (!(nl = memchr(s, '\n', (size_t)(e - s))) || nl == s ||
-				    nl - s >= (int)sizeof d.f->id || memchr(s, '/', nl - s))
+				if (!(nl = memchr(s, '\n', (size_t)(e - s))) ||
+				    sd_fget(s, nl, &d.f[i]))
 					bad = 1;
 				else
-				{
-					memcpy(d.f[i].id, s, (size_t)(nl - s));
 					s = nl + 1;
-				}
 		}
 		sd_state = bad ? 2 : 1;
 	}
@@ -8954,7 +9088,7 @@ sd_save(void)
 		** left out (scanned every call), raise both if sessions ever keep
 		** 200k+ agent files; a skipped dir does not count, so a
 		** smaller later one is still kept */
-		d->wr = d->used && d->keep && !strchr(d->path, '\n') &&
+		d->wr = d->used && d->keep && !sd_odd(d) &&
 		        w + dw < SD_MAX - 64 && nn + d->n <= SD_NAMES;
 		if (d->wr)
 			w += dw, nn += d->n;
@@ -8964,9 +9098,9 @@ sd_save(void)
 	if (sd_state == 1 && i == sdn)
 		return;
 	if (!sd_state || !*sock_dir ||
-	    snprintf(tp, sizeof tp, "%s/.subdirs.%ld.tmp", sock_dir,
+	    snprintf(tp, sizeof tp, "%s/.subdirs2.%ld.tmp", sock_dir,
 	             (long)getpid()) >= (int)sizeof tp ||
-	    snprintf(fp, sizeof fp, "%s/.subdirs", sock_dir) >= (int)sizeof fp ||
+	    snprintf(fp, sizeof fp, "%s/.subdirs2", sock_dir) >= (int)sizeof fp ||
 	    (fd = open(tp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
 	               0600)) < 0)
 		return;
@@ -8976,7 +9110,7 @@ sd_save(void)
 		unlink(tp);
 		return;
 	}
-	fputs("dch-subdirs 1\n", f);
+	fputs("dch-subdirs 2\n", f);
 	for (i = 0; i < sdn; i++)
 	{
 		struct sdir *d = &sdv[i];
@@ -8987,10 +9121,41 @@ sd_save(void)
 		        d->key[1], d->key[2], d->key[3], d->key[4], d->key[5],
 		        d->n, d->path);
 		for (j = 0; j < d->n; j++)
-			fprintf(f, "%s\n", d->f[j].id);
+			sd_fput(f, &d->f[j]);
 	}
 	if (fclose(f) != 0 || rename(tp, fp) != 0)
 		unlink(tp);
+}
+
+static int
+sd_idcmp(const void *a, const void *b)
+{
+	return strcmp(((const struct sfile *)a)->id, ((const struct sfile *)b)->id);
+}
+
+/* whether agent id's meta (in dir fd) says it finished or was stopped */
+static int
+sub_fin(int dfd, const char *id)
+{
+	char f[100], meta[65536];
+	struct json_parser p;
+	ssize_t n;
+	int fd, r = 0;
+
+	snprintf(f, sizeof f, "agent-%s.meta.json", id);
+	if ((fd = openat(dfd, f, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW))
+	    < 0)
+		return 0;
+	if ((n = read(fd, meta, sizeof meta - 1)) > 0)
+	{
+		meta[n] = '\0';
+		if (dch_json_parse(&p, meta) == 0)
+			r = jtrue(&p, jfield(&p, 0, "stoppedByUser")) ||
+			    jtrue(&p, jfield(&p, 0, "finished"));
+		dch_json_free(&p);
+	}
+	close(fd);
+	return r;
 }
 
 /* dir's agent files, each stat'ed once in this process, or NULL */
@@ -9002,7 +9167,9 @@ sd_scan(const char *dir)
 	struct sdir *d = NULL, *nv;
 	size_t el;
 	long long k[6];
-	int i, fd, dfd;
+	int i, fd, dfd, fresh = 0, on = 0;
+	time_t now = time(NULL);
+	struct sfile *of = NULL, *o;	/* a rescanned dir's last facts */
 	DIR *dd;
 
 	if (!sd_state)
@@ -9055,12 +9222,12 @@ sd_scan(const char *dir)
 			memcpy(n.f[n.n++].id, e->d_name + 6, el - 12);
 		}
 		memcpy(n.key, k, sizeof k);
-		n.rs = 1;
+		n.rs = fresh = 1;
 		n.keep = SD_MT(st).tv_sec < time(NULL) - 2 &&
 		         SD_CT(st).tv_sec < time(NULL) - 2;
 		if (i < sdn)	/* ld 2: in the file, now changed */
-			n.ld = sdv[i].ld ? 2 : 0,
-			free(sdv[i].path), free(sdv[i].f), sdv[i] = n;
+			n.ld = sdv[i].ld ? 2 : 0, of = sdv[i].f, on = sdv[i].n,
+			free(sdv[i].path), sdv[i] = n;
 		else if ((nv = realloc(sdv, (size_t)(sdn + 1) * sizeof *sdv)))
 			(sdv = nv)[sdn++] = n;
 		else
@@ -9075,18 +9242,42 @@ sd_scan(const char *dir)
 	}
 	else if (dfd >= 0)
 		close(dfd);
+	if (of)
+		qsort(of, (size_t)on, sizeof *of, sd_idcmp);
 	for (i = 0; d && i < d->n; i++)
 	{
+		struct sfile *x = &d->f[i];
+		struct stat ms;
 		char nm[80];
 
-		snprintf(nm, sizeof nm, "agent-%s.jsonl", d->f[i].id);
-		d->f[i].ok = !fstatat(fd, nm, &st, 0);
-		d->f[i].reg = d->f[i].ok && S_ISREG(st.st_mode);
-		d->f[i].mt = st.st_mtime;
+		if (x->cold && !fresh)
+			continue;	/* as last stat'ed (SD_COLD) */
+		snprintf(nm, sizeof nm, "agent-%s.meta.json", x->id);
+		o = fresh && of ? bsearch(x, of, (size_t)on, sizeof *of,
+		                          sd_idcmp) : NULL;
+		ms.st_mtime = 0;
+		if (o && o->cold && !fstatat(fd, nm, &ms, 0) &&
+		    S_ISREG(ms.st_mode) && ms.st_mtime == o->mmt)
+		{
+			*x = *o;	/* the same finished meta: still cold */
+			continue;
+		}
+		snprintf(nm, sizeof nm, "agent-%s.jsonl", x->id);
+		x->ok = !fstatat(fd, nm, &st, 0);
+		x->reg = x->ok && S_ISREG(st.st_mode);
+		x->mt = st.st_mtime;
+		x->ino = (long long)st.st_ino, x->sz = (long long)st.st_size;
 #ifdef __APPLE__
-		d->f[i].bt = st.st_birthtime;
+		x->bt = st.st_birthtime;
 #endif
+		x->cold = 0;
+		if (fresh && x->reg && x->mt < now - SD_COLD &&
+		    (ms.st_mtime || (snprintf(nm, sizeof nm, "agent-%s.meta.json",
+		                              x->id), !fstatat(fd, nm, &ms, 0))) &&
+		    S_ISREG(ms.st_mode) && ms.st_mtime < now - SD_COLD)
+			x->cold = sub_fin(fd, x->id), x->mmt = ms.st_mtime;
 	}
+	free(of);
 	if (d)
 		d->stat = d->used = 1;
 	close(fd);
@@ -16585,6 +16776,8 @@ xv_spawn(int fd, int ac, char **av, int *out, int *err)
 		close(pe[1]);
 		/* a remote screen (#188, #294): ctl --read host:name --ansi,
 		** its own connection, as the view's queries */
+		xr_pf_main = xr_pf_us();	/* #894: the query's own, not the view's */
+		xr_rd_bytes = 0;
 		rc = !strcmp(av[0], "--read") ? dch_remote_ctl(NULL, ac, av, NULL)
 		     : xray_main(ac, av);
 		fflush(stdout);
@@ -19237,29 +19430,30 @@ xr_xres_key(int fd, const struct stat *st, char *k, size_t cap)
 	                (unsigned long long)hh) >= (int)cap ? -1 : 0;
 }
 
-/* <sock><suffix>, ours and at most XR_XRES_MAX: its bytes (malloc'd, *n),
-** else NULL */
+/* file p, ours and at most XR_XRES_MAX: its first max bytes (0: all;
+** malloc'd, *n), else NULL */
 static char *
-xr_side_slurp(const char *sock, const char *suffix, size_t *n)
+xr_file_slurp(const char *p, size_t max, size_t *n)
 {
-	char p[1100], *b = NULL;
+	char *b = NULL;
 	struct stat fs;
-	size_t got = 0;
+	size_t got = 0, want;
 	ssize_t r;
 	int sf;
 
-	if (snprintf(p, sizeof p, "%s%s", sock, suffix) >= (int)sizeof p ||
-	    (sf = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) < 0)
+	if ((sf = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) < 0)
 		return NULL;
 	if (fstat(sf, &fs) == 0 && S_ISREG(fs.st_mode) &&
 	    fs.st_uid == geteuid() && fs.st_size > 0 &&
-	    fs.st_size <= XR_XRES_MAX && (b = malloc((size_t)fs.st_size)))
+	    fs.st_size <= XR_XRES_MAX &&
+	    (want = max && max < (size_t)fs.st_size ? max
+	            : (size_t)fs.st_size) > 0 && (b = malloc(want)))
 	{
-		while (got < (size_t)fs.st_size &&
-		       ((r = read(sf, b + got, (size_t)fs.st_size - got)) > 0 ||
+		while (got < want &&
+		       ((r = read(sf, b + got, want - got)) > 0 ||
 		        (r < 0 && errno == EINTR)))
 			got += r > 0 ? (size_t)r : 0;
-		if (got != (size_t)fs.st_size)
+		if (got != want)
 		{
 			free(b);
 			b = NULL;
@@ -19270,10 +19464,20 @@ xr_side_slurp(const char *sock, const char *suffix, size_t *n)
 	return b;
 }
 
-/* the saved read under key into ch, refs, label: 0, else -1 (ch empty,
-** refs as it came) */
+/* <sock><suffix>, as xr_file_slurp */
+static char *
+xr_side_slurp(const char *sock, const char *suffix, size_t *n)
+{
+	char p[1100];
+
+	return snprintf(p, sizeof p, "%s%s", sock, suffix) >= (int)sizeof p
+	       ? NULL : xr_file_slurp(p, 0, n);
+}
+
+/* the saved read at sp under key into ch, refs, label: 0, else -1 (ch
+** empty, refs as it came) */
 static int
-xr_xres_load(const char *sock, const char *key, int *capped, char *label,
+xr_xres_load(const char *sp, const char *key, int *capped, char *label,
              size_t labelsz, struct xr_chapters *ch, struct xr_index **refs)
 {
 	char *b;
@@ -19281,7 +19485,7 @@ xr_xres_load(const char *sock, const char *key, int *capped, char *label,
 	size_t got;
 	int rc = -1;
 
-	if (!(b = xr_side_slurp(sock, ".xray.state", &got)))
+	if (!(b = xr_file_slurp(sp, 0, &got)))
 		return -1;
 	if ((ix = xr_index_new()))
 	{
@@ -19299,20 +19503,20 @@ xr_xres_load(const char *sock, const char *key, int *capped, char *label,
 	return rc;
 }
 
-/* <sock><suffix> replaced whole by what wr writes (0 done): streamed into
-** a temporary file (no second copy in memory), renamed over it while the
-** socket is there; none past XR_XRES_MAX. 0 saved, else -1. */
+/* file p replaced whole by what wr writes (0 done): streamed into a
+** temporary file (no second copy in memory), renamed over it while sock
+** is there (NULL: no socket to outlive); none past XR_XRES_MAX. 0 saved,
+** else -1. */
 static int
-xr_side_stream(const char *sock, const char *suffix,
+xr_file_stream(const char *p, const char *sock,
                int (*wr)(FILE *f, const void *ctx), const void *ctx)
 {
-	char p[1100], tmp[1200];
+	char tmp[PATH_MAX + 32];
 	struct stat st;
 	FILE *f;
 	int fd, ok;
 
-	if (snprintf(p, sizeof p, "%s%s", sock, suffix) >= (int)sizeof p ||
-	    snprintf(tmp, sizeof tmp, "%s.%ld", p, (long)getpid()) >=
+	if (snprintf(tmp, sizeof tmp, "%s.%ld", p, (long)getpid()) >=
 	    (int)sizeof tmp)
 		return -1;
 	unlink(tmp);
@@ -19327,12 +19531,59 @@ xr_side_stream(const char *sock, const char *suffix,
 	ok = wr(f, ctx) == 0 && ftello(f) <= XR_XRES_MAX;
 	if (fclose(f) != 0 || !ok ||
 	    /* gone meanwhile: no sidecar outlives its session */
-	    stat(sock, &st) != 0 || !S_ISSOCK(st.st_mode) || rename(tmp, p) != 0)
+	    (sock && (stat(sock, &st) != 0 || !S_ISSOCK(st.st_mode))) ||
+	    rename(tmp, p) != 0)
 	{
 		unlink(tmp);
 		return -1;
 	}
 	return 0;
+}
+
+/* <sock><suffix>, as xr_file_stream while the socket is there */
+static int
+xr_side_stream(const char *sock, const char *suffix,
+               int (*wr)(FILE *f, const void *ctx), const void *ctx)
+{
+	char p[1100];
+
+	return snprintf(p, sizeof p, "%s%s", sock, suffix) >= (int)sizeof p
+	       ? -1 : xr_file_stream(p, sock, wr, ctx);
+}
+
+/* #898: the memory block's bodies (xm_bodies) as <sock>.xray.mem: loaded
+** into an empty c, saved when a print changed them */
+static void
+xr_mem_load(const char *sock, struct xm_bodies *c)
+{
+	size_t n;
+	char *b;
+
+	if (c && (b = xr_side_slurp(sock, ".xray.mem", &n)))
+	{
+		xm_bodies_read(c, b, n);
+		free(b);
+	}
+}
+
+struct xr_mem_w
+{
+	struct xm_bodies *c;
+};
+
+static int
+xr_mem_wr(FILE *f, const void *ctx)
+{
+	return xm_bodies_write(f, ((const struct xr_mem_w *)ctx)->c);
+}
+
+static void
+xr_mem_save(const char *sock, struct xm_bodies *c)
+{
+	struct xr_mem_w w = { c };
+
+	if (xm_bodies_dirty(c))
+		(void)xr_side_stream(sock, ".xray.mem", xr_mem_wr, &w);
 }
 
 struct xres_w
@@ -19351,14 +19602,151 @@ xr_xres_wr(FILE *f, const void *ctx)
 	return xr_result_write(f, w->key, w->capped, w->label, w->ch, w->ix);
 }
 
-/* the read under key as <sock>.xray.state */
-static void
-xr_xres_save(const char *sock, const char *key, int capped, const char *label,
-             const struct xr_chapters *ch, const struct xr_index *ix)
+/* the read under key as file sp (sock: a live session's, saved only
+** while it is there): 0, else -1 */
+static int
+xr_xres_save(const char *sp, const char *sock, const char *key, int capped,
+             const char *label, const struct xr_chapters *ch,
+             const struct xr_index *ix)
 {
 	struct xres_w w = { key, label, capped, ch, ix };
 
-	(void)xr_side_stream(sock, ".xray.state", xr_xres_wr, &w);
+	return xr_file_stream(sp, sock, xr_xres_wr, &w);
+}
+
+/* #897: an ended session's saved read, by transcript, in the store
+** $XDG_STATE_HOME/dch/xray/ (else ~/.local/state/dch/xray/; 0700, ours):
+** <FNV-1a of the transcript's path>.state, its key the path, a newline and
+** xr_xres_key's. A hit touches it; a save sweeps the store: a state whose
+** transcript is gone (or that this format cannot read) goes, then the
+** least recently used until the store is within XR_XSTORE_CAP. */
+#define XR_XSTORE_CAP	(256ULL << 20)
+
+/* the store into out (create: made, 0700): 0, 1 not there or not ours
+** (only its path in out), -1 no path */
+static int
+xr_xstore_dir(char *out, size_t cap, int create)
+{
+	const char *x = getenv("XDG_STATE_HOME"), *h = getenv("HOME");
+	char *p;
+	int n = x && *x == '/' ? snprintf(out, cap, "%s/dch/xray", x)
+	        : h && *h ? snprintf(out, cap, "%s/.local/state/dch/xray", h)
+	        : -1;
+
+	if (n < 0 || (size_t)n >= cap)
+		return -1;
+	for (p = out; create && p; )
+	{
+		if ((p = strchr(p + 1, '/')))
+			*p = '\0';
+		(void)mkdir(out, 0700);
+		if (p)
+			*p = '/';
+	}
+	return dch_dir_private(out) == 0 ? 0 : 1;
+}
+
+/* transcript path's state file into sp: xr_xstore_dir's 0, 1 or -1 */
+static int
+xr_xstore_path(const char *path, char *sp, size_t cap, int create)
+{
+	char dir[PATH_MAX];
+	unsigned long long h = 1469598103934665603ULL;
+	const unsigned char *c;
+	int rc = xr_xstore_dir(dir, sizeof dir, create);
+
+	for (c = (const unsigned char *)path; *c; c++)
+		h = (h ^ *c) * 1099511628211ULL;
+	return rc < 0 || snprintf(sp, cap, "%s/%016llx.state", dir, h) >=
+	       (int)cap ? -1 : rc;
+}
+
+struct xs_ent
+{
+	char name[64];
+	long long mt;
+	unsigned long long sz;
+};
+
+static int
+xs_older(const void *a, const void *b)
+{
+	const struct xs_ent *x = a, *y = b;
+
+	return x->mt < y->mt ? -1 : x->mt > y->mt;
+}
+
+/* the store swept: states of gone transcripts, then the oldest past the
+** cap (DCH_XRAY_STORE_CAP lowers it, tests only) */
+static void
+xr_xstore_sweep(void)
+{
+	char dir[PATH_MAX], p[PATH_MAX + 80], key[4096], *b, *nl;
+	unsigned long long cap = XR_XSTORE_CAP, tot = 0, c;
+	struct xs_ent *v = NULL, *nv;
+	size_t n = 0, vcap = 0, i, got, len;
+	struct dirent *e;
+	struct stat st;
+	const char *ev = getenv("DCH_XRAY_STORE_CAP");
+	DIR *d;
+
+	if (ev && (c = strtoull(ev, NULL, 10)) > 0 && c < cap)
+		cap = c;
+	if (xr_xstore_dir(dir, sizeof dir, 0) != 0 || !(d = opendir(dir)))
+		return;
+	while ((e = readdir(d)))
+	{
+		len = strlen(e->d_name);
+		if (len < 7 || len >= sizeof v->name ||
+		    strcmp(e->d_name + len - 6, ".state") ||
+		    snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p ||
+		    lstat(p, &st) != 0 || !S_ISREG(st.st_mode) ||
+		    st.st_uid != geteuid())
+			continue;
+		/* its key's path: the head is enough */
+		key[0] = '\0';
+		if ((b = xr_file_slurp(p, sizeof key + 128, &got)))
+		{
+			if (xr_result_key(b, got, key, sizeof key) < 0)
+				key[0] = '\0';
+			free(b);
+		}
+		if (!key[0] || !(nl = strchr(key, '\n')) ||
+		    (*nl = '\0', lstat(key, &st) != 0 && errno == ENOENT))
+		{
+			unlink(p);
+			continue;
+		}
+		if (lstat(p, &st) != 0)
+			continue;
+		if (n == vcap)
+		{
+			vcap = vcap ? vcap * 2 : 64;
+			if (!(nv = realloc(v, vcap * sizeof *v)))
+				break;
+			v = nv;
+		}
+		snprintf(v[n].name, sizeof v[n].name, "%s", e->d_name);
+#ifdef __APPLE__
+		v[n].mt = (long long)st.st_mtimespec.tv_sec * 1000000000LL +
+		          st.st_mtimespec.tv_nsec;
+#else
+		v[n].mt = (long long)st.st_mtim.tv_sec * 1000000000LL +
+		          st.st_mtim.tv_nsec;
+#endif
+		v[n].sz = (unsigned long long)st.st_size;
+		tot += v[n++].sz;
+	}
+	closedir(d);
+	if (tot > cap && n)
+	{
+		qsort(v, n, sizeof *v, xs_older);
+		for (i = 0; i < n && tot > cap; i++)
+			if (snprintf(p, sizeof p, "%s/%s", dir, v[i].name) <
+			    (int)sizeof p && unlink(p) == 0)
+				tot -= v[i].sz;
+	}
+	free(v);
 }
 
 /* --prompts 1, --refs 2 (#767): xr_json's answer as xr_light_print's rows */
@@ -19367,18 +19755,18 @@ static void xf_others_ahead(const char *self, const char *project, int conn);
 static long long xf_others(const char *self, const char *project);
 
 /* Claude chapters for (cfg, sid) into a; 0, -1 no transcript, -2 a read
-** failure (exit 3). sock: a live session's, its read saved (#891), else
-** NULL. */
+** failure (exit 3). Its read saved: sock a live session's, as its
+** <sock>.xray.state (#891); NULL an ended one's, in the store (#897). */
 static int
 xr_claude_answer(const char *cfg, const char *sid, struct xr_answer *a,
                  struct xr_chapters *ch, char *project, size_t projectsz,
                  char *label, size_t labelsz, struct xr_index **refsp,
                  const char *sock)
 {
-	char path[2048], home[1400], key[2048];
+	char path[2048], home[1400], key[4200], sp[PATH_MAX + 32];
 	struct xr_claude *d;
 	struct stat st;
-	int fd, capped = 0, rc;
+	int fd, capped = 0, rc, kn, sr, save = 0;
 	struct xr_index *refs = refsp ? *refsp : NULL;
 
 	if (!cfg[0])
@@ -19397,22 +19785,30 @@ xr_claude_answer(const char *cfg, const char *sid, struct xr_answer *a,
 		xf_others_ahead(sid, project, -1);
 	if ((fd = xr_seam_open(path, &st)) < 0)	/* there but unreadable: 3 */
 		return errno == EACCES || errno == EPERM || errno == EIO ? -2 : -1;
-	if (sock && refs && xr_xres_key(fd, &st, key, sizeof key) == 0)
+	/* an ended one's key leads with its path: the sweep's way back */
+	kn = sock ? 0 : snprintf(key, sizeof key, "%s\n", path);
+	if (refs && kn >= 0 && (size_t)kn < sizeof key &&
+	    (sr = sock ? (snprintf(sp, sizeof sp, "%s.xray.state", sock) <
+	                  (int)sizeof sp ? 0 : -1)
+	               : xr_xstore_path(path, sp, sizeof sp, 0)) >= 0 &&
+	    xr_xres_key(fd, &st, key + kn, sizeof key - (size_t)kn) == 0)
 	{
 		char l2[PATH_MAX];
 
+		save = 1;
 		l2[0] = '\0';
-		if (xr_xres_load(sock, key, &capped, l2, sizeof l2, ch,
+		if (sr == 0 &&	/* the store not there yet: a miss */
+		    xr_xres_load(sp, key, &capped, l2, sizeof l2, ch,
 		                 refsp) == 0)
 		{
 			close(fd);
+			if (!sock)	/* used: the last to go */
+				(void)utimes(sp, NULL);
 			if (l2[0])
 				snprintf(label, labelsz, "%s", l2);
 			goto done;
 		}
 	}
-	else
-		sock = NULL;
 	if (!(d = xr_claude_new()))
 	{
 		close(fd);
@@ -19431,14 +19827,19 @@ xr_claude_answer(const char *cfg, const char *sid, struct xr_answer *a,
 		snprintf(label, labelsz, "%s", xr_claude_cwd(d));
 	/* #891: saved only when the bytes read are still the key's (a write
 	** meanwhile: the next read reads) */
-	if (rc == 0 && sock)
+	if (rc == 0 && save)
 	{
-		char k2[2048];
+		char k2[sizeof key];
 		struct stat s2;
 
+		memcpy(k2, key, (size_t)kn);
 		if (fstat(fd, &s2) == 0 && s2.st_size == st.st_size &&
-		    xr_xres_key(fd, &s2, k2, sizeof k2) == 0 && !strcmp(k2, key))
-			xr_xres_save(sock, key, capped, xr_claude_cwd(d), ch, refs);
+		    xr_xres_key(fd, &s2, k2 + kn, sizeof k2 - (size_t)kn) == 0 &&
+		    !strcmp(k2, key) &&
+		    (sock || xr_xstore_path(path, sp, sizeof sp, 1) == 0) &&
+		    xr_xres_save(sp, sock, key, capped, xr_claude_cwd(d), ch,
+		                 refs) == 0 && !sock)
+			xr_xstore_sweep();
 	}
 	close(fd);
 	xr_claude_free(d);
@@ -22313,7 +22714,14 @@ xr_memory(const struct xr_target *t)
 	           q.agent ? q.agent : "", sid, warn, sizeof warn, &rc))
 		return rc;
 	q.warn = warn;
-	return xr_out_exit(xm_print(stdout, &q) == 0);
+	/* #898: a live session's bodies read before */
+	if (t->kind != XR_ENDED && (q.bc = xm_bodies_new()))
+		xr_mem_load(t->sock, q.bc);
+	rc = xm_print(stdout, &q) == 0;
+	if (q.bc)
+		xr_mem_save(t->sock, q.bc);
+	xm_bodies_free(q.bc);
+	return xr_out_exit(rc);
 }
 
 /* --clear: MSG_RING_CLEAR to a live master; never the pty. The header and
@@ -22505,6 +22913,7 @@ struct xf
 #else
 	int mdirfd;
 #endif
+	int pl;			/* its start logged (#894) */
 };
 
 static int
@@ -22962,6 +23371,10 @@ xf_snapshot(struct xf *f, struct xr_answer *a, const char *reset)
 	if (xf_out(f))
 		return 1;
 	xr_pf_at(&xr_pf.snap);
+	if (!f->pl)	/* #894: the follow's start, exec to its first snapshot */
+		pl_end(xr_pf_main, f->t->kind == XR_LIVE ? f->t->sock : pl_dir(),
+		       "xray_follow", (long long)xr_rd_bytes);
+	f->pl = 1;
 	if (xr_sent_take(f->sent, a) != 0)
 	{
 		f->rc = xr_failed();
@@ -23338,6 +23751,8 @@ xf_blk_text(struct xf *f, int b)
 		(void)xm_live_print(m, f->cl ? f->cl->xm : NULL,
 		                    wait ? 2 : capped,
 		                    f->warn[1]);
+		if (f->cl)
+			xr_mem_save(f->t->sock, xm_live_bodies(f->cl->xm));	/* #898 */
 		f->mtouched = xm_live_touched(f->cl ? f->cl->xm : NULL);
 	}
 	else
@@ -23653,6 +24068,7 @@ xf_cl_sinks(const struct xf *f, const struct xf_cl *s, struct xr_claude *d,
 	q.cwd = f->cwd;
 	if (!(*xm = xm_live_new(&q)))
 		return -1;
+	xr_mem_load(f->t->sock, xm_live_bodies(*xm));	/* #898 */
 	if (d)
 		xm_live_attach(*xm, d, s->ino);
 	return 0;
@@ -23851,7 +24267,10 @@ xf_dec_load(const struct xf *f, struct xf_cl *s, const struct stat *st,
 		q.path = s->path;
 		q.cwd = f->cwd;
 		if ((xm = xm_live_new(&q)))
+		{
 			m = xm_live_read(xm, b + at, n - at);
+			xr_mem_load(f->t->sock, xm_live_bodies(xm));	/* #898 */
+		}
 	}
 	else if (at)	/* no memory block: none saved (the key says) */
 		m = 3 * sizeof(uint64_t);
@@ -25498,6 +25917,7 @@ xq_spawn(struct xq_buf *o, long long req, char **av, int ac, int kind,
 		close(pe[1]);
 		signal(SIGPIPE, SIG_DFL);
 		xr_pf_main = xr_pf_us();	/* exec_ms: the fork's */
+		xr_rd_bytes = 0;
 		k = xray_main(ac, av);
 		(void)fflush(NULL);
 		_exit(k);
@@ -26384,6 +26804,15 @@ xray_main(int argc, char **argv)
 		     : qid ? xr_list_q(&t, XCMD_ANSWER, 0)
 		     : memory ? xr_memory(&t)
 		     : xr_json(&t, ref || search || since ? &q : NULL, 0);
+	/* #894: a one-shot's whole run, into a live session's ring */
+	if (!follow)
+		pl_end(xr_pf_main, live && t.kind == XR_LIVE ? t.sock : pl_dir(),
+		       clear ? "xray_clear" : chapter ? "xray_chapter"
+		       : tasks ? "xray_tasks" : questions ? "xray_questions"
+		       : schedules ? "xray_schedules" : qid ? "xray_answer"
+		       : memory ? "xray_memory"
+		       : ref || search || since ? "xray_query" : "xray",
+		       (long long)xr_rd_bytes);
 	/* --perf (#853): a one-shot's line after its answer; the follow's
 	** came after its first round */
 	if (rc == 0 && !follow)
@@ -26418,6 +26847,52 @@ xray_main(int argc, char **argv)
 }
 
 /* ---- main ----------------------------------------------------------- */
+
+/* Row k's inputs (#892), read in the child that builds it: its master's
+** pid, pty size and clients (#099) by one MSG_CMD, rows/cols/clients or -1;
+** the Claude under its child (the root --stop joins from), procStart
+** verified (#079), from its tree's sessions dirs, ours as lsr holds it;
+** the shallowest Codex from claude_dirs' walk. */
+static void
+ls_prep(const struct slist *sl, int k, const struct crec_rows *cr,
+        long (*sz)[4], long *cxs)
+{
+	struct crec_rows one = { cr->v + k, 1 };
+	struct cmd_info ci;
+	struct stat st;
+	char d[16][1100], sp[1100];
+	int nd, i, j;
+
+	if (!cr->v)
+		return;
+	cr->v[k].verify = 1;
+	if (sz)
+		sz[k][0] = -1;
+	session_sock_path(sl->v[k], sp, sizeof sp);
+	if (cmd_query_f(sp, &ci, DCH_CMD_F_STAT | DCH_CMD_F_PASSIVE) != 0)
+		return;
+	if (sz && ci.stat)
+	{
+		sz[k][0] = ci.rows;
+		sz[k][1] = ci.cols;
+		sz[k][2] = ci.clients;
+		sz[k][3] = ci.passive;
+	}
+	if (ci.pid > 0 && strcmp(ci.state, "held") != 0)
+	{
+		cr->v[k].root = ci.pid;
+		nd = claude_dirs(ci.pid, d, 0, 16, cxs ? &cxs[k] : NULL);
+		for (i = 0; i < nd; i++)
+			if (lsr_st.st_ino && stat(d[i], &st) == 0 &&
+			    st.st_dev == lsr_st.st_dev && st.st_ino == lsr_st.st_ino)
+				for (j = 0; j < nlsr; j++)
+					crec_rows_join(&one, &lsr[j].c, lsr[j].body,
+					               lsr[j].len);
+			else
+				(void)visit_records_in(d[i], crec_visit_rows, &one);
+	}
+	cmd_info_free(&ci);
+}
 
 /* One --ls-json row (k: a comma before all but the first) to stdout. */
 static void
@@ -26635,7 +27110,7 @@ sd_send(void)
 	int i, j;
 
 	for (i = 0; i < sdn; i++)
-		if (sdv[i].used && !strchr(sdv[i].path, '\n'))
+		if (sdv[i].used && !sd_odd(&sdv[i]))
 		{
 			struct sdir *d = &sdv[i];
 
@@ -26643,7 +27118,7 @@ sd_send(void)
 			       d->key[0], d->key[1], d->key[2], d->key[3], d->key[4],
 			       d->key[5], d->keep, d->rs ? d->n : 0, d->path);
 			for (j = 0; d->rs && j < d->n; j++)
-				printf("%s\n", d->f[j].id);
+				sd_fput(stdout, &d->f[j]);
 		}
 }
 
@@ -26683,13 +27158,11 @@ sd_merge(char *s, char *e)
 		}
 		for (k = 0; k < n.n; k++, s = nl + 1)
 			if (!(nl = memchr(s, '\n', (size_t)(e - s))) ||
-			    nl - s >= (int)sizeof n.f->id)
+			    sd_fget(s, nl, &n.f[k]))
 			{
 				free(n.path), free(n.f);
 				return -1;
 			}
-			else
-				memcpy(n.f[k].id, s, (size_t)(nl - s));
 		n.used = 1;
 		if (i < sdn)
 			n.ld = sdv[i].ld ? 2 : 0,
@@ -26702,9 +27175,26 @@ sd_merge(char *s, char *e)
 	return 0;
 }
 
+/* one row, its build timed into its session's ring (#894) */
+static void
+ls_row1(const struct slist *sl, int k, const struct crec_rows *cr,
+        long (*sz)[4], long *cxs, int hfd, const struct pkgrps *gs)
+{
+	long long t0 = pl_now();
+	char sp[1100];
+
+	ls_prep(sl, k, cr, sz, cxs);
+	ls_row(sl, k, cr, sz, cxs, hfd, gs);
+	if (pl_slow(t0))
+	{
+		session_sock_path(sl->v[k], sp, sizeof sp);
+		pl_end(t0, sp, "ls_row", 0);
+	}
+}
+
 static void
 ls_rows(const struct slist *sl, const struct crec_rows *cr, long (*sz)[4],
-        const long *cxs, int hfd, const struct pkgrps *gs)
+        long *cxs, int hfd, const struct pkgrps *gs)
 {
 	struct ls_share *sh;
 	char **row = sl->n > 0 ? calloc((size_t)sl->n, sizeof *row) : NULL;
@@ -26749,7 +27239,7 @@ ls_rows(const struct slist *sl, const struct crec_rows *cr, long (*sz)[4],
 			       < sl->n)
 			{
 				fwrite(&k, sizeof k, 1, stdout);
-				ls_row(sl, k, cr, sz, cxs, hfd, gs);
+				ls_row1(sl, k, cr, sz, cxs, hfd, gs);
 				putchar('\0');
 			}
 			k = -1;
@@ -26813,10 +27303,104 @@ ls_rows(const struct slist *sl, const struct crec_rows *cr, long (*sz)[4],
 		if (row && row[k])
 			fputs(row[k], stdout);
 		else
-			ls_row(sl, k, cr, sz, cxs, hfd, gs);
+			ls_row1(sl, k, cr, sz, cxs, hfd, gs);
 	for (w = 0; w < nw; w++)
 		free(b[w]);
 	free(row);
+}
+
+/* --perf-log [--json] (#894): every slow-operation ring in the socket
+** dir, newest first; a machine-wide record's session is null */
+struct plv
+{
+	struct pl_rec r;
+	int seq;
+	char s[600];
+};
+
+static int
+plv_cmp(const void *a, const void *b)
+{
+	const struct plv *x = a, *y = b;
+
+	if (x->r.ts != y->r.ts)
+		return x->r.ts < y->r.ts ? 1 : -1;
+	return y->seq - x->seq;
+}
+
+static int
+perf_log_verb(int json)
+{
+	DIR *d = opendir(sock_dir);
+	struct dirent *de;
+	struct plv *v = NULL, *nv;
+	struct pl_rec buf[PL_N];
+	char path[2200];
+	int n = 0, c, k;
+
+	while (d && (de = readdir(d)))
+	{
+		size_t l = strlen(de->d_name);
+
+		/* "<name>.sock.perf", or a machine-wide ".<op>.perf" */
+		int ses = l > 10 && !strcmp(de->d_name + l - 10, ".sock.perf");
+
+		if (!ses && (l < 7 || de->d_name[0] != '.' ||
+		             strcmp(de->d_name + l - 5, ".perf") != 0))
+			continue;
+		snprintf(path, sizeof path, "%s/%s", sock_dir, de->d_name);
+		if ((c = pl_read(path, buf)) <= 0 ||
+		    !(nv = realloc(v, (size_t)(n + c) * sizeof *v)))
+			continue;
+		v = nv;
+		for (k = 0; k < c; k++, n++)
+		{
+			v[n].r = buf[k];
+			v[n].seq = n;
+			snprintf(v[n].s, sizeof v[n].s, "%.*s",
+			         ses ? (int)(l - 10) : 0, de->d_name);
+		}
+	}
+	if (d)
+		closedir(d);
+	if (n)
+		qsort(v, (size_t)n, sizeof *v, plv_cmp);
+	if (json)
+		putchar('[');
+	for (k = 0; k < n; k++)
+	{
+		const struct plv *e = &v[k];
+
+		if (json)
+		{
+			fputs(k ? ",{\"session\":" : "{\"session\":", stdout);
+			if (e->s[0])
+				put_json_str(e->s);
+			else
+				fputs("null", stdout);
+			printf(",\"ts\":%lld,\"op\":", (long long)e->r.ts);
+			put_json_str(e->r.op);
+			printf(",\"ms\":%u.%u,\"bytes\":%lld}", e->r.us / 1000,
+			       e->r.us % 1000 / 100, (long long)e->r.bytes);
+		}
+		else
+		{
+			time_t t = (time_t)(e->r.ts / 1000);
+			struct tm tm;
+			char tb[32];
+
+			strftime(tb, sizeof tb, "%Y-%m-%d %H:%M:%S",
+			         localtime_r(&t, &tm));
+			printf("%s.%03d  %-16s %8u.%u ms  %10lld B  %s\n", tb,
+			       (int)(e->r.ts % 1000), e->r.op, e->r.us / 1000,
+			       e->r.us % 1000 / 100, (long long)e->r.bytes,
+			       e->s[0] ? e->s : "-");
+		}
+	}
+	if (json)
+		puts("]");
+	free(v);
+	return fflush(stdout) != 0;
 }
 
 static int main_run(int argc, char **argv);
@@ -26848,7 +27432,8 @@ main_run(int argc, char **argv)
 	       A_SPAWN, A_SEND, A_RUN, A_KEYS, A_READ, A_WAIT, A_STATUS,
 	       A_REPORT, A_META, A_RESTART, A_AGENT_LIST, A_AGENT_SEND,
 	       A_RESPAWN, A_CMD, A_HISTORY, A_REVIVE, A_SAY, A_VIEW, A_STOP,
-	       A_PIN, A_UNPIN, A_FORGET, A_FOLLOW, A_PASSIVE, A_GROUPSET, A_GROUPRENAME }
+	       A_PIN, A_UNPIN, A_FORGET, A_FOLLOW, A_PASSIVE, A_GROUPSET, A_GROUPRENAME,
+	       A_PERFLOG }
 	    action = argc == 1 ? A_LIST : A_ATTACH;	/* bare dch is dch -l (#590) */
 	char alias_arg[600] = "";
 	int opt_ansi = 0, opt_recent = -1, opt_timeout = 10000, opt_cursor = 0;
@@ -27294,6 +27879,16 @@ main_run(int argc, char **argv)
 		{
 			action = A_LISTJSON2;
 			i++;
+		}
+		else if (strcmp(a, "--perf-log") == 0)
+		{
+			action = A_PERFLOG;
+			i++;
+			if (i < argc && strcmp(argv[i], "--json") == 0)
+			{
+				opt_json = 1;
+				i++;
+			}
 		}
 		else if (strcmp(a, "--agent-list") == 0)
 		{
@@ -27874,10 +28469,10 @@ main_run(int argc, char **argv)
 	if (opt_json && action != A_RESTART && action != A_REVIVE &&
 	    action != A_SAY && action != A_VIEW && action != A_STOP &&
 	    action != A_PIN && action != A_UNPIN && action != A_FORGET && action != A_GROUPSET &&
-	    action != A_GROUPRENAME)
+	    action != A_GROUPRENAME && action != A_PERFLOG)
 	{
 		fprintf(stderr, "dch: --json only works with --restart, --revive, "
-		        "--say, --view-agent, --stop, --pin, --unpin, --forget, --group-set, --group-rename\n");
+		        "--say, --view-agent, --stop, --pin, --unpin, --forget, --group-set, --group-rename, --perf-log\n");
 		return 1;
 	}
 	/* clean (--forget --all) never removes a pin; a pin has no force */
@@ -28053,54 +28648,30 @@ main_run(int argc, char **argv)
 			return fn == -1 ? 0 : 1;
 		list_sessions(&sl);
 		load_aliases(&sl);
-		load_harness_names(&sl);
+		/* load_harness_names' pass, the records kept for the rows */
+		char od[1100];
+		long one;
+
+		if (sl.n && claude_sessions_dir(0, od, sizeof od) == 0)
+		{
+			if (stat(od, &lsr_st) < 0)
+				memset(&lsr_st, 0, sizeof lsr_st);
+			(void)visit_records_in(od, lsr_visit, &sl);
+		}
 		load_codex_names(&sl);
 		int k;
-		/* The Claude under each session's child (the root --stop
-		** joins from, by MSG_CMD), read live: every sessions dir once
-		** for all rows, procStart verified (#079). The rows share one
-		** process scan (proc_tree_keep), "shells" too. */
+		/* Each row's inputs, read in parallel with the rows (ls_prep).
+		** The rows share one process scan (proc_tree_keep), taken
+		** here before they fork, "shells" too. */
 		struct crec_rows cr = { calloc((size_t)sl.n + 1, sizeof *cr.v),
 		                        sl.n };
-		/* pty size and attached clients (#099), from the same MSG_CMD
-		** round trip; rows/cols/clients, or -1: the master can't say */
 		long (*sz)[4] = cr.v ? calloc((size_t)sl.n + 1, sizeof *sz)
 		                     : NULL;
-		/* the shallowest Codex under each child, from claude_dirs' walk */
 		long *cxs = cr.v ? calloc((size_t)sl.n + 1, sizeof *cxs) : NULL;
-		char cdirs[16][1100], sp[1100];
-		int nd = 0;
 
 		proc_tree_keep = 1;
 		sd_pass = 1;
-		for (k = 0; cr.v && k < sl.n; k++)
-		{
-			struct cmd_info ci;
-
-			cr.v[k].verify = 1;
-			if (sz)
-				sz[k][0] = -1;
-			session_sock_path(sl.v[k], sp, sizeof sp);
-			if (cmd_query_f(sp, &ci, DCH_CMD_F_STAT |
-			                DCH_CMD_F_PASSIVE) != 0)
-				continue;
-			if (sz && ci.stat)
-			{
-				sz[k][0] = ci.rows;
-				sz[k][1] = ci.cols;
-				sz[k][2] = ci.clients;
-				sz[k][3] = ci.passive;
-			}
-			if (ci.pid > 0 && strcmp(ci.state, "held") != 0)
-			{
-				cr.v[k].root = ci.pid;
-				nd = claude_dirs(ci.pid, cdirs, nd, 16,
-				                 cxs ? &cxs[k] : NULL);
-			}
-			cmd_info_free(&ci);
-		}
-		for (k = 0; cr.v && k < nd; k++)
-			(void)visit_records_in(cdirs[k], crec_visit_rows, &cr);
+		(void)proc_tree(1, &one, 1);
 		/* "cwd" (#115): the session's directory, from its own live
 		** history record */
 		char hdir[1024];
@@ -28153,6 +28724,12 @@ main_run(int argc, char **argv)
 		free(cr.v);
 		free(sz);
 		free(cxs);
+		while (nlsr > 0)
+			free(lsr[--nlsr].body);
+		free(lsr);
+		/* #894: the whole call, exec to done; a --follow's arrays not */
+		if (!opt_lsfollow)
+			pl_end(xr_pf_main, pl_dir(), "ls_json", 0);
 		slist_free(&sl);
 		return 0;
 	}
@@ -28512,9 +29089,26 @@ main_run(int argc, char **argv)
 		return do_run_verb(session_name, inner_argv, inner_argc);
 	case A_HISTORY:
 		return do_history_verb(opt_hist_json, opt_remote);
+	case A_PERFLOG:
+		return perf_log_verb(opt_json);
 	case A_SAY:
-		return do_say_verb(opt_all ? NULL : argv + say_at, say_n,
-		                   inner_argv, inner_argc, opt_json);
+	{
+		int rc = do_say_verb(opt_all ? NULL : argv + say_at, say_n,
+		                     inner_argv, inner_argc, opt_json);
+		char sp[1100];
+		struct stat st;
+
+		/* #894: one live local session's ring, else the machine's */
+		if (pl_slow(xr_pf_main))
+		{
+			if (!opt_all && say_n == 1)
+				session_sock_path(argv[say_at], sp, sizeof sp);
+			pl_end(xr_pf_main, !opt_all && say_n == 1 &&
+			       stat(sp, &st) == 0 && S_ISSOCK(st.st_mode) ? sp
+			       : pl_dir(), "say", 0);
+		}
+		return rc;
+	}
 	case A_VIEW:
 		return do_view_agent_verb(argv[say_at], argv[say_at + 1],
 		                          opt_json);

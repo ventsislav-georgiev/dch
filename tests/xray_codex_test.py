@@ -65,7 +65,8 @@ ENV = {k: v for k, v in os.environ.items()
        if not k.startswith(("DCH_", "CLAUDE", "CODEX", "Malloc"))}
 ENV.update(XDG_RUNTIME_DIR=T, XDG_STATE_HOME=os.path.join(T, "state"),
            HOME=HOME, DCH_CONFIG=os.path.join(T, "config"),
-           DCH_LOGIN_ENV="0", DCH_NO_REMOTE="1", DCH_RECORD_MS="1000")
+           DCH_LOGIN_ENV="0", DCH_NO_REMOTE="1", DCH_RECORD_MS="1000",
+           DCH_PERF_MS="3600000")  # no .perf ring for "nothing written" (#894)
 os.environ.update(XDG_RUNTIME_DIR=T)     # xray_ring.sock_path
 os.environ.pop("DCH_SOCKET_DIR", None)
 FAKE = os.path.join(T, "bin", "codex")

@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include "ring.h"
 #ifdef WITH_VT
 #include "vt.h"
@@ -1513,6 +1514,62 @@ test_empty_history_clear(void)
 }
 #endif
 
+/* #894: the slow-operation ring wraps at PL_N, oldest first, the newest
+** last; a file of other bytes restarts it */
+static void
+test_perflog(void)
+{
+	char dir[] = "/tmp/plu.XXXXXX", pre[64], path[80];
+	static struct pl_rec r[PL_N];
+	FILE *f;
+	int i, n;
+
+	if (!mkdtemp(dir))
+	{
+		CHECK("perflog: mkdtemp", 0);
+		return;
+	}
+	snprintf(pre, sizeof pre, "%s/s.sock", dir);
+	snprintf(path, sizeof path, "%s.perf", pre);
+	setenv("DCH_PERF_MS", "0", 1);
+	for (i = 0; i < PL_N + 44; i++)
+	{
+		char op[16];
+
+		snprintf(op, sizeof op, "op%d", i);
+		pl_end(pl_now(), pre, op, i);
+	}
+	n = pl_read(path, r);
+	CHECK("perflog: wrapped to PL_N records", n == PL_N);
+	CHECK("perflog: oldest is the 45th written",
+	      n == PL_N && !strcmp(r[0].op, "op44") && r[0].bytes == 44);
+	CHECK("perflog: newest last", n == PL_N &&
+	      !strcmp(r[PL_N - 1].op, "op299") && r[PL_N - 1].bytes == 299);
+	pl_end(pl_now(), NULL, "none", 0);	/* no sock: nothing, no crash */
+	if ((f = fopen(path, "w")))
+	{
+		fputs("not a ring at all, just some bytes", f);
+		fclose(f);
+	}
+	CHECK("perflog: foreign bytes read as empty", pl_read(path, r) == 0);
+	pl_end(pl_now(), pre, "fresh", 7);
+	CHECK("perflog: a write restarts it", pl_read(path, r) == 1 &&
+	      !strcmp(r[0].op, "fresh") && r[0].ts > 0);
+	unlink(path);
+	snprintf(pre, sizeof pre, "%s/", dir);	/* machine-wide: per op */
+	pl_end(pl_now(), pre, "ls_json", 1);
+	pl_end(pl_now(), pre, "say", 2);
+	snprintf(path, sizeof path, "%s/.say.perf", dir);
+	CHECK("perflog: a dir prefix writes <dir>/.<op>.perf",
+	      pl_read(path, r) == 1 && !strcmp(r[0].op, "say"));
+	unlink(path);
+	snprintf(path, sizeof path, "%s/.ls_json.perf", dir);
+	CHECK("perflog: each op its own ring", pl_read(path, r) == 1 &&
+	      r[0].bytes == 1);
+	unlink(path);
+	rmdir(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1526,6 +1583,7 @@ main(int argc, char **argv)
 	test_trunc();
 	test_race();
 	test_export();
+	test_perflog();
 #ifdef WITH_VT
 	test_capture_basic();
 	test_wrap_join();
