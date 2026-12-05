@@ -23,6 +23,7 @@
 #include <regex.h>
 #include <stdarg.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/time.h>
 #include <pwd.h>
 #include <sys/types.h>
@@ -8803,7 +8804,7 @@ sub_meta(const char *dir, const char *id, char *desc, size_t dcap,
 ** one budget per process (one --ls-json): SUB_BUDGET bytes, then shells
 ** not found yet are left unknown (#487: shells x files x ~1 MB took 7 s). */
 enum { SUB_BUDGET = 16 << 20 };
-static size_t sub_read;
+static size_t sub_read0, *sub_readp = &sub_read0;	/* #892: shared */
 
 /* The agent-<id>.jsonl files of a subagents dir (#771), in readdir order:
 ** 700 to 5000 entries a session, read every --ls-json poll. The names are
@@ -8817,8 +8818,8 @@ static size_t sub_read;
 ** is only trusted as a regular file of ours, no symlink, under SD_MAX;
 ** anything it does not parse as is dropped whole (a full scan). */
 struct sfile { char id[64]; time_t mt, bt; int ok, reg; };
-struct sdir { char *path; long long key[6]; int n, used, stat, keep, ld, wr;
-              struct sfile *f; };
+struct sdir { char *path; long long key[6]; int n, used, stat, keep, ld, wr,
+              rs; struct sfile *f; };	/* rs: read in this process */
 /* SD_NAMES caps the names of one load (88 bytes each: 23 MB); a file
 ** declaring more is dropped whole, and sd_save writes no more */
 enum { SD_MAX = 8 << 20, SD_NAMES = SD_MAX / 32 };
@@ -9028,6 +9029,7 @@ sd_scan(const char *dir)
 			memcpy(n.f[n.n++].id, e->d_name + 6, el - 12);
 		}
 		memcpy(n.key, k, sizeof k);
+		n.rs = 1;
 		n.keep = SD_MT(st).tv_sec < time(NULL) - 2 &&
 		         SD_CT(st).tv_sec < time(NULL) - 2;
 		if (i < sdn)	/* ld 2: in the file, now changed */
@@ -9121,14 +9123,14 @@ shell_owner(const char *tp, const char *id, time_t t, time_t tmin,
 		return 0;
 	if (*ns < 0)
 		*ns = sub_list(dir, sv, tmin);
-	for (i = 0; i < *ns && sub_read < SUB_BUDGET; i++)
+	for (i = 0; i < *ns && *sub_readp < SUB_BUDGET; i++)
 		if (sv[i].mt >= t && snprintf(f, sizeof f, "%s/agent-%s.jsonl", dir,
 		                              sv[i].id) < (int)sizeof f)
 		{
 			r0 = tx_read;
 			hit = !sub_late(f, &sv[i], t) &&
 			      tx_shell(f, id, t, &side, desc, dcap, 1);
-			sub_read += tx_read - r0;
+			__atomic_fetch_add(sub_readp, tx_read - r0, __ATOMIC_RELAXED);
 			if (hit)
 				break;
 		}
@@ -9429,14 +9431,14 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 		if (j < 0)
 			break;
 		tl = c[j].t;
-		for (k = 0; k < nsv && sub_read < SUB_BUDGET / 2; k++)
+		for (k = 0; k < nsv && *sub_readp < SUB_BUDGET / 2; k++)
 			if (sv[k].mt >= tl - 10 && snprintf(af, sizeof af,
 			    "%s/agent-%s.jsonl", dir, sv[k].id) < (int)sizeof af)
 			{
 				r0 = tx_read;
 				if (!sub_late(af, &sv[k], tl))
 					tx_monitors(af, tl, mv, &nm, cm, nc, ov, sv[k].id);
-				sub_read += tx_read - r0;
+				__atomic_fetch_add(sub_readp, tx_read - r0, __ATOMIC_RELAXED);
 			}
 	}
 	for (i = 0; i < nc; i++)	/* a dropped call: no id guessed */
@@ -15520,7 +15522,7 @@ pk_load(struct pk *p)
 	int k, j, t, g, nh, pin, nr, nrh, base = 0, cnt = 0, ok;
 
 	pk_selnames(p, sel);
-	sub_read = 0;	/* shell_owner's budget is per reload, not per picker */
+	*sub_readp = 0;	/* shell_owner's budget is per reload, not per picker */
 	for (t = 0; t < PK_TABS; t++)
 	{
 		free(p->r[t]);
@@ -26285,6 +26287,404 @@ xray_main(int argc, char **argv)
 
 /* ---- main ----------------------------------------------------------- */
 
+/* One --ls-json row (k: a comma before all but the first) to stdout. */
+static void
+ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
+       long (*sz)[4], const long *cxs, int hfd, const struct pkgrps *gs)
+{
+		printf("%s{\"name\":", k ? "," : "");
+		put_json_str(sl->v[k]);
+		fputs(",\"alias\":", stdout);
+		put_json_str(sl->alias[k] ? sl->alias[k] : "");
+		fputs(",\"harness\":", stdout);
+		put_json_str(sl->harness[k] ? sl->harness[k] : "");
+		{
+			/* #823: the folder its Claude was given */
+			char mp[1300], md[PATH_MAX], cb[256];
+			int mfd = snprintf(mp, sizeof mp, "%s/%s.sock.memdir",
+			                   sock_dir, canon_name(sl->v[k], cb,
+			                   sizeof cb)) < (int)sizeof mp
+			          ? open(mp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+			          : -1;
+			ssize_t ml = mfd < 0 ? -1 : read(mfd, md, sizeof md - 1);
+
+			if (mfd >= 0)
+				close(mfd);
+			if (ml > 0)
+			{
+				md[ml] = '\0';
+				fputs(",\"memory_dir\":", stdout);
+				put_json_str(md);
+			}
+		}
+		/* version is "" when the master predates the sidecar —
+		** i.e. definitely older than us, which is exactly what
+		** a caller deciding whether to --restart needs. */
+		long mep;
+		const char *meta = session_meta(sl->v[k], &mep);
+		/* Exactly one Claude (others below it count as it,
+		** #253), or no answer: a wrong transcript is worse
+		** than none. */
+		const struct crec *c = cr->v && cr->v[k].n == 1 &&
+		                       uuid_shaped(cr->v[k].best.sid)
+		                       ? &cr->v[k].best : NULL;
+		char tp[2000];
+		int tp_ok = c && claude_transcript(c, tp, sizeof tp) == 0;
+		/* the screen pass first: subagents' "row" reads it */
+		int nagt = detect_agents(sl->v[k]), live;
+		/* "agents" (#768): the live subagents below it, so
+		** "shells" and "subagents" go to a buffer first; the
+		** screen count without a transcript */
+		char *sj = NULL;
+		size_t sjl = 0;
+		FILE *so = stdout, *mf = c ? open_memstream(&sj, &sjl)
+		                           : NULL;
+
+		ls_viewing[0] = '\0';	/* #796: Claude rows alone */
+
+		/* shortcut: stdout assigned (glibc, macOS; not musl,
+		** whose stdout is const), upgrade by passing a FILE *
+		** through put_shells/put_subagents for such a target */
+		if (mf)
+		{
+			stdout = mf;
+			live = ls_subs(c, tp_ok ? tp : NULL);
+			stdout = so;
+			if (fclose(mf) != 0)
+				free(sj), sj = NULL;	/* printed below */
+			else if (tp_ok)
+				nagt = live;
+		}
+		/* "state" from the session's Claude, if it is the
+		** agent (not a Codex nearer the program): its
+		** foreground record, else its screen (#806) */
+		const char *ssrc, *swhy, *sst;
+		long scx = cxs ? cxs[k] : 0;
+		int scl = cr->v && cr->v[k].root > 0 ? cr->v[k].n : 0;
+		int sfg = 0;	/* a Claude in front (#813) */
+
+		if (codex_wins(scx > 0 ? proc_depth(scx, cr->v[k].root)
+		                       : -1, scl, cr->v ? cr->v[k].best.depth
+		                                        : 0))
+			scl = 0;	/* the Codex: its rollout (#807) */
+		else
+		{
+			scx = 0;
+			/* state_agent's rule: none in front, the shell's
+			** program (#809); no record or several, its screen */
+			sfg = cr->v && cr->v[k].root > 0 &&
+			      claude_any_fg(cr->v[k].root, scl > 0 ?
+			                    cr->v[k].best.pid : 0) != 0;
+		}
+		sst = session_state_at(sl->v[k], sfg,
+		                       sfg && scl == 1 &&
+		                       proc_fg(cr->v[k].root,
+		                               cr->v[k].best.pid)
+		                       == 1 ? &cr->v[k].best : NULL,
+		                       scx, &ssrc, &swhy);
+		printf(",\"activity_epoch\":%ld,\"state\":\"%s\""
+		       ",\"state_source\":\"%s\",\"state_reason\":",
+		       activity_epoch(sl->v[k]), sst, ssrc);
+		if (swhy)
+			put_json_str(swhy);
+		else
+			fputs("null", stdout);
+		printf(",\"version\":\"%s\",\"agents\":%d"
+		       ",\"meta\":%s,\"meta_epoch\":%ld",
+		       version_or_empty(sl->v[k]),
+		       nagt, meta ? meta : "null", mep);
+		if (*ls_viewing)	/* #796 */
+		{
+			fputs(",\"viewing\":", stdout);
+			put_json_str(ls_viewing);
+		}
+		long qn = session_count(sl->v[k], ".questions");
+
+		if (qn >= 0)	/* left out: no questions_command (#755) */
+			printf(",\"questions\":%ld", qn);
+		if ((qn = session_count(sl->v[k], ".schedules")) >= 0)
+			printf(",\"schedules\":%ld", qn);	/* #766 */
+		const char *aa = session_allowed(sl->v[k], &mep);
+		fputs(",\"auto_allowed\":", stdout);
+		if (aa)
+		{
+			printf("{\"at\":%ld,\"title\":", mep);
+			put_json_str(aa);
+			putchar('}');
+		}
+		else
+			fputs("null", stdout);
+		fputs(",\"claude_session_id\":", stdout);
+		if (c)
+			put_json_str(c->sid);
+		else
+			fputs("null", stdout);
+		fputs(",\"transcript_path\":", stdout);
+		if (tp_ok)
+			put_json_str(tp);
+		else
+			fputs("null", stdout);
+		/* left out with no Claude, or when it cannot be read */
+		int fg = c ? proc_fg(cr->v[k].root, c->pid) : -1;
+
+		if (fg >= 0)
+			printf(",\"claude_foreground\":%s",
+			       fg ? "true" : "false");
+		if (sj)
+			fputs(sj, stdout);
+		else if (c)	/* no buffer: printed in place */
+			(void)ls_subs(c, tp_ok ? tp : NULL);
+		free(sj);
+		/* omitted, not 0, when the master can't answer */
+		if (sz && sz[k][0] >= 0)
+			printf(",\"cols\":%ld,\"rows\":%ld,\"clients\":%ld,"
+			       "\"passive_clients\":%ld",
+			       sz[k][1], sz[k][0], sz[k][2], sz[k][3]);
+		/* "agent": any live Claude (kind, not id: two, or a
+		** non-UUID sid, still say claude) or Codex under the
+		** child; both nested, the shallowest (nearest the
+		** session's program) wins */
+		long cx = cxs ? cxs[k] : 0;
+		int cxd = cx > 0 && cr->v ? proc_depth(cx, cr->v[k].root) : -1;
+		const char *ag = cr->v && cr->v[k].n > 0 ? "claude" : NULL;
+
+		if (codex_wins(cxd, ag ? cr->v[k].n : 0,
+		               ag ? cr->v[k].best.depth : 0))
+			ag = "codex";
+		/* the effective group (the picker's tab), and the one
+		** --group-set stored, even when no config group has it;
+		** before agent, so agent and cwd stay last (#714) */
+		char man[64];
+		int g = pk_group_of(gs, sl->v[k], sl->alias[k], sl->harness[k],
+		                    man, sizeof man);
+
+		fputs(",\"group\":", stdout);
+		if (g < gs->n)
+			put_json_str(gs->g[g].name);
+		else
+			fputs("null", stdout);
+		fputs(",\"group_manual\":", stdout);
+		if (man[0])
+			put_json_str(man);
+		else
+			fputs("null", stdout);
+		printf(",\"agent\":%s%s%s", ag ? "\"" : "", ag ? ag : "null",
+		       ag ? "\"" : "");
+		/* after the others, so every key before keeps its place;
+		** null with no record (DCH_NO_HISTORY) or an ended one */
+		struct hrec h = {0};
+		char hf[300];
+
+		fputs(",\"cwd\":", stdout);
+		if (snprintf(hf, sizeof hf, "%s.json", canon_name(sl->v[k],
+		             tp, sizeof tp)) < (int)sizeof hf &&
+		    hrec_load(hfd, hf, &h) == 0 && !h.end[0] && h.cwd[0])
+			put_json_str(h.cwd);
+		else
+			fputs("null", stdout);
+		free(h.body);
+		free(h.argv);
+		free(h.launch);
+		putchar('}');
+}
+
+/* #892: the rows built by up to LS_W forked children at once, each taking
+** the next row from a shared counter, so a slow row does not hold the
+** others; a child sends each row as its index and text up to a NUL (JSON
+** output has none), then the .subdirs dirs it used (sd_send), then index
+** -1. The parent prints them in order and builds any row a child did not
+** send itself. shell_owner's subagent budget stays one for all (shared). */
+enum { LS_W = 8 };
+struct ls_share { size_t sub_read; int next; };
+
+static void
+sd_send(void)
+{
+	int i, j;
+
+	for (i = 0; i < sdn; i++)
+		if (sdv[i].used && !strchr(sdv[i].path, '\n'))
+		{
+			struct sdir *d = &sdv[i];
+
+			printf("%d %lld %lld %lld %lld %lld %lld %d %d %s\n", d->rs,
+			       d->key[0], d->key[1], d->key[2], d->key[3], d->key[4],
+			       d->key[5], d->keep, d->rs ? d->n : 0, d->path);
+			for (j = 0; d->rs && j < d->n; j++)
+				printf("%s\n", d->f[j].id);
+		}
+}
+
+/* a child's sd_send lines in [s, e): each dir marked used, a rescanned one
+** taken as sd_scan takes it; 0, or -1 on a malformed line */
+static int
+sd_merge(char *s, char *e)
+{
+	while (s < e)
+	{
+		struct sdir n = { 0 }, *nv;
+		char *q = s, *nl = memchr(s, '\n', (size_t)(e - s));
+		int rs, i, k;
+
+		rs = (int)strtol(q, &q, 10);
+		for (k = 0; k < 6; k++)
+			n.key[k] = strtoll(q, &q, 10);
+		n.keep = (int)strtol(q, &q, 10);
+		n.n = (int)strtol(q, &q, 10);
+		if (!nl || *q++ != ' ' || q >= nl || n.n < 0 || n.n > SD_NAMES)
+			return -1;
+		*nl = '\0';
+		for (i = 0; i < sdn && strcmp(sdv[i].path, q); i++)
+			;
+		s = nl + 1;
+		if (!rs)
+		{
+			if (i < sdn)
+				sdv[i].used = 1;
+			continue;
+		}
+		if (!(n.path = strdup(q)) ||
+		    !(n.f = calloc((size_t)n.n + 1, sizeof *n.f)))
+		{
+			free(n.path);
+			return -1;
+		}
+		for (k = 0; k < n.n; k++, s = nl + 1)
+			if (!(nl = memchr(s, '\n', (size_t)(e - s))) ||
+			    nl - s >= (int)sizeof n.f->id)
+			{
+				free(n.path), free(n.f);
+				return -1;
+			}
+			else
+				memcpy(n.f[k].id, s, (size_t)(nl - s));
+		n.used = 1;
+		if (i < sdn)
+			n.ld = sdv[i].ld ? 2 : 0,
+			free(sdv[i].path), free(sdv[i].f), sdv[i] = n;
+		else if ((nv = realloc(sdv, (size_t)(sdn + 1) * sizeof *sdv)))
+			(sdv = nv)[sdn++] = n;
+		else
+			free(n.path), free(n.f);
+	}
+	return 0;
+}
+
+static void
+ls_rows(const struct slist *sl, const struct crec_rows *cr, long (*sz)[4],
+        const long *cxs, int hfd, const struct pkgrps *gs)
+{
+	struct ls_share *sh;
+	char **row = sl->n > 0 ? calloc((size_t)sl->n, sizeof *row) : NULL;
+	char *b[LS_W] = { NULL };
+	size_t bl[LS_W] = { 0 }, cap, *sr0 = sub_readp;
+	pid_t pid[LS_W];
+	int fd[LS_W], nw, w, k, p[2];
+	long nc = sysconf(_SC_NPROCESSORS_ONLN);
+
+	nw = sl->n < LS_W ? sl->n : LS_W;
+	if (nc > 0 && nw > nc)
+		nw = (int)nc;
+	sh = row && nw > 1 ? mmap(NULL, sizeof *sh, PROT_READ | PROT_WRITE,
+	                          MAP_SHARED | MAP_ANON, -1, 0) : MAP_FAILED;
+	if (sh == MAP_FAILED)
+		nw = 0;
+	else
+	{
+		sh->sub_read = *sub_readp;
+		sh->next = 0;
+		sub_readp = &sh->sub_read;
+		if (!sd_state)
+			sd_load();	/* before the fork: every child starts from it */
+		fflush(stdout);
+	}
+	for (w = 0; w < nw; w++)
+	{
+		fd[w] = -1;
+		if (pipe(p) != 0)
+			break;
+		if ((pid[w] = fork()) == 0)
+		{
+			close(p[0]);
+			for (k = 0; k < w; k++)
+				close(fd[k]);
+			if (dup2(p[1], 1) < 0)
+				_exit(1);
+			close(p[1]);
+			while ((k = __atomic_fetch_add(&sh->next, 1, __ATOMIC_RELAXED))
+			       < sl->n)
+			{
+				fwrite(&k, sizeof k, 1, stdout);
+				ls_row(sl, k, cr, sz, cxs, hfd, gs);
+				putchar('\0');
+			}
+			k = -1;
+			fwrite(&k, sizeof k, 1, stdout);
+			sd_send();
+			_exit(fflush(stdout) != 0);
+		}
+		close(p[1]);
+		if (pid[w] < 0)
+		{
+			close(p[0]);
+			break;
+		}
+		fd[w] = p[0];
+	}
+	nw = w;
+	/* drained in turn: a child waits on its full pipe, never deadlocks */
+	for (w = 0; w < nw; w++)
+	{
+		ssize_t r;
+		char *s, *e, *nb;
+
+		for (cap = 0; ; bl[w] += (size_t)r)
+		{
+			if (bl[w] + 65536 > cap)
+			{
+				if (!(nb = realloc(b[w], cap * 2 + 65536)))
+					break;
+				b[w] = nb, cap = cap * 2 + 65536;
+			}
+			if ((r = read(fd[w], b[w] + bl[w], 65536)) < 0 && errno == EINTR)
+				r = 0;
+			else if (r <= 0)
+				break;
+		}
+		close(fd[w]);
+		while (waitpid(pid[w], NULL, 0) < 0 && errno == EINTR)
+			;
+		/* rows only while whole; the dirs only after index -1 */
+		for (s = b[w], e = s ? s + bl[w] : s; s && e - s >= (int)sizeof k; )
+		{
+			memcpy(&k, s, sizeof k);
+			s += sizeof k;
+			if (k < 0)
+			{
+				(void)sd_merge(s, e);
+				break;
+			}
+			if (k >= sl->n || !(nb = memchr(s, '\0', (size_t)(e - s))))
+				break;
+			row[k] = s;
+			s = nb + 1;
+		}
+	}
+	if (sh != MAP_FAILED)
+	{
+		*(sub_readp = sr0) = sh->sub_read;
+		munmap(sh, sizeof *sh);
+	}
+	for (k = 0; k < sl->n; k++)
+		if (row && row[k])
+			fputs(row[k], stdout);
+		else
+			ls_row(sl, k, cr, sz, cxs, hfd, gs);
+	for (w = 0; w < nw; w++)
+		free(b[w]);
+	free(row);
+}
+
 static int main_run(int argc, char **argv);
 
 int
@@ -27577,203 +27977,8 @@ main_run(int argc, char **argv)
 
 		pk_groups(&gs);
 		putchar('[');
-		for (k = 0; k < sl.n; k++)
-		{
-			printf("%s{\"name\":", k ? "," : "");
-			put_json_str(sl.v[k]);
-			fputs(",\"alias\":", stdout);
-			put_json_str(sl.alias[k] ? sl.alias[k] : "");
-			fputs(",\"harness\":", stdout);
-			put_json_str(sl.harness[k] ? sl.harness[k] : "");
-			{
-				/* #823: the folder its Claude was given */
-				char mp[1300], md[PATH_MAX], cb[256];
-				int mfd = snprintf(mp, sizeof mp, "%s/%s.sock.memdir",
-				                   sock_dir, canon_name(sl.v[k], cb,
-				                   sizeof cb)) < (int)sizeof mp
-				          ? open(mp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-				          : -1;
-				ssize_t ml = mfd < 0 ? -1 : read(mfd, md, sizeof md - 1);
-
-				if (mfd >= 0)
-					close(mfd);
-				if (ml > 0)
-				{
-					md[ml] = '\0';
-					fputs(",\"memory_dir\":", stdout);
-					put_json_str(md);
-				}
-			}
-			/* version is "" when the master predates the sidecar —
-			** i.e. definitely older than us, which is exactly what
-			** a caller deciding whether to --restart needs. */
-			long mep;
-			const char *meta = session_meta(sl.v[k], &mep);
-			/* Exactly one Claude (others below it count as it,
-			** #253), or no answer: a wrong transcript is worse
-			** than none. */
-			const struct crec *c = cr.v && cr.v[k].n == 1 &&
-			                       uuid_shaped(cr.v[k].best.sid)
-			                       ? &cr.v[k].best : NULL;
-			char tp[2000];
-			int tp_ok = c && claude_transcript(c, tp, sizeof tp) == 0;
-			/* the screen pass first: subagents' "row" reads it */
-			int nagt = detect_agents(sl.v[k]), live;
-			/* "agents" (#768): the live subagents below it, so
-			** "shells" and "subagents" go to a buffer first; the
-			** screen count without a transcript */
-			char *sj = NULL;
-			size_t sjl = 0;
-			FILE *so = stdout, *mf = c ? open_memstream(&sj, &sjl)
-			                           : NULL;
-
-			ls_viewing[0] = '\0';	/* #796: Claude rows alone */
-
-			/* shortcut: stdout assigned (glibc, macOS; not musl,
-			** whose stdout is const), upgrade by passing a FILE *
-			** through put_shells/put_subagents for such a target */
-			if (mf)
-			{
-				stdout = mf;
-				live = ls_subs(c, tp_ok ? tp : NULL);
-				stdout = so;
-				if (fclose(mf) != 0)
-					free(sj), sj = NULL;	/* printed below */
-				else if (tp_ok)
-					nagt = live;
-			}
-			/* "state" from the session's Claude, if it is the
-			** agent (not a Codex nearer the program): its
-			** foreground record, else its screen (#806) */
-			const char *ssrc, *swhy, *sst;
-			long scx = cxs ? cxs[k] : 0;
-			int scl = cr.v && cr.v[k].root > 0 ? cr.v[k].n : 0;
-			int sfg = 0;	/* a Claude in front (#813) */
-
-			if (codex_wins(scx > 0 ? proc_depth(scx, cr.v[k].root)
-			                       : -1, scl, cr.v ? cr.v[k].best.depth
-			                                        : 0))
-				scl = 0;	/* the Codex: its rollout (#807) */
-			else
-			{
-				scx = 0;
-				/* state_agent's rule: none in front, the shell's
-				** program (#809); no record or several, its screen */
-				sfg = cr.v && cr.v[k].root > 0 &&
-				      claude_any_fg(cr.v[k].root, scl > 0 ?
-				                    cr.v[k].best.pid : 0) != 0;
-			}
-			sst = session_state_at(sl.v[k], sfg,
-			                       sfg && scl == 1 &&
-			                       proc_fg(cr.v[k].root,
-			                               cr.v[k].best.pid)
-			                       == 1 ? &cr.v[k].best : NULL,
-			                       scx, &ssrc, &swhy);
-			printf(",\"activity_epoch\":%ld,\"state\":\"%s\""
-			       ",\"state_source\":\"%s\",\"state_reason\":",
-			       activity_epoch(sl.v[k]), sst, ssrc);
-			if (swhy)
-				put_json_str(swhy);
-			else
-				fputs("null", stdout);
-			printf(",\"version\":\"%s\",\"agents\":%d"
-			       ",\"meta\":%s,\"meta_epoch\":%ld",
-			       version_or_empty(sl.v[k]),
-			       nagt, meta ? meta : "null", mep);
-			if (*ls_viewing)	/* #796 */
-			{
-				fputs(",\"viewing\":", stdout);
-				put_json_str(ls_viewing);
-			}
-			long qn = session_count(sl.v[k], ".questions");
-
-			if (qn >= 0)	/* left out: no questions_command (#755) */
-				printf(",\"questions\":%ld", qn);
-			if ((qn = session_count(sl.v[k], ".schedules")) >= 0)
-				printf(",\"schedules\":%ld", qn);	/* #766 */
-			const char *aa = session_allowed(sl.v[k], &mep);
-			fputs(",\"auto_allowed\":", stdout);
-			if (aa)
-			{
-				printf("{\"at\":%ld,\"title\":", mep);
-				put_json_str(aa);
-				putchar('}');
-			}
-			else
-				fputs("null", stdout);
-			fputs(",\"claude_session_id\":", stdout);
-			if (c)
-				put_json_str(c->sid);
-			else
-				fputs("null", stdout);
-			fputs(",\"transcript_path\":", stdout);
-			if (tp_ok)
-				put_json_str(tp);
-			else
-				fputs("null", stdout);
-			/* left out with no Claude, or when it cannot be read */
-			int fg = c ? proc_fg(cr.v[k].root, c->pid) : -1;
-
-			if (fg >= 0)
-				printf(",\"claude_foreground\":%s",
-				       fg ? "true" : "false");
-			if (sj)
-				fputs(sj, stdout);
-			else if (c)	/* no buffer: printed in place */
-				(void)ls_subs(c, tp_ok ? tp : NULL);
-			free(sj);
-			/* omitted, not 0, when the master can't answer */
-			if (sz && sz[k][0] >= 0)
-				printf(",\"cols\":%ld,\"rows\":%ld,\"clients\":%ld,"
-				       "\"passive_clients\":%ld",
-				       sz[k][1], sz[k][0], sz[k][2], sz[k][3]);
-			/* "agent": any live Claude (kind, not id: two, or a
-			** non-UUID sid, still say claude) or Codex under the
-			** child; both nested, the shallowest (nearest the
-			** session's program) wins */
-			long cx = cxs ? cxs[k] : 0;
-			int cxd = cx > 0 && cr.v ? proc_depth(cx, cr.v[k].root) : -1;
-			const char *ag = cr.v && cr.v[k].n > 0 ? "claude" : NULL;
-
-			if (codex_wins(cxd, ag ? cr.v[k].n : 0,
-			               ag ? cr.v[k].best.depth : 0))
-				ag = "codex";
-			/* the effective group (the picker's tab), and the one
-			** --group-set stored, even when no config group has it;
-			** before agent, so agent and cwd stay last (#714) */
-			char man[64];
-			int g = pk_group_of(&gs, sl.v[k], sl.alias[k], sl.harness[k],
-			                    man, sizeof man);
-
-			fputs(",\"group\":", stdout);
-			if (g < gs.n)
-				put_json_str(gs.g[g].name);
-			else
-				fputs("null", stdout);
-			fputs(",\"group_manual\":", stdout);
-			if (man[0])
-				put_json_str(man);
-			else
-				fputs("null", stdout);
-			printf(",\"agent\":%s%s%s", ag ? "\"" : "", ag ? ag : "null",
-			       ag ? "\"" : "");
-			/* after the others, so every key before keeps its place;
-			** null with no record (DCH_NO_HISTORY) or an ended one */
-			struct hrec h = {0};
-			char hf[300];
-
-			fputs(",\"cwd\":", stdout);
-			if (snprintf(hf, sizeof hf, "%s.json", canon_name(sl.v[k],
-			             tp, sizeof tp)) < (int)sizeof hf &&
-			    hrec_load(hfd, hf, &h) == 0 && !h.end[0] && h.cwd[0])
-				put_json_str(h.cwd);
-			else
-				fputs("null", stdout);
-			free(h.body);
-			free(h.argv);
-			free(h.launch);
-			putchar('}');
-		}
+		ls_rows(&sl, &cr, sz, cxs, hfd, &gs);
+		k = sl.n;
 		for (int gk = 0; gk < gs.n; gk++)	/* k: the remote rows' comma */
 			if (gs.g[gk].mode == 1)
 				regfree(&gs.g[gk].re);
