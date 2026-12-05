@@ -7368,6 +7368,7 @@ env_ms(const char *key, long dflt)
 struct psnap
 {
 	long pid, ppid, tpgid, tdev;
+	char comm[MAXCOMLEN + 1];	/* p_comm */
 };
 static struct psnap *psnap;
 static int npsnap;
@@ -7390,7 +7391,7 @@ proc_stat(long pid, long *tpgid, long *tdev)
 	struct kinfo_proc kp;
 	size_t len = sizeof kp;
 	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
-	struct psnap key = { pid, 0, 0, 0 }, *hit;
+	struct psnap key = { pid, 0, 0, 0, "" }, *hit;
 
 	if (proc_tree_keep == 2 && psnap &&
 	    (hit = bsearch(&key, psnap, (size_t)npsnap, sizeof *psnap,
@@ -7696,10 +7697,14 @@ proc_tree(long root, long *out, int max)
 				pid[np] = kp[np].kp_proc.p_pid;
 				pp[np] = kp[np].kp_eproc.e_ppid;
 				if (g)
-					psnap[npsnap++] = (struct psnap){
+				{
+					psnap[npsnap] = (struct psnap){
 						pid[np], pp[np],
 						kp[np].kp_eproc.e_tpgid,
-						kp[np].kp_eproc.e_tdev };
+						kp[np].kp_eproc.e_tdev, "" };
+					memcpy(psnap[npsnap++].comm,
+					       kp[np].kp_proc.p_comm, MAXCOMLEN);
+				}
 			}
 			if (np >= 4096)
 				npsnap = 0;
@@ -7754,6 +7759,23 @@ proc_tree(long root, long *out, int max)
 	return n;
 }
 
+/* Could pid be a Codex (proc_is_codex)? In a batch (#892) only one whose
+** p_comm starts "codex" is asked for its path, as in load_codex_names. */
+static int
+proc_maybe_codex(long pid)
+{
+#ifdef __APPLE__
+	struct psnap key = { pid, 0, 0, 0, "" }, *hit;
+
+	if (proc_tree_keep == 2 && psnap &&
+	    (hit = bsearch(&key, psnap, (size_t)npsnap, sizeof *psnap,
+	                   psnap_cmp)))
+		return !strncmp(hit->comm, "codex", 5);
+#endif
+	(void)pid;
+	return 1;
+}
+
 /* The sessions dirs to search for Claudes at or below `root`, added to
 ** dirs[nd..max) once each: ours first, then each process's in the tree,
 ** which may run under its own CLAUDE_CONFIG_DIR or HOME
@@ -7770,7 +7792,7 @@ claude_dirs(long root, char (*dirs)[1100], int nd, int max, long *cx)
 
 	if (cx)
 		for (*cx = 0, i = 0; !*cx && i < n; i++)
-			if (proc_is_codex(tree[i]))
+			if (proc_maybe_codex(tree[i]) && proc_is_codex(tree[i]))
 				*cx = tree[i];
 	for (j = 0; j < nd && j < 16; j++)
 		if (stat(dirs[j], &st[j]) < 0)
@@ -7828,23 +7850,58 @@ struct crec_rows
 	int n;
 };
 
+static void
+crec_rows_join(struct crec_rows *m, struct crec *c, const char *body,
+               size_t len)
+{
+	int i, ok = -1;	/* procStart checked: -1 not yet */
+
+	for (i = 0; i < m->n; i++)
+		if (m->v[i].root > 0 &&
+		    (c->depth = proc_depth(c->pid, m->v[i].root)) >= 0 &&
+		    (!m->v[i].verify ||
+		     (ok < 0 ? (ok = crec_started(c, body, len)) != 0 : ok)))
+			crec_join(&m->v[i], c);
+}
+
 static int
 crec_visit_rows(const char *path, const char *body, size_t len, void *arg)
 {
-	struct crec_rows *m = arg;
-	int i;
-
 	struct crec c;
-	int ok = -1;	/* procStart checked: -1 not yet */
 
-	if (crec_parse(path, body, len, &c) < 0)
+	if (crec_parse(path, body, len, &c) == 0)
+		crec_rows_join(arg, &c, body, len);
+	return 0;
+}
+
+/* #892: our own sessions dir's records, read once before --ls-json's rows
+** fork (load_harness_names' pass) and parsed, with the body crec_started
+** reads; lsr_st the dir (st_ino 0: none). */
+struct lsrec
+{
+	struct crec c;
+	char *body;
+	size_t len;
+};
+static struct lsrec *lsr;
+static int nlsr;
+static struct stat lsr_st;
+
+static int
+lsr_visit(const char *path, const char *body, size_t len, void *arg)
+{
+	struct lsrec *g = realloc(lsr, (size_t)(nlsr + 1) * sizeof *lsr);
+
+	(void)load_harness_record(path, body, len, arg);
+	if (!g)
 		return 0;
-	for (i = 0; i < m->n; i++)
-		if (m->v[i].root > 0 &&
-		    (c.depth = proc_depth(c.pid, m->v[i].root)) >= 0 &&
-		    (!m->v[i].verify ||
-		     (ok < 0 ? (ok = crec_started(&c, body, len)) != 0 : ok)))
-			crec_join(&m->v[i], &c);
+	lsr = g;
+	if (crec_parse(path, body, len, &lsr[nlsr].c) == 0 &&
+	    (lsr[nlsr].body = malloc(len + 1)))
+	{
+		memcpy(lsr[nlsr].body, body, len + 1);
+		lsr[nlsr++].len = len;
+	}
 	return 0;
 }
 
@@ -26419,6 +26476,52 @@ xray_main(int argc, char **argv)
 
 /* ---- main ----------------------------------------------------------- */
 
+/* Row k's inputs (#892), read in the child that builds it: its master's
+** pid, pty size and clients (#099) by one MSG_CMD, rows/cols/clients or -1;
+** the Claude under its child (the root --stop joins from), procStart
+** verified (#079), from its tree's sessions dirs, ours as lsr holds it;
+** the shallowest Codex from claude_dirs' walk. */
+static void
+ls_prep(const struct slist *sl, int k, const struct crec_rows *cr,
+        long (*sz)[4], long *cxs)
+{
+	struct crec_rows one = { cr->v + k, 1 };
+	struct cmd_info ci;
+	struct stat st;
+	char d[16][1100], sp[1100];
+	int nd, i, j;
+
+	if (!cr->v)
+		return;
+	cr->v[k].verify = 1;
+	if (sz)
+		sz[k][0] = -1;
+	session_sock_path(sl->v[k], sp, sizeof sp);
+	if (cmd_query_f(sp, &ci, DCH_CMD_F_STAT | DCH_CMD_F_PASSIVE) != 0)
+		return;
+	if (sz && ci.stat)
+	{
+		sz[k][0] = ci.rows;
+		sz[k][1] = ci.cols;
+		sz[k][2] = ci.clients;
+		sz[k][3] = ci.passive;
+	}
+	if (ci.pid > 0 && strcmp(ci.state, "held") != 0)
+	{
+		cr->v[k].root = ci.pid;
+		nd = claude_dirs(ci.pid, d, 0, 16, cxs ? &cxs[k] : NULL);
+		for (i = 0; i < nd; i++)
+			if (lsr_st.st_ino && stat(d[i], &st) == 0 &&
+			    st.st_dev == lsr_st.st_dev && st.st_ino == lsr_st.st_ino)
+				for (j = 0; j < nlsr; j++)
+					crec_rows_join(&one, &lsr[j].c, lsr[j].body,
+					               lsr[j].len);
+			else
+				(void)visit_records_in(d[i], crec_visit_rows, &one);
+	}
+	cmd_info_free(&ci);
+}
+
 /* One --ls-json row (k: a comma before all but the first) to stdout. */
 static void
 ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
@@ -26704,7 +26807,7 @@ sd_merge(char *s, char *e)
 
 static void
 ls_rows(const struct slist *sl, const struct crec_rows *cr, long (*sz)[4],
-        const long *cxs, int hfd, const struct pkgrps *gs)
+        long *cxs, int hfd, const struct pkgrps *gs)
 {
 	struct ls_share *sh;
 	char **row = sl->n > 0 ? calloc((size_t)sl->n, sizeof *row) : NULL;
@@ -26749,6 +26852,7 @@ ls_rows(const struct slist *sl, const struct crec_rows *cr, long (*sz)[4],
 			       < sl->n)
 			{
 				fwrite(&k, sizeof k, 1, stdout);
+				ls_prep(sl, k, cr, sz, cxs);
 				ls_row(sl, k, cr, sz, cxs, hfd, gs);
 				putchar('\0');
 			}
@@ -26813,7 +26917,10 @@ ls_rows(const struct slist *sl, const struct crec_rows *cr, long (*sz)[4],
 		if (row && row[k])
 			fputs(row[k], stdout);
 		else
+		{
+			ls_prep(sl, k, cr, sz, cxs);
 			ls_row(sl, k, cr, sz, cxs, hfd, gs);
+		}
 	for (w = 0; w < nw; w++)
 		free(b[w]);
 	free(row);
@@ -28053,54 +28160,30 @@ main_run(int argc, char **argv)
 			return fn == -1 ? 0 : 1;
 		list_sessions(&sl);
 		load_aliases(&sl);
-		load_harness_names(&sl);
+		/* load_harness_names' pass, the records kept for the rows */
+		char od[1100];
+		long one;
+
+		if (sl.n && claude_sessions_dir(0, od, sizeof od) == 0)
+		{
+			if (stat(od, &lsr_st) < 0)
+				memset(&lsr_st, 0, sizeof lsr_st);
+			(void)visit_records_in(od, lsr_visit, &sl);
+		}
 		load_codex_names(&sl);
 		int k;
-		/* The Claude under each session's child (the root --stop
-		** joins from, by MSG_CMD), read live: every sessions dir once
-		** for all rows, procStart verified (#079). The rows share one
-		** process scan (proc_tree_keep), "shells" too. */
+		/* Each row's inputs, read in parallel with the rows (ls_prep).
+		** The rows share one process scan (proc_tree_keep), taken
+		** here before they fork, "shells" too. */
 		struct crec_rows cr = { calloc((size_t)sl.n + 1, sizeof *cr.v),
 		                        sl.n };
-		/* pty size and attached clients (#099), from the same MSG_CMD
-		** round trip; rows/cols/clients, or -1: the master can't say */
 		long (*sz)[4] = cr.v ? calloc((size_t)sl.n + 1, sizeof *sz)
 		                     : NULL;
-		/* the shallowest Codex under each child, from claude_dirs' walk */
 		long *cxs = cr.v ? calloc((size_t)sl.n + 1, sizeof *cxs) : NULL;
-		char cdirs[16][1100], sp[1100];
-		int nd = 0;
 
 		proc_tree_keep = 1;
 		sd_pass = 1;
-		for (k = 0; cr.v && k < sl.n; k++)
-		{
-			struct cmd_info ci;
-
-			cr.v[k].verify = 1;
-			if (sz)
-				sz[k][0] = -1;
-			session_sock_path(sl.v[k], sp, sizeof sp);
-			if (cmd_query_f(sp, &ci, DCH_CMD_F_STAT |
-			                DCH_CMD_F_PASSIVE) != 0)
-				continue;
-			if (sz && ci.stat)
-			{
-				sz[k][0] = ci.rows;
-				sz[k][1] = ci.cols;
-				sz[k][2] = ci.clients;
-				sz[k][3] = ci.passive;
-			}
-			if (ci.pid > 0 && strcmp(ci.state, "held") != 0)
-			{
-				cr.v[k].root = ci.pid;
-				nd = claude_dirs(ci.pid, cdirs, nd, 16,
-				                 cxs ? &cxs[k] : NULL);
-			}
-			cmd_info_free(&ci);
-		}
-		for (k = 0; cr.v && k < nd; k++)
-			(void)visit_records_in(cdirs[k], crec_visit_rows, &cr);
+		(void)proc_tree(1, &one, 1);
 		/* "cwd" (#115): the session's directory, from its own live
 		** history record */
 		char hdir[1024];
@@ -28153,6 +28236,9 @@ main_run(int argc, char **argv)
 		free(cr.v);
 		free(sz);
 		free(cxs);
+		while (nlsr > 0)
+			free(lsr[--nlsr].body);
+		free(lsr);
 		slist_free(&sl);
 		return 0;
 	}
