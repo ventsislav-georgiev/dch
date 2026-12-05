@@ -13837,9 +13837,9 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 	if (!want)
 		return va_pan_main(path, title, NULL, 0);
 	/* #889: only the panel lists an agent whose turn ended while its shells
-	** run; driven on an idle turn only, as captured */
-	if (pan && busy)
-		return va_say("busy", "Claude is mid-turn; try when idle"), -1;
+	** run; #890: the same path on a busy main (captured: only the mode row
+	** adds "esc to interrupt", gone while the footer is focused; no key
+	** reaches the turn) */
 	if (pan)
 		return va_pan_main(path, title, want, cut);
 	va_floor = -1;
