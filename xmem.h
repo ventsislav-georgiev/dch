@@ -27,11 +27,24 @@ struct xm_req
 	const struct stat *st;	/* its lookup's stat */
 	const char *cwd;	/* the session's, "" unknown */
 	const char *warn;	/* the header's warn (#321), NULL or "" none */
+	struct xm_bodies *bc;	/* #898: xm_print's bodies kept, NULL none */
 };
 
 /* The header, a {"memory":{…}} line per row, the done line. 0, or -1 a
 ** write failed. */
 int xm_print(FILE *f, const struct xm_req *q);
+
+/* #898: the memory files' bodies a print read, by path and the fstat they
+** were read under (device, inode, size, mtime, ctime): a print opens only a
+** file whose listing lstat is not that, and drops the ones it no longer
+** lists; dirty when it changed them since the last write. Raw words to f
+** (0, -1; clean after), back into an empty c from b (none of a bad one). */
+struct xm_bodies;
+struct xm_bodies *xm_bodies_new(void);
+void xm_bodies_free(struct xm_bodies *c);
+int xm_bodies_dirty(const struct xm_bodies *c);
+int xm_bodies_write(FILE *f, struct xm_bodies *c);
+void xm_bodies_read(struct xm_bodies *c, const char *b, size_t len);
 
 /* --follow --memory (#446): the touches kept as a follow's decoder passes
 ** its calls, so a print reads the directory and the files again but never
@@ -45,6 +58,8 @@ void xm_live_free(struct xm_live *l);
 void xm_live_attach(struct xm_live *l, struct xr_claude *d, uint64_t ino);
 /* moves when a touch is kept: the block may have changed */
 unsigned long xm_live_touched(const struct xm_live *l);
+/* #898: l's bodies (its own; NULL for none) */
+struct xm_bodies *xm_live_bodies(struct xm_live *l);
 /* xm_print's lines, the rows listed again now; l NULL: source none.
 ** partial 1: the transcript capped, said with rows only; 2: said always
 ** (more rows to come, #783) */

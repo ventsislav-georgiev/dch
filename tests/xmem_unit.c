@@ -362,7 +362,7 @@ static void
 t_many(void)
 {
 	char home[] = "/tmp/xmem_unit.XXXXXX", p[256], *buf = NULL, *l, *e;
-	struct xm_req q = { "claude", NULL, NULL, NULL, NULL, NULL };
+	struct xm_req q = { "claude", NULL, NULL, NULL, NULL, NULL, NULL };
 	size_t len = 0, rows = 0, mine = 0;
 	FILE *f;
 	double t;
@@ -421,6 +421,55 @@ t_many(void)
 	rmdir(home);
 }
 
+/* #898: the bodies kept, written and read back; a hit only under the
+** same stat; a cut file reads as none */
+static void
+t_bodies(void)
+{
+	struct xm_bodies *c = xm_bodies_new(), *r = xm_bodies_new(),
+	                 *z = xm_bodies_new();
+	struct stat st;
+	char *b = NULL, *got = NULL;
+	size_t n = 0, gn = 0;
+	FILE *f;
+
+	memset(&st, 0, sizeof st);
+	st.st_dev = 1;
+	st.st_ino = 2;
+	st.st_size = 5;
+	st.st_mode = S_IFREG | 0600;
+	xm_body_put(c, "/m/b.md", &st, "bbbbb", 5);
+	xm_body_put(c, "/m/a.md", &st, "aa\0aa", 5);
+	CHECK("bodies: dirty after a put", xm_bodies_dirty(c));
+	xm_bodies_done(c);
+	CHECK("bodies: a hit under the same stat",
+	      xm_body_get(c, "/m/a.md", &st, &got, &gn) && gn == 5 &&
+	      !memcmp(got, "aa\0aa", 5));
+	free(got);
+	got = NULL;
+	st.st_ino = 3;
+	CHECK("bodies: a miss under another inode",
+	      !xm_body_get(c, "/m/a.md", &st, &got, &gn) && !got);
+	st.st_ino = 2;
+	xm_bodies_done(c);	/* b.md not listed by this print: dropped */
+	f = open_memstream(&b, &n);
+	CHECK("bodies: written, clean after",
+	      f && xm_bodies_write(f, c) == 0 && fclose(f) == 0 &&
+	      !xm_bodies_dirty(c));
+	xm_bodies_read(r, b, n);
+	CHECK("bodies: read back: the listed one, not the dropped one",
+	      xm_body_get(r, "/m/a.md", &st, &got, &gn) && gn == 5 &&
+	      !xm_body_get(r, "/m/b.md", &st, &got, &gn));
+	free(got);
+	xm_bodies_read(z, b, n ? n - 1 : 0);
+	CHECK("bodies: a cut file reads as none",
+	      !xm_body_get(z, "/m/a.md", &st, &got, &gn));
+	free(b);
+	xm_bodies_free(c);
+	xm_bodies_free(r);
+	xm_bodies_free(z);
+}
+
 int
 main(void)
 {
@@ -429,6 +478,7 @@ main(void)
 	t_wrote();
 	t_many();
 	t_adv();
+	t_bodies();
 	printf("%s: %d failed\n", fails ? "FAIL" : "ok", fails);
 	return fails != 0;
 }

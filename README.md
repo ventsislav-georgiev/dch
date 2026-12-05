@@ -2714,7 +2714,20 @@ per file (`"cut":true` after `body` when it was cut), then
   memory file that is a symlink, or anything that is not a regular file has
   `body: null` and is never followed or read. An instruction file may be a
   symlink: one to a regular file is read through, `path` the link's own. 50000 rows at most (`dropped` counts the rest).
-  Nothing is written.
+  Nothing is written under the session's folders.
+- **Kept bodies (`<sock>.xray.mem`, #898).** A live Claude session's
+  memory bodies, as a one-shot or a `--follow` read them, are kept next to
+  its socket by path and the stat they were read under (device, inode,
+  size, mtime and ctime, to the nanosecond). The next answer still lists
+  the directory and lstats every file, but opens only one whose stat
+  moved; a file no longer listed drops out. A file added, removed or edited
+  (even to the same size and mtime) shows as with nothing kept: the block
+  is the same bytes. On 1241 memory files, a warm `--follow --tasks
+  --memory --schedules` start: about 190 ms of CPU before, about 90 ms
+  after. Same bounds as the saved read (64 MiB, 0600, only while the
+  socket is there, removed with the session); a `memory_command`'s answer
+  does not use it. `tests/xray_follow_dec_test.py` compares the block with
+  and without it.
 
 `--memory` goes with no other flag but `--json` (`dch: bad usage: --memory
 and --tasks`) and is a `--requests` request; `--follow` carries it, with or
@@ -3359,7 +3372,8 @@ the bytes past it: one snapshot, no `reset`, each block once (a configured
 first, #783). On an idle transcript past the 272 MiB window, with `--tasks
 --memory --schedules`: 6.6 s of CPU, 3 snapshots and 2 resets before;
 about 70 ms of CPU and 1 snapshot after with `--tasks --schedules`, about
-200 ms with `--memory` too (most of it listing the memory files). `<n>` is the blocks asked for (tasks 1, memory 2,
+200 ms with `--memory` too (most of it reading the memory files; about
+90 ms with the kept bodies, #898). `<n>` is the blocks asked for (tasks 1, memory 2,
 schedules 4), so follows that ask for other blocks keep their own. The key
 is this build, `HOME`, the read's limits, the blocks and the transcript's
 device and inode; the file also holds the offset reached and the FNV-1a of

@@ -45,6 +45,7 @@ struct xm_set
 	struct xm_row **byp;		/* the rows by path, while the scan runs */
 	unsigned long long seq;
 	struct xm_live *live;		/* --follow's: touches kept by path */
+	struct xm_bodies *bc;		/* #898: the bodies read, NULL none */
 };
 
 /* ---- the parsers --------------------------------------------------------- */
@@ -301,6 +302,250 @@ xm_read(int dfd, const char *name, size_t cap, size_t *len, struct stat *st,
 		*len = n;
 	}
 	return b;
+}
+
+/* ---- #898: the bodies read, by path and identity ------------------------- */
+
+struct xm_body
+{
+	char *path, *b;			/* b: the bytes xm_read gave, n of them */
+	size_t n;
+	uint64_t id[7];			/* dev, ino, size, mtime s ns, ctime s ns */
+	unsigned long gen;		/* the print that last listed it */
+};
+
+struct xm_bodies
+{
+	struct xm_body *v;
+	size_t n, cap, sorted;		/* [0, sorted) by path */
+	unsigned long gen;
+	int dirty;
+};
+
+static void
+xm_ident(const struct stat *st, uint64_t id[7])
+{
+#ifdef __APPLE__
+	const struct timespec *m = &st->st_mtimespec, *c = &st->st_ctimespec;
+#else
+	const struct timespec *m = &st->st_mtim, *c = &st->st_ctim;
+#endif
+	id[0] = (uint64_t)st->st_dev;
+	id[1] = (uint64_t)st->st_ino;
+	id[2] = (uint64_t)st->st_size;
+	id[3] = (uint64_t)m->tv_sec;
+	id[4] = (uint64_t)m->tv_nsec;
+	id[5] = (uint64_t)c->tv_sec;
+	id[6] = (uint64_t)c->tv_nsec;
+}
+
+static int
+xm_bodycmp(const void *k, const void *e)
+{
+	return strcmp(k, ((const struct xm_body *)e)->path);
+}
+
+static int
+xm_bodyord(const void *a, const void *b)
+{
+	return strcmp(((const struct xm_body *)a)->path,
+	              ((const struct xm_body *)b)->path);
+}
+
+struct xm_bodies *
+xm_bodies_new(void)
+{
+	return calloc(1, sizeof(struct xm_bodies));
+}
+
+void
+xm_bodies_free(struct xm_bodies *c)
+{
+	size_t k;
+
+	if (!c)
+		return;
+	for (k = 0; k < c->n; k++)
+	{
+		free(c->v[k].path);
+		free(c->v[k].b);
+	}
+	free(c->v);
+	free(c);
+}
+
+int
+xm_bodies_dirty(const struct xm_bodies *c)
+{
+	return c && c->dirty;
+}
+
+/* path's body when st (its listing's lstat, a regular file) is what it
+** was read under: a copy in *b, *n; 1, else 0 */
+static int
+xm_body_get(struct xm_bodies *c, const char *path, const struct stat *st,
+            char **b, size_t *n)
+{
+	struct xm_body *e;
+	uint64_t id[7];
+
+	if (!c || !(e = bsearch(path, c->v, c->sorted, sizeof *c->v, xm_bodycmp)))
+		return 0;
+	xm_ident(st, id);
+	if (memcmp(id, e->id, sizeof id))
+		return 0;
+	e->gen = c->gen;
+	if (!(*b = malloc(e->n + 1)))
+		return 0;
+	memcpy(*b, e->b, e->n);
+	(*b)[e->n] = '\0';
+	*n = e->n;
+	return 1;
+}
+
+/* path's body b, n just read under st, kept */
+static void
+xm_body_put(struct xm_bodies *c, const char *path, const struct stat *st,
+            const char *b, size_t n)
+{
+	struct xm_body *e, *v;
+	char *d;
+
+	if (!c || !(d = xm_dup(b, n)))
+		return;
+	if (!(e = bsearch(path, c->v, c->sorted, sizeof *c->v, xm_bodycmp)))
+	{
+		if (c->n == c->cap)
+		{
+			size_t cap = c->cap ? c->cap * 2 : 64;
+
+			if (!(v = realloc(c->v, cap * sizeof *v)))
+			{
+				free(d);
+				return;
+			}
+			c->v = v;
+			c->cap = cap;
+		}
+		e = &c->v[c->n];
+		if (!(e->path = strdup(path)))
+		{
+			free(d);
+			return;
+		}
+		c->n++;
+	}
+	else
+		free(e->b);
+	e->b = d;
+	e->n = n;
+	xm_ident(st, e->id);
+	e->gen = c->gen;
+	c->dirty = 1;
+}
+
+/* after a print: the bodies it did not list dropped, the rest by path */
+static void
+xm_bodies_done(struct xm_bodies *c)
+{
+	size_t k, j;
+
+	if (!c)
+		return;
+	for (k = j = 0; k < c->n; k++)
+		if (c->v[k].gen == c->gen)
+			c->v[j++] = c->v[k];
+		else
+		{
+			free(c->v[k].path);
+			free(c->v[k].b);
+			c->dirty = 1;
+		}
+	c->n = j;
+	if (c->sorted != c->n || c->dirty)
+		qsort(c->v, c->n, sizeof *c->v, xm_bodyord);
+	c->sorted = c->n;
+	c->gen++;
+}
+
+#define XM_BODIES_MAGIC "xmb1"
+
+int
+xm_bodies_write(FILE *f, struct xm_bodies *c)
+{
+	uint64_t h[2], m[2];
+	size_t k;
+
+	h[0] = XM_BODY + 1;
+	h[1] = c ? c->n : 0;
+	if (fwrite(XM_BODIES_MAGIC, 1, 4, f) != 4 || fwrite(h, sizeof h, 1, f) != 1)
+		return -1;
+	for (k = 0; c && k < c->n; k++)
+	{
+		m[0] = strlen(c->v[k].path);
+		m[1] = c->v[k].n;
+		if (fwrite(m, sizeof m, 1, f) != 1 ||
+		    fwrite(c->v[k].id, sizeof c->v[k].id, 1, f) != 1 ||
+		    fwrite(c->v[k].path, 1, m[0], f) != m[0] ||
+		    fwrite(c->v[k].b, 1, m[1], f) != m[1])
+			return -1;
+	}
+	if (c)
+		c->dirty = 0;
+	return 0;
+}
+
+void
+xm_bodies_read(struct xm_bodies *c, const char *b, size_t len)
+{
+	uint64_t h[2], m[2];
+	size_t at = 4 + sizeof h, k;
+	struct xm_body *e;
+
+	if (!c || c->n || len < at || memcmp(b, XM_BODIES_MAGIC, 4))
+		return;
+	memcpy(h, b + 4, sizeof h);
+	if (h[0] != XM_BODY + 1 || h[1] > (len - at) / (sizeof m + sizeof e->id) ||
+	    !h[1] || !(c->v = calloc((size_t)h[1], sizeof *c->v)))
+		return;
+	c->cap = (size_t)h[1];
+	for (k = 0; k < h[1]; k++)
+	{
+		e = &c->v[c->n];
+		if (len - at < sizeof m + sizeof e->id)
+			break;
+		memcpy(m, b + at, sizeof m);
+		memcpy(e->id, b + at + sizeof m, sizeof e->id);
+		at += sizeof m + sizeof e->id;
+		if (!m[0] || m[0] >= PATH_MAX || m[1] > XM_BODY + 1 ||
+		    m[0] + m[1] > len - at || memchr(b + at, '\0', (size_t)m[0]) ||
+		    !(e->path = xm_dup(b + at, (size_t)m[0])))
+			break;
+		if (!(e->b = xm_dup(b + at + m[0], (size_t)m[1])))
+		{
+			free(e->path);
+			break;
+		}
+		e->n = (size_t)m[1];
+		at += (size_t)(m[0] + m[1]);
+		c->n++;
+	}
+	/* a cut or bad file: nothing of it (the rows read their files) */
+	for (k = 1; k < c->n && at == len; k++)
+		if (strcmp(c->v[k - 1].path, c->v[k].path) >= 0)
+			at = 0;
+	if (at != len)
+	{
+		for (k = 0; k < c->n; k++)
+		{
+			free(c->v[k].path);
+			free(c->v[k].b);
+		}
+		free(c->v);
+		c->v = NULL;
+		c->n = c->cap = 0;
+	}
+	c->sorted = c->n;
 }
 
 /* MEMORY.md's links: a row each, its title and hook */
@@ -1058,11 +1303,21 @@ xm_row_line(FILE *f, struct xm_set *s, struct xm_row *r)
 	int stok = 0, cut = 0, k, rc;
 	FILE *m;
 
-	/* a file the listing saw as not regular is never opened */
-	if ((!r->stok || S_ISREG(r->st.st_mode)) && (r->instr || s->dfd >= 0))
+	/* a file the listing saw as not regular is never opened; #898: nor
+	** one whose body was read under the stat the listing saw */
+	if (!r->instr && r->stok && S_ISREG(r->st.st_mode) &&
+	    r->st.st_size <= XM_FILE &&
+	    xm_body_get(s->bc, r->path, &r->st, &b, &n))
+		;
+	else if ((!r->stok || S_ISREG(r->st.st_mode)) &&
+	         (r->instr || s->dfd >= 0))
+	{
 		b = xm_read(r->instr ? AT_FDCWD : s->dfd,
 		            r->instr ? r->path : strrchr(r->path, '/') + 1,
 		            XM_BODY + 1, &n, &st, &stok);
+		if (b && stok && !r->instr && S_ISREG(st.st_mode))
+			xm_body_put(s->bc, r->path, &st, b, n);
+	}
 	if (stok)
 	{
 		r->st = st;
@@ -1202,6 +1457,8 @@ xm_emit(FILE *f, struct xm_set *s, const struct xm_req *q, int partial)
 	if (rc == 0)
 		fprintf(f, "{\"done\":true,\"count\":%zu,\"dropped\":%zu}\n", cnt,
 		        s->n - cnt);
+	if (rc == 0)
+		xm_bodies_done(s->bc);
 	if (fflush(f) != 0 || ferror(f))
 		rc = -1;
 	return rc;
@@ -1234,6 +1491,7 @@ xm_print(FILE *f, const struct xm_req *q)
 
 	memset(&s, 0, sizeof s);
 	s.dfd = -1;
+	s.bc = q->bc;
 	xm_rows(&s, q);
 	if (s.n && q->path)
 		partial = xm_scan(&s, q);
@@ -1244,10 +1502,14 @@ xm_print(FILE *f, const struct xm_req *q)
 
 /* ---- --follow --memory (#446) -------------------------------------------- */
 
+/* mem 0 (#898): the instruction rows only, for the touches' match (a
+** path under the memory directory matches by its prefix); a print lists
+** the directory itself */
 static void
-xm_live_rows(struct xm_live *l)
+xm_live_rows(struct xm_live *l, int mem)
 {
-	struct xm_req q = { l->agent, l->cfg, l->path, NULL, l->cwd, NULL };
+	struct xm_req q = { l->agent, l->cfg, mem ? l->path : NULL, NULL, l->cwd,
+	                    NULL, NULL };
 
 	xm_clear(&l->s);
 	xm_rows(&l->s, &q);
@@ -1263,6 +1525,7 @@ xm_live_new(const struct xm_req *q)
 		return NULL;
 	l->s.dfd = -1;
 	l->s.live = l;
+	l->s.bc = xm_bodies_new();	/* none: every print reads its files */
 	if ((q->agent && !(l->agent = strdup(q->agent))) ||
 	    !(l->cfg = strdup(q->cfg ? q->cfg : "")) ||
 	    (q->path && !(l->path = strdup(q->path))) ||
@@ -1271,7 +1534,7 @@ xm_live_new(const struct xm_req *q)
 		xm_live_free(l);
 		return NULL;
 	}
-	xm_live_rows(l);
+	xm_live_rows(l, 0);
 	return l;
 }
 
@@ -1283,6 +1546,7 @@ xm_live_free(struct xm_live *l)
 	if (!l)
 		return;
 	xm_clear(&l->s);
+	xm_bodies_free(l->s.bc);
 	for (k = 0; k < l->tn; k++)
 		free(l->t[k].path);
 	free(l->t);
@@ -1362,6 +1626,12 @@ xm_live_read(struct xm_live *l, const char *b, size_t len)
 	return at;
 }
 
+struct xm_bodies *
+xm_live_bodies(struct xm_live *l)
+{
+	return l ? l->s.bc : NULL;
+}
+
 unsigned long
 xm_live_touched(const struct xm_live *l)
 {
@@ -1377,7 +1647,8 @@ xm_tchpath(const void *k, const void *e)
 int
 xm_live_print(FILE *f, struct xm_live *l, int partial, const char *warn)
 {
-	struct xm_req q = { l ? l->agent : NULL, "", NULL, NULL, "", warn };
+	struct xm_req q = { l ? l->agent : NULL, "", NULL, NULL, "", warn,
+	                     NULL };
 	const struct xm_tch *h;
 	struct xm_set none;
 	size_t k;
@@ -1389,7 +1660,7 @@ xm_live_print(FILE *f, struct xm_live *l, int partial, const char *warn)
 		none.dfd = -1;
 		return xm_emit(f, &none, &q, partial > 1);
 	}
-	xm_live_rows(l);
+	xm_live_rows(l, 1);
 	for (k = 0; k < l->s.n; k++)
 		if (l->tn && (h = bsearch(l->s.v[k].path, l->t, l->tn, sizeof *l->t,
 		                          xm_tchpath)))

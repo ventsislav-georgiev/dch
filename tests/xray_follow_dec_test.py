@@ -12,6 +12,9 @@ transcript.
   - an appended transcript resumes: the warm snapshot is a cold follow's
   - a transcript truncated in place, or a garbage state: read cold
   - the state goes with its session (dch -k)
+  - #898: the memory bodies kept as <sock>.xray.mem: a hit, a file edited
+    (same size and mtime), added and removed, a garbage file, a follow
+    start: the block the same bytes as with none kept
 
 Run:  python3 tests/xray_follow_dec_test.py   (uses ./dch)
 """
@@ -250,10 +253,110 @@ def test_dec():
           not os.path.exists(sock(n) + ".xray.dec.4"))
 
 
+def oneshot(n):
+    return dch("--xray", n, "--memory", "--json").stdout
+
+
+def mem_block(n):
+    """a follow start's memory block, its lines as sent"""
+    fl = Follow(n, env=CAPS, extra=FLAGS)
+    try:
+        wait_for(lambda: fl.objs() and blocks_done(fl), 15)
+        return [strip(o) for o in unit(fl.objs(), 0)[1].get("memory", [])]
+    finally:
+        fl.stop()
+
+
+def test_bodies():
+    """#898: the memory files' bodies kept as <sock>.xray.mem: a one-shot
+    or a follow start reads only files whose lstat moved, its block the
+    same bytes as with no file kept"""
+    n = "xr-mb"
+    path, proj = ss.spawn(n, "projmb")
+    if not path:
+        check("bodies: the fake's session record", False)
+        return
+    md = os.path.join(os.path.dirname(path), "memory")
+    mp = sock(n) + ".xray.mem"
+    os.makedirs(md, exist_ok=True)
+    with open(os.path.join(md, "MEMORY.md"), "w") as f:
+        f.write("- [Note 0](n0.md) \u2014 hook 0\n")
+    for k in range(8):
+        with open(os.path.join(md, "n%d.md" % k), "w") as f:
+            f.write("---\nname: n%d\ndescription: note %d\n---\nbody %d\n"
+                    % (k, k, k))
+    ss.put(path, body(proj, path, 0, 10))
+
+    def same(what, marker=None):
+        """the block with the kept bodies, then with none kept"""
+        a = oneshot(n)
+        if os.path.lexists(mp):
+            os.unlink(mp)
+        b = oneshot(n)
+        check("bodies: %s: the same bytes as with none kept" % what,
+              a == b and a.count('{"memory":') >= 8 and
+              (marker is None or marker in a),
+              (len(a), len(b)))
+
+    a0 = oneshot(n)
+    check("bodies: a one-shot keeps them (0600)",
+          os.path.exists(mp) and
+          stat.S_IMODE(os.lstat(mp).st_mode) == 0o600, os.listdir(
+              os.path.dirname(mp)))
+    m0 = os.stat(mp).st_mtime_ns if os.path.exists(mp) else 0
+    time.sleep(0.05)
+    a1 = oneshot(n)
+    check("bodies: a hit: the same bytes, the file not written again",
+          a1 == a0 and os.path.exists(mp) and os.stat(mp).st_mtime_ns == m0,
+          (len(a0), len(a1)))
+    # edited in place, same size, its mtime put back: the ctime moves
+    p3 = os.path.join(md, "n3.md")
+    st = os.stat(p3)
+    with open(p3, "r+") as f:
+        f.write("---\nname: E3")
+    os.utime(p3, ns=(st.st_atime_ns, st.st_mtime_ns))
+    same("a file edited (same size and mtime)", "E3")
+    oneshot(n)
+    with open(os.path.join(md, "n9.md"), "w") as f:
+        f.write("---\nname: added9\n---\nnew\n")
+    same("a file added", "added9")
+    oneshot(n)
+    os.unlink(os.path.join(md, "n5.md"))
+    same("a file removed")
+    check("bodies: a removed file is gone from the block",
+          "n5.md" not in oneshot(n))
+    with open(mp, "wb") as f:
+        f.write(b"xmb1" + os.urandom(4096))
+    same("a garbage file")
+    # a follow start: kept (the one-shot's) and none kept, each from the
+    # saved decode (a cold follow's first snapshot is capped: partial)
+    dp = sock(n) + ".xray.dec.7"
+    cold(n, dp, "bodies").stop()
+    wait_for(lambda: os.path.exists(dp), 5)
+    oneshot(n)
+    warm = mem_block(n)
+    if os.path.lexists(mp):
+        os.unlink(mp)
+    cold_ = mem_block(n)
+    check("bodies: a follow start's block is the same with and without",
+          warm == cold_ and len(warm) >= 9, (len(warm), len(cold_)))
+    with open(os.path.join(md, "n2.md"), "a") as f:
+        f.write("more\n")
+    warm = mem_block(n)
+    if os.path.lexists(mp):
+        os.unlink(mp)
+    check("bodies: a follow start after an edit: the same as none kept",
+          warm == mem_block(n) and "more" in "".join(warm), len(warm))
+    dch("-k", n)
+    wait_for(lambda: not os.path.exists(sock(n)), 10)
+    check("bodies: gone with the session", not os.path.exists(mp))
+
+
 def main():
     print("xray_follow_dec_test: %s" % DCH)
     try:
         test_dec()
+        test_bodies()
     finally:
         kill_all()
         shutil.rmtree(T, ignore_errors=True)

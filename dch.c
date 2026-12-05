@@ -3215,7 +3215,8 @@ end_session(const char *name, const char *mark)
 	** ended session); #859: the saved schedules decode. */
 	static const char *const more[] = { ".title", ".ver", ".allowed",
 	                                    ".memdir", ".questions.refresh",
-	                                    ".schedules.state", ".xray.state" };
+	                                    ".schedules.state", ".xray.state",
+	                                    ".xray.mem" };
 	for (size_t mi = 0; mi < sizeof more / sizeof more[0]; mi++)
 		if (snprintf(side, sizeof side, "%s/%s.sock%s", sock_dir, name,
 		             more[mi]) > 0)
@@ -19505,6 +19506,41 @@ xr_side_stream(const char *sock, const char *suffix,
 	return 0;
 }
 
+/* #898: the memory block's bodies (xm_bodies) as <sock>.xray.mem: loaded
+** into an empty c, saved when a print changed them */
+static void
+xr_mem_load(const char *sock, struct xm_bodies *c)
+{
+	size_t n;
+	char *b;
+
+	if (c && (b = xr_side_slurp(sock, ".xray.mem", &n)))
+	{
+		xm_bodies_read(c, b, n);
+		free(b);
+	}
+}
+
+struct xr_mem_w
+{
+	struct xm_bodies *c;
+};
+
+static int
+xr_mem_wr(FILE *f, const void *ctx)
+{
+	return xm_bodies_write(f, ((const struct xr_mem_w *)ctx)->c);
+}
+
+static void
+xr_mem_save(const char *sock, struct xm_bodies *c)
+{
+	struct xr_mem_w w = { c };
+
+	if (xm_bodies_dirty(c))
+		(void)xr_side_stream(sock, ".xray.mem", xr_mem_wr, &w);
+}
+
 struct xres_w
 {
 	const char *key, *label;
@@ -22483,7 +22519,14 @@ xr_memory(const struct xr_target *t)
 	           q.agent ? q.agent : "", sid, warn, sizeof warn, &rc))
 		return rc;
 	q.warn = warn;
-	return xr_out_exit(xm_print(stdout, &q) == 0);
+	/* #898: a live session's bodies read before */
+	if (t->kind != XR_ENDED && (q.bc = xm_bodies_new()))
+		xr_mem_load(t->sock, q.bc);
+	rc = xm_print(stdout, &q) == 0;
+	if (q.bc)
+		xr_mem_save(t->sock, q.bc);
+	xm_bodies_free(q.bc);
+	return xr_out_exit(rc);
 }
 
 /* --clear: MSG_RING_CLEAR to a live master; never the pty. The header and
@@ -23508,6 +23551,8 @@ xf_blk_text(struct xf *f, int b)
 		(void)xm_live_print(m, f->cl ? f->cl->xm : NULL,
 		                    wait ? 2 : capped,
 		                    f->warn[1]);
+		if (f->cl)
+			xr_mem_save(f->t->sock, xm_live_bodies(f->cl->xm));	/* #898 */
 		f->mtouched = xm_live_touched(f->cl ? f->cl->xm : NULL);
 	}
 	else
@@ -23823,6 +23868,7 @@ xf_cl_sinks(const struct xf *f, const struct xf_cl *s, struct xr_claude *d,
 	q.cwd = f->cwd;
 	if (!(*xm = xm_live_new(&q)))
 		return -1;
+	xr_mem_load(f->t->sock, xm_live_bodies(*xm));	/* #898 */
 	if (d)
 		xm_live_attach(*xm, d, s->ino);
 	return 0;
@@ -24021,7 +24067,10 @@ xf_dec_load(const struct xf *f, struct xf_cl *s, const struct stat *st,
 		q.path = s->path;
 		q.cwd = f->cwd;
 		if ((xm = xm_live_new(&q)))
+		{
 			m = xm_live_read(xm, b + at, n - at);
+			xr_mem_load(f->t->sock, xm_live_bodies(xm));	/* #898 */
+		}
 	}
 	else if (at)	/* no memory block: none saved (the key says) */
 		m = 3 * sizeof(uint64_t);
