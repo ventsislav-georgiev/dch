@@ -8554,6 +8554,7 @@ shell_eval(char **v, int *ev)
 		len += strlen(v[k]) + 1;
 	if (!(j = malloc(len + 1)))
 		return NULL;
+	*j = '\0';	/* an empty argv (a zombie's /proc cmdline): "" */
 	for (s = j, k = 0; v[k]; k++)
 		s += sprintf(s, "%s%s", k ? " " : "", v[k]);
 	if ((s = strstr(j, "eval '")))
