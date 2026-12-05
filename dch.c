@@ -19403,6 +19403,14 @@ xr_resolve(const char *n, struct hrec **rp, int *np, int clear,
 ** saved over it. One file per session, at most XR_XRES_MAX, unlinked with
 ** the session's other sidecars. */
 #define XR_XRES_MAX	(64 << 20)
+/* #901: "this build" in the keys here and xd_key's is the decoder's: the
+** Makefile's cksum of the sources that shape the saved bytes (XR_SRC
+** there), not DCH_VERSION, so a release that leaves them alone keeps every
+** saved read and decode. A compile without it (the fuzz and analyzer
+** ones) keys on the release, as before #901. */
+#ifndef XR_SRC_HASH
+#define XR_SRC_HASH	DCH_VERSION
+#endif
 static int xr_sst_head(int fd, uint64_t upto, uint64_t *hl, uint64_t *hh);
 
 static int
@@ -19419,7 +19427,7 @@ xr_xres_key(int fd, const struct stat *st, char *k, size_t cap)
 	if (xr_sst_head(fd, (uint64_t)st->st_size, &hl, &hh))
 		return -1;
 	return snprintf(k, cap, "%s|%s|%llu,%llu,%zu,%zu,%zu|%lld.%09ld|"
-	                "%llu,%llu,%llu|%llu,%llu", DCH_VERSION, h ? h : "",
+	                "%llu,%llu,%llu|%llu,%llu", XR_SRC_HASH, h ? h : "",
 	                (unsigned long long)xr_lim.head,
 	                (unsigned long long)xr_lim.tail, xr_lim.chunk,
 	                xr_lim.line, xr_lim.out, (long long)mt->tv_sec,
@@ -19549,6 +19557,191 @@ xr_side_stream(const char *sock, const char *suffix,
 
 	return snprintf(p, sizeof p, "%s%s", sock, suffix) >= (int)sizeof p
 	       ? -1 : xr_file_stream(p, sock, wr, ctx);
+}
+
+/* ---- #899: the saved decode (#896's <sock>.xray.dec.<m>), the one-shot's
+** and the follow's alike: m the blocks its sinks serve (tasks 1, memory 2,
+** schedules 4). A one-shot that reads whole reads with every sink and
+** saves XD_ALL, so the next follow, whatever its blocks, starts from it;
+** a one-shot that misses its .xray.state resumes from it. The key: this
+** build, HOME, the read's limits, m, the config dir and cwd (the memory
+** sink's rows), the transcript's device and inode; the file holds the
+** offset and xr_sst_head's FNV-1a of the first 4 KiB and of the 4 KiB
+** before it: an append resumes, a rewrite or a truncate reads whole. */
+#define XD_ALL 7
+
+struct xd
+{
+	struct xr_claude *d;
+	struct xr_index *ix;
+	struct xr_tasks *tk;
+	struct xr_scheds *sc;
+	struct xm_live *xm;
+};
+
+static int
+xd_key(int m, const char *cfg, const char *cwd, const struct stat *st,
+       char *k, size_t cap)
+{
+	const char *h = getenv("HOME");
+
+	return snprintf(k, cap, "%s|%s|%llu,%llu,%zu,%zu,%zu|%d%d%d|%llu,%llu|"
+	                "%s|%s", XR_SRC_HASH, h ? h : "",
+	                (unsigned long long)xr_lim.head,
+	                (unsigned long long)xr_lim.tail, xr_lim.chunk,
+	                xr_lim.line, xr_lim.out, m & 1, (m >> 1) & 1,
+	                (m >> 2) & 1, (unsigned long long)st->st_dev,
+	                (unsigned long long)st->st_ino, cfg, cwd) >= (int)cap
+	       ? -1 : 0;
+}
+
+struct xd_w
+{
+	const char *key;
+	uint64_t pre[XR_DEC_PRE];
+	const struct xd *x;
+};
+
+static uint64_t
+xd_mtime(const struct stat *st)
+{
+#ifdef __APPLE__
+	const struct timespec *mt = &st->st_mtimespec;
+#else
+	const struct timespec *mt = &st->st_mtim;
+#endif
+	return (uint64_t)mt->tv_sec * 1000000000ull + (uint64_t)mt->tv_nsec;
+}
+
+static int
+xd_wr(FILE *f, const void *ctx)
+{
+	const struct xd_w *w = ctx;
+	const struct xd *x = w->x;
+
+	if (xr_dec_write(f, w->key, w->pre, x->d, x->ix, x->tk, x->sc) ||
+	    xm_live_write(f, x->xm))
+		return -1;
+	return fwrite("end.", 1, 4, f) == 4 ? 0 : -1;
+}
+
+/* x, fd read whole from byte 0, saved as sock's set m under key: the
+** offset saved at, else 0 */
+static uint64_t
+xd_save(const char *sock, int m, const char *key, int fd, const struct xd *x)
+{
+	struct xd_w w;
+	struct stat st;
+	char sfx[16];
+
+	if (fstat(fd, &st) != 0 ||
+	    (w.pre[0] = xr_claude_next(x->d)) > (uint64_t)st.st_size ||
+	    xr_sst_head(fd, w.pre[0], &w.pre[1], &w.pre[2]))
+		return 0;
+	w.pre[3] = (uint64_t)st.st_size;
+	w.pre[4] = xd_mtime(&st);
+	snprintf(sfx, sizeof sfx, ".xray.dec.%d", m & XD_ALL);
+	w.key = key;
+	w.x = x;
+	return xr_side_stream(sock, sfx, xd_wr, &w) == 0 ? w.pre[0] : 0;
+}
+
+static void
+xd_free(struct xd *x)
+{
+	xr_claude_free(x->d);
+	xr_index_free(x->ix);
+	xr_tasks_free(x->tk);
+	xr_scheds_free(x->sc);
+	xm_live_free(x->xm);
+	memset(x, 0, sizeof *x);
+}
+
+/* sock's set m under key into x (empty), its sinks attached (the memory
+** one's rows by q), then fd's bytes past it to size: 0 with *at the saved
+** offset, else -1 (x empty). The file at the save: the same size with
+** another mtime is a rewrite in place (#891's rule), so read whole;
+** larger, an append. The head is checked first: a decode for other bytes
+** is never read whole nor unpacked. */
+static int
+xd_load(const char *sock, int m, const char *key, int fd, uint64_t size,
+        uint64_t ino, const struct xm_req *q, struct xd *x, uint64_t *at)
+{
+	char p[1100], *b;
+	struct xr_sink k;
+	struct stat fs;
+	uint64_t pre[XR_DEC_PRE], hl, hh;
+	size_t n, u = 0, w = 0;
+
+	if (snprintf(p, sizeof p, "%s.xray.dec.%d", sock, m & XD_ALL) >=
+	    (int)sizeof p || fstat(fd, &fs) != 0 ||
+	    !(b = xr_file_slurp(p, 16384, &n)))
+		return -1;
+	u = xr_dec_pre(b, n, key, pre) == 0 && pre[0] <= size &&
+	    ((uint64_t)fs.st_size == pre[3] ? xd_mtime(&fs) == pre[4]
+	                                    : (uint64_t)fs.st_size > pre[3]) &&
+	    xr_sst_head(fd, pre[0], &hl, &hh) == 0 && hl == pre[1] &&
+	    hh == pre[2];
+	free(b);
+	if (!u || !(b = xr_file_slurp(p, 0, &n)))
+		return -1;
+	u = 0;
+	if ((x->ix = xr_index_new()))
+		u = xr_dec_unpack(b, n, key, pre, &x->d, x->ix, &x->tk, &x->sc);
+	if (u && (m & 2) && (x->xm = xm_live_new(q)))
+		w = xm_live_read(x->xm, b + u, n - u);
+	else if (u && !(m & 2))	/* no memory block: none saved (the key) */
+		w = 3 * sizeof(uint64_t);
+	if (!u || !w || n - u - w != 4 || memcmp(b + u + w, "end.", 4) ||
+	    !x->tk != !(m & 1) || !x->sc != !(m & 4) ||
+	    pre[0] != xr_claude_next(x->d) || pre[0] > size ||
+	    xr_sst_head(fd, pre[0], &hl, &hh) || hl != pre[1] || hh != pre[2])
+	{
+		free(b);
+		xd_free(x);
+		return -1;
+	}
+	free(b);
+	xr_index_sink(x->ix, &k);
+	xr_claude_refs(x->d, &k, ino, NULL, NULL);
+	if (x->tk)
+		xr_claude_tasks(x->d, x->tk, ino);
+	if (x->sc)
+		xr_claude_scheds(x->d, x->sc, ino);
+	if (x->xm)
+		xm_live_attach(x->xm, x->d, ino);
+	if (xr_claude_tail(x->d, fd, pre[0], size) != 0)
+	{
+		xd_free(x);
+		return -1;
+	}
+	*at = pre[0];
+	return 0;
+}
+
+/* x's sinks past m's blocks dropped (a decode of more blocks serves a
+** follow of fewer) */
+static void
+xd_keep(struct xd *x, int m, uint64_t ino)
+{
+	if (!(m & 1) && x->tk)
+	{
+		xr_claude_tasks(x->d, NULL, ino);
+		xr_tasks_free(x->tk);
+		x->tk = NULL;
+	}
+	if (!(m & 4) && x->sc)
+	{
+		xr_claude_scheds(x->d, NULL, ino);
+		xr_scheds_free(x->sc);
+		x->sc = NULL;
+	}
+	if (!(m & 2) && x->xm)
+	{
+		xr_claude_calls(x->d, NULL, NULL, ino);
+		xm_live_free(x->xm);
+		x->xm = NULL;
+	}
 }
 
 /* #898: the memory block's bodies (xm_bodies) as <sock>.xray.mem: loaded
@@ -19764,10 +19957,18 @@ xr_claude_answer(const char *cfg, const char *sid, struct xr_answer *a,
                  const char *sock)
 {
 	char path[2048], home[1400], key[4200], sp[PATH_MAX + 32];
+	char dk[4400], cwd[PATH_MAX];
 	struct xr_claude *d;
 	struct stat st;
-	int fd, capped = 0, rc, kn, sr, save = 0;
+	struct xd x;
+	struct xm_req q;
+	uint64_t at;
+	int fd, capped = 0, rc, kn, sr, save = 0, dec;
 	struct xr_index *refs = refsp ? *refsp : NULL;
+
+	/* #899: the session's cwd as its follow's (the memory sink's rows) */
+	snprintf(cwd, sizeof cwd, "%s", label);
+	memset(&x, 0, sizeof x);
 
 	if (!cfg[0])
 	{
@@ -19809,19 +20010,52 @@ xr_claude_answer(const char *cfg, const char *sid, struct xr_answer *a,
 			goto done;
 		}
 	}
-	if (!(d = xr_claude_new()))
+	/* #899: a live one's whole read (not past the range) is the saved
+	** decode's: resumed from it, else read with every sink, and saved */
+	memset(&q, 0, sizeof q);
+	q.agent = "claude";
+	q.cfg = cfg;
+	q.path = path;
+	q.cwd = cwd;
+	dec = sock && refs && (uint64_t)st.st_size <= xr_lim.head + xr_lim.tail &&
+	      xd_key(XD_ALL, cfg, cwd, &st, dk, sizeof dk) == 0;
+	if (dec && xd_load(sock, XD_ALL, dk, fd, (uint64_t)st.st_size,
+	                   (uint64_t)st.st_ino, &q, &x, &at) == 0)
 	{
-		close(fd);
-		return -2;
+		xr_index_free(refs);	/* the decode's index is the answer's */
+		*refsp = refs = x.ix;
+		d = x.d;
+		rc = 0;
 	}
-	if (refs)
+	else
 	{
-		struct xr_sink k;
+		if (!(d = xr_claude_new()))
+		{
+			close(fd);
+			return -2;
+		}
+		if (refs)
+		{
+			struct xr_sink k;
 
-		xr_index_sink(refs, &k);
-		xr_claude_refs(d, &k, (uint64_t)st.st_ino, NULL, NULL);
+			xr_index_sink(refs, &k);
+			xr_claude_refs(d, &k, (uint64_t)st.st_ino, NULL, NULL);
+		}
+		x.d = d;
+		x.ix = refs;
+		if (dec && ((x.tk = xr_tasks_new()), (x.sc = xr_scheds_new()),
+		            (x.xm = xm_live_new(&q))) && x.tk && x.sc)
+		{
+			xr_claude_tasks(d, x.tk, (uint64_t)st.st_ino);
+			xr_claude_scheds(d, x.sc, (uint64_t)st.st_ino);
+			xm_live_attach(x.xm, d, (uint64_t)st.st_ino);
+		}
+		else
+			dec = 0;
+		rc = xr_claude_read(d, fd, (uint64_t)st.st_size, &capped);
 	}
-	rc = xr_claude_read(d, fd, (uint64_t)st.st_size, &capped);
+	if (rc == 0 && dec && !capped)
+		(void)xd_save(sock, XD_ALL, dk, fd, &x);
 	xr_claude_end(d, (uint64_t)st.st_ino, ch);
 	if (xr_claude_cwd(d)[0])
 		snprintf(label, labelsz, "%s", xr_claude_cwd(d));
@@ -19843,6 +20077,9 @@ xr_claude_answer(const char *cfg, const char *sid, struct xr_answer *a,
 	}
 	close(fd);
 	xr_claude_free(d);
+	xr_tasks_free(x.tk);
+	xr_scheds_free(x.sc);
+	xm_live_free(x.xm);
 	if (rc < 0)
 	{
 		xr_chapters_free(ch);
@@ -23724,8 +23961,6 @@ xf_blk_text(struct xf *f, int b)
 	size_t n = 0;
 	FILE *m;
 	int capped = f->cl && f->cl->capped;
-	/* #783: the built-in block stands in until the command first answers */
-	int wait = b < 2 && f->cmd[b] && !f->ran[b];
 
 	if (f->cmdout[b])
 		return strdup(f->cmdout[b]);
@@ -23748,8 +23983,7 @@ xf_blk_text(struct xf *f, int b)
 	}
 	else if (b)
 	{
-		(void)xm_live_print(m, f->cl ? f->cl->xm : NULL,
-		                    wait ? 2 : capped,
+		(void)xm_live_print(m, f->cl ? f->cl->xm : NULL, capped,
 		                    f->warn[1]);
 		if (f->cl)
 			xr_mem_save(f->t->sock, xm_live_bodies(f->cl->xm));	/* #898 */
@@ -23757,7 +23991,7 @@ xf_blk_text(struct xf *f, int b)
 	}
 	else
 		(void)xr_tasks_print(m, f->cl ? f->cl->tk : NULL, f->t->name,
-		                     f->sid, capped || wait, f->warn[0], "tasks");
+		                     f->sid, capped, f->warn[0], "tasks");
 	if (fclose(m) != 0)
 	{
 		free(t);
@@ -23905,11 +24139,16 @@ out:
 static int
 xf_blk(struct xf *f, int b, int all)
 {
-	char *now = xf_blk_text(f, b), *old = f->blk[b];
+	char *now, *old = f->blk[b];
 	size_t h;
 	int d = 0;
 
-	if (!now)
+	/* #900: a command set and not yet answered: no block (no built-in
+	** stand-in, #783 dropped); its first answer, or the built-in list
+	** with its warn when it failed (#2268), comes whole */
+	if (b < 2 && f->cmd[b] && !f->ran[b])
+		return 0;
+	if (!(now = xf_blk_text(f, b)))
 	{
 		f->rc = xr_failed();
 		return 1;
@@ -24174,145 +24413,76 @@ xf_cl_sst_save(const struct xf *f, struct xf_cl *s)
 ** follows that ask for other blocks do not replace each other's. */
 #define XF_DEC_EVERY (8ull << 20)
 
-static const char *
-xf_dec_side(const struct xf *f, char *b, size_t cap)
+static int
+xf_dec_set(const struct xf *f)
 {
-	int m = (f->tasks ? 1 : 0) + (f->memory ? 2 : 0) + (f->schedules ? 4 : 0);
-
-	snprintf(b, cap, ".xray.dec.%c", (char)('0' + m));
-	return b;
+	return (f->tasks ? 1 : 0) | (f->memory ? 2 : 0) | (f->schedules ? 4 : 0);
 }
 
-static int
-xf_dec_key(const struct xf *f, const struct stat *st, char *k, size_t cap)
+/* s's memory sink's request: its rows (#899: the decode key holds cfg and
+** cwd, so a one-shot's read serves only the same rows) */
+static void
+xf_dec_q(const struct xf *f, const struct xf_cl *s, struct xm_req *q)
 {
-	const char *h = getenv("HOME");
-
-	return snprintf(k, cap, "%s|%s|%llu,%llu,%zu,%zu,%zu|%d%d%d|%llu,%llu",
-	                DCH_VERSION, h ? h : "",
-	                (unsigned long long)xr_lim.head,
-	                (unsigned long long)xr_lim.tail, xr_lim.chunk,
-	                xr_lim.line, xr_lim.out, !!f->tasks, !!f->memory,
-	                !!f->schedules, (unsigned long long)st->st_dev,
-	                (unsigned long long)st->st_ino) >= (int)cap ? -1 : 0;
-}
-
-struct xf_dec_w
-{
-	const char *key;
-	uint64_t pre[3];
-	const struct xf_cl *s;
-};
-
-static int
-xf_dec_wr(FILE *f, const void *ctx)
-{
-	const struct xf_dec_w *w = ctx;
-	const struct xf_cl *s = w->s;
-
-	if (xr_dec_write(f, w->key, w->pre, s->d, s->ix, s->tk, s->sc) ||
-	    xm_live_write(f, s->xm))
-		return -1;
-	return fwrite("end.", 1, 4, f) == 4 ? 0 : -1;
+	memset(q, 0, sizeof *q);
+	q->agent = "claude";
+	q->cfg = s->cfg;
+	q->path = s->path;
+	q->cwd = f->cwd;
 }
 
 /* s's d, read whole from byte 0 (no load running), saved */
 static void
 xf_dec_save(const struct xf *f, struct xf_cl *s)
 {
-	struct xf_dec_w w;
+	struct xd x = { s->d, s->ix, s->tk, s->sc, s->xm };
 	struct stat st;
-	char key[2048], sfx[16];
+	char key[4400];
+	uint64_t at;
+	int m = xf_dec_set(f);
 
 	if (s->cx || s->fd < 0 || !s->d || s->capped || s->ld || s->d2 ||
-	    fstat(s->fd, &st) != 0 || xf_dec_key(f, &st, key, sizeof key) ||
-	    (w.pre[0] = xr_claude_next(s->d)) > (uint64_t)st.st_size ||
-	    xr_sst_head(s->fd, w.pre[0], &w.pre[1], &w.pre[2]))
+	    fstat(s->fd, &st) != 0 ||
+	    xd_key(m, s->cfg, f->cwd, &st, key, sizeof key))
 		return;
-	w.key = key;
-	w.s = s;
-	if (xr_side_stream(f->t->sock, xf_dec_side(f, sfx, sizeof sfx),
-	                   xf_dec_wr, &w) == 0)
-		s->decat = w.pre[0];
+	if ((at = xd_save(f->t->sock, m, key, s->fd, &x)))
+		s->decat = at;
 }
 
-/* s's d, index and sinks from <sock>.xray.dec, then the bytes past it to
-** size: 0, else -1 (s as it came) */
+/* s's d, index and sinks from <sock>.xray.dec.<its blocks>, else (#899)
+** from the every-block one (a one-shot's) with the blocks it does not ask
+** for dropped; then the bytes past it to size: 0, else -1 (s as it came) */
 static int
 xf_dec_load(const struct xf *f, struct xf_cl *s, const struct stat *st,
             uint64_t size)
 {
-	char key[2048], sfx[16], *b;
-	struct xr_claude *d = NULL;
-	struct xr_index *ix = NULL;
-	struct xr_tasks *tk = NULL;
-	struct xr_scheds *sc = NULL;
-	struct xm_live *xm = NULL;
-	struct xr_sink k;
+	struct xd x;
 	struct xm_req q;
-	uint64_t pre[3], hl, hh;
-	size_t n, at = 0, m = 0;
+	char key[4400];
+	uint64_t at;
+	int m = xf_dec_set(f);
 
-	if (s->cx || s->fd < 0 || s->d || xf_dec_key(f, st, key, sizeof key) ||
-	    !(b = xr_side_slurp(f->t->sock, xf_dec_side(f, sfx, sizeof sfx),
-	                        &n)))
+	memset(&x, 0, sizeof x);
+	if (s->cx || s->fd < 0 || s->d)
 		return -1;
-	if ((ix = xr_index_new()))
-		at = xr_dec_unpack(b, n, key, pre, &d, ix, &tk, &sc);
-	if (at && f->memory)
-	{
-		memset(&q, 0, sizeof q);
-		q.agent = "claude";
-		q.cfg = s->cfg;
-		q.path = s->path;
-		q.cwd = f->cwd;
-		if ((xm = xm_live_new(&q)))
-		{
-			m = xm_live_read(xm, b + at, n - at);
-			xr_mem_load(f->t->sock, xm_live_bodies(xm));	/* #898 */
-		}
-	}
-	else if (at)	/* no memory block: none saved (the key says) */
-		m = 3 * sizeof(uint64_t);
-	if (!at || !m || n - at - m != 4 || memcmp(b + at + m, "end.", 4) ||
-	    !tk != !f->tasks || !sc != !f->schedules ||
-	    pre[0] != xr_claude_next(d) || pre[0] > size ||
-	    xr_sst_head(s->fd, pre[0], &hl, &hh) || hl != pre[1] ||
-	    hh != pre[2])
-	{
-		free(b);
-		xr_claude_free(d);
-		xr_index_free(ix);
-		xr_tasks_free(tk);
-		xr_scheds_free(sc);
-		xm_live_free(xm);
+	xf_dec_q(f, s, &q);
+	if ((xd_key(m, s->cfg, f->cwd, st, key, sizeof key) ||
+	     xd_load(f->t->sock, m, key, s->fd, size, s->ino, &q, &x, &at)) &&
+	    (m == XD_ALL ||
+	     xd_key(XD_ALL, s->cfg, f->cwd, st, key, sizeof key) ||
+	     xd_load(f->t->sock, XD_ALL, key, s->fd, size, s->ino, &q, &x,
+	             &at)))
 		return -1;
-	}
-	free(b);
-	xr_index_sink(ix, &k);
-	xr_claude_refs(d, &k, s->ino, NULL, NULL);
-	if (tk)
-		xr_claude_tasks(d, tk, s->ino);
-	if (sc)
-		xr_claude_scheds(d, sc, s->ino);
-	if (xm)
-		xm_live_attach(xm, d, s->ino);
-	if (xr_claude_tail(d, s->fd, pre[0], size) != 0)
-	{
-		xr_claude_free(d);
-		xr_index_free(ix);
-		xr_tasks_free(tk);
-		xr_scheds_free(sc);
-		xm_live_free(xm);
-		return -1;
-	}
-	s->d = d;
-	s->ix = ix;
-	s->tk = tk;
-	s->sc = sc;
-	s->xm = xm;
+	xd_keep(&x, m, s->ino);
+	if (x.xm)
+		xr_mem_load(f->t->sock, xm_live_bodies(x.xm));	/* #898 */
+	s->d = x.d;
+	s->ix = x.ix;
+	s->tk = x.tk;
+	s->sc = x.sc;
+	s->xm = x.xm;
 	s->capped = 0;
-	s->decat = pre[0];
+	s->decat = at;
 	return 0;
 }
 

@@ -785,8 +785,14 @@ def test_slow_tasks_command():
         f.write("tasks_command = %s\n" % sh)
     v = Pty([DCH, "--xray", "xv-sl"], rows=30, cols=100)
     try:
+        # #900: the Tasks count comes with the first run's answer (here
+        # its failure's fallback), so the ref is written in the next run
         ok = tabbar(v, "Tasks 1")
         v.key(b"\t\t", 0.8)  # Responses, then Refs
+        until(lambda: (v.pump(0.1), os.path.exists(mark + ".done"))[1], 12)
+        for p_ in (mark, mark + ".done"):
+            if os.path.exists(p_):
+                os.unlink(p_)
         until(lambda: (v.pump(0.1), os.path.exists(mark))[1], 12)
         v.pump(0.5)
         t0 = time.time()

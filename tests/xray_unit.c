@@ -2796,7 +2796,7 @@ t_dec_pack(void)
 	struct xr_sink k;
 	struct xr_chapters c, c2;
 	char l[1200], *p = NULL, *a = NULL, *b = NULL, *ta = NULL, *tb = NULL;
-	uint64_t pre[3] = { 1, 2, 3 }, pre2[3];
+	uint64_t pre[XR_DEC_PRE] = { 1, 2, 3, 4, 5 }, pre2[XR_DEC_PRE];
 	size_t i, n = 0, al = 0, bl = 0, tal = 0, tbl = 0, cut, ok;
 	FILE *f;
 

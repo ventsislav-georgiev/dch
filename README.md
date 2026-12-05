@@ -3241,9 +3241,10 @@ which a client can use as its version probe.
   `why`. `partial: false` is the whole list as dch knows it now, an empty
   one included. `partial: true` means rows may be missing and more are on
   the way or were cut: the 2 MB fast snapshot's blocks and a capped read's
-  (the reset `full` and its whole blocks follow), a capped one-shot read,
-  and a block that stands in until a `tasks_command` or `memory_command`
-  first answers. A client shows `partial: true` as loading, never as "no
+  (the reset `full` and its whole blocks follow) and a capped one-shot
+  read. A follow with a `tasks_command` or `memory_command` sends no
+  block for it until the command first answers (#900; before, a built-in
+  block with `partial: true` stood in, #783). A client shows `partial: true` as loading, never as "no
   rows" or as the final count.
 - Then, in the same 250 ms batches as the other deltas:
   - `{"task":{…}}`: a task's whole row, keyed by `id`, when it changes or
@@ -3283,10 +3284,11 @@ which a client can use as its version probe.
   (a changed header, rows in a new order, an `id` twice). Every run
   goes on beside the stream (one of each at a time): a slow or hung command
   never holds back the transcript's lines. So the block after a snapshot
-  is the command's last answer, or the built-in block (`source: "none"`
-  or the transcript's, as when the command gives no answer) before its
-  first answer, as at the start, with `partial: true` (#783: rows to
-  come, not an empty list); the answer replaces it when it lands,
+  is the command's last answer; before its first answer there is none
+  (#900: no built-in stand-in), and that answer comes whole when it
+  lands. A run that fails answers the built-in block (`source: "none"`
+  or the transcript's) with the `tasks_command:` or `memory_command:`
+  warn, as at the start (#2268); the next good answer replaces it,
   whole when its header differs, else as row deltas. One still running
   when the follow ends, or is signalled, is stopped with it.
 
@@ -3338,7 +3340,7 @@ resolved, `query_ms` the master's first answer after it, `load_ms` and
 `--schedules` resume read; the follow's: its fast window when it has one;
 every form that reads the transcript has both: `--schedules`, `--tasks`,
 `--search`, `--since`, `--ref`, `--chapter`, the object), `blocks` each block's first whole answer (a configured command's
-answer, not the stand-in before it), `snapshot_ms` the first snapshot. Only
+answer), `snapshot_ms` the first snapshot. Only
 the points the verb reached are there: a read that reads nothing (a `--schedules`
 state hit with no growth) has neither `load_ms` nor `bytes`. A one-shot prints it last, after its answer; the
 follow once, after the first snapshot and the first whole answer of every
@@ -3381,21 +3383,34 @@ threads, calls ring and turn tally, and the tasks, memory and schedules
 sinks) once its load has read the transcript whole from byte 0, and again
 every 8 MiB decoded after. The next follow start loads it and decodes only
 the bytes past it: one snapshot, no `reset`, each block once (a configured
-`tasks_command` or `memory_command` still sends its built-in stand-in
-first, #783). On an idle transcript past the 272 MiB window, with `--tasks
+`tasks_command` or `memory_command`'s block is its answer only, #900). On an idle transcript past the 272 MiB window, with `--tasks
 --memory --schedules`: 6.6 s of CPU, 3 snapshots and 2 resets before;
 about 70 ms of CPU and 1 snapshot after with `--tasks --schedules`, about
 200 ms with `--memory` too (most of it reading the memory files; about
 90 ms with the kept bodies, #898). `<n>` is the blocks asked for (tasks 1, memory 2,
 schedules 4), so follows that ask for other blocks keep their own. The key
-is this build, `HOME`, the read's limits, the blocks and the transcript's
-device and inode; the file also holds the offset reached and the FNV-1a of
-the transcript's first 4 KiB and of the 4 KiB before that offset, so an
-append resumes and a truncate or rewrite reads whole. Same bounds as the
+is this build, `HOME`, the read's limits, the blocks, the config
+directory and cwd (the memory sink's rows) and the transcript's device and
+inode; the file also holds the offset reached and the FNV-1a of
+the transcript's first 4 KiB and of the 4 KiB before that offset, and
+(#899) the transcript's size and mtime at the save, so an append resumes
+and a truncate or a rewrite (the same size, another mtime) reads whole. Same bounds as the
 saved read (64 MiB, 0600, only while the socket is there, removed with the
-session). Not used by a Codex follow or the one-shot yet.
+session). Not used by a Codex follow.
 `tests/xray_follow_dec_test.py` compares a warm start's snapshot, blocks
 and deltas with a cold follow's.
+
+**One decode for both (#899).** A live session's `--xray <n> --json` that
+reads the transcript whole (within the 272 MiB window) reads it with every
+sink and saves `<sock>.xray.dec.7`, and on a `.xray.state` miss it resumes
+from that file, decoding only the bytes past it (`--perf` `bytes` is the
+appended bytes). A follow with no file for its own blocks starts from
+`.xray.dec.7` and drops the sinks it did not ask for. So the first follow
+after a one-shot reads no transcript, and a follow's saved decode serves the
+next one-shot. A one-shot past the window reads the range cut, which no
+follow can start from: there the first follow still reads the transcript
+whole once. `tests/xray_shared_dec_test.py` covers both directions and the
+append.
 
 Nothing runs on a timer:
 - a Claude Code transcript is watched with kqueue (inotify on Linux);

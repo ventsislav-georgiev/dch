@@ -16,6 +16,14 @@ from xray_cli_lib import X  # noqa: E402,F401
 
 # ---- --follow (#136, XR2b; spec 3.3, 9.5's tail row) ---------------------
 
+def no_dec(n):
+    """#899: the one-shot's saved decode gone, so the follow reads cold"""
+    for m in range(8):
+        p = sock(n) + ".xray.dec.%d" % m
+        if os.path.lexists(p):
+            os.unlink(p)
+
+
 class Follow:
     """`dch --xray <n> --follow --json`, its lines read off as they come,
     each with its arrival time."""
@@ -650,22 +658,16 @@ def test_follow_tasks_memory():
         cenv = dict(ENV, DCH_CONFIG=cfg)
         _, tc1, _ = lines(n, "--tasks", "--json", env=cenv)
         cf = Follow(n, cenv, ["--tasks"])
-        # #468: the built-in block at once, the command's answer whole
-        # after it when its run lands
-        wait_for(lambda: sum("done" in o for o in cf.objs()) >= 2, 10)
+        # #468: the command's answer whole when its run lands; #900: no
+        # built-in block stands in before it
+        wait_for(lambda: sum("done" in o for o in cf.objs()) >= 1, 10)
+        time.sleep(0.3)
         ob = cf.objs()
-        d1 = next((i for i, o in enumerate(ob) if "done" in o), 0)
         check("tasks+memory: a tasks_command's answer is the tasks block, "
-              "after the built-in one",
-              ob[1].get("source") != "command" and ob[d1 + 1:] == tc1 and
-              tc1[0]["source"] == "command",
-              ("kinds", [sorted(o)[:3] for o in ob], "d1", d1, ob, tc1))
-        check("tasks+memory: the built-in block sent while the command's "
-              "first run is out says partial true, the command's answer "
-              "partial false (#783)", ob[1].get("partial") is True and
-              ob[d1 + 1].get("partial") is False,
-              ("kinds", [sorted(o)[:3] for o in ob], "d1", d1, ob[:2],
-               ob[d1 + 1:]))
+              "the only one after the snapshot (no built-in stand-in, "
+              "#900)", ob[1:] == tc1 and tc1[0]["source"] == "command" and
+              tc1[0].get("partial") is False,
+              ("kinds", [sorted(o)[:3] for o in ob], ob, tc1))
         k5 = len(cf.got)
         with open(rows, "w") as f:
             f.write(json.dumps({"id": "c2", "title": "Moved"}) + "\n")
@@ -1124,10 +1126,11 @@ def test_follow_slow_cmd():
         check("slow command: its block is the fallback, with its warn",
               hdr.get("task", {}).get("source") != "command" and
               "stopped early" in hdr.get("task", {}).get("warn", ""), hdr)
-        check("slow command: the fallback before the run's end says partial "
-              "true, the one after its warn partial false (#783)",
-              fl.objs()[1].get("partial") is True and
-              hdr.get("task", {}).get("partial") is False, (fl.objs(), hdr))
+        th = [o for o in fl.objs() if "schema" in o and "source" in o]
+        check("slow command: no block before the run's end (#900), then "
+              "the fallback with its warn, partial false (#2268)",
+              len(th) == 1 and "stopped early" in th[0].get("warn", "") and
+              th[0].get("partial") is False, (fl.kinds()[:8], th))
         fl.stop()
 
         # 3. a hung memory_command beside a tasks_command
@@ -1147,9 +1150,11 @@ def test_follow_slow_cmd():
               "leave every ref delta within 0.6 s, across a second "
               "memory run", prompt(lat) and runs >= 2, (lat, runs))
         mh = [o for o in fl.objs() if o.get("block") == "memory"]
-        check("slow command: the memory block while a memory_command has "
-              "not answered yet says partial true (#783)",
-              mh and mh[0].get("partial") is True, mh)
+        check("slow command: no memory block while a memory_command has "
+              "not answered yet (#900): the first is the fallback with its "
+              "warn, partial false (#2268)",
+              mh and "memory_command: stopped early" in mh[0].get("warn", "")
+              and mh[0].get("partial") is False, mh)
         fl.stop()
 
         # a shell's follow (xf_shell) takes the same path
@@ -1227,8 +1232,9 @@ def test_follow_slow_cmd():
         # #468: a sanitized build is slow, but a run's 4.8 s still shows
         quick = 3.0 if SANITIZED else 0.6
 
-        # 5. at the start, both commands hung: the snapshot's blocks are the
-        # built-in ones at once, the first ref right behind them (LOW-UB1)
+        # 5. at the start, both commands hung: no block after the snapshot
+        # (#900: no built-in stand-in), the first ref right behind it
+        # (LOW-UB1)
         e5 = cfg("hung2", "exec sleep 100", "exec sleep 100")
         fl = Follow(n, e5, ["--tasks", "--memory"])
         fl.wait(lambda o: "snapshot" in o, 15)
@@ -1238,10 +1244,10 @@ def test_follow_slow_cmd():
         check("slow command (#468): at the start with both commands hung, "
               "the first ref comes within %.1f s" % quick,
               d5 is not None and d5 < quick, d5)
-        check("slow command (#468): the start's snapshot is followed by the "
-              "built-in tasks block, then the memory block",
-              i >= 0 and snap_blocks(ob, i) and
-              ob[i + 1].get("source") != "command", ob[i:i + 8])
+        check("slow command (#468): the start's snapshot is followed by no "
+              "tasks or memory block while both commands run (#900)",
+              i >= 0 and not any(hdr_of(o) for o in ob[i + 1:]),
+              ob[i:i + 8])
         k5 = len(fl.got)
         w5 = fl.wait(lambda o: hdr_of(o) == "task" and
                      "stopped early" in o.get("warn", ""), 12, frm=k5)
@@ -1319,7 +1325,8 @@ def test_follow_slow_cmd():
         open(kst, "w").close()
         e6b = cfg("keep", "echo run >> %s; sleep 3.5; cat %s" % (kst, rows))
         fl = Follow(n, e6b, ["--tasks"])
-        fl.wait(lambda o: "done" in o, 15)
+        # #900: no block until the run answers: the snapshot, the run out
+        fl.wait(lambda o: "snapshot" in o, 15)
         wait_for(lambda: open(kst).read().strip(), 10)
         k6b = len(fl.got)
         with open(tp) as f:
@@ -1500,6 +1507,7 @@ def test_follow_fast():
         wait_for(lambda: (xray(n, "--json")[1] or {}).get("corpus") ==
                  "claude", 20)
         _, one, _ = xray(n, "--json")
+        no_dec(n)  # #899: the fast path is a follow with no saved decode
         t0 = time.time()
         fl = Follow(n)
         fl.wait(lambda o: True, 10)
@@ -1551,6 +1559,7 @@ def test_follow_fast():
         _, one, _ = xray(n, "--json")
         _, tk1, _ = lines(n, "--tasks", "--json")
         _, mm1, _ = lines(n, "--memory", "--json")
+        no_dec(n)
         fl = Follow(n, extra=["--tasks", "--memory"])
         fl.wait(lambda o: "done" in o and
                 sum("done" in x for x in fl.objs()) >= 4, 20)
@@ -1640,10 +1649,14 @@ def test_follow_fast():
               [s.get("complete") for s in snaps] == [False, False, True] and
               [o["reset"] for o in objs if "reset" in o] ==
               [{"why": "full"}] * 2, (ks, [s.get("why") for s in snaps]))
+        # #900: the tasks block is the command's answer only, so it comes
+        # where a snapshot finds it (its last answer) or when its run lands
         check("fast: each snapshot's blocks cheapest first: schedules, "
-              "tasks, memory (#849)", len(runs) == 3 and
-              all(r[:3] == ["schedules", "tasks", "memory"] for r in runs),
-              runs)
+              "tasks, memory (#849; tasks once the command answered, #900)",
+              len(runs) == 3 and all(
+                  r[:3] == ["schedules", "tasks", "memory"] or
+                  r[:2] == ["schedules", "memory"] for r in runs) and
+              runs[-1][:3] == ["schedules", "tasks", "memory"], runs)
         inb, bad, snap, held = False, [], False, False
         for i, o in enumerate(objs):
             hdr = bool(o.get("block")) and "source" in o
