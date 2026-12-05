@@ -26495,7 +26495,7 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 	int scl = cr->v && cr->v[k].root > 0 ? cr->v[k].n : 0;
 	int sfg = 0;	/* a Claude in front (#813) */
 
-	if (codex_wins(scx > 0 ? proc_depth(scx, cr->v[k].root)
+	if (codex_wins(scx > 0 && cr->v ? proc_depth(scx, cr->v[k].root)
 	                       : -1, scl, cr->v ? cr->v[k].best.depth
 	                                        : 0))
 		scl = 0;	/* the Codex: its rollout (#807) */
