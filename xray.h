@@ -817,4 +817,15 @@ char *xr_scheds_pack(const struct xr_scheds *s, const struct xr_sch_state *st,
 struct xr_scheds *xr_scheds_unpack(const char *b, size_t len,
                                    struct xr_sch_state *st);
 
+/* #891: a Claude read's result (capped, the label, the chapters, the
+** index) written to f under key: 0, or -1 a write error or past what it
+** can name (a chapter kind it does not know); back into ch (zeroed first)
+** and ix (a fresh xr_index_new): 0, or -1 when b is not one for key
+** (another build, key, short or corrupt; ch freed, ix to be freed). */
+int xr_result_write(FILE *f, const char *key, int capped, const char *label,
+                    const struct xr_chapters *ch, const struct xr_index *ix);
+int xr_result_unpack(const char *b, size_t len, const char *key, int *capped,
+                     char *label, size_t labelsz, struct xr_chapters *ch,
+                     struct xr_index *ix);
+
 #endif /* DCH_XRAY_H */

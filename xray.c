@@ -17918,6 +17918,7 @@ struct sst
 	char *b;
 	size_t n, cap;
 	int err;
+	FILE *f;	/* #891: written here, not into b */
 };
 
 static void
@@ -17925,6 +17926,13 @@ sst_put(struct sst *k, const void *v, size_t n)
 {
 	if (k->err)
 		return;
+	if (k->f)
+	{
+		if (fwrite(v, 1, n, k->f) != n)
+			k->err = 1;
+		k->n += n;
+		return;
+	}
 	if (k->n + n > k->cap)
 	{
 		size_t nc = k->cap ? k->cap : 4096;
@@ -17964,7 +17972,7 @@ char *
 xr_scheds_pack(const struct xr_scheds *s, const struct xr_sch_state *st,
                size_t *len)
 {
-	struct sst k = { NULL, 0, 0, 0 };
+	struct sst k = { NULL, 0, 0, 0, NULL };
 	const struct xr_claude *d;
 	size_t r;
 	int i;
@@ -18237,6 +18245,188 @@ xr_scheds_unpack(const char *b, size_t len, struct xr_sch_state *st)
 bad:
 	xr_scheds_free(s);
 	return NULL;
+}
+
+/* ---- #891: a Claude read's result, saved -------------------------------- */
+
+/* "dch-xres", the version, the key, then the read: capped, the label, the
+** chapters (each its struct as this build lays it out, then its strings),
+** the index (its struct, its entries, their strings, the drop set and the
+** low words). Raw structs: the file never leaves this host, and the key
+** holds the build's version and the structs' sizes. */
+#define XR_XRES_VER     1
+static const char *const xres_kind[] = { "prompt", "command", "compact" };
+
+int
+xr_result_write(FILE *f, const char *key, int capped, const char *label,
+                const struct xr_chapters *ch, const struct xr_index *ix)
+{
+	struct sst k = { NULL, 0, 0, 0, NULL };
+	size_t i;
+	int j;
+
+	k.f = f;
+	sst_put(&k, "dch-xres", 8);
+	sst_u(&k, XR_XRES_VER);
+	sst_u(&k, sizeof(struct xr_chapter));
+	sst_u(&k, sizeof(struct xr_ent));
+	sst_u(&k, sizeof(struct xr_index));
+	sst_s(&k, key);
+	sst_u(&k, (uint64_t)!!capped);
+	sst_s(&k, label);
+	sst_u(&k, ch->n);
+	sst_u(&k, ch->total);
+	sst_u(&k, ch->sumheld);
+	sst_u(&k, ch->sumord);
+	sst_u(&k, ch->resheld);
+	sst_u(&k, ch->resord);
+	for (i = 0; i < ch->n; i++)
+	{
+		const struct xr_chapter *x = xr_chapter_at(ch, i);
+
+		for (j = 0; j < 3 && strcmp(x->kind, xres_kind[j]); j++)
+			;
+		if (j == 3)	/* a kind this cannot name: not saved */
+			k.err = 1;
+		sst_put(&k, x, sizeof *x);
+		sst_u(&k, (uint64_t)j);
+		sst_u(&k, x->summary == nosum ? 1 : 0);
+		sst_s(&k, x->summary == nosum ? NULL : x->summary);
+		sst_s(&k, x->response);
+		sst_s(&k, x->tools);
+		sst_s(&k, x->peer);
+	}
+	sst_put(&k, ix, sizeof *ix);
+	for (i = 0; i < ix->n; i++)
+	{
+		sst_put(&k, &ix->v[i], sizeof ix->v[i]);
+		sst_s(&k, ix->v[i].key);
+		sst_s(&k, ix->v[i].title);
+	}
+	sst_u(&k, ix->drop ? 1 : 0);
+	if (ix->drop)
+		sst_put(&k, ix->drop, XR_DROPSET * sizeof *ix->drop);
+	if (ix->low)
+		sst_put(&k, ix->low, ix->lowcap * sizeof *ix->low);
+	sst_put(&k, "end.", 4);
+	return k.err ? -1 : 0;
+}
+
+/* raw bytes n into v */
+static void
+sld_raw(struct sld *u, void *v, size_t n)
+{
+	if (u->err || u->n - u->at < n)
+		u->err = 1;
+	else
+	{
+		memcpy(v, u->b + u->at, n);
+		u->at += n;
+	}
+}
+
+int
+xr_result_unpack(const char *b, size_t len, const char *key, int *capped,
+                 char *label, size_t labelsz, struct xr_chapters *ch,
+                 struct xr_index *ix)
+{
+	struct sld u = { b, len, 8, 0 };
+	struct xr_index h;
+	char *s;
+	uint64_t n, i;
+	int ok;
+
+	memset(ch, 0, sizeof *ch);
+	if (len < 8 || memcmp(b, "dch-xres", 8) || sld_u(&u) != XR_XRES_VER ||
+	    sld_u(&u) != sizeof(struct xr_chapter) ||
+	    sld_u(&u) != sizeof(struct xr_ent) ||
+	    sld_u(&u) != sizeof(struct xr_index))
+		return -1;
+	s = sld_s(&u);
+	ok = s && !strcmp(s, key);
+	free(s);
+	if (!ok)
+		return -1;
+	*capped = (int)sld_u(&u);
+	if (!(s = sld_s(&u)))
+		return -1;
+	snprintf(label, labelsz, "%s", s);
+	free(s);
+	n = sld_u(&u);
+	if (u.err || n > XR_CHAPTERS ||
+	    (n && !(ch->v = calloc(XR_CHAPTERS, sizeof *ch->v))))
+		return -1;
+	ch->total = sld_u(&u);
+	ch->sumheld = (size_t)sld_u(&u);
+	ch->sumord = sld_u(&u);
+	ch->resheld = (size_t)sld_u(&u);
+	ch->resord = sld_u(&u);
+	for (i = 0; i < n && !u.err; i++)
+	{
+		struct xr_chapter *x = &ch->v[i];
+		int kd, ns;
+
+		sld_raw(&u, x, sizeof *x);
+		x->summary = x->response = x->tools = x->peer = NULL;
+		x->kind = "prompt";
+		ch->n++;	/* its strings are freed with ch */
+		kd = sld_i(&u, 0, 2);
+		ns = sld_i(&u, 0, 1);
+		x->kind = xres_kind[kd];
+		x->summary = sld_s(&u);
+		if (ns && !u.err)
+			x->summary = nosum;
+		x->response = sld_s(&u);
+		x->tools = sld_s(&u);
+		x->peer = sld_s(&u);
+	}
+	sld_raw(&u, &h, sizeof h);
+	if (u.err || h.n > XR_KEYS)
+		goto bad;
+	{
+		struct xr_ent *v = ix->v;
+		uint64_t *drop = ix->drop;
+		struct low *low = ix->low;
+
+		*ix = h;
+		ix->v = v;
+		ix->drop = drop;
+		ix->low = low;
+		ix->n = 0;
+	}
+	for (i = 0; i < h.n && !u.err; i++)
+	{
+		struct xr_ent *e = &ix->v[i];
+
+		sld_raw(&u, e, sizeof *e);
+		e->key = e->title = NULL;
+		ix->n++;	/* freed with ix */
+		e->key = sld_s(&u);
+		e->title = sld_s(&u);
+		if (!e->key)
+			u.err = 1;
+	}
+	if (sld_u(&u))
+	{
+		if (!ix->drop && !(ix->drop = calloc(XR_DROPSET, sizeof *ix->drop)))
+			goto bad;
+		sld_raw(&u, ix->drop, XR_DROPSET * sizeof *ix->drop);
+	}
+	if (h.low)
+	{
+		if (h.lowcap > XR_DROPSET * 2 || !h.lowcap ||
+		    !(ix->low = calloc(h.lowcap, sizeof *ix->low)))
+			goto bad;
+		sld_raw(&u, ix->low, h.lowcap * sizeof *ix->low);
+	}
+	else
+		ix->lowcap = ix->nlow = 0;
+	if (u.err || u.n - u.at != 4 || memcmp(u.b + u.at, "end.", 4))
+		goto bad;
+	return 0;
+bad:
+	xr_chapters_free(ch);
+	return -1;
 }
 
 #define SCH_FILE_MAX (1L << 20)	/* Claude Code's own cap on the file */

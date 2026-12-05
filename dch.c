@@ -3188,7 +3188,7 @@ end_session(const char *name, const char *mark)
 	** ended session); #859: the saved schedules decode. */
 	static const char *const more[] = { ".title", ".ver", ".allowed",
 	                                    ".memdir", ".questions.refresh",
-	                                    ".schedules.state" };
+	                                    ".schedules.state", ".xray.state" };
 	for (size_t mi = 0; mi < sizeof more / sizeof more[0]; mi++)
 		if (snprintf(side, sizeof side, "%s/%s.sock%s", sock_dir, name,
 		             more[mi]) > 0)
@@ -19061,17 +19061,132 @@ xr_resolve(const char *n, struct hrec **rp, int *np, int clear,
 	return xr_no_session();
 }
 
+/* #891: a live session's whole Claude read (chapters, refs, label), saved
+** as <sock>.xray.state, the key below: the next one-shot of the same bytes
+** loads it instead of reading the transcript again (1.3 s on 272 MB, a few
+** ms from the file). The key: this build, HOME (the refs' paths), the
+** read's limits, the transcript's mtime, device, inode and size, and the
+** FNV-1a of its first and last 4 KiB (xr_sst_head): an append, a rewrite,
+** a truncate or another file at the path is another key, read whole and
+** saved over it. One file per session, at most XR_XRES_MAX, unlinked with
+** the session's other sidecars. */
+#define XR_XRES_MAX	(64 << 20)
+static int xr_sst_head(int fd, uint64_t upto, uint64_t *hl, uint64_t *hh);
+
+static int
+xr_xres_key(int fd, const struct stat *st, char *k, size_t cap)
+{
+	uint64_t hl, hh;
+	const char *h = getenv("HOME");
+#ifdef __APPLE__
+	const struct timespec *mt = &st->st_mtimespec;
+#else
+	const struct timespec *mt = &st->st_mtim;
+#endif
+
+	if (xr_sst_head(fd, (uint64_t)st->st_size, &hl, &hh))
+		return -1;
+	return snprintf(k, cap, "%s|%s|%llu,%llu,%zu,%zu,%zu|%lld.%09ld|"
+	                "%llu,%llu,%llu|%llu,%llu", DCH_VERSION, h ? h : "",
+	                (unsigned long long)xr_lim.head,
+	                (unsigned long long)xr_lim.tail, xr_lim.chunk,
+	                xr_lim.line, xr_lim.out, (long long)mt->tv_sec,
+	                (long)mt->tv_nsec, (unsigned long long)st->st_dev,
+	                (unsigned long long)st->st_ino,
+	                (unsigned long long)st->st_size,
+	                (unsigned long long)hl,
+	                (unsigned long long)hh) >= (int)cap ? -1 : 0;
+}
+
+/* the saved read under key into ch, refs, label: 0, else -1 (ch empty,
+** refs as it came) */
+static int
+xr_xres_load(const char *sock, const char *key, int *capped, char *label,
+             size_t labelsz, struct xr_chapters *ch, struct xr_index **refs)
+{
+	char p[1100], *b;
+	struct stat fs;
+	struct xr_index *ix;
+	size_t got = 0;
+	ssize_t r;
+	int sf, rc = -1;
+
+	if (snprintf(p, sizeof p, "%s.xray.state", sock) >= (int)sizeof p ||
+	    (sf = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) < 0)
+		return -1;
+	if (fstat(sf, &fs) == 0 && S_ISREG(fs.st_mode) &&
+	    fs.st_uid == geteuid() && fs.st_size > 0 &&
+	    fs.st_size <= XR_XRES_MAX && (b = malloc((size_t)fs.st_size)))
+	{
+		while (got < (size_t)fs.st_size &&
+		       ((r = read(sf, b + got, (size_t)fs.st_size - got)) > 0 ||
+		        (r < 0 && errno == EINTR)))
+			got += r > 0 ? (size_t)r : 0;
+		if (got == (size_t)fs.st_size && (ix = xr_index_new()))
+		{
+			if (xr_result_unpack(b, got, key, capped, label, labelsz, ch,
+			                     ix) == 0)
+			{
+				xr_index_free(*refs);
+				*refs = ix;
+				rc = 0;
+			}
+			else
+				xr_index_free(ix);
+		}
+		free(b);
+	}
+	close(sf);
+	return rc;
+}
+
+/* the read under key as <sock>.xray.state, replaced whole: streamed into
+** a temporary file (no second copy in memory), renamed over it while the
+** socket is there; none past XR_XRES_MAX */
+static void
+xr_xres_save(const char *sock, const char *key, int capped, const char *label,
+             const struct xr_chapters *ch, const struct xr_index *ix)
+{
+	char p[1100], tmp[1200];
+	struct stat st;
+	FILE *f;
+	int fd, ok;
+
+	if (snprintf(p, sizeof p, "%s.xray.state", sock) >= (int)sizeof p ||
+	    snprintf(tmp, sizeof tmp, "%s.%ld", p, (long)getpid()) >=
+	    (int)sizeof tmp)
+		return;
+	unlink(tmp);
+	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) < 0)
+		return;
+	if (!(f = fdopen(fd, "w")))
+	{
+		close(fd);
+		unlink(tmp);
+		return;
+	}
+	ok = xr_result_write(f, key, capped, label, ch, ix) == 0 &&
+	     ftello(f) <= XR_XRES_MAX;
+	if (fclose(f) != 0 || !ok ||
+	    /* gone meanwhile: no sidecar outlives its session */
+	    stat(sock, &st) != 0 || !S_ISSOCK(st.st_mode) || rename(tmp, p) != 0)
+		unlink(tmp);
+}
+
 /* Claude chapters for (cfg, sid) into a; 0, -1 no transcript, -2 a read
-** failure (exit 3). */
+** failure (exit 3). sock: a live session's, its read saved (#891), else
+** NULL. */
 static int
 xr_claude_answer(const char *cfg, const char *sid, struct xr_answer *a,
                  struct xr_chapters *ch, char *project, size_t projectsz,
-                 char *label, size_t labelsz, struct xr_index *refs)
+                 char *label, size_t labelsz, struct xr_index **refsp,
+                 const char *sock)
 {
-	char path[2048], home[1400];
+	char path[2048], home[1400], key[2048];
 	struct xr_claude *d;
 	struct stat st;
 	int fd, capped = 0, rc;
+	struct xr_index *refs = refsp ? *refsp : NULL;
 
 	if (!cfg[0])
 	{
@@ -19087,6 +19202,22 @@ xr_claude_answer(const char *cfg, const char *sid, struct xr_answer *a,
 		return -1;
 	if ((fd = xr_seam_open(path, &st)) < 0)	/* there but unreadable: 3 */
 		return errno == EACCES || errno == EPERM || errno == EIO ? -2 : -1;
+	if (sock && refs && xr_xres_key(fd, &st, key, sizeof key) == 0)
+	{
+		char l2[PATH_MAX];
+
+		l2[0] = '\0';
+		if (xr_xres_load(sock, key, &capped, l2, sizeof l2, ch,
+		                 refsp) == 0)
+		{
+			close(fd);
+			if (l2[0])
+				snprintf(label, labelsz, "%s", l2);
+			goto done;
+		}
+	}
+	else
+		sock = NULL;
 	if (!(d = xr_claude_new()))
 	{
 		close(fd);
@@ -19100,16 +19231,28 @@ xr_claude_answer(const char *cfg, const char *sid, struct xr_answer *a,
 		xr_claude_refs(d, &k, (uint64_t)st.st_ino, NULL, NULL);
 	}
 	rc = xr_claude_read(d, fd, (uint64_t)st.st_size, &capped);
-	close(fd);
 	xr_claude_end(d, (uint64_t)st.st_ino, ch);
 	if (xr_claude_cwd(d)[0])
 		snprintf(label, labelsz, "%s", xr_claude_cwd(d));
+	/* #891: saved only when the bytes read are still the key's (a write
+	** meanwhile: the next read reads) */
+	if (rc == 0 && sock)
+	{
+		char k2[2048];
+		struct stat s2;
+
+		if (fstat(fd, &s2) == 0 && s2.st_size == st.st_size &&
+		    xr_xres_key(fd, &s2, k2, sizeof k2) == 0 && !strcmp(k2, key))
+			xr_xres_save(sock, key, capped, xr_claude_cwd(d), ch, refs);
+	}
+	close(fd);
 	xr_claude_free(d);
 	if (rc < 0)
 	{
 		xr_chapters_free(ch);
 		return -2;
 	}
+done:
 	a->corpus = "claude";
 	a->available = 1;
 	a->complete = !capped && ch->total == ch->n;
@@ -20165,7 +20308,8 @@ xr_json(const struct xr_target *t, const struct xr_refq *q, int snap)
 			if (!(refs = xr_index_new()))
 				return xr_failed();
 			rc = xr_claude_answer(h->acfg, h->sid, &a, &ch, project,
-			                      sizeof project, label, sizeof label, refs);
+			                      sizeof project, label, sizeof label, &refs,
+			                      NULL);
 		}
 		else
 		{
@@ -20208,7 +20352,8 @@ xr_json(const struct xr_target *t, const struct xr_refq *q, int snap)
 			else
 				rc = cfg[0] ? xr_claude_answer(cfg, c.sid, &a, &ch, project,
 				                               sizeof project, label,
-				                               sizeof label, refs) : -1;
+				                               sizeof label, &refs,
+				                               t->sock) : -1;
 		}
 		else if (qc == 0 && (cx = xr_live_codex(&ci, &xc)) != 0)
 		{

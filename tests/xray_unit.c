@@ -2691,6 +2691,99 @@ t_responses(void)
 	xr_chapters_free(&c);
 }
 
+/* #891: a read's result packed and unpacked prints as the read did; a
+** wrong key, a cut or flipped byte unpack as none */
+static char *
+xres_print(struct xr_chapters *c, struct xr_index *ix, size_t *bl)
+{
+	struct xr_answer a;
+	char *b = NULL;
+	FILE *f;
+
+	memset(&a, 0, sizeof a);
+	a.session = a.session_id = "s";
+	a.corpus = "claude";
+	a.project = a.project_label = "";
+	a.available = a.complete = 1;
+	a.lines = -1;
+	a.ch = c;
+	a.refs = ix;
+	if (!(f = open_memstream(&b, bl)) || xr_print(f, &a) != 0 ||
+	    fclose(f) != 0)
+	{
+		free(b);
+		return NULL;
+	}
+	return b;
+}
+
+static void
+t_result_pack(void)
+{
+	struct xr_index *ix = xr_index_new(), *ix2 = xr_index_new();
+	struct xr_sink k;
+	struct xr_chapters c, c2;
+	char l[1200], lab[64], *p = NULL, *a = NULL, *b = NULL;
+	size_t i, n = 0, al = 0, bl = 0;
+	int capped = 0;
+
+	memset(&c2, 0, sizeof c2);
+	if (!ix || !ix2)
+		goto out;
+	begin();
+	xr_index_sink(ix, &k);
+	xr_claude_refs(D, &k, 0xabc, NULL, NULL);
+	for (i = 0; i < 30; i++)
+	{
+		snprintf(l, sizeof l, "{\"type\":\"user\",\"message\":{\"content\":"
+		         "\"see #%zu and src/f%zu.c, https://x.io/p/%zu\"}}", i + 101,
+		         i, i);
+		line(l);
+		line(RTU("b", "Bash", "{\"command\":\"git log\"}"));
+		line(RTR("b", "ok"));
+		snprintf(l, sizeof l, A("answer %zu, `make` and **Bold Term**"), i);
+		line(l);
+	}
+	end(&c);
+	a = xres_print(&c, ix, &al);
+	{
+		FILE *f = open_memstream(&p, &n);
+
+		CHECK("result pack: packed", f && xr_result_write(f, "key1", 1,
+		      "/w/d", &c, ix) == 0 && fclose(f) == 0 && p && a);
+	}
+	if (!p || !a)
+		goto out;
+	CHECK("result pack: unpacked under its key, the same answer",
+	      xr_result_unpack(p, n, "key1", &capped, lab, sizeof lab, &c2,
+	                       ix2) == 0 && capped == 1 && !strcmp(lab, "/w/d") &&
+	      (b = xres_print(&c2, ix2, &bl)) && bl == al && !memcmp(a, b, al));
+	xr_chapters_free(&c2);
+	xr_index_free(ix2);
+	ix2 = xr_index_new();
+	CHECK("result pack: another key is none",
+	      ix2 && xr_result_unpack(p, n, "key2", &capped, lab, sizeof lab,
+	                              &c2, ix2) == -1 && c2.n == 0);
+	xr_index_free(ix2);
+	ix2 = xr_index_new();
+	CHECK("result pack: a cut one is none",
+	      ix2 && xr_result_unpack(p, n - 5, "key1", &capped, lab,
+	                              sizeof lab, &c2, ix2) == -1);
+	xr_index_free(ix2);
+	ix2 = xr_index_new();
+	p[n - 2] ^= 1;
+	CHECK("result pack: a bad end is none",
+	      ix2 && xr_result_unpack(p, n, "key1", &capped, lab, sizeof lab,
+	                              &c2, ix2) == -1);
+	xr_chapters_free(&c);
+out:
+	free(p);
+	free(a);
+	free(b);
+	xr_index_free(ix);
+	xr_index_free(ix2);
+}
+
 /* the 4 MiB cap (#272): the oldest chapters' responses go first (offset and
 ** tools stay), then refs, then chapters; a --follow line carries them */
 static void
@@ -8548,6 +8641,7 @@ main(int argc, char **argv)
 	t_auto_cap();
 	t_responses();
 	t_responses_cap();
+	t_result_pack();
 	t_excl();
 	t_d3();
 	t_cancel();
