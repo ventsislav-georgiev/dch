@@ -516,10 +516,32 @@ def main():
                   is_(o, "refused", "not_listed") and nokey(ev), (rc, o))
         n = sess("wb", {"version": V, "panel": True, "panel_footer": True,
                         "agents": [ag("b7", "shellkeeper", "done", shells=1)],
-                        "rows": [SHELL]}, busy=True)
+                        "rows": [SHELL]}, busy=True, queued=["queued note"],
+                 spin="\u2733 Lollygagging\u2026 (12s \u00b7 \u2193 122 tokens)")
+        # #890 (captured on a busy main): the same panel path; the mode row
+        # adds "esc to interrupt" except while the footer is focused, the
+        # turn keeps running and no key reaches it; a queued message is
+        # allowed, as on the /tasks busy path
+        q = until(lambda: "\u276f queued note" in run("--read", n).stdout, 5)
+        check("#890: the fixture: a message queued on the busy main", q,
+              run("--read", n).stdout)
         rc, o, ev = view(n, "b7")
-        check("#889: main busy: refused busy, no key", rc == 1 and
-              is_(o, "refused", "busy") and nokey(ev), (rc, o))
+        check("#890: main busy: switched through the panel", rc == 0 and
+              is_(o, "switched") and views(ev) == ["b7"] and
+              pan(ev) == ["1 0", "2 0", "2 1", "2 1", "2 0", "1 0",
+                          "0 0"],
+              (rc, o, views(ev), pan(ev)))
+        pan889("#890 busy switch", ev)
+        rc, o, ev = view(n, "main")
+        check("#890: main busy: back to main from its view: switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["main"] and
+              pan(ev)[-4:] == ["2 0", "2 0", "1 0", "0 0"],
+              (rc, o, views(ev), pan(ev)))
+        pan889("#890 busy back to main", ev)
+        check("#890: the turn kept running, the message still queued",
+              "esc to interrupt" in run("--read", n).stdout and
+              "\u276f queued note" in run("--read", n).stdout,
+              run("--read", n).stdout)
         n = sess("wv", {"version": "2.1.330", "panel": True,
                         "panel_footer": True,
                         "agents": [ag("v7", "shellkeeper", "done", shells=1)],

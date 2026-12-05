@@ -17,7 +17,8 @@ logs bash and leaves it.
 State lives in $FAKE_CLAUDE_DIR:
   version           installed version (read at start and by --version)
   <session>.ctl     JSON knobs the test flips while the fake runs:
-                    shell, subagents, busy, dialog, draft, noexit, crash,
+                    shell, subagents, busy (queued: messages queued),
+                    dialog, draft, noexit, crash,
                     mangle, decoy, quote, turn_ms, dialog_on_paste (a prompt comes
                     up as a paste ends; "known": one dch detects),
                     pasted_decoy (a "[Pasted text #1
@@ -754,9 +755,10 @@ def paint(c):
         rows.append("  ⏵⏵ auto mode on" +
                     (" · 1 shell" if status == "shell" else "") +
                     # 2.1.332: the mode row offers esc while a turn runs
-                    (" · esc to interrupt" if (status == "busy" and
-                     not c.get("no_mode_esc")) or c.get("mode_esc")
-                     else "") + ("" if not pr else " · enter to view tasks"
+                    # #890: not while the footer pill is focused
+                    (" · esc to interrupt" if ((status == "busy" and
+                     not c.get("no_mode_esc")) or c.get("mode_esc")) and
+                     not (pr and pfoc == 1) else "") + ("" if not pr else " · enter to view tasks"
                                  if pfoc == 1 else " · ↓ to manage") +
                     (" · /tasks to see subagents" if not pr and
                      (tasks() or {}).get("panel_gone") else ""))
@@ -849,6 +851,7 @@ MCP_AT = time.time() + ctl().get("mcp_ms", 0) / 1000.0
 if ctl().get("busy"):
     set_status("busy")
     turn_end = float("inf")
+    queue += ctl().get("queued", [])    # #890: messages queued at start
 else:
     # MCP_CONNECTION_NONBLOCKING=0: Claude waits for its servers before it
     # is usable, so the idle record comes only after they connected
