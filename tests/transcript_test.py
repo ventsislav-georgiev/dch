@@ -1350,10 +1350,10 @@ def main():
               keys == ["shells", "subagents", "id", "type", "description",
                        "started", "state", "ended", "run_in_background",
                        "row"])
-        # #771: <sock dir>/.subdirs keeps each subagents dir's agent file
+        # #771: <sock dir>/.subdirs2 (#892) keeps each subagents dir's agent file
         # names, keyed on the dir's dev, inode, mtime and ctime (a dir
         # changed in the last 2 s is not kept); every file is still stat'ed
-        sdc = os.path.join(tmp, "dch-%d" % os.getuid(), ".subdirs")
+        sdc = os.path.join(tmp, "dch-%d" % os.getuid(), ".subdirs2")
 
         def cached():
             # {dir: (key line, [ids])} of a well-formed cache, else None
@@ -1363,7 +1363,7 @@ def main():
             except (OSError, UnicodeDecodeError):
                 return None
             ls, out = b.split("\n"), {}
-            if ls[0] != "dch-subdirs 1" or ls[-1] != "":
+            if ls[0] != "dch-subdirs 2" or ls[-1] != "":
                 return None
             i = 1
             try:
@@ -1411,7 +1411,7 @@ def main():
         check("#771: a garbage cache: the same list, rewritten whole (%s)"
               % sorted(g3), g3 == g2 and sad in (cached() or {}))
         key = c1.get(sad, ("",))[0]
-        forged = "dch-subdirs 1\n%s 1 %s\naRUN\n" % (key, sad)
+        forged = "dch-subdirs 2\n%s 1 %s\naRUN\n" % (key, sad)
         with open(sdc, "w") as f:	# a truncated one: 9 names, 1 there
             f.write(forged.replace(" 1 /", " 9 /"))
         g3 = sids()
@@ -1423,7 +1423,7 @@ def main():
         for what, n, tail in (("a wrapped count", 4294967297, "aRUN\n"),
                               ("an over-cap count", 262145, "a\n" * 262145)):
             with open(sdc, "w") as f:
-                f.write("dch-subdirs 1\n%s %d %s\n%s" % (key, n, sad, tail))
+                f.write("dch-subdirs 2\n%s %d %s\n%s" % (key, n, sad, tail))
             g3 = sids()
             tmps = [x for x in os.listdir(sdd) if x.endswith(".tmp")]
             check("#775: a cache with %s is dropped whole (%s; tmp %s)"
@@ -1444,6 +1444,50 @@ def main():
               % (sorted(g3), sorted(g4)),
               list(g3) == ["aRUN"] and g4 == g2 and
               not os.path.islink(sdc) and open(fp).read() == forged)
+        # #892: a finished agent last written over 11 min ago is cold: its
+        # facts are kept in .subdirs2 and it is not stat'ed again while its
+        # dir is unchanged; revived (meta rewritten by rename, then a
+        # write) it is listed again
+        old = int(time.time()) - 2000
+        agent("aCOLD", "Explore", "Cold one", old - 60, old, fin=old)
+        time.sleep(3.1)
+        g5 = sids()
+        c5 = (cached() or {}).get(sad, ("", []))
+        cl = [x.split() for x in c5[1] if x.split()[0] == "aCOLD"]
+        check("#892: a finished old agent is kept cold (%s), not listed (%s)"
+              % (cl, g5.get("aCOLD")),
+              len(cl) == 1 and len(cl[0]) == 6 and "aCOLD" not in g5)
+        # a hit: a forged cold line is trusted while the dir is unchanged
+        # (aRUN is running; forged last written a day and more ago)
+        names = [("aRUN %d %d 1 1 %d" % (old - 90000, old - 90000, old)
+                  if x.split()[0] == "aRUN" else x) for x in c5[1]]
+        with open(sdc, "w") as f:
+            f.write("dch-subdirs 2\n%s %d %s\n%s\n"
+                    % (c5[0], len(names), sad, "\n".join(names)))
+        g7 = sids()
+        os.unlink(sdc)
+        check("#892: a cold line is trusted while its dir is unchanged "
+              "(aRUN %s -> %s, back %s)" % (g5.get("aRUN"), g7.get("aRUN"),
+                                            sids().get("aRUN")),
+              any(x.startswith("aRUN ") for x in names) and
+              g5.get("aRUN") == "running" and "aRUN" not in g7 and
+              sids().get("aRUN") == "running")
+        time.sleep(3.1)
+        sids()	# cold again, in a kept file
+        mp = os.path.join(sad, "agent-aCOLD.meta.json")
+        with open(mp + ".tmp", "w") as f:
+            json.dump({"agentType": "Explore", "description": "Cold one",
+                       "toolUseId": "toolu_aCOLD",
+                       "revivedAt": int(time.time() * 1000)}, f)
+        os.rename(mp + ".tmp", mp)
+        with open(os.path.join(sad, "agent-aCOLD.jsonl"), "a") as f:
+            f.write(jl2({"type": "user", "isSidechain": True,
+                         "agentId": "aCOLD", "timestamp": iso2(time.time())}))
+        g6 = sids()
+        check("#892: a cold agent revived is listed running (%s; was cold "
+              "%s)" % (g6.get("aCOLD"), [x for x in (cached() or {}).get(
+                  sad, ("", []))[1] if x.startswith("aCOLD")]),
+              g6.get("aCOLD") == "running")
         # #786: a second session's dir past SD_MAX (131072 names of 63
         # bytes, 8 MB with their newlines) is left out, and is no change:
         # the file is not rewritten while the in-cap one stays kept

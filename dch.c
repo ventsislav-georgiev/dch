@@ -8899,8 +8899,21 @@ static size_t sub_read0, *sub_readp = &sub_read0;	/* #892: shared */
 ** --ls-json stats a dir once: sub_list and sub_collect share it (a
 ** longer-lived caller, the picker, stats it on every call). The file
 ** is only trusted as a regular file of ours, no symlink, under SD_MAX;
-** anything it does not parse as is dropped whole (a full scan). */
-struct sfile { char id[64]; time_t mt, bt; int ok, reg; };
+** anything it does not parse as is dropped whole (a full scan).
+** #892: a file is "cold" when its meta says the agent finished (or was
+** stopped) and both were last written over SD_COLD s ago. Claude Code
+** writes a meta by rename (the dir's times change), and a finished agent
+** revived gets "revivedAt" in its meta, "finished" dropped, before it
+** writes again; its last lines land within ms of the finished meta. So
+** while the dir key is unchanged every cold file is as last stat'ed: its
+** facts (its line "id mt bt ino size mmt") are kept with its name, and it
+** is stat'ed again only once its dir changes; then a cold one whose meta
+** has the same mtime (mmt) stays cold on that stat alone, any other old
+** one has its meta read. The file is .subdirs2, so a build still writing
+** .subdirs (format 1) does not undo it. */
+enum { SD_COLD = 660 };
+struct sfile { char id[64]; time_t mt, bt, mmt; long long ino, sz;
+               int ok, reg, cold; };
 struct sdir { char *path; long long key[6]; int n, used, stat, keep, ld, wr,
               rs; struct sfile *f; };	/* rs: read in this process */
 /* SD_NAMES caps the names of one load (88 bytes each: 23 MB); a file
@@ -8918,6 +8931,52 @@ static int sd_pass;	/* in one --ls-json: a dir's stats are reused */
 #define SD_CT(s) (s).st_ctim
 #endif
 
+/* a name line of .subdirs2 and of sd_send: "id", a cold one "id mt bt
+** ino size mmt" (SD_COLD) */
+static void
+sd_fput(FILE *f, const struct sfile *x)
+{
+	if (x->cold)
+		fprintf(f, "%s %lld %lld %lld %lld %lld\n", x->id, (long long)x->mt,
+		        (long long)x->bt, x->ino, x->sz, (long long)x->mmt);
+	else
+		fprintf(f, "%s\n", x->id);
+}
+
+/* the name line [s, nl) into x: 0, or -1 malformed */
+static int
+sd_fget(char *s, char *nl, struct sfile *x)
+{
+	char *sp = memchr(s, ' ', (size_t)(nl - s)), *ie = sp ? sp : nl, *q;
+
+	if (ie == s || ie - s >= (int)sizeof x->id ||
+	    memchr(s, '/', (size_t)(ie - s)))
+		return -1;
+	memset(x, 0, sizeof *x);
+	memcpy(x->id, s, (size_t)(ie - s));
+	if (!sp)
+		return 0;
+	x->mt = (time_t)strtoll(sp, &q, 10);
+	x->bt = (time_t)strtoll(q, &q, 10);
+	x->ino = strtoll(q, &q, 10);
+	x->sz = strtoll(q, &q, 10);
+	x->mmt = (time_t)strtoll(q, &q, 10);
+	x->cold = x->ok = x->reg = 1;
+	return q == nl ? 0 : -1;
+}
+
+/* a dir no name line can carry (a newline in its path, a blank or newline
+** in a name): never kept nor sent */
+static int
+sd_odd(const struct sdir *d)
+{
+	int j;
+
+	for (j = 0; j < d->n && !strpbrk(d->f[j].id, " \n"); j++)
+		;
+	return j < d->n || strchr(d->path, '\n');
+}
+
 static void
 sd_load(void)
 {
@@ -8927,7 +8986,7 @@ sd_load(void)
 
 	sd_state = 2;
 	if (!*sock_dir ||
-	    snprintf(p, sizeof p, "%s/.subdirs", sock_dir) >= (int)sizeof p ||
+	    snprintf(p, sizeof p, "%s/.subdirs2", sock_dir) >= (int)sizeof p ||
 	    (fd = open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) < 0)
 		return;
 	if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
@@ -8937,7 +8996,7 @@ sd_load(void)
 	{
 		b[st.st_size] = '\0';
 		e = b + st.st_size;
-		bad = strncmp(b, "dch-subdirs 1\n", 14) != 0;
+		bad = strncmp(b, "dch-subdirs 2\n", 14) != 0;
 		for (s = b + 14; !bad && s < e; )
 		{
 			struct sdir d = { 0 }, *nv;
@@ -8966,14 +9025,11 @@ sd_load(void)
 				bad = 1;
 			/* s moves only past a good line: nl is NULL on a missing one */
 			for (s = nl + 1, i = 0; !bad && i < d.n; i++)
-				if (!(nl = memchr(s, '\n', (size_t)(e - s))) || nl == s ||
-				    nl - s >= (int)sizeof d.f->id || memchr(s, '/', nl - s))
+				if (!(nl = memchr(s, '\n', (size_t)(e - s))) ||
+				    sd_fget(s, nl, &d.f[i]))
 					bad = 1;
 				else
-				{
-					memcpy(d.f[i].id, s, (size_t)(nl - s));
 					s = nl + 1;
-				}
 		}
 		sd_state = bad ? 2 : 1;
 	}
@@ -9011,7 +9067,7 @@ sd_save(void)
 		** left out (scanned every call), raise both if sessions ever keep
 		** 200k+ agent files; a skipped dir does not count, so a
 		** smaller later one is still kept */
-		d->wr = d->used && d->keep && !strchr(d->path, '\n') &&
+		d->wr = d->used && d->keep && !sd_odd(d) &&
 		        w + dw < SD_MAX - 64 && nn + d->n <= SD_NAMES;
 		if (d->wr)
 			w += dw, nn += d->n;
@@ -9021,9 +9077,9 @@ sd_save(void)
 	if (sd_state == 1 && i == sdn)
 		return;
 	if (!sd_state || !*sock_dir ||
-	    snprintf(tp, sizeof tp, "%s/.subdirs.%ld.tmp", sock_dir,
+	    snprintf(tp, sizeof tp, "%s/.subdirs2.%ld.tmp", sock_dir,
 	             (long)getpid()) >= (int)sizeof tp ||
-	    snprintf(fp, sizeof fp, "%s/.subdirs", sock_dir) >= (int)sizeof fp ||
+	    snprintf(fp, sizeof fp, "%s/.subdirs2", sock_dir) >= (int)sizeof fp ||
 	    (fd = open(tp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
 	               0600)) < 0)
 		return;
@@ -9033,7 +9089,7 @@ sd_save(void)
 		unlink(tp);
 		return;
 	}
-	fputs("dch-subdirs 1\n", f);
+	fputs("dch-subdirs 2\n", f);
 	for (i = 0; i < sdn; i++)
 	{
 		struct sdir *d = &sdv[i];
@@ -9044,10 +9100,41 @@ sd_save(void)
 		        d->key[1], d->key[2], d->key[3], d->key[4], d->key[5],
 		        d->n, d->path);
 		for (j = 0; j < d->n; j++)
-			fprintf(f, "%s\n", d->f[j].id);
+			sd_fput(f, &d->f[j]);
 	}
 	if (fclose(f) != 0 || rename(tp, fp) != 0)
 		unlink(tp);
+}
+
+static int
+sd_idcmp(const void *a, const void *b)
+{
+	return strcmp(((const struct sfile *)a)->id, ((const struct sfile *)b)->id);
+}
+
+/* whether agent id's meta (in dir fd) says it finished or was stopped */
+static int
+sub_fin(int dfd, const char *id)
+{
+	char f[100], meta[65536];
+	struct json_parser p;
+	ssize_t n;
+	int fd, r = 0;
+
+	snprintf(f, sizeof f, "agent-%s.meta.json", id);
+	if ((fd = openat(dfd, f, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW))
+	    < 0)
+		return 0;
+	if ((n = read(fd, meta, sizeof meta - 1)) > 0)
+	{
+		meta[n] = '\0';
+		if (dch_json_parse(&p, meta) == 0)
+			r = jtrue(&p, jfield(&p, 0, "stoppedByUser")) ||
+			    jtrue(&p, jfield(&p, 0, "finished"));
+		dch_json_free(&p);
+	}
+	close(fd);
+	return r;
 }
 
 /* dir's agent files, each stat'ed once in this process, or NULL */
@@ -9059,7 +9146,9 @@ sd_scan(const char *dir)
 	struct sdir *d = NULL, *nv;
 	size_t el;
 	long long k[6];
-	int i, fd, dfd;
+	int i, fd, dfd, fresh = 0, on = 0;
+	time_t now = time(NULL);
+	struct sfile *of = NULL, *o;	/* a rescanned dir's last facts */
 	DIR *dd;
 
 	if (!sd_state)
@@ -9112,12 +9201,12 @@ sd_scan(const char *dir)
 			memcpy(n.f[n.n++].id, e->d_name + 6, el - 12);
 		}
 		memcpy(n.key, k, sizeof k);
-		n.rs = 1;
+		n.rs = fresh = 1;
 		n.keep = SD_MT(st).tv_sec < time(NULL) - 2 &&
 		         SD_CT(st).tv_sec < time(NULL) - 2;
 		if (i < sdn)	/* ld 2: in the file, now changed */
-			n.ld = sdv[i].ld ? 2 : 0,
-			free(sdv[i].path), free(sdv[i].f), sdv[i] = n;
+			n.ld = sdv[i].ld ? 2 : 0, of = sdv[i].f, on = sdv[i].n,
+			free(sdv[i].path), sdv[i] = n;
 		else if ((nv = realloc(sdv, (size_t)(sdn + 1) * sizeof *sdv)))
 			(sdv = nv)[sdn++] = n;
 		else
@@ -9132,18 +9221,42 @@ sd_scan(const char *dir)
 	}
 	else if (dfd >= 0)
 		close(dfd);
+	if (of)
+		qsort(of, (size_t)on, sizeof *of, sd_idcmp);
 	for (i = 0; d && i < d->n; i++)
 	{
+		struct sfile *x = &d->f[i];
+		struct stat ms;
 		char nm[80];
 
-		snprintf(nm, sizeof nm, "agent-%s.jsonl", d->f[i].id);
-		d->f[i].ok = !fstatat(fd, nm, &st, 0);
-		d->f[i].reg = d->f[i].ok && S_ISREG(st.st_mode);
-		d->f[i].mt = st.st_mtime;
+		if (x->cold && !fresh)
+			continue;	/* as last stat'ed (SD_COLD) */
+		snprintf(nm, sizeof nm, "agent-%s.meta.json", x->id);
+		o = fresh && of ? bsearch(x, of, (size_t)on, sizeof *of,
+		                          sd_idcmp) : NULL;
+		ms.st_mtime = 0;
+		if (o && o->cold && !fstatat(fd, nm, &ms, 0) &&
+		    S_ISREG(ms.st_mode) && ms.st_mtime == o->mmt)
+		{
+			*x = *o;	/* the same finished meta: still cold */
+			continue;
+		}
+		snprintf(nm, sizeof nm, "agent-%s.jsonl", x->id);
+		x->ok = !fstatat(fd, nm, &st, 0);
+		x->reg = x->ok && S_ISREG(st.st_mode);
+		x->mt = st.st_mtime;
+		x->ino = (long long)st.st_ino, x->sz = (long long)st.st_size;
 #ifdef __APPLE__
-		d->f[i].bt = st.st_birthtime;
+		x->bt = st.st_birthtime;
 #endif
+		x->cold = 0;
+		if (fresh && x->reg && x->mt < now - SD_COLD &&
+		    (ms.st_mtime || (snprintf(nm, sizeof nm, "agent-%s.meta.json",
+		                              x->id), !fstatat(fd, nm, &ms, 0))) &&
+		    S_ISREG(ms.st_mode) && ms.st_mtime < now - SD_COLD)
+			x->cold = sub_fin(fd, x->id), x->mmt = ms.st_mtime;
 	}
+	free(of);
 	if (d)
 		d->stat = d->used = 1;
 	close(fd);
@@ -26738,7 +26851,7 @@ sd_send(void)
 	int i, j;
 
 	for (i = 0; i < sdn; i++)
-		if (sdv[i].used && !strchr(sdv[i].path, '\n'))
+		if (sdv[i].used && !sd_odd(&sdv[i]))
 		{
 			struct sdir *d = &sdv[i];
 
@@ -26746,7 +26859,7 @@ sd_send(void)
 			       d->key[0], d->key[1], d->key[2], d->key[3], d->key[4],
 			       d->key[5], d->keep, d->rs ? d->n : 0, d->path);
 			for (j = 0; d->rs && j < d->n; j++)
-				printf("%s\n", d->f[j].id);
+				sd_fput(stdout, &d->f[j]);
 		}
 }
 
@@ -26786,13 +26899,11 @@ sd_merge(char *s, char *e)
 		}
 		for (k = 0; k < n.n; k++, s = nl + 1)
 			if (!(nl = memchr(s, '\n', (size_t)(e - s))) ||
-			    nl - s >= (int)sizeof n.f->id)
+			    sd_fget(s, nl, &n.f[k]))
 			{
 				free(n.path), free(n.f);
 				return -1;
 			}
-			else
-				memcpy(n.f[k].id, s, (size_t)(nl - s));
 		n.used = 1;
 		if (i < sdn)
 			n.ld = sdv[i].ld ? 2 : 0,
