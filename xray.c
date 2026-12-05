@@ -11448,10 +11448,11 @@ put_response(FILE *m, const struct xr_chapters *ch, size_t k)
 		        c->response_cut);
 }
 
-/* Chapter k; resp: with the response text (put_response) */
+/* Chapter k; resp: with the response text (put_response); rp, when set:
+** m's offsets before and after that text (#895) */
 static void
 put_chapter(FILE *m, const struct xr_chapters *ch, size_t k, uint64_t i,
-            int comma, int resp)
+            int comma, int resp, long *rp)
 {
 	const struct xr_chapter *c = xr_chapter_at(ch, k), *r = resp_src(ch, k);
 
@@ -11469,8 +11470,12 @@ put_chapter(FILE *m, const struct xr_chapters *ch, size_t k, uint64_t i,
 	        c->kind, c->partial ? "true" : "false",
 	        c->error ? "true" : "false");
 	put_auto(m, c);
+	if (rp)
+		rp[0] = ftell(m);
 	if (resp)
 		put_response(m, ch, k);
+	if (rp)
+		rp[1] = ftell(m);
 	if (r->responded)
 		fprintf(m, ",\"response_offset\":%llu",
 		        (unsigned long long)r->response_offset);
@@ -11554,40 +11559,99 @@ put_ref(FILE *m, const struct xr_index *x, const struct xr_ent *e,
 
 static int sent_cut(struct xr_sent *s, const size_t *ix, size_t n);
 
-/* Two passes: each chapter's size first (one at a time, so no 4 MiB body is
-** held: QA 1.44 LOW-8), then the kept ones straight to f. */
+/* xr_print's rendered body: an unlinked temp file read back through a
+** window (so no 4 MiB body is held: QA 1.44 LOW-8), else, with no temp
+** file, in memory */
+struct xr_pbody
+{
+	FILE *m;
+	char *mem, *win;
+	long wo, wl;
+};
+
+/* body bytes [off, off + len) to f; 0, -1 a read failed */
+static int
+span_put(FILE *f, struct xr_pbody *b, long off, long len)
+{
+	long c;
+
+	if (b->mem)
+		return fwrite(b->mem + off, 1, (size_t)len, f) == (size_t)len
+		       ? 0 : -1;
+	for (; len > 0; off += c, len -= c)
+	{
+		if (off < b->wo || off >= b->wo + b->wl)
+		{
+			ssize_t r;
+
+			while ((r = pread(fileno(b->m), b->win, 1 << 18, off)) < 0
+			       && errno == EINTR)
+				;
+			if (r <= 0)
+				return -1;
+			b->wo = off;
+			b->wl = (long)r;
+		}
+		c = b->wo + b->wl - off < len ? b->wo + b->wl - off : len;
+		fwrite(b->win + (off - b->wo), 1, (size_t)c, f);
+	}
+	return 0;
+}
+
+/* The piece rendered into w appended to the body m at *off, w rewound for
+** the next; its length, -1 a write failed */
+static long
+piece_out(FILE *w, char *const *wb, FILE *m, long *off)
+{
+	long len;
+
+	if (fflush(w) != 0 || (len = ftell(w)) < 0 ||
+	    fwrite(*wb, 1, (size_t)len, m) != (size_t)len ||
+	    fseek(w, 0, SEEK_SET) != 0)
+		return -1;
+	*off += len;
+	return len;
+}
+
+/* One pass (#895): every chapter, its response and every ref rendered once,
+** with no comma, into the body, their offsets kept; the cap is worked out
+** from those sizes, then the kept pieces are copied out with their commas. */
 int
 xr_print(FILE *f, const struct xr_answer *a)
 {
 	char *body = NULL, *head = NULL;
 	size_t bl = 0, hl = 0, k, cut = 0, n = a->ch ? a->ch->n : 0, slack;
+	struct xr_pbody sp = { NULL, NULL, NULL, 0, 0 };
+	FILE *w = NULL;		/* one piece of the body at a time */
+	char *wb = NULL;
+	size_t wl = 0;
+	long off = 0, len;
 	size_t *at = calloc(n + 1, sizeof *at), *rs = calloc(n + 1, sizeof *rs);
 	size_t r, rd = 0, rb = 0;	/* #296: each chapter's response, their sum;
 					** rd: how many dropped (rs SIZE_MAX) */
+	long *co = NULL, *ro = NULL, *fo = NULL;	/* in body: chapter k at
+					** co[k], its response ro[2k]..ro[2k+1];
+					** ord[k]'s ref at fo[k] */
 	uint64_t first = a->ch ? a->ch->total - a->ch->n : 0;
-	FILE *m;
+	FILE *m = NULL;
 	int complete = a->complete, rc = 0;
 	const char *why = a->why;
 	const char *proj = a->project ? a->project : "";
 	size_t nr = a->refs ? a->refs->n : 0, keep, *ord = NULL, *rat = NULL;
 	size_t *drop = NULL, rl, j;
 	uint64_t dropped = a->refs ? a->refs->dropped : 0;
+	long long others = a->other_projects;
 	char *gone = NULL;
 
 	/* rat: each ref's size by index, with its comma; drop: the cap's order */
-	if (!(rat = calloc(nr + 1, sizeof *rat)) ||
+	if (!at || !rs || !(rat = calloc(nr + 1, sizeof *rat)) ||
 	    !(gone = calloc(nr + 1, 1)) ||
+	    !(co = calloc(n + 1, sizeof *co)) ||
+	    !(ro = calloc(2 * n + 1, sizeof *ro)) ||
+	    !(fo = calloc(nr + 1, sizeof *fo)) ||
 	    (nr && (!(ord = malloc(nr * sizeof *ord)) ||
 	            !(drop = malloc(nr * sizeof *drop)))))
-	{
-		free(rat);
-		free(gone);
-		free(ord);
-		free(drop);
-		free(at);
-		free(rs);
-		return -1;
-	}
+		goto fail;
 	/* nr from here: the refs written (#460: no one-turn name) */
 	for (k = j = 0; k < nr; k++)
 		if (ix_shown(a->refs, &a->refs->v[k]))
@@ -11599,53 +11663,52 @@ xr_print(FILE *f, const struct xr_answer *a)
 		qsort(ord, nr, sizeof *ord, ref_cmp);
 		qsort(drop, nr, sizeof *drop, ref_drop_cmp);
 	}
-	/* each ref's size, as chapters' below */
-	if (nr && !(m = open_memstream(&body, &bl)))
+	/* each piece rendered into w, then appended to the body m: a temp
+	** file's ftell would seek */
+	if (!(w = open_memstream(&wb, &wl)))
 		goto fail;
-	for (k = 0, rl = 0; k < nr && fseek(m, 0, SEEK_SET) == 0; k++)
+	if (!(m = sp.m = tmpfile()) || !(sp.win = malloc(1 << 18)) ||
+	    setvbuf(m, NULL, _IOFBF, 1 << 20) != 0)
 	{
-		put_ref(m, a->refs, &a->refs->v[ord[k]], proj, 1);
-		rat[ord[k]] = (size_t)ftell(m);
-		rl += rat[ord[k]];
+		if (sp.m)
+			fclose(sp.m);
+		sp.m = NULL;
+		if (!(m = open_memstream(&body, &bl)))
+			goto fail;
 	}
-	if (nr && (fclose(m) != 0 || k < nr))
+	for (k = 0; k < n; k++)
+	{
+		co[k] = off;
+		put_chapter(w, a->ch, k, first + k + 1, 0, 1, ro + 2 * k);
+		if ((len = piece_out(w, &wb, m, &off)) < 0)
+			goto fail;
+		ro[2 * k] += co[k];
+		ro[2 * k + 1] += co[k];
+		rb += rs[k] = (size_t)(ro[2 * k + 1] - ro[2 * k]);
+		at[k + 1] = at[k] + (size_t)len + (k > 0) - rs[k];
+	}
+	co[n] = off;
+	for (k = 0, rl = 0; k < nr; k++)
+	{
+		fo[k] = off;
+		put_ref(w, a->refs, &a->refs->v[ord[k]], proj, 0);
+		if ((len = piece_out(w, &wb, m, &off)) < 0)
+			goto fail;
+		rl += rat[ord[k]] = (size_t)len + 1;
+	}
+	fo[nr] = off;
+	rc = fclose(w);
+	w = NULL;
+	if (rc != 0 || (sp.m ? fflush(m) : fclose(m)) != 0)
+	{
+		m = sp.m ? NULL : m;
 		goto fail;
-	free(body);
-	body = NULL;
-	if (!at || !rs || !(m = open_memstream(&body, &bl)))
-	{
-fail:
-		free(body);
-		free(ord);
-		free(drop);
-		free(gone);
-		free(rat);
-		free(at);
-		free(rs);
-		return -1;
 	}
-	for (k = 0; k < n && fseek(m, 0, SEEK_SET) == 0; k++)
-	{
-		put_chapter(m, a->ch, k, first + k + 1, k > 0, 0);
-		at[k + 1] = at[k] + (size_t)ftell(m);
-		if (fseek(m, 0, SEEK_SET) != 0)
-			break;
-		put_response(m, a->ch, k);
-		rb += rs[k] = (size_t)ftell(m);
-	}
-	if (fclose(m) != 0 || k < n)
-	{
-		free(body);
-		free(ord);
-		free(drop);
-		free(gone);
-		free(rat);
-		free(at);
-		free(rs);
-		return -1;
-	}
-	free(body);
-	body = NULL;
+	m = NULL;
+	sp.mem = body;
+	/* the count started ahead (#895), done while the body rendered */
+	if (a->others)
+		others = a->others(a);
 	bl = at[n] + rb;
 	/* 4 MiB: the oldest mid-turn sharers' copies of a response go first
 	** (#619: response_from stays), then the oldest chapters' own responses
@@ -11681,10 +11744,7 @@ fail:
 	if (a->sent && sent_cut(a->sent, drop, nr - keep) != 0)
 		goto fail;
 	if (!(m = open_memstream(&head, &hl)))
-	{
-		body = NULL;
 		goto fail;
-	}
 	fputs(a->snapshot ? "{\"schema\":1,\"snapshot\":{\"schema\":1,\"session\":"
 	      : "{\"schema\":1,\"session\":", m);
 	xr_put_str(m, a->session);
@@ -11709,27 +11769,56 @@ fail:
 	xr_put_str(m, a->project ? a->project : "");
 	fputs(",\"project_label\":", m);
 	xr_put_str(m, a->project_label ? a->project_label : "");
-	fprintf(m, ",\"other_projects\":%lld,\"chapters\":[", a->other_projects);
-	if (fclose(m) != 0)
-		rc = -1;
+	fprintf(m, ",\"other_projects\":%lld,\"chapters\":[", others);
+	rc = fclose(m) != 0 ? -1 : 0;
+	m = NULL;
 	if (rc == 0)
 	{
 		fputs(head, f);
 		for (k = cut; k < n; k++)	/* the first kept one: no comma */
-			put_chapter(f, a->ch, k, first + k + 1,
-			            k > cut, rs[k] != SIZE_MAX);
+		{
+			long e = rs[k] == SIZE_MAX ? ro[2 * k] : ro[2 * k + 1];
+
+			if (k > cut)
+				fputc(',', f);
+			if (span_put(f, &sp, co[k], e - co[k]) != 0 ||
+			    span_put(f, &sp, ro[2 * k + 1],
+			             co[k + 1] - ro[2 * k + 1]) != 0)
+				rc = -1;
+		}
 		fprintf(f, "],\"chapters_evicted\":%s,\"refs\":[",
 		        a->chapters_evicted ? "true" : "false");
 		for (k = j = 0; k < nr; k++)	/* j: refs written */
 			if (!gone[ord[k]])
-				put_ref(f, a->refs, &a->refs->v[ord[k]], proj,
-				        j++ > 0);
+			{
+				if (j++ > 0)
+					fputc(',', f);
+				if (span_put(f, &sp, fo[k], fo[k + 1] - fo[k]) != 0)
+					rc = -1;
+			}
 		fprintf(f, "],\"dropped_keys\":%llu}%s\n",
 		        (unsigned long long)dropped, a->snapshot ? "}" : "");
 		if (fflush(f) != 0 || ferror(f))
 			rc = -1;
 	}
+	if (0)
+	{
+fail:
+		if (m && m != sp.m)
+			fclose(m);
+		if (w)
+			fclose(w);
+		rc = -1;
+	}
+	free(wb);
+	if (sp.m)
+		fclose(sp.m);
+	free(sp.win);
+	free(body);
 	free(head);
+	free(co);
+	free(ro);
+	free(fo);
 	free(at);
 	free(rs);
 	free(ord);
@@ -11876,7 +11965,7 @@ stab_build(const struct xr_answer *a, struct stab *t)
 		const struct xr_chapter *x = xr_chapter_at(a->ch, k);
 		struct sch *c = &t->c[k];
 
-		put_chapter(m, a->ch, k, 0, 0, 1);	/* i is display only */
+		put_chapter(m, a->ch, k, 0, 0, 1, NULL);	/* i is display only */
 		if (fflush(m) != 0)
 			break;
 		snprintf(c->anchor, sizeof c->anchor, "%s", x->anchor);
@@ -12014,7 +12103,7 @@ xr_delta_write(FILE *f, struct xr_sent *s, const struct xr_answer *a)
 		if (chg[nr + k])
 		{
 			fputs("{\"schema\":1,\"chapter\":", f);
-			put_chapter(f, a->ch, k, first + k + 1, 0, 1);
+			put_chapter(f, a->ch, k, first + k + 1, 0, 1, NULL);
 			fputs("}\n", f);
 		}
 	for (k = 0; k < nr; k++)

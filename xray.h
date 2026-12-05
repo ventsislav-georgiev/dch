@@ -460,6 +460,9 @@ struct xr_answer
 					** its cap left out, for xr_sent_take */
 	long long lines;		/* < 0 prints null */
 	long long other_projects;	/* 3.2: counted from names only */
+	/* set: other_projects is this, asked once the body is rendered
+	** (#895: a count started ahead runs alongside the render) */
+	long long (*others)(const struct xr_answer *);
 	const struct xr_chapters *ch;
 	struct xr_index *refs;		/* NULL prints [] */
 };

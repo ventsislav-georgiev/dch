@@ -19173,6 +19173,11 @@ xr_xres_save(const char *sock, const char *key, int capped, const char *label,
 		unlink(tmp);
 }
 
+/* --prompts 1, --refs 2 (#767): xr_json's answer as xr_light_print's rows */
+static int xr_light;
+static void xf_others_ahead(const char *self, const char *project, int conn);
+static long long xf_others(const char *self, const char *project);
+
 /* Claude chapters for (cfg, sid) into a; 0, -1 no transcript, -2 a read
 ** failure (exit 3). sock: a live session's, its read saved (#891), else
 ** NULL. */
@@ -19200,6 +19205,8 @@ xr_claude_answer(const char *cfg, const char *sid, struct xr_answer *a,
 	if (xr_claude_lookup(cfg, sid, path, sizeof path, &st, project,
 	                     projectsz) < 0)
 		return -1;
+	if (!xr_light)	/* #895: other_projects counted alongside the read */
+		xf_others_ahead(sid, project, -1);
 	if ((fd = xr_seam_open(path, &st)) < 0)	/* there but unreadable: 3 */
 		return errno == EACCES || errno == EPERM || errno == EIO ? -2 : -1;
 	if (sock && refs && xr_xres_key(fd, &st, key, sizeof key) == 0)
@@ -20257,9 +20264,17 @@ xr_shell_ref(const struct xr_target *t, const struct xr_refq *q,
 	return xr_ref_exit(f.sc, rc);
 }
 
-/* --prompts 1, --refs 2 (#767): xr_json's answer as xr_light_print's rows */
-static int xr_light;
-static size_t xr_light_lim = XR_LIGHT_DEF;
+static size_t xr_light_lim = XR_LIGHT_DEF;	/* xr_light's --limit */
+
+/* xr_print's other_projects (#895): the count xf_others_ahead started for
+** xr_json_sid (a->session_id may be a record's name) */
+static const char *xr_json_sid;
+
+static long long
+xr_json_others(const struct xr_answer *a)
+{
+	return xf_others(xr_json_sid, a->project);
+}
 
 /* snap: --follow's History form, the answer as its one snapshot line */
 static int
@@ -20428,7 +20443,15 @@ xr_json(const struct xr_target *t, const struct xr_refq *q, int snap)
 		xr_index_free(refs);
 		return rc == -3 ? xr_no_session() : xr_failed();
 	}
-	a.other_projects = xr_other_projects(sid, project);
+	/* #895: counted in a child while xr_print renders the body */
+	if (project[0] && !xr_light)
+	{
+		xr_json_sid = sid;
+		xf_others_ahead(sid, project, -1);
+		a.others = xr_json_others;
+	}
+	else
+		a.other_projects = xr_other_projects(sid, project);
 	a.available = strcmp(a.corpus, "none") != 0;
 	if (a.available && !a.refs && refs && !strcmp(a.corpus, "claude"))
 		a.refs = refs;

@@ -9,6 +9,9 @@ as <sock>.xray.state, over fake transcripts only.
     truncated in place, one rewritten in place at the same size (a middle
     byte changed), another file renamed over the path, a garbage state
   - the state goes with its session (dch -k)
+  - #895: past 4 MiB (the cap's cuts made in xr_print's one render) and
+    with a live session in another project (other_projects counted in a
+    child alongside the render), the saved answer is still the cold one
 
 Run:  python3 tests/xray_result_state_test.py    (uses ./dch)
 """
@@ -118,9 +121,37 @@ def test_state():
     with open(sp, "wb") as f:
         f.write(b"dch-xres" + os.urandom(4096))
     same("garbage state", n, sp, False)
+    test_cap_others(n, path, proj, sp)
     dch("-k", n)
     wait_for(lambda: not os.path.exists(sock(n)), 10)
     check("gone: no .xray.state left", not os.path.exists(sp))
+
+
+def test_cap_others(n, path, proj, sp):
+    """#895: a capped answer, other_projects 1, warm == cold"""
+    o2, _ = ss.spawn("xr-res-other", "projother")
+    if not o2:
+        check("cap: the other project's fake", False)
+        return
+    ss.put(o2, ss.lines(os.path.join(T, "projother")))
+    # 600 responses of 2000 bytes JSON writes 6 bytes each: past 4 MiB
+    L = []
+    for i in range(600):
+        t = xs.B + 20000 + 10 * i
+        L += [json.dumps({"type": "user", "timestamp": xs.ts(t), "cwd": proj,
+                          "message": {"content": "turn %d #4242" % i}}),
+              json.dumps({"type": "assistant", "timestamp": xs.ts(t + 1),
+                          "message": {"content": [
+                              {"type": "text", "text": "\x01" * 2000}]}})]
+    ss.put_new(path, L)
+    rc, a, pa = cold(n, sp)
+    one = json.loads(a) if rc == 0 and a else {}
+    check("cap: past 4 MiB, cut, other_projects 1",
+          one.get("why") == "output" and one.get("complete") is False and
+          one.get("other_projects") == 1 and len(a) <= 4 << 20,
+          (rc, one.get("why"), one.get("other_projects"), len(a)))
+    same("cap", n, sp, True)
+    dch("-k", "xr-res-other")
 
 
 def main():
