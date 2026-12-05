@@ -18542,6 +18542,28 @@ xr_result_unpack(const char *b, size_t len, const char *key, int *capped,
 	return 0;
 }
 
+/* #897: the key a xr_result_write's b was written under (its head is
+** enough) into k: 0, else -1 (not one of this format, cut, too long) */
+int
+xr_result_key(const char *b, size_t len, char *k, size_t cap)
+{
+	struct sld u = { b, len, 8, 0 };
+	char *s;
+	int rc = -1;
+
+	if (len < 8 || memcmp(b, "dch-xres", 8) || sld_u(&u) != XR_XRES_VER ||
+	    sld_u(&u) != sizeof(struct xr_chapter) ||
+	    sld_u(&u) != sizeof(struct xr_ent) ||
+	    sld_u(&u) != sizeof(struct xr_index))
+		return -1;
+	if ((s = sld_s(&u)))
+	{
+		rc = snprintf(k, cap, "%s", s) >= (int)cap ? -1 : 0;
+		free(s);
+	}
+	return rc;
+}
+
 /* ---- #896: a follow's whole decode, saved ------------------------------- */
 
 /* "dch-xdec", the version, the struct sizes, the key, pre (the caller's

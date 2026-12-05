@@ -19428,29 +19428,30 @@ xr_xres_key(int fd, const struct stat *st, char *k, size_t cap)
 	                (unsigned long long)hh) >= (int)cap ? -1 : 0;
 }
 
-/* <sock><suffix>, ours and at most XR_XRES_MAX: its bytes (malloc'd, *n),
-** else NULL */
+/* file p, ours and at most XR_XRES_MAX: its first max bytes (0: all;
+** malloc'd, *n), else NULL */
 static char *
-xr_side_slurp(const char *sock, const char *suffix, size_t *n)
+xr_file_slurp(const char *p, size_t max, size_t *n)
 {
-	char p[1100], *b = NULL;
+	char *b = NULL;
 	struct stat fs;
-	size_t got = 0;
+	size_t got = 0, want;
 	ssize_t r;
 	int sf;
 
-	if (snprintf(p, sizeof p, "%s%s", sock, suffix) >= (int)sizeof p ||
-	    (sf = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) < 0)
+	if ((sf = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) < 0)
 		return NULL;
 	if (fstat(sf, &fs) == 0 && S_ISREG(fs.st_mode) &&
 	    fs.st_uid == geteuid() && fs.st_size > 0 &&
-	    fs.st_size <= XR_XRES_MAX && (b = malloc((size_t)fs.st_size)))
+	    fs.st_size <= XR_XRES_MAX &&
+	    (want = max && max < (size_t)fs.st_size ? max
+	            : (size_t)fs.st_size) > 0 && (b = malloc(want)))
 	{
-		while (got < (size_t)fs.st_size &&
-		       ((r = read(sf, b + got, (size_t)fs.st_size - got)) > 0 ||
+		while (got < want &&
+		       ((r = read(sf, b + got, want - got)) > 0 ||
 		        (r < 0 && errno == EINTR)))
 			got += r > 0 ? (size_t)r : 0;
-		if (got != (size_t)fs.st_size)
+		if (got != want)
 		{
 			free(b);
 			b = NULL;
@@ -19461,10 +19462,20 @@ xr_side_slurp(const char *sock, const char *suffix, size_t *n)
 	return b;
 }
 
-/* the saved read under key into ch, refs, label: 0, else -1 (ch empty,
-** refs as it came) */
+/* <sock><suffix>, as xr_file_slurp */
+static char *
+xr_side_slurp(const char *sock, const char *suffix, size_t *n)
+{
+	char p[1100];
+
+	return snprintf(p, sizeof p, "%s%s", sock, suffix) >= (int)sizeof p
+	       ? NULL : xr_file_slurp(p, 0, n);
+}
+
+/* the saved read at sp under key into ch, refs, label: 0, else -1 (ch
+** empty, refs as it came) */
 static int
-xr_xres_load(const char *sock, const char *key, int *capped, char *label,
+xr_xres_load(const char *sp, const char *key, int *capped, char *label,
              size_t labelsz, struct xr_chapters *ch, struct xr_index **refs)
 {
 	char *b;
@@ -19472,7 +19483,7 @@ xr_xres_load(const char *sock, const char *key, int *capped, char *label,
 	size_t got;
 	int rc = -1;
 
-	if (!(b = xr_side_slurp(sock, ".xray.state", &got)))
+	if (!(b = xr_file_slurp(sp, 0, &got)))
 		return -1;
 	if ((ix = xr_index_new()))
 	{
@@ -19490,20 +19501,20 @@ xr_xres_load(const char *sock, const char *key, int *capped, char *label,
 	return rc;
 }
 
-/* <sock><suffix> replaced whole by what wr writes (0 done): streamed into
-** a temporary file (no second copy in memory), renamed over it while the
-** socket is there; none past XR_XRES_MAX. 0 saved, else -1. */
+/* file p replaced whole by what wr writes (0 done): streamed into a
+** temporary file (no second copy in memory), renamed over it while sock
+** is there (NULL: no socket to outlive); none past XR_XRES_MAX. 0 saved,
+** else -1. */
 static int
-xr_side_stream(const char *sock, const char *suffix,
+xr_file_stream(const char *p, const char *sock,
                int (*wr)(FILE *f, const void *ctx), const void *ctx)
 {
-	char p[1100], tmp[1200];
+	char tmp[PATH_MAX + 32];
 	struct stat st;
 	FILE *f;
 	int fd, ok;
 
-	if (snprintf(p, sizeof p, "%s%s", sock, suffix) >= (int)sizeof p ||
-	    snprintf(tmp, sizeof tmp, "%s.%ld", p, (long)getpid()) >=
+	if (snprintf(tmp, sizeof tmp, "%s.%ld", p, (long)getpid()) >=
 	    (int)sizeof tmp)
 		return -1;
 	unlink(tmp);
@@ -19518,12 +19529,24 @@ xr_side_stream(const char *sock, const char *suffix,
 	ok = wr(f, ctx) == 0 && ftello(f) <= XR_XRES_MAX;
 	if (fclose(f) != 0 || !ok ||
 	    /* gone meanwhile: no sidecar outlives its session */
-	    stat(sock, &st) != 0 || !S_ISSOCK(st.st_mode) || rename(tmp, p) != 0)
+	    (sock && (stat(sock, &st) != 0 || !S_ISSOCK(st.st_mode))) ||
+	    rename(tmp, p) != 0)
 	{
 		unlink(tmp);
 		return -1;
 	}
 	return 0;
+}
+
+/* <sock><suffix>, as xr_file_stream while the socket is there */
+static int
+xr_side_stream(const char *sock, const char *suffix,
+               int (*wr)(FILE *f, const void *ctx), const void *ctx)
+{
+	char p[1100];
+
+	return snprintf(p, sizeof p, "%s%s", sock, suffix) >= (int)sizeof p
+	       ? -1 : xr_file_stream(p, sock, wr, ctx);
 }
 
 /* #898: the memory block's bodies (xm_bodies) as <sock>.xray.mem: loaded
@@ -19577,14 +19600,151 @@ xr_xres_wr(FILE *f, const void *ctx)
 	return xr_result_write(f, w->key, w->capped, w->label, w->ch, w->ix);
 }
 
-/* the read under key as <sock>.xray.state */
-static void
-xr_xres_save(const char *sock, const char *key, int capped, const char *label,
-             const struct xr_chapters *ch, const struct xr_index *ix)
+/* the read under key as file sp (sock: a live session's, saved only
+** while it is there): 0, else -1 */
+static int
+xr_xres_save(const char *sp, const char *sock, const char *key, int capped,
+             const char *label, const struct xr_chapters *ch,
+             const struct xr_index *ix)
 {
 	struct xres_w w = { key, label, capped, ch, ix };
 
-	(void)xr_side_stream(sock, ".xray.state", xr_xres_wr, &w);
+	return xr_file_stream(sp, sock, xr_xres_wr, &w);
+}
+
+/* #897: an ended session's saved read, by transcript, in the store
+** $XDG_STATE_HOME/dch/xray/ (else ~/.local/state/dch/xray/; 0700, ours):
+** <FNV-1a of the transcript's path>.state, its key the path, a newline and
+** xr_xres_key's. A hit touches it; a save sweeps the store: a state whose
+** transcript is gone (or that this format cannot read) goes, then the
+** least recently used until the store is within XR_XSTORE_CAP. */
+#define XR_XSTORE_CAP	(256ULL << 20)
+
+/* the store into out (create: made, 0700): 0, 1 not there or not ours
+** (only its path in out), -1 no path */
+static int
+xr_xstore_dir(char *out, size_t cap, int create)
+{
+	const char *x = getenv("XDG_STATE_HOME"), *h = getenv("HOME");
+	char *p;
+	int n = x && *x == '/' ? snprintf(out, cap, "%s/dch/xray", x)
+	        : h && *h ? snprintf(out, cap, "%s/.local/state/dch/xray", h)
+	        : -1;
+
+	if (n < 0 || (size_t)n >= cap)
+		return -1;
+	for (p = out; create && p; )
+	{
+		if ((p = strchr(p + 1, '/')))
+			*p = '\0';
+		(void)mkdir(out, 0700);
+		if (p)
+			*p = '/';
+	}
+	return dch_dir_private(out) == 0 ? 0 : 1;
+}
+
+/* transcript path's state file into sp: xr_xstore_dir's 0, 1 or -1 */
+static int
+xr_xstore_path(const char *path, char *sp, size_t cap, int create)
+{
+	char dir[PATH_MAX];
+	unsigned long long h = 1469598103934665603ULL;
+	const unsigned char *c;
+	int rc = xr_xstore_dir(dir, sizeof dir, create);
+
+	for (c = (const unsigned char *)path; *c; c++)
+		h = (h ^ *c) * 1099511628211ULL;
+	return rc < 0 || snprintf(sp, cap, "%s/%016llx.state", dir, h) >=
+	       (int)cap ? -1 : rc;
+}
+
+struct xs_ent
+{
+	char name[64];
+	long long mt;
+	unsigned long long sz;
+};
+
+static int
+xs_older(const void *a, const void *b)
+{
+	const struct xs_ent *x = a, *y = b;
+
+	return x->mt < y->mt ? -1 : x->mt > y->mt;
+}
+
+/* the store swept: states of gone transcripts, then the oldest past the
+** cap (DCH_XRAY_STORE_CAP lowers it, tests only) */
+static void
+xr_xstore_sweep(void)
+{
+	char dir[PATH_MAX], p[PATH_MAX + 80], key[4096], *b, *nl;
+	unsigned long long cap = XR_XSTORE_CAP, tot = 0, c;
+	struct xs_ent *v = NULL, *nv;
+	size_t n = 0, vcap = 0, i, got, len;
+	struct dirent *e;
+	struct stat st;
+	const char *ev = getenv("DCH_XRAY_STORE_CAP");
+	DIR *d;
+
+	if (ev && (c = strtoull(ev, NULL, 10)) > 0 && c < cap)
+		cap = c;
+	if (xr_xstore_dir(dir, sizeof dir, 0) != 0 || !(d = opendir(dir)))
+		return;
+	while ((e = readdir(d)))
+	{
+		len = strlen(e->d_name);
+		if (len < 7 || len >= sizeof v->name ||
+		    strcmp(e->d_name + len - 6, ".state") ||
+		    snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p ||
+		    lstat(p, &st) != 0 || !S_ISREG(st.st_mode) ||
+		    st.st_uid != geteuid())
+			continue;
+		/* its key's path: the head is enough */
+		key[0] = '\0';
+		if ((b = xr_file_slurp(p, sizeof key + 128, &got)))
+		{
+			if (xr_result_key(b, got, key, sizeof key) < 0)
+				key[0] = '\0';
+			free(b);
+		}
+		if (!key[0] || !(nl = strchr(key, '\n')) ||
+		    (*nl = '\0', lstat(key, &st) != 0 && errno == ENOENT))
+		{
+			unlink(p);
+			continue;
+		}
+		if (lstat(p, &st) != 0)
+			continue;
+		if (n == vcap)
+		{
+			vcap = vcap ? vcap * 2 : 64;
+			if (!(nv = realloc(v, vcap * sizeof *v)))
+				break;
+			v = nv;
+		}
+		snprintf(v[n].name, sizeof v[n].name, "%s", e->d_name);
+#ifdef __APPLE__
+		v[n].mt = (long long)st.st_mtimespec.tv_sec * 1000000000LL +
+		          st.st_mtimespec.tv_nsec;
+#else
+		v[n].mt = (long long)st.st_mtim.tv_sec * 1000000000LL +
+		          st.st_mtim.tv_nsec;
+#endif
+		v[n].sz = (unsigned long long)st.st_size;
+		tot += v[n++].sz;
+	}
+	closedir(d);
+	if (tot > cap && n)
+	{
+		qsort(v, n, sizeof *v, xs_older);
+		for (i = 0; i < n && tot > cap; i++)
+			if (snprintf(p, sizeof p, "%s/%s", dir, v[i].name) <
+			    (int)sizeof p && unlink(p) == 0)
+				tot -= v[i].sz;
+	}
+	free(v);
 }
 
 /* --prompts 1, --refs 2 (#767): xr_json's answer as xr_light_print's rows */
@@ -19593,18 +19753,18 @@ static void xf_others_ahead(const char *self, const char *project, int conn);
 static long long xf_others(const char *self, const char *project);
 
 /* Claude chapters for (cfg, sid) into a; 0, -1 no transcript, -2 a read
-** failure (exit 3). sock: a live session's, its read saved (#891), else
-** NULL. */
+** failure (exit 3). Its read saved: sock a live session's, as its
+** <sock>.xray.state (#891); NULL an ended one's, in the store (#897). */
 static int
 xr_claude_answer(const char *cfg, const char *sid, struct xr_answer *a,
                  struct xr_chapters *ch, char *project, size_t projectsz,
                  char *label, size_t labelsz, struct xr_index **refsp,
                  const char *sock)
 {
-	char path[2048], home[1400], key[2048];
+	char path[2048], home[1400], key[4200], sp[PATH_MAX + 32];
 	struct xr_claude *d;
 	struct stat st;
-	int fd, capped = 0, rc;
+	int fd, capped = 0, rc, kn, sr, save = 0;
 	struct xr_index *refs = refsp ? *refsp : NULL;
 
 	if (!cfg[0])
@@ -19623,22 +19783,30 @@ xr_claude_answer(const char *cfg, const char *sid, struct xr_answer *a,
 		xf_others_ahead(sid, project, -1);
 	if ((fd = xr_seam_open(path, &st)) < 0)	/* there but unreadable: 3 */
 		return errno == EACCES || errno == EPERM || errno == EIO ? -2 : -1;
-	if (sock && refs && xr_xres_key(fd, &st, key, sizeof key) == 0)
+	/* an ended one's key leads with its path: the sweep's way back */
+	kn = sock ? 0 : snprintf(key, sizeof key, "%s\n", path);
+	if (refs && kn >= 0 && (size_t)kn < sizeof key &&
+	    (sr = sock ? (snprintf(sp, sizeof sp, "%s.xray.state", sock) <
+	                  (int)sizeof sp ? 0 : -1)
+	               : xr_xstore_path(path, sp, sizeof sp, 0)) >= 0 &&
+	    xr_xres_key(fd, &st, key + kn, sizeof key - (size_t)kn) == 0)
 	{
 		char l2[PATH_MAX];
 
+		save = 1;
 		l2[0] = '\0';
-		if (xr_xres_load(sock, key, &capped, l2, sizeof l2, ch,
+		if (sr == 0 &&	/* the store not there yet: a miss */
+		    xr_xres_load(sp, key, &capped, l2, sizeof l2, ch,
 		                 refsp) == 0)
 		{
 			close(fd);
+			if (!sock)	/* used: the last to go */
+				(void)utimes(sp, NULL);
 			if (l2[0])
 				snprintf(label, labelsz, "%s", l2);
 			goto done;
 		}
 	}
-	else
-		sock = NULL;
 	if (!(d = xr_claude_new()))
 	{
 		close(fd);
@@ -19657,14 +19825,19 @@ xr_claude_answer(const char *cfg, const char *sid, struct xr_answer *a,
 		snprintf(label, labelsz, "%s", xr_claude_cwd(d));
 	/* #891: saved only when the bytes read are still the key's (a write
 	** meanwhile: the next read reads) */
-	if (rc == 0 && sock)
+	if (rc == 0 && save)
 	{
-		char k2[2048];
+		char k2[sizeof key];
 		struct stat s2;
 
+		memcpy(k2, key, (size_t)kn);
 		if (fstat(fd, &s2) == 0 && s2.st_size == st.st_size &&
-		    xr_xres_key(fd, &s2, k2, sizeof k2) == 0 && !strcmp(k2, key))
-			xr_xres_save(sock, key, capped, xr_claude_cwd(d), ch, refs);
+		    xr_xres_key(fd, &s2, k2 + kn, sizeof k2 - (size_t)kn) == 0 &&
+		    !strcmp(k2, key) &&
+		    (sock || xr_xstore_path(path, sp, sizeof sp, 1) == 0) &&
+		    xr_xres_save(sp, sock, key, capped, xr_claude_cwd(d), ch,
+		                 refs) == 0 && !sock)
+			xr_xstore_sweep();
 	}
 	close(fd);
 	xr_claude_free(d);

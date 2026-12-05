@@ -3359,10 +3359,21 @@ cold read's: an append, a truncate, an in-place rewrite or another file at
 the path is another key, read whole and saved over the old state. A hit
 has no `load_ms` or `bytes` on its perf line (it reads no transcript). One
 file per session, at most 64 MiB, 0600, written only while the socket is
-there and removed with the session's other sidecars. An ended session's
-one-shot and the other forms (`--follow`, `--ref`, `--search`, the list
-forms) do not use it yet. `tests/xray_result_state_test.py` compares the
-saved answer with the cold one, and each way it is invalidated.
+there and removed with the session's other sidecars. The other forms
+(`--follow`, `--ref`, `--search`, the list forms) do not use it yet.
+`tests/xray_result_state_test.py` compares the saved answer with the cold
+one, and each way it is invalidated.
+
+**Ended sessions' saved reads (`$XDG_STATE_HOME/dch/xray/`, #897).** An
+ended Claude session's `--xray <n> --json` saves the same read in a store,
+`$XDG_STATE_HOME/dch/xray/<FNV-1a of the transcript's path>.state` (else
+`~/.local/state/dch/xray/`; the directory 0700, the files 0600, written to
+a temporary file and renamed), under the same key with the transcript's
+path in front. A hit touches its file. Each save sweeps the store: a state
+whose transcript is gone goes, then the least recently used until the
+store is within 256 MiB (one file stays at most 64 MiB). Reads never sweep.
+`tests/xray_ended_state_test.py` covers the hit, an append, a gone
+transcript and the cap.
 
 **Saved decode (`<sock>.xray.dec.<n>`, #896).** A live Claude session's
 `--follow` saves its decoder whole (the chapters, refs, open calls,

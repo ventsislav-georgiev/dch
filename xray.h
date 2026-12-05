@@ -830,6 +830,9 @@ int xr_result_write(FILE *f, const char *key, int capped, const char *label,
 int xr_result_unpack(const char *b, size_t len, const char *key, int *capped,
                      char *label, size_t labelsz, struct xr_chapters *ch,
                      struct xr_index *ix);
+/* #897: the key b (a xr_result_write's, its head is enough) was written
+** under, into k: 0, else -1 */
+int xr_result_key(const char *b, size_t len, char *k, size_t cap);
 
 /* #896: a follow's whole decode (d, its index, its tasks and schedules
 ** sinks, each NULL for none) written to f under key, with pre (the
