@@ -3349,6 +3349,27 @@ one-shot and the other forms (`--follow`, `--ref`, `--search`, the list
 forms) do not use it yet. `tests/xray_result_state_test.py` compares the
 saved answer with the cold one, and each way it is invalidated.
 
+**Saved decode (`<sock>.xray.dec.<n>`, #896).** A live Claude session's
+`--follow` saves its decoder whole (the chapters, refs, open calls,
+threads, calls ring and turn tally, and the tasks, memory and schedules
+sinks) once its load has read the transcript whole from byte 0, and again
+every 8 MiB decoded after. The next follow start loads it and decodes only
+the bytes past it: one snapshot, no `reset`, each block once (a configured
+`tasks_command` or `memory_command` still sends its built-in stand-in
+first, #783). On an idle transcript past the 272 MiB window, with `--tasks
+--memory --schedules`: 6.6 s of CPU, 3 snapshots and 2 resets before;
+about 70 ms of CPU and 1 snapshot after with `--tasks --schedules`, about
+200 ms with `--memory` too (most of it listing the memory files). `<n>` is the blocks asked for (tasks 1, memory 2,
+schedules 4), so follows that ask for other blocks keep their own. The key
+is this build, `HOME`, the read's limits, the blocks and the transcript's
+device and inode; the file also holds the offset reached and the FNV-1a of
+the transcript's first 4 KiB and of the 4 KiB before that offset, so an
+append resumes and a truncate or rewrite reads whole. Same bounds as the
+saved read (64 MiB, 0600, only while the socket is there, removed with the
+session). Not used by a Codex follow or the one-shot yet.
+`tests/xray_follow_dec_test.py` compares a warm start's snapshot, blocks
+and deltas with a cold follow's.
+
 Nothing runs on a timer:
 - a Claude Code transcript is watched with kqueue (inotify on Linux);
 - its project directory is watched for a new file, and its

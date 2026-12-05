@@ -2784,6 +2784,141 @@ out:
 	xr_index_free(ix2);
 }
 
+/* #896: a decode saved mid-way and resumed: the rest decoded on both gives
+** the same answer, tasks and schedules; every cut of the file is none */
+static void
+t_dec_pack(void)
+{
+	struct xr_index *ix = xr_index_new(), *ix2 = xr_index_new();
+	struct xr_tasks *tk = xr_tasks_new(), *tk2 = NULL;
+	struct xr_scheds *sc = xr_scheds_new(), *sc2 = NULL;
+	struct xr_claude *d0, *d2 = NULL;
+	struct xr_sink k;
+	struct xr_chapters c, c2;
+	char l[1200], *p = NULL, *a = NULL, *b = NULL, *ta = NULL, *tb = NULL;
+	uint64_t pre[3] = { 1, 2, 3 }, pre2[3];
+	size_t i, n = 0, al = 0, bl = 0, tal = 0, tbl = 0, cut, ok;
+	FILE *f;
+
+	if (!ix || !ix2 || !tk || !sc)
+		goto out;
+	begin();
+	xr_index_sink(ix, &k);
+	xr_claude_refs(D, &k, 0xabc, NULL, NULL);
+	xr_claude_tasks(D, tk, 0xabc);
+	xr_claude_scheds(D, sc, 0xabc);
+	for (i = 0; i < 12; i++)
+	{
+		snprintf(l, sizeof l, U("see #%zu and src/f%zu.c"), i + 101, i);
+		line(l);
+		line(RTU("b", "Bash", "{\"command\":\"git log\"}"));
+		line(RTR("b", "ok"));
+		snprintf(l, sizeof l, A("answer %zu, `make`"), i);
+		line(l);
+	}
+	line(RTU("td", "TodoWrite", "{\"todos\":[{\"content\":\"one\",\"status\":"
+	         "\"pending\",\"activeForm\":\"doing one\"}]}"));
+	line(RTU("open1", "Read", "{\"file_path\":\"/w/x.c\"}"));	/* open */
+	f = open_memstream(&p, &n);
+	CHECK("dec pack: packed", f && xr_dec_write(f, "k", pre, D, ix, tk,
+	                                             sc) == 0 && fclose(f) == 0 &&
+	      p);
+	if (!p)
+	{
+		end(&c);
+		xr_chapters_free(&c);
+		goto out;
+	}
+	CHECK("dec pack: unpacked, all of it taken",
+	      xr_dec_unpack(p, n, "k", pre2, &d2, ix2, &tk2, &sc2) == n &&
+	      d2 && tk2 && sc2 && !memcmp(pre, pre2, sizeof pre));
+	{
+		struct xr_index *x3 = xr_index_new();
+		struct xr_tasks *t3;
+		struct xr_scheds *s3;
+
+		CHECK("dec pack: another key is none",
+		      x3 && xr_dec_unpack(p, n, "k2", pre2, &d0, x3, &t3, &s3) == 0 &&
+		      !d0);
+		xr_index_free(x3);
+	}
+	for (cut = 8, ok = 1; cut < n && ok; cut += cut < 4096 ? 1 : 997)
+	{
+		struct xr_index *x3 = xr_index_new();
+		struct xr_tasks *t3;
+		struct xr_scheds *s3;
+		struct xr_claude *e3;
+
+		ok = x3 && xr_dec_unpack(p, cut, "k", pre2, &e3, x3, &t3, &s3) == 0 &&
+		     !e3 && !t3 && !s3;
+		xr_index_free(x3);
+	}
+	CHECK("dec pack: every cut is none", ok);
+	if (!d2 || !tk2 || !sc2)
+	{
+		end(&c);
+		xr_chapters_free(&c);
+		goto out;
+	}
+	/* the rest on both: the resumed one's sinks attached again */
+	d0 = D;
+	xr_index_sink(ix2, &k);
+	xr_claude_refs(d2, &k, 0xabc, NULL, NULL);
+	xr_claude_tasks(d2, tk2, 0xabc);
+	xr_claude_scheds(d2, sc2, 0xabc);
+	for (i = 0; i < 2; i++)
+	{
+		uint64_t o = OFF;
+
+		D = i ? d2 : d0;
+		OFF = o;
+		line(RTR("open1", "x"));
+		line(U("after #777 in src/later.c"));
+		line(RTU("td2", "TodoWrite", "{\"todos\":[{\"content\":\"one\","
+		         "\"status\":\"completed\",\"activeForm\":\"doing one\"}]}"));
+		line(A("the end of it"));
+		if (!i)
+			OFF = o;
+	}
+	D = d0;
+	end(&c);
+	D = d2;
+	end(&c2);
+	a = xres_print(&c, ix, &al);
+	b = xres_print(&c2, ix2, &bl);
+	CHECK("dec pack: the resumed decode's answer is the whole one's",
+	      a && b && al == bl && !memcmp(a, b, al) && al > 1000);
+	f = open_memstream(&ta, &tal);
+	if (f)
+	{
+		xr_tasks_print(f, tk, "s", "id", 0, "", "tasks");
+		fclose(f);
+	}
+	f = open_memstream(&tb, &tbl);
+	if (f)
+	{
+		xr_tasks_print(f, tk2, "s", "id", 0, "", "tasks");
+		fclose(f);
+	}
+	CHECK("dec pack: the resumed tasks are the whole one's",
+	      ta && tb && tal == tbl && !memcmp(ta, tb, tal) &&
+	      strstr(ta, "completed"));
+	xr_chapters_free(&c);
+	xr_chapters_free(&c2);
+out:
+	free(p);
+	free(a);
+	free(b);
+	free(ta);
+	free(tb);
+	xr_index_free(ix);
+	xr_index_free(ix2);
+	xr_tasks_free(tk);
+	xr_tasks_free(tk2);
+	xr_scheds_free(sc);
+	xr_scheds_free(sc2);
+}
+
 /* the 4 MiB cap (#272): the oldest chapters' responses go first (offset and
 ** tools stay), then refs, then chapters; a --follow line carries them */
 static void
@@ -8642,6 +8777,7 @@ main(int argc, char **argv)
 	t_responses();
 	t_responses_cap();
 	t_result_pack();
+	t_dec_pack();
 	t_excl();
 	t_d3();
 	t_cancel();

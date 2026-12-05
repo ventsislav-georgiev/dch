@@ -52,7 +52,10 @@ def order_ok(objs):
 
 
 def follow(n, what):
-    """a follow to its d2 catch-up (reset full, then its block): objs"""
+    """a follow to its d2 catch-up (reset full, then its block): objs;
+    from no saved decode (#896: that one starts whole, no catch-up)"""
+    if os.path.lexists(sock(n) + ".xray.dec.4"):
+        os.unlink(sock(n) + ".xray.dec.4")
     fl = Follow(n, env=CAPS, extra=["--schedules"])
     try:
         ok = fl.wait(lambda o: o.get("reset") == {"why": "full"}, 15)
