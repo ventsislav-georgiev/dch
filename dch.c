@@ -2599,8 +2599,34 @@ load_codex_names(struct slist *sl)
 {
 	const char *home = getenv("HOME");
 
-	if (sl->n && home && home[0])
-		(void)each_pid(load_codex_pid, sl);
+	if (!sl->n || !home || !home[0])
+		return;
+#ifdef __APPLE__
+	/* #892: only a process whose p_comm starts "codex" is asked for its
+	** path (proc_pidpath on every pid took 7 ms). The kernel names p_comm
+	** after the file exec'd, a symlink resolved (a link "cx" to a codex
+	** binary runs as "codex"), cut to MAXCOMLEN: "codex-code-mode-". */
+	{
+		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+		struct kinfo_proc *kp = NULL;
+		size_t len = 0, i;
+
+		if (sysctl(mib, 4, NULL, &len, NULL, 0) == 0 &&
+		    (len += len / 8 + sizeof *kp, kp = malloc(len)) &&
+		    sysctl(mib, 4, kp, &len, NULL, 0) == 0)
+		{
+			for (i = 0; i < len / sizeof *kp; i++)
+				if (!strncmp(kp[i].kp_proc.p_comm, "codex", 5) &&
+				    kp[i].kp_proc.p_pid > 0 &&
+				    load_codex_pid(kp[i].kp_proc.p_pid, sl))
+					break;
+			free(kp);
+			return;
+		}
+		free(kp);
+	}
+#endif
+	(void)each_pid(load_codex_pid, sl);
 }
 
 /* A session listed under exactly this name: on a case-insensitive file
@@ -9107,17 +9133,121 @@ sub_late(const char *f, struct sub *s, time_t t)
 	return s->t0 > (long)t + 10;
 }
 
+/* #892: shell_owner's found answers, which never change (the result line
+** stays where it was written), kept in <sock dir>/.shells: one line each,
+** "dev ino size start own id<TAB>agent<TAB>adesc<TAB>desc", keyed on the
+** transcript's identity, its id and start, and good while the file is at
+** least that size (a shorter one was rewritten). Each new answer is one
+** O_APPEND write, so the --ls-json children add theirs at once.
+** shortcut: past SHC_MAX bytes the file starts over (each answer read
+** again once); keep the newest instead if sessions hold that many shells */
+enum { SHC_MAX = 256 << 10 };
+static char *shc_b;	/* the file's text */
+static size_t shc_n;
+static int shc_state;	/* 1 loaded */
+
+static int
+shc_path(char *p, size_t sz)
+{
+	return *sock_dir && snprintf(p, sz, "%s/.shells", sock_dir) < (int)sz;
+}
+
+static void
+shc_load(void)
+{
+	char p[PATH_MAX];
+	struct stat st;
+	int fd;
+
+	shc_state = 1;
+	if (!shc_path(p, sizeof p) ||
+	    (fd = open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) < 0)
+		return;
+	if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
+	    st.st_size > 0)
+	{
+		if (st.st_size > SHC_MAX)
+			unlink(p);
+		else if ((shc_b = malloc((size_t)st.st_size + 1)) &&
+		         read(fd, shc_b, (size_t)st.st_size) == st.st_size)
+			shc_b[shc_n = (size_t)st.st_size] = '\0';
+	}
+	close(fd);
+}
+
+/* the kept answer for shell id at t of the transcript st is of, 0 none */
+static int
+shc_get(const struct stat *st, const char *id, time_t t, char *agent,
+        char *adesc, size_t adcap, char *desc, size_t dcap)
+{
+	char *s = shc_b, *e = shc_b + shc_n, *nl, *q, *f[4];
+	long long k[4];
+	int own, i;
+
+	if (!shc_state)
+		shc_load();
+	for (; s && s < e && (nl = memchr(s, '\n', (size_t)(e - s))); s = nl + 1)
+	{
+		for (q = s, i = 0; i < 4; i++)
+			k[i] = strtoll(q, &q, 10);
+		own = (int)strtol(q, &q, 10);
+		if (q >= nl || *q++ != ' ' || k[0] != (long long)st->st_dev ||
+		    k[1] != (long long)st->st_ino || k[2] > (long long)st->st_size ||
+		    k[3] != (long long)t || own < 1 || own > 3)
+			continue;
+		for (f[0] = q, i = 1; i < 4 && (q = memchr(q, '\t', (size_t)(nl - q)));
+		     i++)
+			f[i] = ++q;
+		if (i < 4 || (size_t)(f[1] - f[0] - 1) != strlen(id) ||
+		    memcmp(f[0], id, strlen(id)))
+			continue;
+		snprintf(agent, 64, "%.*s", (int)(f[2] - f[1] - 1), f[1]);
+		snprintf(adesc, adcap, "%.*s", (int)(f[3] - f[2] - 1), f[2]);
+		snprintf(desc, dcap, "%.*s", (int)(nl - f[3]), f[3]);
+		return own;
+	}
+	return 0;
+}
+
+static void
+shc_put(const struct stat *st, const char *id, time_t t, int own,
+        const char *agent, const char *adesc, const char *desc)
+{
+	char p[PATH_MAX], b[1024];
+	int fd, n;
+
+	if (strpbrk(id, "\t\n") || strpbrk(agent, "\t\n") ||
+	    strpbrk(adesc, "\t\n") || strpbrk(desc, "\t\n") || !shc_path(p, sizeof p) ||
+	    (n = snprintf(b, sizeof b, "%lld %lld %lld %lld %d %s\t%s\t%s\t%s\n",
+	                  (long long)st->st_dev, (long long)st->st_ino,
+	                  (long long)st->st_size, (long long)t, own, id, agent,
+	                  adesc, desc)) >= (int)sizeof b ||
+	    (fd = open(p, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
+	               0600)) < 0)
+		return;
+	(void)!write(fd, b, (size_t)n);
+	close(fd);
+}
+
 static int
 shell_owner(const char *tp, const char *id, time_t t, time_t tmin,
             struct sub *sv, int *ns, char *agent, char *adesc, size_t adcap,
             char *desc, size_t dcap)
 {
 	char dir[PATH_MAX], f[PATH_MAX + 100];
+	struct stat st;
 	size_t l = strlen(tp), r0;
-	int side, i, hit = 0;
+	int side, i, hit = 0, own, ok = !stat(tp, &st) && S_ISREG(st.st_mode);
 
+	*agent = *adesc = *desc = '\0';
+	if (ok && (own = shc_get(&st, id, t, agent, adesc, adcap, desc, dcap)))
+		return own;
 	if (tx_shell(tp, id, t, &side, desc, dcap, 0))
+	{
+		if (ok)
+			shc_put(&st, id, t, side ? 3 : 1, "", "", desc);
 		return side ? 3 : 1;
+	}
 	if (l < 7 || snprintf(dir, sizeof dir, "%.*s/subagents", (int)(l - 6),
 	                      tp) >= (int)sizeof dir)
 		return 0;
@@ -9138,6 +9268,8 @@ shell_owner(const char *tp, const char *id, time_t t, time_t tmin,
 		return 0;
 	memcpy(agent, sv[i].id, sizeof sv->id);
 	(void)sub_meta(dir, agent, adesc, adcap, NULL, NULL, NULL, NULL);
+	if (ok)
+		shc_put(&st, id, t, 2, agent, adesc, desc);
 	return 2;
 }
 
@@ -26596,6 +26728,8 @@ ls_rows(const struct slist *sl, const struct crec_rows *cr, long (*sz)[4],
 		sub_readp = &sh->sub_read;
 		if (!sd_state)
 			sd_load();	/* before the fork: every child starts from it */
+		if (!shc_state)
+			shc_load();
 		fflush(stdout);
 	}
 	for (w = 0; w < nw; w++)
