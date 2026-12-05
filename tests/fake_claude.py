@@ -158,6 +158,8 @@ def set_status(s):
 
 
 def bye(code=0, *_):
+    for p in SHELLS:
+        p.kill()
     time.sleep(ctl().get("die_ms", 0) / 1000.0)    # lingers after the kill
     try:
         os.unlink(REC)
@@ -188,6 +190,7 @@ in_paste = False
 bash = False         # bash mode: a typed "!" on an empty composer
 ctrl_d = 0.0         # the first Ctrl-D of an exit's two
 turn_end = 0.0
+SHELLS = []          # #889: the background shells an agent owns
 dismissed = None     # the screen knob a digit answered
 exit_up = []         # /exit's "Background work is running" prompt, its work
 
@@ -241,6 +244,11 @@ exit_up = []         # /exit's "Background work is running" prompt, its work
 # row goes to the footer (panel_footer) or the composer, Up on the footer
 # to the composer (Up there logs history).
 # "panel_bad": "rows" ignores the Down that would focus the rows.
+# #889: an agent's "shells": N (its turn ended: "state": "done") starts one
+# real background shell (sleep, fd 1 on <sid>/tasks/<id>.output, its Bash
+# call and result in the agent's file) so dch reads it as the shell's owner,
+# and its panel row reads as captured on 2.1.332, "<type>  waiting on N
+# shell(s) · <desc> · since 1:08 PM", cut with "…" at the pane's width.
 # "panel_gone": true (captured, idle): on main with every agent done there is
 # no panel, the focus is on the composer and the mode row ends "/tasks to see
 # subagents".
@@ -300,6 +308,15 @@ def tasks_files():
     d = os.path.join(base, "projects", "-fake")
     os.makedirs(os.path.join(d, SID, "subagents"), exist_ok=True)
     now = time.time()
+    for a in t.get("agents", []):
+        if a.get("shells"):     # #889: a shell the agent owns, started first
+            o = os.path.join(base, "tmp", SID, "tasks")
+            os.makedirs(o, exist_ok=True)
+            with open(os.path.join(o, "bsh%s.output" % a["id"]), "ab") as f:
+                SHELLS.append(subprocess.Popen(
+                    ["sleep", "120"], stdout=f, stdin=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL))
+            now = time.time() + 1   # the agent's lines after its start
 
     def iso(x):
         return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(x))
@@ -319,6 +336,17 @@ def tasks_files():
             f.write(json.dumps({"type": "user", "isSidechain": True,
                                 "agentId": a["id"],
                                 "timestamp": iso(now)}) + "\n")
+            if a.get("shells"):
+                side = {"agentId": a["id"], "isSidechain": True}
+                f.write(jl(dict(side, type="assistant", message={"content": [
+                    {"type": "tool_use", "id": "toolu_s" + a["id"],
+                     "name": "Bash", "input": {"command": "sleep 120",
+                                               "run_in_background": True}}
+                ]})))
+                f.write(jl(dict(side, type="user", message={"content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_s" +
+                     a["id"], "content": "running"}]},
+                    toolUseResult={"backgroundTaskId": "bsh" + a["id"]})))
         inp = {"description": a["desc"], "prompt": "p"}
         if a.get("bg"):
             inp["run_in_background"] = True
@@ -543,10 +571,14 @@ def panel():
     if not t.get("panel") or (t.get("panel_gone") and vagent is None and all(
             a.get("state") == "done" for a in t.get("agents", []))):
         return []
+    def lab(a):
+        ty, n = a.get("type", "general-purpose"), a.get("shells")
+        if not n:
+            return "%s  Running a tool… 1m 2s · ↓ 1.2k tokens" % ty
+        return cut_end("%s  waiting on %d shell%s · %s · since 1:08 PM" % (
+            ty, n, "s" if n > 1 else "", a["desc"]), pane_cols() - 4)
     return [{"id": None, "label": "main"}] + [
-        {"id": a["id"], "label": "%s  Running a tool… 1m 2s · "
-         "↓ 1.2k tokens" % a.get("type", "general-purpose")}
-        for a in t.get("agents", [])]
+        {"id": a["id"], "label": lab(a)} for a in t.get("agents", [])]
 
 
 def panel_key(k):

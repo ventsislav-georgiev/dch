@@ -55,9 +55,9 @@ def until(fn, timeout=10.0):
     return fn()
 
 
-def ag(i, desc, state="running", bg=True):
-    return {"id": i, "type": "general-purpose", "desc": desc, "state": state,
-            "bg": bg}
+def ag(i, desc, state="running", bg=True, **kw):
+    return dict({"id": i, "type": "general-purpose", "desc": desc,
+                 "state": state, "bg": bg}, **kw)
 
 
 def row(label, i=None, kind="agent"):
@@ -436,6 +436,98 @@ def main():
         check("#871: an agent's view, no agents panel: refused timeout, no "
               "key", rc == 1 and is_(o, "refused", "timeout") and
               nokey(ev), (rc, o))
+        # #889: an agent whose turn ended while its shell runs is only in
+        # the panel ("waiting on 1 shell · <desc> · since …", 2.1.332
+        # captured): Down to the footer, Down to the rows, Down to its row,
+        # Enter, Up back to the composer; never x, never Esc
+        def pan889(what, ev):
+            b = [e["text"] for e in ev if e["ev"] == "byte"]
+            pan_ok(what, ev)
+            check("#889 %s: no x byte" % what, "78" not in b, b)
+
+        def wait_sub(n, i, want):
+            def st():
+                for r in json.loads(run("--ls-json").stdout):
+                    if r.get("name") == n:
+                        return {s["id"]: s.get("state") for s in
+                                r.get("subagents") or []}.get(i)
+            until(lambda: st() == want, 5)
+            return st()
+        n = sess("wa", {"version": V, "panel": True, "panel_footer": True,
+                        "agents": [ag("w1", "Main helper"),
+                                   ag("w2", "shellkeeper", "done", shells=1)],
+                        "rows": [SHELL, row("Main helper", "w1")]})
+        s = wait_sub(n, "w2", "background")
+        check("#889: the fixture: --ls-json reads w2 background", s ==
+              "background", s)
+        rc, o, ev = view(n, "w2")
+        check("#889: ended, its shell running: switched through the panel",
+              rc == 0 and is_(o, "switched") and views(ev) == ["w2"] and
+              pan(ev) == ["1 0", "2 0", "2 1", "2 2", "2 2", "2 1", "2 0",
+                          "1 0", "0 0"], (rc, o, views(ev), pan(ev)))
+        pan889("switch", ev)
+        v = until(lambda: viewing(n) == "w2", 5)
+        check("#889: then viewing w2", v, viewing(n))
+        rc, o, ev = view(n, "w2")
+        check("#889: w2 again: switched, no key", rc == 0 and
+              is_(o, "switched") and nokey(ev), (rc, o, ev))
+        rc, o, ev = view(n, "main")
+        check("#889: back to main from its view: switched, Up to main, "
+              "Enter", rc == 0 and is_(o, "switched") and
+              views(ev) == ["main"] and pan(ev)[-4:] == ["2 0", "2 0", "1 0",
+                                                         "0 0"],
+              (rc, o, views(ev), pan(ev)))
+        pan889("back to main", ev)
+        long_ = ("Watch the integration suite on the staging cluster and "
+                 "report every flaky test with its log tail")
+        n = sess("wt", {"version": V, "panel": True, "panel_footer": True,
+                        "agents": [ag("t7", long_, "done", shells=2)],
+                        "rows": [SHELL], "vcut": 50}, size="80x30")
+        rc, o, ev = view(n, "t7")
+        r = run("--read", n).stdout
+        check("#889: the row cut with … at 80 columns: switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["t7"] and
+              "waiting on 2 shells \u00b7 Watch the integ" in r and
+              long_ not in r, (rc, o, views(ev)))
+        pan889("cut row", ev)
+        n = sess("w2a", {"version": V, "panel": True, "panel_footer": True,
+                         "agents": [ag("u1", "Watch the build", "done",
+                                       shells=1),
+                                    ag("u2", "Watch the logs", "done",
+                                       shells=1)],
+                         "rows": [SHELL]})
+        rc, o, ev = view(n, "u2")
+        check("#889: two waiting agents: the second's row, switched",
+              rc == 0 and is_(o, "switched") and views(ev) == ["u2"] and
+              pan(ev)[:4] == ["1 0", "2 0", "2 1", "2 2"],
+              (rc, o, views(ev), pan(ev)))
+        pan889("two agents", ev)
+        n = sess("wr", {"version": V, "panel": True, "panel_footer": True,
+                        "agents": [ag("r1", "Done no shell", "done"),
+                                   ag("r2", "Failed with shell", "failed",
+                                      shells=1),
+                                   ag("r3", "Foreground with shell", "done",
+                                      bg=False, shells=1)],
+                        "rows": [SHELL]})
+        for tid, what in (("r1", "done, no shell"), ("r2", "failed"),
+                          ("r3", "foreground")):
+            rc, o, ev = view(n, tid)
+            check("#889 %s: not_listed, no key" % what, rc == 1 and
+                  is_(o, "refused", "not_listed") and nokey(ev), (rc, o))
+        n = sess("wb", {"version": V, "panel": True, "panel_footer": True,
+                        "agents": [ag("b7", "shellkeeper", "done", shells=1)],
+                        "rows": [SHELL]}, busy=True)
+        rc, o, ev = view(n, "b7")
+        check("#889: main busy: refused busy, no key", rc == 1 and
+              is_(o, "refused", "busy") and nokey(ev), (rc, o))
+        n = sess("wv", {"version": "2.1.330", "panel": True,
+                        "panel_footer": True,
+                        "agents": [ag("v7", "shellkeeper", "done", shells=1)],
+                        "rows": [SHELL]})
+        rc, o, ev = view(n, "v7")
+        check("#889: another version: refused unverified, no key",
+              rc == 1 and is_(o, "refused", "unverified") and nokey(ev),
+              (rc, o))
         n = sess("mv", {"version": V, "view": "f1", "panel": True,
                         "agents": [ag("f1", "Viewed one")],
                         "rows": [row("Viewed one", "f1")]})

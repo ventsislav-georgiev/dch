@@ -9609,6 +9609,30 @@ put_shells(long pid, const char *sid, const char *tp, int show,
 	return ns;
 }
 
+#ifdef HAVE_LIBGHOSTTY_VT
+/* #889: does agent id own a live shell of the Claude at pid, as put_shells
+** finds the owners for --ls-json's "background"? Nothing printed. */
+static int
+shell_agent(long pid, const char *sid, const char *tp, const char *id)
+{
+	static struct shl sh[64];
+	char agent[64], adesc[201], desc[201];
+	struct sub sv[256];
+	int nsv = -1, ns = claude_shells(pid, sid, tp, sh, 1), i;
+	time_t tmin = 0;
+
+	for (i = 0; i < ns; i++)	/* newest first: the last Bash one is oldest */
+		if (!sh[i].mon)
+			tmin = sh[i].t;
+	for (i = 0; i < ns; i++)
+		if (sh[i].mon ? !strcmp(sh[i].agent, id) : tp && shell_owner(tp,
+		    sh[i].id, sh[i].t, tmin, sv, &nsv, agent, adesc, sizeof adesc,
+		    desc, sizeof desc) == 2 && !strcmp(agent, id))
+			return 1;
+	return 0;
+}
+#endif
+
 /* --- "subagents" (#712) ------------------------------------------------
 ** The ended state of subagent `id` (toolUseId tu) last written at mt, from
 ** the main transcript window b[0, n) read at file offset `at`: 1 done, 2
@@ -12799,7 +12823,8 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 ** with no "main" leader row (main is the view then), re-read right before
 ** it, and only on the Claude Code version the keys were read from. main
 ** (#871): 2.1.332's /tasks lists no main row, so the agents panel under
-** the composer is driven instead (va_pan_main), never with Esc. */
+** the composer is driven instead (va_pan_main), never with Esc; so is an
+** agent whose turn ended while its shells run (#889), only the panel's. */
 
 /* bump only after tests/claude_tasks_contract.py passes on the new one */
 #define VA_VERIFIED "2.1.332"
@@ -13479,8 +13504,53 @@ va_turn_runs(const char *path, const char *title)
 ** see subagents"), -1 unread.
 ** view: 0 main (a bare rule or the session's title, #796/#797, and no
 ** "Message @…" composer), 1 an agent, -1 unread or the "⏺" row disagrees;
-** cur the focused row, main the "main" row, -1 none. */
-struct va_pan { int foc, cur, main, n, view; };
+** cur the focused row, main the "main" row, vw the "⏺" row, -1 none;
+** hit the last row va_prow takes for va_pwant, nhit how many do. */
+struct va_pan { int foc, cur, main, n, view, vw, hit, nhit; };
+
+/* #889: the description sought in the panel's rows (folded), NULL none;
+** va_pcut: it was cut at its cap, so it matches as a prefix */
+static const char *va_pwant;
+static int va_pcut;
+
+/* #889: does panel row text l..e (folded, edge blanks off) read "<type>
+** waiting on N shell(s) · <va_pwant> · since <time>" (2.1.332, captured)?
+** The row may be cut with "…" at the pane's edge: in the description, its
+** visible part then a prefix of va_pwant, or after it. shortcut: a
+** description followed by its own " · " text, or two agents whose cut rows
+** read alike, are told apart only by the ambiguity count (nhit). */
+static int
+va_prow(char *l, char *e)
+{
+	char *r = mem_find(l, e, "waiting on ", 11);
+	size_t n, dn = strlen(va_pwant);
+
+	if (!r)
+		return 0;
+	for (r += 11; r < e && *r >= '0' && *r <= '9'; r++)
+		;
+	if (e - r < 6 || strncmp(r, " shell", 6))
+		return 0;
+	r += 6;
+	r += r < e && *r == 's';
+	if (e - r < 4 || strncmp(r, " \xc2\xb7 ", 4))
+		return 0;
+	r += 4;
+	n = (size_t)(e - r);
+	if (n >= dn && !memcmp(r, va_pwant, dn))
+	{
+		for (r += dn; !va_pcut && r < e && *r == ' '; r++)
+			;
+		return va_pcut || r == e || (e - r >= 3 && !strncmp(r,
+		       "\xe2\x80\xa6", 3)) || (e - r >= 2 && !strncmp(r,
+		       "\xc2\xb7", 2));
+	}
+	if (n < 3 || memcmp(e - 3, "\xe2\x80\xa6", 3))
+		return 0;
+	for (n -= 3; n && r[n - 1] == ' '; n--)
+		;
+	return n && n <= dn && !memcmp(r, va_pwant, n);
+}
 
 #define VA_UP "\x1b[A"
 #define VA_DOWN "\x1b[B"
@@ -13491,8 +13561,8 @@ va_pan_read(const char *path, struct va_pan *p, const char *title)
 	char *txt, *dim, *comp, *end, *l, *e, *nx, *c;
 	int err, blk = 0, k, hf = -1, vw = -1;
 
-	p->foc = p->cur = p->main = p->view = -1;
-	p->n = 0;
+	p->foc = p->cur = p->main = p->view = p->vw = p->hit = -1;
+	p->n = p->nhit = 0;
 	if (!(txt = screen_faint(path, &dim, &err)))
 		return -1;
 	for (c = txt; *c; c++)	/* folded, as det_view_read reads */
@@ -13544,8 +13614,11 @@ va_pan_read(const char *path, struct va_pan *p, const char *title)
 				p->cur = p->n;
 			if (e - l == 4 && !strncmp(l, "main", 4))
 				p->main = p->n;
+			if (va_pwant && va_prow(l, e))
+				p->hit = p->n, p->nhit++;
 			p->n++;
 		}
+		p->vw = vw;
 		/* no panel rows under a composer: nothing else takes focus */
 		p->foc = p->cur >= 0 ? 2 : hf >= 0 ? hf : !p->n ? 0 : -1;
 		if (vw >= 0 && p->view >= 0 && p->main >= 0 &&
@@ -13558,7 +13631,8 @@ va_pan_read(const char *path, struct va_pan *p, const char *title)
 }
 
 /* Re-read the panel until the focus is foc (-9: any, -1: off the composer,
-** the footer or the rows) and the view is view (-1: any), and with was,
+** the footer or the rows) and the view is view (-1: any; 2: an agent's,
+** its "⏺" row the one va_pwant row, #889), and with was,
 ** until the focus or its row moved off was's; 1 when seen within ms, never
 ** past cap. */
 static int
@@ -13573,7 +13647,8 @@ va_pan_until(const char *path, struct va_pan *p, const char *title, int foc,
 	{
 		if (va_pan_read(path, p, title) == 0 &&
 		    (foc == -9 || p->foc == foc || (foc == -1 && p->foc > 0)) &&
-		    (view < 0 || p->view == view) &&
+		    (view < 0 || (view == 2 ? p->view == 1 && p->nhit == 1 &&
+		                  p->vw == p->hit : p->view == view)) &&
 		    (!was || p->foc != was->foc || p->cur != was->cur))
 			return 1;
 		if ((ty_sig && !ty_let) || wall_ms() >= end)
@@ -13615,24 +13690,47 @@ va_pan_home(const char *path, struct va_pan *p, const char *title)
 ** listed first to the footer and a second Down), Up/Down to "main", Enter
 ** (the focus stays on the rows), then Up back to the composer, the screen
 ** re-read after each key. Never Esc (in an agent's view it stops the
-** agent). 0 switched, 1 already on main (no key), -1 refused (the focus
-** given back to the composer when read). */
+** agent), never x (it stops one). #889: want (a description; NULL main)
+** the same way to the agent's row (va_prow), which only the panel lists
+** once its turn ended while its shells run; its view verified by the "⏺"
+** row and the "Message @…" composer. 0 switched, 1 already on main (no
+** key), -1 refused (the focus given back to the composer when read). */
+#define VA_PT(p) (want ? (p).hit : (p).main)
 static int
-va_pan_main(const char *path, const char *title)
+va_pan_main(const char *path, const char *title, const char *want, int cut)
 {
 	struct va_pan p, was;
 	const char *why = NULL;
+	static char fw[sizeof ((struct sag *)0)->desc];
+	char *c;
 	size_t l;
 	int i, r = -1;
 
+	va_pwant = NULL;
+	if (want)	/* folded, as va_pan_read folds the screen */
+	{
+		snprintf(fw, sizeof fw, "%s", want);
+		for (c = fw; *c; c++)
+			if (*c >= 'A' && *c <= 'Z')
+				*c += 32;
+		va_pwant = fw, va_pcut = cut;
+	}
 	if (va_pan_read(path, &p, title) < 0)
 		return va_say(say_code[SAY_NO_SCREEN], "%s",
 		              say_why[SAY_NO_SCREEN]), -1;
-	if (p.view == 0)
+	if (!want && p.view == 0)
 		return 1;
 	if (p.view < 0)
 		return va_say("timeout", "the view could not be read; no key "
 		              "sent"), -1;
+	if (want && !p.nhit)
+		return va_say("not_listed", "no agents panel row reads \"%s\"; "
+		              "no key sent", want), -1;
+	if (want && p.nhit > 1)
+		return va_say("ambiguous", "%d agents panel rows read \"%s\"; no "
+		              "key sent", p.nhit, want), -1;
+	if (want && p.view == 1 && p.vw == p.hit)
+		return 0;	/* already its view: no key */
 	if (p.foc != 0 || p.main < 0)
 		return va_say("timeout", "no agents panel with a main row under "
 		              "the composer (\"\xe2\x86\x93 to manage\"); no key "
@@ -13647,23 +13745,25 @@ va_pan_main(const char *path, const char *title)
 	if (p.foc == 1 && va_key(path, VA_DOWN) < 0)
 		goto out;
 	if (!va_pan_until(path, &p, title, 2, -1, NULL, 3000, va_nav_at) ||
-	    p.main < 0)
+	    p.main < 0 || (want && p.nhit != 1))
 	{
 		why = "Down did not focus the panel's rows";
 		goto out;
 	}
-	for (i = 0; p.cur != p.main; i++)
+	for (i = 0; p.cur != VA_PT(p); i++)
 	{
 		was = p;
 		if (i == VA_ROWS)
 		{
-			why = "the focus never reached main";
+			why = want ? "the focus never reached the agent's row"
+			      : "the focus never reached main";
 			goto out;
 		}
-		if (va_key(path, p.cur < p.main ? VA_DOWN : VA_UP) < 0)
+		if (va_key(path, p.cur < VA_PT(p) ? VA_DOWN : VA_UP) < 0)
 			goto out;
 		if (!va_pan_until(path, &p, title, 2, -1, &was, 3000, va_nav_at) ||
-		    abs(p.cur - was.cur) != 1 || p.main < 0)
+		    abs(p.cur - was.cur) != 1 || p.main < 0 ||
+		    (want && p.nhit != 1))
 		{
 			why = "the panel's focus did not move one row";
 			goto out;
@@ -13671,9 +13771,11 @@ va_pan_main(const char *path, const char *title)
 	}
 	if (va_key(path, "\r") < 0)
 		goto out;
-	if (!va_pan_until(path, &p, title, -9, 0, NULL, 3000, va_nav_at))
+	if (!va_pan_until(path, &p, title, -9, want ? 2 : 0, NULL, 3000,
+	                  va_nav_at))
 	{
-		why = "after Enter on main the view is not main";
+		why = want ? "after Enter on the agent's row its view is not shown"
+		      : "after Enter on main the view is not main";
 		goto out;
 	}
 	r = 0;
@@ -13684,8 +13786,8 @@ out:
 	if (va_pan_home(path, &p, title) == 0 && !r)
 		return 0;
 	if (!r)
-		va_say("timeout", "the view moved to main, but the focus did not "
-		       "come back to the composer");
+		va_say("timeout", "the view moved to %s, but the focus did not "
+		       "come back to the composer", want ? "the agent" : "main");
 	else
 		l = strlen(va_detail), snprintf(va_detail + l, sizeof va_detail - l,
 		    "; %s", p.foc ? "the focus may not be on the composer"
@@ -13693,12 +13795,13 @@ out:
 	return -1;
 }
 
-/* Drive /tasks to description want (NULL: main): 0 switched, 1 already on
-** main, -1 refused (va_reason, va_detail). */
+/* Drive /tasks to description want (NULL: main; pan: through the agents
+** panel, #889): 0 switched, 1 already on main, -1 refused (va_reason,
+** va_detail). */
 static int
 va_drive(const char *path, const char *want, const char *ver, int busy,
          const struct sag *sa, const int *ord, int no, int tk,
-         const char *title)
+         const char *title, int pan)
 {
 	struct va_scr s, was;
 	int i, t, m, hit, o;
@@ -13732,7 +13835,13 @@ va_drive(const char *path, const char *want, const char *ver, int busy,
 		              ver ? ver : "(version unknown)", VA_VERIFIED), -1;
 	/* #871: 2.1.332's /tasks lists no main: back through the panel */
 	if (!want)
-		return va_pan_main(path, title);
+		return va_pan_main(path, title, NULL, 0);
+	/* #889: only the panel lists an agent whose turn ended while its shells
+	** run; driven on an idle turn only, as captured */
+	if (pan && busy)
+		return va_say("busy", "Claude is mid-turn; try when idle"), -1;
+	if (pan)
+		return va_pan_main(path, title, want, cut);
 	va_floor = -1;
 	if (va_read(path, &s) < 0)
 		return va_say(say_code[SAY_NO_SCREEN], "%s",
@@ -13956,7 +14065,7 @@ do_view_agent_verb(const char *name, const char *id, int json)
 	struct crec r;
 	long cx = 0, cap = env_ms("DCH_VIEW_TOTAL_MS", 12000);
 	long long t0 = wall_ms();	/* #793: the cap counts from here */
-	int st, ord[SUB_CAND], no, k, res;
+	int st, ord[SUB_CAND], no, k, res, pan = 0;
 
 	ty_arm();
 	session_sock_path(name, path, sizeof path);
@@ -13980,7 +14089,7 @@ do_view_agent_verb(const char *name, const char *id, int json)
 		       va_print(name, -1, json);
 #ifndef HAVE_LIBGHOSTTY_VT
 	(void)a, (void)ord, (void)no, (void)res, (void)want;
-	(void)tp, (void)vb, (void)ver, (void)id, (void)cap, (void)t0;
+	(void)tp, (void)vb, (void)ver, (void)id, (void)cap, (void)t0, (void)pan;
 	return va_say(say_code[SAY_NO_SCREEN], "%s", say_why[SAY_NO_SCREEN]),
 	       va_print(name, -1, json);	/* dch-lite: no mirror to gate on */
 #else
@@ -14000,8 +14109,12 @@ do_view_agent_verb(const char *name, const char *id, int json)
 			return va_say("not_listed", "no subagent %s", id),
 			       va_print(name, -1, json);
 		/* #841: an ended agent is gone from /tasks, even one whose shells
-		** still run (--ls-json "background"); /tasks lists those shells */
-		if (a[ord[k]].state)
+		** still run (--ls-json "background"); /tasks lists those shells.
+		** #889: such a one (turn ended, not failed, launched in the
+		** background) is driven through the agents panel instead */
+		pan = a[ord[k]].state == 1 && a[ord[k]].rb &&
+		      shell_agent(r.pid, r.sid, tp, id);
+		if (a[ord[k]].state && !pan)
 			return va_say("not_listed", "subagent %s %s; an agent whose "
 			              "turn ended is not in /tasks, even while its "
 			              "shells run", id, a[ord[k]].state == 2 ?
@@ -14019,7 +14132,7 @@ do_view_agent_verb(const char *name, const char *id, int json)
 	ag_cap = va_nav_at = va_cap_at - VA_CLOSE_MS;
 	res = va_drive(path, want, ver, strcmp(r.status, "busy") == 0 &&
 	               va_turn_runs(path, r.name), a, ord,
-	               no, k, r.name);
+	               no, k, r.name, pan);
 	ag_cap = 0;
 	if (res != 0 && va_stop)
 		va_cut(path, ver, cap);
