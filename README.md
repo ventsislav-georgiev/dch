@@ -3241,9 +3241,10 @@ which a client can use as its version probe.
   `why`. `partial: false` is the whole list as dch knows it now, an empty
   one included. `partial: true` means rows may be missing and more are on
   the way or were cut: the 2 MB fast snapshot's blocks and a capped read's
-  (the reset `full` and its whole blocks follow), a capped one-shot read,
-  and a block that stands in until a `tasks_command` or `memory_command`
-  first answers. A client shows `partial: true` as loading, never as "no
+  (the reset `full` and its whole blocks follow) and a capped one-shot
+  read. A follow with a `tasks_command` or `memory_command` sends no
+  block for it until the command first answers (#900; before, a built-in
+  block with `partial: true` stood in, #783). A client shows `partial: true` as loading, never as "no
   rows" or as the final count.
 - Then, in the same 250 ms batches as the other deltas:
   - `{"task":{…}}`: a task's whole row, keyed by `id`, when it changes or
@@ -3283,10 +3284,11 @@ which a client can use as its version probe.
   (a changed header, rows in a new order, an `id` twice). Every run
   goes on beside the stream (one of each at a time): a slow or hung command
   never holds back the transcript's lines. So the block after a snapshot
-  is the command's last answer, or the built-in block (`source: "none"`
-  or the transcript's, as when the command gives no answer) before its
-  first answer, as at the start, with `partial: true` (#783: rows to
-  come, not an empty list); the answer replaces it when it lands,
+  is the command's last answer; before its first answer there is none
+  (#900: no built-in stand-in), and that answer comes whole when it
+  lands. A run that fails answers the built-in block (`source: "none"`
+  or the transcript's) with the `tasks_command:` or `memory_command:`
+  warn, as at the start (#2268); the next good answer replaces it,
   whole when its header differs, else as row deltas. One still running
   when the follow ends, or is signalled, is stopped with it.
 
@@ -3338,7 +3340,7 @@ resolved, `query_ms` the master's first answer after it, `load_ms` and
 `--schedules` resume read; the follow's: its fast window when it has one;
 every form that reads the transcript has both: `--schedules`, `--tasks`,
 `--search`, `--since`, `--ref`, `--chapter`, the object), `blocks` each block's first whole answer (a configured command's
-answer, not the stand-in before it), `snapshot_ms` the first snapshot. Only
+answer), `snapshot_ms` the first snapshot. Only
 the points the verb reached are there: a read that reads nothing (a `--schedules`
 state hit with no growth) has neither `load_ms` nor `bytes`. A one-shot prints it last, after its answer; the
 follow once, after the first snapshot and the first whole answer of every
@@ -3381,8 +3383,7 @@ threads, calls ring and turn tally, and the tasks, memory and schedules
 sinks) once its load has read the transcript whole from byte 0, and again
 every 8 MiB decoded after. The next follow start loads it and decodes only
 the bytes past it: one snapshot, no `reset`, each block once (a configured
-`tasks_command` or `memory_command` still sends its built-in stand-in
-first, #783). On an idle transcript past the 272 MiB window, with `--tasks
+`tasks_command` or `memory_command`'s block is its answer only, #900). On an idle transcript past the 272 MiB window, with `--tasks
 --memory --schedules`: 6.6 s of CPU, 3 snapshots and 2 resets before;
 about 70 ms of CPU and 1 snapshot after with `--tasks --schedules`, about
 200 ms with `--memory` too (most of it reading the memory files; about

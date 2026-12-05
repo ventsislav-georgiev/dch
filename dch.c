@@ -23953,8 +23953,6 @@ xf_blk_text(struct xf *f, int b)
 	size_t n = 0;
 	FILE *m;
 	int capped = f->cl && f->cl->capped;
-	/* #783: the built-in block stands in until the command first answers */
-	int wait = b < 2 && f->cmd[b] && !f->ran[b];
 
 	if (f->cmdout[b])
 		return strdup(f->cmdout[b]);
@@ -23977,8 +23975,7 @@ xf_blk_text(struct xf *f, int b)
 	}
 	else if (b)
 	{
-		(void)xm_live_print(m, f->cl ? f->cl->xm : NULL,
-		                    wait ? 2 : capped,
+		(void)xm_live_print(m, f->cl ? f->cl->xm : NULL, capped,
 		                    f->warn[1]);
 		if (f->cl)
 			xr_mem_save(f->t->sock, xm_live_bodies(f->cl->xm));	/* #898 */
@@ -23986,7 +23983,7 @@ xf_blk_text(struct xf *f, int b)
 	}
 	else
 		(void)xr_tasks_print(m, f->cl ? f->cl->tk : NULL, f->t->name,
-		                     f->sid, capped || wait, f->warn[0], "tasks");
+		                     f->sid, capped, f->warn[0], "tasks");
 	if (fclose(m) != 0)
 	{
 		free(t);
@@ -24134,11 +24131,16 @@ out:
 static int
 xf_blk(struct xf *f, int b, int all)
 {
-	char *now = xf_blk_text(f, b), *old = f->blk[b];
+	char *now, *old = f->blk[b];
 	size_t h;
 	int d = 0;
 
-	if (!now)
+	/* #900: a command set and not yet answered: no block (no built-in
+	** stand-in, #783 dropped); its first answer, or the built-in list
+	** with its warn when it failed (#2268), comes whole */
+	if (b < 2 && f->cmd[b] && !f->ran[b])
+		return 0;
+	if (!(now = xf_blk_text(f, b)))
 	{
 		f->rc = xr_failed();
 		return 1;

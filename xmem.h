@@ -61,8 +61,7 @@ unsigned long xm_live_touched(const struct xm_live *l);
 /* #898: l's bodies (its own; NULL for none) */
 struct xm_bodies *xm_live_bodies(struct xm_live *l);
 /* xm_print's lines, the rows listed again now; l NULL: source none.
-** partial 1: the transcript capped, said with rows only; 2: said always
-** (more rows to come, #783) */
+** partial: the transcript capped, said with rows only */
 int xm_live_print(FILE *f, struct xm_live *l, int partial, const char *warn);
 /* #896: l's touches (none for NULL) as raw words to f: 0, -1; back into a
 ** fresh l from b: the bytes taken, 0 when b is not one */
