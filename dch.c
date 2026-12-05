@@ -783,6 +783,19 @@ dch_trace(const char *fmt, ...)
 	fputc('\n', trace_fp);
 }
 
+/* #892: sock_dir resolved, for the sidecar files read per --ls-json row:
+** a path through a symlink (macOS /tmp -> private/tmp) costs ~16 us more
+** per lookup. Never for a socket, canon_name or a recorded sock_dir. */
+static const char *
+sock_dirf(void)
+{
+	static char r[PATH_MAX];
+
+	if (!*r && (!realpath(sock_dir, r) || strlen(r) >= sizeof sock_dir))
+		snprintf(r, sizeof r, "%s", sock_dir);
+	return r;
+}
+
 /* Normalize a session name to the on-disk basename. Long names that would
 ** overflow AF_UNIX sun_path are deterministically shortened (prefix + djb2
 ** hash) so create and attach agree. Every sidecar path (.act/.state/.alias)
@@ -1234,7 +1247,7 @@ static int
 alias_path(const char *name, char *out, size_t outsz)
 {
 	char cb[256];
-	int n = snprintf(out, outsz, "%s/%s.sock.alias", sock_dir,
+	int n = snprintf(out, outsz, "%s/%s.sock.alias", sock_dirf(),
 	                 canon_name(name, cb, sizeof(cb)));
 	return (n < 0 || (size_t)n >= outsz) ? -1 : 0;
 }
@@ -1247,7 +1260,7 @@ activity_epoch(const char *name)
 {
 	char ap[1300], cb[256];
 	struct stat st;
-	int n = snprintf(ap, sizeof ap, "%s/%s.sock.act", sock_dir,
+	int n = snprintf(ap, sizeof ap, "%s/%s.sock.act", sock_dirf(),
 	                 canon_name(name, cb, sizeof(cb)));
 
 	if (n < 0 || (size_t)n >= sizeof ap || stat(ap, &st) != 0)
@@ -1275,7 +1288,7 @@ static int
 state_file_path(const char *name, char *buf, size_t bufsz)
 {
 	char cb[256];
-	int n = snprintf(buf, bufsz, "%s/%s.sock.state", sock_dir,
+	int n = snprintf(buf, bufsz, "%s/%s.sock.state", sock_dirf(),
 	                 canon_name(name, cb, sizeof(cb)));
 	return (n < 0 || (size_t)n >= bufsz) ? -1 : 0;
 }
@@ -1286,7 +1299,7 @@ static int
 meta_file_path(const char *name, char *buf, size_t bufsz)
 {
 	char cb[256];
-	int n = snprintf(buf, bufsz, "%s/%s.sock.meta", sock_dir,
+	int n = snprintf(buf, bufsz, "%s/%s.sock.meta", sock_dirf(),
 	                 canon_name(name, cb, sizeof(cb)));
 	return (n < 0 || (size_t)n >= bufsz) ? -1 : 0;
 }
@@ -1352,7 +1365,7 @@ session_allowed(const char *name, long *epoch)
 	int fd;
 
 	*epoch = 0;
-	if (snprintf(p, sizeof p, "%s/%s.sock.allowed", sock_dir,
+	if (snprintf(p, sizeof p, "%s/%s.sock.allowed", sock_dirf(),
 	             canon_name(name, cb, sizeof cb)) >= (int)sizeof p ||
 	    (fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) < 0)
 		return NULL;
@@ -1413,7 +1426,7 @@ session_version(const char *name)
 	char p[1300], cb[256];
 	int fd, r, n;
 
-	n = snprintf(p, sizeof(p), "%s/%s.sock.ver", sock_dir,
+	n = snprintf(p, sizeof(p), "%s/%s.sock.ver", sock_dirf(),
 	             canon_name(name, cb, sizeof(cb)));
 	if (n < 0 || (size_t)n >= sizeof(p))
 		return NULL;
@@ -1459,7 +1472,7 @@ session_count(const char *name, const char *suf)
 	struct stat st;
 	int fd, r, n;
 
-	n = snprintf(p, sizeof(p), "%s/%s.sock%s", sock_dir,
+	n = snprintf(p, sizeof(p), "%s/%s.sock%s", sock_dirf(),
 	             canon_name(name, cb, sizeof(cb)), suf);
 	if (n < 0 || (size_t)n >= sizeof(p) ||
 	    (fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) < 0)
@@ -4360,6 +4373,7 @@ control_connect_path(const char *path)
 	struct sockaddr_un sa;
 	/* Linux bounds a unix connect's wait for backlog room by SO_SNDTIMEO */
 	struct timeval tv = {0, CTL_CONNECT_MS * 1000}, t0 = {0, 0};
+	size_t l;
 	int s, e;
 
 	if (strlen(path) > sizeof(sa.sun_path) - 1)
@@ -4372,7 +4386,12 @@ control_connect_path(const char *path)
 		return -1;
 	memset(&sa, 0, sizeof(sa));
 	sa.sun_family = AF_UNIX;
-	strcpy(sa.sun_path, path);
+	/* #892: a socket of sock_dir by its resolved dir when that fits */
+	l = strlen(sock_dir);
+	if (strncmp(path, sock_dir, l) || path[l] != '/' ||
+	    snprintf(sa.sun_path, sizeof sa.sun_path, "%s%s", sock_dirf(),
+	             path + l) >= (int)sizeof sa.sun_path)
+		strcpy(sa.sun_path, path);
 	(void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 	if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0)
 	{
@@ -4863,6 +4882,10 @@ tail_fold(const char *raw, size_t n)
 }
 
 static int scr_dead;	/* the last screen_tail got no answer (#556) */
+/* #892: while scr_keep, one --ls-json row's screen is fetched once (its
+** agents count and its state read the same screen); ls_row clears it */
+static int scr_keep, scr_kn;
+static char *scr_kraw, scr_kpath[1100];
 
 /* The last DET_LINES non-empty visible lines, folded (tail_fold), or NULL
 ** when there is no screen. *novt is set when the master has no terminal
@@ -4874,19 +4897,31 @@ screen_tail(const char *path, int *novt)
 	int n;
 
 	*novt = 0;
-	raw = malloc(DET_CAP + 1);
-	if (!raw)
+	if (scr_keep && scr_kraw && !strcmp(path, scr_kpath))
+		n = scr_kn, raw = NULL;
+	else if (!(raw = malloc(DET_CAP + 1)))
 		return NULL;
-	n = fetch_screen(path, raw, DET_CAP, DET_DEADLINE_MS, 0, 0, NULL);
+	else
+		n = fetch_screen(path, raw, DET_CAP, DET_DEADLINE_MS, 0, 0, NULL);
 	scr_dead = n == -1;
+	if (raw && scr_keep && snprintf(scr_kpath, sizeof scr_kpath, "%s", path)
+	                       < (int)sizeof scr_kpath)
+	{
+		free(scr_kraw);
+		scr_kraw = raw, scr_kn = n;
+	}
+	else if (!raw)
+		raw = scr_kraw;
 	if (n <= 0)
 	{
 		*novt = n == -2;
-		free(raw);
+		if (raw != scr_kraw)
+			free(raw);
 		return NULL;
 	}
 	fold = tail_fold(raw, (size_t)n);
-	free(raw);
+	if (raw != scr_kraw)
+		free(raw);
 	return fold;
 }
 
@@ -7794,6 +7829,27 @@ proc_maybe_codex(long pid)
 	return 1;
 }
 
+/* Could pid be a shell (a Bash tool's wrapper, mon_shells)? In a batch
+** (#892) only one whose p_comm ends "sh" (zsh, bash, sh, ...) is asked for
+** its argv: a Claude's other children (MCP servers) cost a KERN_PROCARGS2
+** each per call. */
+static int
+proc_maybe_shell(long pid)
+{
+#ifdef __APPLE__
+	struct psnap key = { pid, 0, 0, 0, "" }, *hit;
+	size_t l;
+
+	if (proc_tree_keep == 2 && psnap &&
+	    (hit = bsearch(&key, psnap, (size_t)npsnap, sizeof *psnap,
+	                   psnap_cmp)))
+		return (l = strlen(hit->comm)) >= 2 &&
+		       !strcmp(hit->comm + l - 2, "sh");
+#endif
+	(void)pid;
+	return 1;
+}
+
 /* The sessions dirs to search for Claudes at or below `root`, added to
 ** dirs[nd..max) once each: ours first, then each process's in the tree,
 ** which may run under its own CLAUDE_CONFIG_DIR or HOME
@@ -8326,7 +8382,7 @@ title_state(const char *name, int claude, long cx)
 
 	if (!claude && !(cx > 0 && proc_fg(cx, cx) == 1))
 		return NULL;
-	n = snprintf(p, sizeof p, "%s/%s.sock.title", sock_dir,
+	n = snprintf(p, sizeof p, "%s/%s.sock.title", sock_dirf(),
 	             canon_name(name, cb, sizeof cb));
 	if (n < 0 || (size_t)n >= sizeof p ||
 	    (fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0)
@@ -9700,7 +9756,7 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 
 	for (i = 1; tp && i < n && nc < 64; i++)
 	{
-		if (proc_ppid(tree[i]) != pid)
+		if (proc_ppid(tree[i]) != pid || !proc_maybe_shell(tree[i]))
 			continue;
 		for (j = 0; j < *ns && sh[j].pid != tree[i]; j++)
 			;
@@ -10295,7 +10351,8 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 			for (k = 0; k < nag && strcmp(ag[k], s->id); k++)
 				;
 			s->bg = k < nag;	/* owns a live shell: read whatever its age */
-			if (!s->bg && sf->mt < now - SUB_MAX_RUN)
+			/* a cold one (SD_COLD) finished over SUB_WIN + 60 s ago */
+			if (!s->bg && (sf->mt < now - SUB_MAX_RUN || sf->cold))
 				continue;
 			/* finished well before the window: its end line can't be in it
 			** (one-minute slack for the end line written after the meta) */
@@ -27069,6 +27126,7 @@ static void
 ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
        long (*sz)[4], const long *cxs, int hfd, const struct pkgrps *gs)
 {
+	scr_keep = 1;	/* one screen fetch for the row */
 	printf("%s{\"name\":", k ? "," : "");
 	put_json_str(sl->v[k]);
 	fputs(",\"alias\":", stdout);
@@ -27079,7 +27137,7 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		/* #823: the folder its Claude was given */
 		char mp[1300], md[PATH_MAX], cb[256];
 		int mfd = snprintf(mp, sizeof mp, "%s/%s.sock.memdir",
-		                   sock_dir, canon_name(sl->v[k], cb,
+		                   sock_dirf(), canon_name(sl->v[k], cb,
 		                   sizeof cb)) < (int)sizeof mp
 		          ? open(mp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
 		          : -1;
@@ -27159,6 +27217,9 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 	                               cr->v[k].best.pid)
 	                       == 1 ? &cr->v[k].best : NULL,
 	                       scx, &ssrc, &swhy);
+	scr_keep = 0;
+	free(scr_kraw);
+	scr_kraw = NULL;
 	printf(",\"activity_epoch\":%ld,\"state\":\"%s\""
 	       ",\"state_source\":\"%s\",\"state_reason\":",
 	       activity_epoch(sl->v[k]), sst, ssrc);
