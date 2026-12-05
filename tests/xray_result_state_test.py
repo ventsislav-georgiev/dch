@@ -9,13 +9,16 @@ as <sock>.xray.state, over fake transcripts only.
     truncated in place, one rewritten in place at the same size (a middle
     byte changed), another file renamed over the path, a garbage state
   - the state goes with its session (dch -k)
+  - #901: the .xray.state and .xray.dec.* keys hold the decoder sources'
+    cksum (the Makefile's XR_SRC), not the release: a state whose decoder
+    hash differs is not a hit
   - #895: past 4 MiB (the cap's cuts made in xr_print's one render) and
     with a live session in another project (other_projects counted in a
     child alongside the render), the saved answer is still the cold one
 
 Run:  python3 tests/xray_result_state_test.py    (uses ./dch)
 """
-import json, os, shutil, stat, sys
+import json, os, shutil, stat, subprocess, sys
 
 from xray_cli_lib import *  # noqa: E402,F401,F403
 import xray_schedules_test as xs  # noqa: E402
@@ -93,6 +96,7 @@ def test_state():
           len(one.get("chapters", [])) > 5 and len(one.get("refs", [])) > 5,
           a[:300])
     same("hit", n, sp, True)
+    test_decoder_key(n, sp)
     # an append: read again, then saved again
     ss.put(path, refs_lines(xs.B + 9000, 99), "a")
     same("append", n, sp, False)
@@ -130,6 +134,33 @@ def test_state():
     dch("-k", n)
     wait_for(lambda: not os.path.exists(sock(n)), 10)
     check("gone: no .xray.state left", not os.path.exists(sp))
+
+
+def test_decoder_key(n, sp):
+    """#901: keyed on the decoder's sources, not DCH_VERSION"""
+    src = os.path.dirname(os.path.abspath(DCH))
+    ck = subprocess.run("cat xray.c xray.h xray_uni.h xmem.c xmem.h | cksum",
+                        shell=True, cwd=src, capture_output=True,
+                        text=True).stdout.split()
+    hx = ("xr%s.%s|" % (ck[0], ck[1])).encode() if len(ck) > 1 else b"?"
+    ver = dch("--version").stdout.split()[-1].encode()
+    files = [sp] + [p for p in (sock(n) + ".xray.dec.%d" % m
+                                for m in range(8)) if os.path.exists(p)]
+    for p in files:
+        with open(p, "rb") as f:
+            b = f.read()
+        check("decoder key: %s holds the sources' hash, not %s" %
+              (os.path.basename(p), ver.decode()),
+              hx in b and ver not in b, (hx, ver, b[:120]))
+    # another decoder's hash (the same length): every saved file a miss
+    alt = hx[:-2] + (b"1" if hx[-2:-1] != b"1" else b"2") + b"|"
+    for p in files:
+        with open(p, "rb") as f:
+            b = f.read()
+        with open(p, "wb") as f:
+            f.write(b.replace(hx, alt))
+    same("another decoder", n, sp, False)
+    same("another decoder, then", n, sp, True)
 
 
 def test_cap_others(n, path, proj, sp):

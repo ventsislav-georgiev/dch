@@ -19403,6 +19403,14 @@ xr_resolve(const char *n, struct hrec **rp, int *np, int clear,
 ** saved over it. One file per session, at most XR_XRES_MAX, unlinked with
 ** the session's other sidecars. */
 #define XR_XRES_MAX	(64 << 20)
+/* #901: "this build" in the keys here and xd_key's is the decoder's: the
+** Makefile's cksum of the sources that shape the saved bytes (XR_SRC
+** there), not DCH_VERSION, so a release that leaves them alone keeps every
+** saved read and decode. A compile without it (the fuzz and analyzer
+** ones) keys on the release, as before #901. */
+#ifndef XR_SRC_HASH
+#define XR_SRC_HASH	DCH_VERSION
+#endif
 static int xr_sst_head(int fd, uint64_t upto, uint64_t *hl, uint64_t *hh);
 
 static int
@@ -19419,7 +19427,7 @@ xr_xres_key(int fd, const struct stat *st, char *k, size_t cap)
 	if (xr_sst_head(fd, (uint64_t)st->st_size, &hl, &hh))
 		return -1;
 	return snprintf(k, cap, "%s|%s|%llu,%llu,%zu,%zu,%zu|%lld.%09ld|"
-	                "%llu,%llu,%llu|%llu,%llu", DCH_VERSION, h ? h : "",
+	                "%llu,%llu,%llu|%llu,%llu", XR_SRC_HASH, h ? h : "",
 	                (unsigned long long)xr_lim.head,
 	                (unsigned long long)xr_lim.tail, xr_lim.chunk,
 	                xr_lim.line, xr_lim.out, (long long)mt->tv_sec,
@@ -19578,7 +19586,7 @@ xd_key(int m, const char *cfg, const char *cwd, const struct stat *st,
 	const char *h = getenv("HOME");
 
 	return snprintf(k, cap, "%s|%s|%llu,%llu,%zu,%zu,%zu|%d%d%d|%llu,%llu|"
-	                "%s|%s", DCH_VERSION, h ? h : "",
+	                "%s|%s", XR_SRC_HASH, h ? h : "",
 	                (unsigned long long)xr_lim.head,
 	                (unsigned long long)xr_lim.tail, xr_lim.chunk,
 	                xr_lim.line, xr_lim.out, m & 1, (m >> 1) & 1,
