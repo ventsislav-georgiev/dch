@@ -515,6 +515,7 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
     pyrun "Codex 0.167 screens: blocked, working, suppressed (#654)" detect_codex_test.py
     pyrun "--ls-json claude_session_id and transcript_path" transcript_test.py
     pyrun "--ls-json cols, rows and attached clients" ls_json_size_test.py
+    pyrun "the slow-operation log: rings, --perf-log, wrap, -k (#894)" perf_log_test.py
     pyrun "--ls-json agent: claude, codex or null, typed or the program (#677)" ls_json_agent_test.py
     pyrun "state of a Claude: idle through redraws, record and screen, state_source (#806)" agent_state_test.py
     pyrun "state of a Codex: its rollout's last turn event, state_source codex (#807)" codex_state_test.py

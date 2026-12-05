@@ -60,6 +60,17 @@ char **dch_argv;
 /* dch-local state. */
 static char sock_dir[1024];
 static char sock_path[1100];
+
+/* The slow-operation log (#894, ring.h): the machine-wide ring's prefix,
+** "<sock_dir>/", for <sock_dir>/.perf */
+static const char *
+pl_dir(void)
+{
+	static char b[sizeof sock_dir + 1];
+
+	snprintf(b, sizeof b, "%s/", sock_dir);
+	return b;
+}
 static char session_name[512];
 static char client_pidfile[1200];
 static pid_t client_pid;	/* the process that file names */
@@ -3216,7 +3227,7 @@ end_session(const char *name, const char *mark)
 	static const char *const more[] = { ".title", ".ver", ".allowed",
 	                                    ".memdir", ".questions.refresh",
 	                                    ".schedules.state", ".xray.state",
-	                                    ".xray.mem" };
+	                                    ".xray.mem", ".perf" };
 	for (size_t mi = 0; mi < sizeof more / sizeof more[0]; mi++)
 		if (snprintf(side, sizeof side, "%s/%s.sock%s", sock_dir, name,
 		             more[mi]) > 0)
@@ -3442,6 +3453,10 @@ usage(void)
 	    "  dch --ls-json    like -lj but JSON, adds \"state\"; --remote\n"
 	    "                   adds remote rows, each with a \"host\";\n"
 	    "                   --follow: again, one line, on each change\n"
+	    "  dch --perf-log [--json]                    slow operations (over\n"
+	    "                                             20 ms) the masters and\n"
+	    "                                             clients logged, newest\n"
+	    "                                             first\n"
 	    "  dch --config [<key> [<value>|--unset]]     show the config file\n"
 	    "                                             (path, then each key),\n"
 	    "                                             one key, or set/remove\n"
@@ -6766,6 +6781,7 @@ static struct
 	unsigned long long bytes;
 } xr_pf;
 static long long xr_pf_main;	/* main()'s entry, CLOCK_MONOTONIC us */
+static unsigned long long xr_rd_bytes;	/* every transcript read's (#894) */
 
 static long long
 xr_pf_us(void)
@@ -6890,6 +6906,7 @@ xr_pf_read(uint64_t bytes)
 {
 	if (xr_pf.on && xr_pf.load < 0)
 		xr_pf.bytes = bytes;
+	xr_rd_bytes += bytes;
 	xr_pf_at(&xr_pf.load);
 }
 
@@ -16756,6 +16773,8 @@ xv_spawn(int fd, int ac, char **av, int *out, int *err)
 		close(pe[1]);
 		/* a remote screen (#188, #294): ctl --read host:name --ansi,
 		** its own connection, as the view's queries */
+		xr_pf_main = xr_pf_us();	/* #894: the query's own, not the view's */
+		xr_rd_bytes = 0;
 		rc = !strcmp(av[0], "--read") ? dch_remote_ctl(NULL, ac, av, NULL)
 		     : xray_main(ac, av);
 		fflush(stdout);
@@ -22718,6 +22737,7 @@ struct xf
 #else
 	int mdirfd;
 #endif
+	int pl;			/* its start logged (#894) */
 };
 
 static int
@@ -23175,6 +23195,10 @@ xf_snapshot(struct xf *f, struct xr_answer *a, const char *reset)
 	if (xf_out(f))
 		return 1;
 	xr_pf_at(&xr_pf.snap);
+	if (!f->pl)	/* #894: the follow's start, exec to its first snapshot */
+		pl_end(xr_pf_main, f->t->kind == XR_LIVE ? f->t->sock : pl_dir(),
+		       "xray_follow", (long long)xr_rd_bytes);
+	f->pl = 1;
 	if (xr_sent_take(f->sent, a) != 0)
 	{
 		f->rc = xr_failed();
@@ -25717,6 +25741,7 @@ xq_spawn(struct xq_buf *o, long long req, char **av, int ac, int kind,
 		close(pe[1]);
 		signal(SIGPIPE, SIG_DFL);
 		xr_pf_main = xr_pf_us();	/* exec_ms: the fork's */
+		xr_rd_bytes = 0;
 		k = xray_main(ac, av);
 		(void)fflush(NULL);
 		_exit(k);
@@ -26603,6 +26628,15 @@ xray_main(int argc, char **argv)
 		     : qid ? xr_list_q(&t, XCMD_ANSWER, 0)
 		     : memory ? xr_memory(&t)
 		     : xr_json(&t, ref || search || since ? &q : NULL, 0);
+	/* #894: a one-shot's whole run, into a live session's ring */
+	if (!follow)
+		pl_end(xr_pf_main, live && t.kind == XR_LIVE ? t.sock : pl_dir(),
+		       clear ? "xray_clear" : chapter ? "xray_chapter"
+		       : tasks ? "xray_tasks" : questions ? "xray_questions"
+		       : schedules ? "xray_schedules" : qid ? "xray_answer"
+		       : memory ? "xray_memory"
+		       : ref || search || since ? "xray_query" : "xray",
+		       (long long)xr_rd_bytes);
 	/* --perf (#853): a one-shot's line after its answer; the follow's
 	** came after its first round */
 	if (rc == 0 && !follow)
@@ -26965,6 +26999,23 @@ sd_merge(char *s, char *e)
 	return 0;
 }
 
+/* one row, its build timed into its session's ring (#894) */
+static void
+ls_row1(const struct slist *sl, int k, const struct crec_rows *cr,
+        long (*sz)[4], long *cxs, int hfd, const struct pkgrps *gs)
+{
+	long long t0 = pl_now();
+	char sp[1100];
+
+	ls_prep(sl, k, cr, sz, cxs);
+	ls_row(sl, k, cr, sz, cxs, hfd, gs);
+	if (pl_slow(t0))
+	{
+		session_sock_path(sl->v[k], sp, sizeof sp);
+		pl_end(t0, sp, "ls_row", 0);
+	}
+}
+
 static void
 ls_rows(const struct slist *sl, const struct crec_rows *cr, long (*sz)[4],
         long *cxs, int hfd, const struct pkgrps *gs)
@@ -27012,8 +27063,7 @@ ls_rows(const struct slist *sl, const struct crec_rows *cr, long (*sz)[4],
 			       < sl->n)
 			{
 				fwrite(&k, sizeof k, 1, stdout);
-				ls_prep(sl, k, cr, sz, cxs);
-				ls_row(sl, k, cr, sz, cxs, hfd, gs);
+				ls_row1(sl, k, cr, sz, cxs, hfd, gs);
 				putchar('\0');
 			}
 			k = -1;
@@ -27077,13 +27127,103 @@ ls_rows(const struct slist *sl, const struct crec_rows *cr, long (*sz)[4],
 		if (row && row[k])
 			fputs(row[k], stdout);
 		else
-		{
-			ls_prep(sl, k, cr, sz, cxs);
-			ls_row(sl, k, cr, sz, cxs, hfd, gs);
-		}
+			ls_row1(sl, k, cr, sz, cxs, hfd, gs);
 	for (w = 0; w < nw; w++)
 		free(b[w]);
 	free(row);
+}
+
+/* --perf-log [--json] (#894): every slow-operation ring in the socket
+** dir, newest first; a machine-wide record's session is null */
+struct plv
+{
+	struct pl_rec r;
+	int seq;
+	char s[600];
+};
+
+static int
+plv_cmp(const void *a, const void *b)
+{
+	const struct plv *x = a, *y = b;
+
+	if (x->r.ts != y->r.ts)
+		return x->r.ts < y->r.ts ? 1 : -1;
+	return y->seq - x->seq;
+}
+
+static int
+perf_log_verb(int json)
+{
+	DIR *d = opendir(sock_dir);
+	struct dirent *de;
+	struct plv *v = NULL, *nv;
+	struct pl_rec buf[PL_N];
+	char path[2200];
+	int n = 0, c, k;
+
+	while (d && (de = readdir(d)))
+	{
+		size_t l = strlen(de->d_name);
+
+		/* ".perf", or "<name>.sock.perf" */
+		if (l < 5 || strcmp(de->d_name + l - 5, ".perf") != 0 ||
+		    (l > 5 && (l < 11 || strncmp(de->d_name + l - 10, ".sock",
+		                                 5) != 0)))
+			continue;
+		snprintf(path, sizeof path, "%s/%s", sock_dir, de->d_name);
+		if ((c = pl_read(path, buf)) <= 0 ||
+		    !(nv = realloc(v, (size_t)(n + c) * sizeof *v)))
+			continue;
+		v = nv;
+		for (k = 0; k < c; k++, n++)
+		{
+			v[n].r = buf[k];
+			v[n].seq = n;
+			snprintf(v[n].s, sizeof v[n].s, "%.*s",
+			         l > 5 ? (int)(l - 10) : 0, de->d_name);
+		}
+	}
+	if (d)
+		closedir(d);
+	if (n)
+		qsort(v, (size_t)n, sizeof *v, plv_cmp);
+	if (json)
+		putchar('[');
+	for (k = 0; k < n; k++)
+	{
+		const struct plv *e = &v[k];
+
+		if (json)
+		{
+			fputs(k ? ",{\"session\":" : "{\"session\":", stdout);
+			if (e->s[0])
+				put_json_str(e->s);
+			else
+				fputs("null", stdout);
+			printf(",\"ts\":%lld,\"op\":", (long long)e->r.ts);
+			put_json_str(e->r.op);
+			printf(",\"ms\":%u.%u,\"bytes\":%lld}", e->r.us / 1000,
+			       e->r.us % 1000 / 100, (long long)e->r.bytes);
+		}
+		else
+		{
+			time_t t = (time_t)(e->r.ts / 1000);
+			struct tm tm;
+			char tb[32];
+
+			strftime(tb, sizeof tb, "%Y-%m-%d %H:%M:%S",
+			         localtime_r(&t, &tm));
+			printf("%s.%03d  %-16s %8u.%u ms  %10lld B  %s\n", tb,
+			       (int)(e->r.ts % 1000), e->r.op, e->r.us / 1000,
+			       e->r.us % 1000 / 100, (long long)e->r.bytes,
+			       e->s[0] ? e->s : "-");
+		}
+	}
+	if (json)
+		puts("]");
+	free(v);
+	return fflush(stdout) != 0;
 }
 
 static int main_run(int argc, char **argv);
@@ -27115,7 +27255,8 @@ main_run(int argc, char **argv)
 	       A_SPAWN, A_SEND, A_RUN, A_KEYS, A_READ, A_WAIT, A_STATUS,
 	       A_REPORT, A_META, A_RESTART, A_AGENT_LIST, A_AGENT_SEND,
 	       A_RESPAWN, A_CMD, A_HISTORY, A_REVIVE, A_SAY, A_VIEW, A_STOP,
-	       A_PIN, A_UNPIN, A_FORGET, A_FOLLOW, A_PASSIVE, A_GROUPSET, A_GROUPRENAME }
+	       A_PIN, A_UNPIN, A_FORGET, A_FOLLOW, A_PASSIVE, A_GROUPSET, A_GROUPRENAME,
+	       A_PERFLOG }
 	    action = argc == 1 ? A_LIST : A_ATTACH;	/* bare dch is dch -l (#590) */
 	char alias_arg[600] = "";
 	int opt_ansi = 0, opt_recent = -1, opt_timeout = 10000, opt_cursor = 0;
@@ -27561,6 +27702,16 @@ main_run(int argc, char **argv)
 		{
 			action = A_LISTJSON2;
 			i++;
+		}
+		else if (strcmp(a, "--perf-log") == 0)
+		{
+			action = A_PERFLOG;
+			i++;
+			if (i < argc && strcmp(argv[i], "--json") == 0)
+			{
+				opt_json = 1;
+				i++;
+			}
 		}
 		else if (strcmp(a, "--agent-list") == 0)
 		{
@@ -28141,10 +28292,10 @@ main_run(int argc, char **argv)
 	if (opt_json && action != A_RESTART && action != A_REVIVE &&
 	    action != A_SAY && action != A_VIEW && action != A_STOP &&
 	    action != A_PIN && action != A_UNPIN && action != A_FORGET && action != A_GROUPSET &&
-	    action != A_GROUPRENAME)
+	    action != A_GROUPRENAME && action != A_PERFLOG)
 	{
 		fprintf(stderr, "dch: --json only works with --restart, --revive, "
-		        "--say, --view-agent, --stop, --pin, --unpin, --forget, --group-set, --group-rename\n");
+		        "--say, --view-agent, --stop, --pin, --unpin, --forget, --group-set, --group-rename, --perf-log\n");
 		return 1;
 	}
 	/* clean (--forget --all) never removes a pin; a pin has no force */
@@ -28399,6 +28550,9 @@ main_run(int argc, char **argv)
 		while (nlsr > 0)
 			free(lsr[--nlsr].body);
 		free(lsr);
+		/* #894: the whole call, exec to done; a --follow's arrays not */
+		if (!opt_lsfollow)
+			pl_end(xr_pf_main, pl_dir(), "ls_json", 0);
 		slist_free(&sl);
 		return 0;
 	}
@@ -28758,9 +28912,26 @@ main_run(int argc, char **argv)
 		return do_run_verb(session_name, inner_argv, inner_argc);
 	case A_HISTORY:
 		return do_history_verb(opt_hist_json, opt_remote);
+	case A_PERFLOG:
+		return perf_log_verb(opt_json);
 	case A_SAY:
-		return do_say_verb(opt_all ? NULL : argv + say_at, say_n,
-		                   inner_argv, inner_argc, opt_json);
+	{
+		int rc = do_say_verb(opt_all ? NULL : argv + say_at, say_n,
+		                     inner_argv, inner_argc, opt_json);
+		char sp[1100];
+		struct stat st;
+
+		/* #894: one live local session's ring, else the machine's */
+		if (pl_slow(xr_pf_main))
+		{
+			if (!opt_all && say_n == 1)
+				session_sock_path(argv[say_at], sp, sizeof sp);
+			pl_end(xr_pf_main, !opt_all && say_n == 1 &&
+			       stat(sp, &st) == 0 && S_ISSOCK(st.st_mode) ? sp
+			       : pl_dir(), "say", 0);
+		}
+		return rc;
+	}
 	case A_VIEW:
 		return do_view_agent_verb(argv[say_at], argv[say_at + 1],
 		                          opt_json);

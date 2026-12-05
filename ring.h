@@ -103,4 +103,29 @@ int ring_import(struct dch_ring *r, const unsigned char *buf, size_t len);
 /* Invariant check for the fuzz target and the unit test: 0 when sound. */
 int ring_check(const struct dch_ring *r);
 
+/* ---- The slow-operation log (#894) -------------------------------------
+** Masters and clients time a few hot paths; one over the threshold (20 ms,
+** DCH_PERF_MS=<ms> for tests) appends a record to `<sock>.perf`, the
+** machine-wide one being `<sock dir>/.perf` (pass "<dir>/"). The file is a
+** fixed ring: a 16-byte header (magic, u32 next = records ever written)
+** and PL_N 48-byte slots, each written in place by pwrite under a
+** non-blocking flock (a writer that meets another skips its record). No
+** fsync; every failure is silent. Under the threshold pl_end is a clock
+** read and a compare. */
+#define PL_N 256
+struct pl_rec
+{
+	int64_t ts;		/* wall clock, ms since the epoch */
+	int64_t bytes;		/* the op's own byte count, 0 when none */
+	uint32_t us;		/* the op's duration */
+	char op[28];		/* NUL-padded */
+};
+long long pl_now(void);	/* CLOCK_MONOTONIC us */
+/* t0 from pl_now(); sock as above, NULL logs nothing */
+void pl_end(long long t0, const char *sock, const char *op, long long bytes);
+/* over the threshold since t0: for a caller whose sock costs to build */
+int pl_slow(long long t0);
+/* path's records, oldest first, into out[PL_N]: the count (0 on any error) */
+int pl_read(const char *path, struct pl_rec *out);
+
 #endif /* DCH_RING_H */

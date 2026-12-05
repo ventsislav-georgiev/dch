@@ -4,11 +4,13 @@
  * Traces from here carry lengths and seqs only, never record text (S3).
  */
 #include <errno.h>
+#include <stdio.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #ifdef __linux__
 #include <sys/random.h>
@@ -560,4 +562,121 @@ ring_check(const struct dch_ring *r)
 		off += RING_HDR + (size_t)len;
 	}
 	return off == r->tail ? 0 : -1;
+}
+
+/* ---- the slow-operation log (#894), see ring.h ------------------------ */
+
+#define PL_MAGIC "dchperf1"
+
+struct pl_head
+{
+	char magic[8];
+	uint32_t next;		/* records ever written; the slot is next % PL_N */
+	uint32_t pad;
+};
+
+long long
+pl_now(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+/* the slow path: one record into <sock>.perf */
+static void
+pl_log(const char *sock, const char *op, long long us, long long bytes)
+{
+	char path[1200];
+	struct pl_head h;
+	struct pl_rec r;
+	struct timespec ts;
+	int fd, e = errno;
+
+	if (snprintf(path, sizeof path, "%s.perf", sock) >= (int)sizeof path ||
+	    (fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK |
+	               O_CLOEXEC, 0600)) < 0)
+	{
+		errno = e;
+		return;
+	}
+	/* another writer holds it: this record is skipped, never waited for */
+	if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+	{
+		if (pread(fd, &h, sizeof h, 0) != (ssize_t)sizeof h ||
+		    memcmp(h.magic, PL_MAGIC, 8) != 0)
+		{
+			memset(&h, 0, sizeof h);
+			memcpy(h.magic, PL_MAGIC, 8);
+		}
+		memset(&r, 0, sizeof r);
+		clock_gettime(CLOCK_REALTIME, &ts);
+		r.ts = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+		r.bytes = bytes;
+		r.us = us > (long long)UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+		memcpy(r.op, op, strnlen(op, sizeof r.op - 1));
+		if (pwrite(fd, &r, sizeof r, (off_t)(sizeof h + (size_t)(h.next %
+		           PL_N) * sizeof r)) == (ssize_t)sizeof r)
+		{
+			h.next++;
+			(void)!pwrite(fd, &h, sizeof h, 0);
+		}
+	}
+	close(fd);		/* drops the lock */
+	errno = e;
+}
+
+/* the threshold in us: 20 ms, DCH_PERF_MS=<ms> (tests) */
+static long long
+pl_min(void)
+{
+	static long long min = -1;
+	const char *v;
+
+	if (min < 0)
+		min = (v = getenv("DCH_PERF_MS")) && *v >= '0' && *v <= '9'
+		      ? atoll(v) * 1000 : 20000;
+	return min;
+}
+
+int
+pl_slow(long long t0)
+{
+	return pl_now() - t0 >= pl_min();
+}
+
+void
+pl_end(long long t0, const char *sock, const char *op, long long bytes)
+{
+	long long us = pl_now() - t0;
+
+	if (us >= pl_min() && sock)
+		pl_log(sock, op, us, bytes);
+}
+
+int
+pl_read(const char *path, struct pl_rec *out)
+{
+	struct pl_head h;
+	uint32_t i, n, k = 0;
+	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+
+	if (fd < 0)
+		return 0;
+	if (pread(fd, &h, sizeof h, 0) == (ssize_t)sizeof h &&
+	    memcmp(h.magic, PL_MAGIC, 8) == 0)
+	{
+		n = h.next < PL_N ? h.next : PL_N;
+		for (i = h.next - n; i != h.next; i++)
+			if (pread(fd, &out[k], sizeof *out, (off_t)(sizeof h +
+			          (size_t)(i % PL_N) * sizeof *out)) ==
+			    (ssize_t)sizeof *out && out[k].ts > 0)
+			{
+				out[k].op[sizeof out[k].op - 1] = '\0';
+				k++;
+			}
+	}
+	close(fd);
+	return (int)k;
 }

@@ -383,6 +383,27 @@ or
 .BR \-\-history :
 the remote rows or records too (the picker always shows them).
 .TP
+.BR "\-\-perf\-log " [ \-\-json ]
+The slow-operation log: every operation of a few hot paths (a master's
+attach, screen replay and control round trip; a client's
+.BR \-\-ls\-json ,
+its rows,
+.B \-\-say
+and
+.B \-\-xray
+one-shots and follow start) that took 20 ms or more, newest first. Each
+session keeps the last 256 in
+.IR <sock>.perf ,
+removed with the session; the rest go to
+.I .perf
+in the socket directory. Plain: one line per record; with
+.BR \-\-json :
+.BR [{session,ts,op,ms,bytes}] ,
+.B session
+null for the machine-wide ring,
+.B ts
+epoch milliseconds.
+.TP
 .BR "\-\-ls\-json " [ \-\-remote ] " \-\-follow"
 The
 .B \-\-ls\-json

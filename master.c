@@ -352,7 +352,8 @@ unlink_socket(void)
 	                                ".meta", ".killed", ".stopped",
 	                                ".allowed", ".questions", ".questions.json",
 	                                ".questions.refresh", ".schedules",
-	                                ".schedules.state", ".title", ".memdir" };
+	                                ".schedules.state", ".title", ".memdir",
+	                                ".perf" };
 	struct stat st;
 	char side[1100];
 	size_t i;
@@ -2195,7 +2196,8 @@ touch_sidecars(void)
 	static const char *suffix[] = { ".act", ".state", ".alias", ".meta",
 	                                ".allowed", ".questions", ".questions.json",
 	                                ".questions.refresh", ".schedules",
-	                                ".schedules.state", ".title", ".memdir" };
+	                                ".schedules.state", ".title", ".memdir",
+	                                ".perf" };
 	struct timespec times[2];
 	char path[1100];
 	size_t i;
@@ -3465,6 +3467,7 @@ queue_replay(struct client *p)
 	size_t bloblen, hlen = 0;
 	unsigned int sb = p->replay_sb;
 	int rc = 0;
+	long long t0 = pl_now();	/* #894 */
 
 	p->want_replay = 0;
 	p->replay_sb = 0;
@@ -3483,6 +3486,7 @@ queue_replay(struct client *p)
 	else
 		dch_trace("replay: snapshot %zu over cap, skipping", bloblen);
 	free(blob);
+	pl_end(t0, sockname, "replay", (long long)(bloblen + hlen));
 	return rc;
 }
 
@@ -4954,7 +4958,13 @@ handle_packet(struct client *p, unsigned int type, unsigned int len,
 	else if (type == MSG_RESPAWN)
 		return do_respawn(p, payload, len);
 	else if (type == MSG_CMD)
-		return do_cmd(p, payload, len);
+	{
+		long long t0 = pl_now();	/* #894: --ls-json's round trip */
+		int rc = do_cmd(p, payload, len);
+
+		pl_end(t0, sockname, "cmd", 0);
+		return rc;
+	}
 	else if (type == MSG_RING_READ)
 		return do_ring_read(p, payload, len);
 	else if (type == MSG_RING_CLEAR)
@@ -5012,6 +5022,7 @@ handle_packet(struct client *p, unsigned int type, unsigned int len,
 		/* a re-attach on a live connection (#189), or a resume after a
 		** suspend's MSG_DETACH (#200): the terminal may not be reset */
 		int again = p->armed;
+		long long t0 = pl_now();	/* #894 */
 
 		/* Someone showed up: open the --spawn pty gate and pull what the
 		** child already printed into the mirror, exactly as a control
@@ -5078,6 +5089,7 @@ handle_packet(struct client *p, unsigned int type, unsigned int len,
 			remove_client(p);
 			return -1;
 		}
+		pl_end(t0, sockname, "attach", 0);
 	}
 	else if (type == MSG_DETACH)
 	{
