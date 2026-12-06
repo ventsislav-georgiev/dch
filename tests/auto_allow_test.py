@@ -188,6 +188,7 @@ def main():
                "memory_command = ", "memory_dir_command = ",
                "define_command = ",
                "questions_command = ", "answer_command = ",
+               "questions_watch = ",
                "xray_github = true"])
         r = run("--config", "auto_allow")
         check("--config <key> unset: exit 1, nothing printed, no error",

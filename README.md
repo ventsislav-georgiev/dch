@@ -1009,7 +1009,7 @@ running sessions.
 | `memory_command` | the same for X-ray's memory list (`--memory`) | empty |
 | `memory_dir_command` | 1.248.0 (#823): a program and its arguments, run with no shell before each named Claude launch: its first output line is that Claude's auto-memory folder (see [A memory folder per Claude](#a-memory-folder-per-claude-memory_dir_command)). Off by default | empty |
 | `questions_command` | the same for X-ray's open questions (`--questions`); no built-in list (see [Your own open questions](#your-own-open-questions-questions_command)) | empty |
-| `questions_watch` | (#856) the files your `questions_command` reads (such as a ledger database and its `-wal`), separated by spaces as a command line's words are (quotes for a space in a name, a leading `~/` is your home): while none of them changed, a kept answer is served at any age (see [The kept answer](#your-own-open-questions-questions_command)). Off by default | empty |
+| `questions_watch` | (#856) the files your `questions_command` reads (such as a ledger database and its `-wal`), separated by spaces as a command line's words are (quotes for a space in a name, a leading `~/` is your home): while none of them changed, a kept answer is served at any age, and the master's 60 s pass skips the command for up to 10 minutes (#902; see [The kept answer](#your-own-open-questions-questions_command)). `dch --config questions_watch <value>` sets it. Off by default | empty |
 | `answer_command` | a program and its arguments, run with no shell, the qid last and the answer on its stdin: records your answer to an open question (`--answer`). Its exit is the contract: 0 answered, 5 or 3 not open any more, 4 no such question, 2 refused the qid or text, any other failed (see [Answering](#answering-answer_command)). Your own config only; through `dch serve` the host's | empty |
 | `define_command` | a program and its arguments, run with no shell, the ref last: X-ray's definition of a ref no transcript defines (see [Your own definitions](#your-own-definitions-define_command)). Your own config only; through `dch serve` the host's | empty |
 | `xray_github` | `true`/`false`: X-ray looks up a `#N`, `owner/repo#N` or GitHub issue/pull URL with your `gh` (title and state; see [Refs](#refs)) | `true` |
@@ -2958,7 +2958,13 @@ questions_command = ~/bin/my-questions
     a cap (50000 rows, 32 MB), the kept answer, its header with
     `"cached":true,"age":<seconds>,"stale":true` and the failed run's
     `warn` (`"questions_command: exit 1"`, `"…: stopped early after 5 s"`),
-    exit 0. The master's pass always runs the command.
+    exit 0. The master's pass runs the command, except (#902) while the
+    kept answer has a `questions_watch` stamp that still matches, a
+    `<sock>.questions` count exists, and the answer is under 10 minutes
+    old: then it keeps both as they are (its schedules count still runs).
+    Past 10 minutes it runs anyway, so a file missing from the watch list
+    hides a new question no longer than that. No `questions_watch`: every
+    pass runs it.
   - **None kept** (a session that is not live, a first read, a key
     mismatch): as before; a failure is `"source":"none"` with its `warn`,
     exit 0. No `questions_command`: `"source":"none"` and no `warn`, never

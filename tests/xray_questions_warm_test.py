@@ -8,6 +8,9 @@ changes) or a second Claude beside the first never gets the kept answer.
 #856: past 10 s the same warm path answers "refreshing" (one background
 refresh), or exact at any age while the questions_watch files' stamp holds
 (a written file, a created missing one, a changed line: refreshing again).
+#902: the master's pass (DCH_LIST_PASS=1) runs no command while the kept
+answer's watch stamp holds, up to 10 min old; dch --config knows
+questions_watch.
 
 Run:  python3 tests/xray_questions_warm_test.py   (uses ./dch; run.sh isolates)
 """
@@ -172,6 +175,12 @@ def watch_conf(*files):
             f.write("questions_watch = %s\n" % " ".join(files))
 
 
+def qpass():
+    """#902: the master's pass, as master.c runs it (DCH_LIST_PASS=1)"""
+    return dch("--xray", "xqw", "--questions", "--json",
+               env=dict(ENV, DCH_LIST_PASS="1")).returncode
+
+
 def recs():
     # the records, not a <pid>.json.tmp a fake is writing (#863): dch
     # reads only *.json, so until rename() a second Claude is not one
@@ -280,7 +289,40 @@ def main():
             check("#856 warm: %s: then exact again at 100 s" % what,
                   rc == 0 and "refreshing" not in h and nbg() == n,
                   (nbg(), out[:300]))
+        # #902: the master's pass skips the command while the kept
+        # answer's watch stamp holds, under the 10 min floor
+        r0 = nruns()
+        cnt = side()[:-5]
+        check("#902 pass: stamp unchanged: no run, the count kept",
+              qpass() == 0 and nruns() == r0 and os.path.exists(cnt),
+              (nruns(), r0))
+        open(led, "a").write("y")
+        check("#902 pass: a watched file written: the command runs",
+              qpass() == 0 and nruns() == r0 + 1, (nruns(), r0))
+        check("#902 pass: then no run again",
+              qpass() == 0 and nruns() == r0 + 1, (nruns(), r0))
+        age_by(599)
+        check("#902 pass: 599 s old: still no run",
+              qpass() == 0 and nruns() == r0 + 1, (nruns(), r0))
+        age_by(2)
+        check("#902 pass: past the 10 min floor: the command runs",
+              qpass() == 0 and nruns() == r0 + 2, (nruns(), r0))
+        os.unlink(cnt)
+        check("#902 pass: no <sock>.questions count: the command runs",
+              qpass() == 0 and nruns() == r0 + 3 and os.path.exists(cnt),
+              (nruns(), r0))
         watch_conf()
+        check("#902 pass: no questions_watch: the command runs every pass",
+              qpass() == 0 and qpass() == 0 and nruns() == r0 + 5,
+              (nruns(), r0))
+        # #902: dch --config knows questions_watch
+        rs = (dch("--config", "questions_watch", led).returncode,
+              dch("--config", "questions_watch").stdout.strip(),
+              "questions_watch = %s" % led in dch("--config").stdout,
+              dch("--config", "questions_watch", "--unset").returncode,
+              "questions_watch" in open(CONFIG).read())
+        check("#902 --config questions_watch: sets, reads, lists, unsets",
+              rs == (0, led, True, 0, False), rs)
 
         # #861: a failed background refresh, on the warm path too: stale
         # with its warn, not refreshing while none runs
@@ -295,7 +337,7 @@ def main():
               rc == 0 and h.get("refreshing") is True and ok and
               nbg() == n + 1 and rc2 == 0 and h2.get("stale") is True and
               h2.get("warn") == "questions_command: exit 1" and
-              "refreshing" not in h2 and walks2 == [] and nruns() == 2 and
+              "refreshing" not in h2 and walks2 == [] and nruns() == r0 + 5 and
               len(rows2) == 3, (nbg(), nruns(), walks2, out2[:300]))
         os.unlink(os.path.join(T, "qfail"))
 
@@ -318,7 +360,7 @@ def main():
         check("the second record", until(lambda: len(recs()) == 2), recs())
         rc, h, rows, walks, out = read("xqw")
         check("two Claudes: the full path (walks), never the kept answer",
-              rc == 0 and "cached" not in h and nruns() == 3 and
+              rc == 0 and "cached" not in h and nruns() == r0 + 6 and
               h.get("session_id") not in (SID2, SID3) and
               "claude_find" in walks, (rc, nruns(), walks, out[:300]))
     finally:
