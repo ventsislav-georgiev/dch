@@ -347,6 +347,9 @@ const struct dch_conf config_keys[] = {
 	/* #691: records an answer to an open question (--answer, #692) */
 	{ "answer_command", 0, "", NULL,
 	  "X-ray's answer to an open question, by a command; empty: none" },
+	/* #856: the files questions_command reads; unchanged, no rerun */
+	{ "questions_watch", 0, "", NULL,
+	  "Files whose change reruns questions_command; empty: none" },
 	/* #507: #N, o/r#N and issue/pull URLs resolved by gh (read-only) */
 	{ "xray_github", 1, "true", NULL,
 	  "X-ray looks up GitHub issues and pull requests with gh" },
@@ -22095,6 +22098,10 @@ xr_qs_store(unsigned long n)
 ** absorbs a drawer's burst of reads, never hides a new question for long. */
 #define XR_QS_FRESH_S 10L
 #define XR_QS_CAP (4L << 20)
+/* #902: the master's pass keeps the kept answer, no run, while its watch
+** stamp is unchanged, up to this old: a file missing from questions_watch
+** hides a new question no longer than this */
+#define XR_QS_FLOOR_S 600L
 
 /* #858: the live Claude's record (<cfg>/sessions/<pid>.json) the kept
 ** answer's sid came from, after the K line's numbers: xr_qs_fast reads the
@@ -22614,6 +22621,19 @@ xr_cmd(FILE *o, enum xcmd_kind kind, const char *session, const char *sid,
 			return 1;
 		}
 		wk = xr_qs_watch();	/* #856: before the run */
+		/* #902: the master's pass, questions_watch's stamp unchanged
+		** and the answer under XR_QS_FLOOR_S: no run, <sock>.questions
+		** as it is, when there is one (the schedules count still runs,
+		** after) */
+		if (age >= 0 && age < XR_QS_FLOOR_S && w && w == wk &&
+		    getenv("DCH_LIST_PASS") &&
+		    snprintf(an, sizeof an, "%s.questions", xr_qs_sock) <
+		    (int)sizeof an && access(an, F_OK) == 0)
+		{
+			*rc = xr_qs_print(cb, cn, age, NULL, 0);
+			free(cb);
+			return 1;
+		}
 		/* the run's lines held until it is known clean */
 		if ((o = open_memstream(&mb, &ml)) != NULL)
 			k.o = o;
