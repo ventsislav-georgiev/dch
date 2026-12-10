@@ -13991,7 +13991,7 @@ va_turn_runs(const char *path, const char *title)
 ** "Message @…" composer), 1 an agent, -1 unread or the "⏺" row disagrees;
 ** cur the focused row, main the "main" row, vw the "⏺" row, -1 none;
 ** hit the last row va_prow takes for va_pwant, nhit how many do. */
-struct va_pan { int foc, cur, main, n, view, vw, hit, nhit; };
+struct va_pan { int foc, cur, main, n, view, vw, hit, nhit, dlg; };
 
 /* #889: the description sought in the panel's rows (folded), NULL none;
 ** va_pcut: it was cut at its cap, so it matches as a prefix */
@@ -14047,9 +14047,10 @@ va_pan_read(const char *path, struct va_pan *p, const char *title)
 	int err, blk = 0, k, hf = -1, vw = -1;
 
 	p->foc = p->cur = p->main = p->view = p->vw = p->hit = -1;
-	p->n = p->nhit = 0;
+	p->n = p->nhit = p->dlg = 0;
 	if (!(txt = screen_faint(path, &dim, &err)))
 		return -1;
+	p->dlg = screen_modal(txt) == CG_DIALOG;	/* #905: a prompt mid-drive */
 	for (c = txt; *c; c++)	/* folded, as det_view_read reads */
 		if (*c >= 'A' && *c <= 'Z')
 			*c += 32;
@@ -14130,12 +14131,18 @@ va_pan_until(const char *path, struct va_pan *p, const char *title, int foc,
 		end = cap;
 	for (;;)
 	{
-		if (va_pan_read(path, p, title) == 0 &&
-		    (foc == -9 || p->foc == foc || (foc == -1 && p->foc > 0)) &&
-		    (view < 0 || (view == 2 ? p->view == 1 && p->nhit == 1 &&
-		                  p->vw == p->hit : p->view == view)) &&
-		    (!was || p->foc != was->foc || p->cur != was->cur))
-			return 1;
+		if (va_pan_read(path, p, title) == 0)
+		{
+			if (p->dlg)
+				return 0;	/* #905: a prompt; the caller refuses */
+			if ((foc == -9 || p->foc == foc ||
+			     (foc == -1 && p->foc > 0)) &&
+			    (view < 0 || (view == 2 ? p->view == 1 &&
+			                  p->nhit == 1 && p->vw == p->hit :
+			                  p->view == view)) &&
+			    (!was || p->foc != was->foc || p->cur != was->cur))
+				return 1;
+		}
 		if ((ty_sig && !ty_let) || wall_ms() >= end)
 			return 0;
 		poll(NULL, 0, AG_POLL_MS / 5);
@@ -14265,6 +14272,9 @@ va_pan_main(const char *path, const char *title, const char *want, int cut)
 	}
 	r = 0;
 out:
+	if (p.dlg)	/* #905: no key more, not even the way home */
+		return va_say(say_code[SAY_PROMPT], "%s", say_why[SAY_PROMPT]),
+		       -1;
 	if (why)
 		va_say("timeout", "%s (focus read as %d, row %d)", why, p.foc,
 		       p.cur);
