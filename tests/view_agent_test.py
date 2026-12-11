@@ -560,6 +560,23 @@ def main():
                       tag, tag, 3 * k), rc == 1 and
                   is_(o, "refused", "prompt") and len(b) == 3 * k and
                   "0d" not in b and not views(ev), (rc, o, b))
+        # #907: the 5th panel key (the Up after Enter) raises the prompt; 4 is
+        # the last Down, #905
+        for k in (5,):
+            n = sess("ph%d" % k, {
+                "version": V, "panel": True, "panel_footer": True,
+                "agents": [ag("d1", "Main helper"),
+                           ag("d2", "shellkeeper", "done", shells=1)],
+                "rows": [SHELL, row("Main helper", "d1")]},
+                dialog_after_keys=k)
+            rc, o, ev = view(n, "d2")
+            b = [e["text"] for e in ev if e["ev"] == "byte"]
+            check("#907 k=%d: a prompt on the way home: refused prompt, "
+                  "no byte after the one that raised it" % k,
+                  rc == 1 and is_(o, "refused", "prompt") and
+                  "moved to the agent" in o["detail"] and
+                  b[-4:] == ["0d", "1b", "5b", "41"] and len(b) == 16,
+                  (rc, o, b))
         n = sess("wv", {"version": "2.1.330", "panel": True,
                         "panel_footer": True,
                         "agents": [ag("v7", "shellkeeper", "done", shells=1)],

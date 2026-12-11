@@ -14280,6 +14280,10 @@ out:
 		       p.cur);
 	if (va_pan_home(path, &p, title) == 0 && !r)
 		return 0;
+	if (p.dlg)	/* #907: the prompt came up on the way home */
+		return va_say(say_code[SAY_PROMPT], "the view moved to %s, but a "
+		       "permission prompt came up on the way back to the "
+		       "composer", want ? "the agent" : "main"), -1;
 	if (!r)
 		va_say("timeout", "the view moved to %s, but the focus did not "
 		       "come back to the composer", want ? "the agent" : "main");
