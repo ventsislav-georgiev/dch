@@ -542,6 +542,24 @@ def main():
               "esc to interrupt" in run("--read", n).stdout and
               "\u276f queued note" in run("--read", n).stdout,
               run("--read", n).stdout)
+        # #905 (LOW-XI123): a permission prompt that comes up after the
+        # 1st, 2nd or 3rd Down of the panel drive (idle and busy main):
+        # refused prompt, no byte after that key, no Enter, no Up home
+        for tag, busy, k in (("1st", False, 1), ("2nd", False, 2),
+                             ("3rd", False, 3), ("busy 2nd", True, 2)):
+            n = sess("pd" + tag.replace(" ", ""), {
+                "version": V, "panel": True, "panel_footer": True,
+                "agents": [ag("d1", "Main helper"),
+                           ag("d2", "shellkeeper", "done", shells=1)],
+                "rows": [SHELL, row("Main helper", "d1")]}, busy=busy,
+                dialog_after_keys=k)
+            rc, o, ev = view(n, "d2")
+            b = [e["text"] for e in ev if e["ev"] == "byte"]
+            check("#905 %s: a prompt after the %s Down: refused prompt, "
+                  "%d key bytes only, no Enter, nothing viewed" % (
+                      tag, tag, 3 * k), rc == 1 and
+                  is_(o, "refused", "prompt") and len(b) == 3 * k and
+                  "0d" not in b and not views(ev), (rc, o, b))
         n = sess("wv", {"version": "2.1.330", "panel": True,
                         "panel_footer": True,
                         "agents": [ag("v7", "shellkeeper", "done", shells=1)],

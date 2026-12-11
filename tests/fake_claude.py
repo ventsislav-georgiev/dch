@@ -31,6 +31,8 @@ State lives in $FAKE_CLAUDE_DIR:
                     (a kill or exit leaves the process that long),
                     peer (fields merged into its session record, as a
                     native-messaging Claude publishes),
+                    dialog_after_keys (N: the prompt comes up with the Nth
+                    panel Up/Down, #905),
                     dialog_on_kill (the first Ctrl-U raises a known
                     prompt over the draft instead of killing a row),
                     type_on_kill (text a human types after each Ctrl-U
@@ -187,6 +189,7 @@ out = sys.stdout.buffer
 transcript, queue, draft = [], [], ""
 collapsed, prompt_up, pstart, eaten = False, False, 0, 0
 kill_dialog = False   # dialog_on_kill: a Ctrl-U raised a prompt
+pkeys = 0             # dialog_after_keys: the panel keys read so far
 in_paste = False
 bash = False         # bash mode: a typed "!" on an empty composer
 ctrl_d = 0.0         # the first Ctrl-D of an exit's two
@@ -928,6 +931,9 @@ while True:
                                b"D": "left"}[seq[2:]])
                 elif panel() and seq in (b"\033[A", b"\033[B"):
                     panel_key({b"A": "up", b"B": "down"}[seq[2:]])
+                    pkeys += 1
+                    if pkeys == c.get("dialog_after_keys"):
+                        kill_dialog = True      # #905: the prompt comes up
                 elif seq == b"\033[201~":
                     in_paste = False
                     collapsed = len(draft) - pstart > 800
