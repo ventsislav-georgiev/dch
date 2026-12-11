@@ -9,6 +9,7 @@ over fake transcripts only.
   - refs: the corpus's refs newest last mention first, the same counts,
     last_at the mention's time
   - --limit N: the newest N, the rest counted in done's dropped
+  - response_from: only on a row whose chapter shares a response (#906)
   - an ended record with no transcript: the header, no row
   - the usage errors, --requests' refusal, an unknown session
 
@@ -199,12 +200,50 @@ def test_usage():
           (a.returncode, a.stderr, b.returncode, b.stderr))
 
 
+def test_shared():
+    """#906: a prompt sent into a running turn shares the turn's response;
+    its --prompts row carries response_from, the full chapter's anchor."""
+    cfg = os.path.join(HOME, ".claude")
+    cwd = "/home/demo/shared"
+    pdir = os.path.join(cfg, "projects", key(cwd))
+    os.makedirs(pdir, exist_ok=True)
+    sid = "11111111-2222-4333-8444-555555555906"
+    tool = {"type": "assistant", "message": {"stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": "t1", "name": "Bash",
+                         "input": {"command": "true"}}]}}
+    res = {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}
+    queued = {"type": "attachment", "attachment": {
+        "type": "queued_command", "commandMode": "prompt",
+        "prompt": "ask B"}}
+    said = {"type": "assistant", "message": {"stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "answer both"}]}}
+    dur = {"type": "system", "subtype": "turn_duration", "durationMs": 9}
+    lines = [ask(B, "ask A", cwd), tool, res, queued, said, dur,
+             ask(B + 60, "ask C", cwd), say(B + 70, "done C"), dur]
+    with open(os.path.join(pdir, sid + ".jsonl"), "w") as f:
+        for o in lines:
+            f.write(json.dumps(o) + "\n")
+    history("xl-shared", sid, cfg, cwd)
+    rc, full, err = xray("xl-shared", "--json")
+    chs = (full or {}).get("chapters", [])
+    rc, h, rows, done, err, out = light("xl-shared", "--prompts")
+    ps = [r.get("prompt") or {} for r in rows]
+    check("shared: response_from on the chapter that shares, the full "
+          "chapter's anchor; the lone prompt has none",
+          len(chs) == 3 and len(ps) == 3 and
+          chs[0].get("response_from") == chs[1]["anchor"] and
+          ps[2].get("response_from") == chs[1]["anchor"] and
+          all(("response_from" in p) == ("response_from" in c)
+              for p, c in zip(ps, reversed(chs))) and
+          "response_from" not in ps[0], (chs, out, err))
 def main():
     print("xray_light_test: %s" % DCH)
     try:
         plant()
         test_prompts()
         test_refs()
+        test_shared()
         test_empty()
         test_usage()
     finally:

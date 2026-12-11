@@ -2652,8 +2652,10 @@ one row each, then `{"done":true,"count":N,"dropped":M}`.
   per chapter, newest first; `anchor`, `i`, `offset`, `at` and `kind` are
   the object's chapter's, `text` its `title` (the prompt's first line, 120
   characters at most, the corpus keeps no more), then `"cut":true` when
-  that line was cut at 120, and `auto`, `summary` and `peer` as a chapter
-  has them. `dropped` counts the chapters the corpus dropped (its 5000 cap)
+  that line was cut at 120, `auto`, `summary` and `peer` as a chapter
+  has them, and `response_from` (#906: the anchor of the chapter holding
+  the response) on a chapter that shares another's response (#615), exactly
+  where the object's chapter has it; absent otherwise. `dropped` counts the chapters the corpus dropped (its 5000 cap)
   and those past `--limit`.
 - **`--refs`**: `{"ref":{"key","shape","text","count","last_offset","last_at"}}`
   per ref the object would list, latest mention first (`last_at`, the
