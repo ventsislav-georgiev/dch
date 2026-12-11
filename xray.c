@@ -15988,6 +15988,11 @@ xr_light_print(FILE *f, const struct xr_answer *a, int refs, size_t limit)
 			if (sc >= XR_TITLE_MAX)
 				fputs(",\"cut\":true", f);
 			put_auto(f, c);
+			if (resp_src(ch, i) != c)	/* #906: as put_chapter */
+			{
+				fputs(",\"response_from\":", f);
+				xr_put_str(f, resp_src(ch, i)->anchor);
+			}
 			fputs("}}\n", f);
 			count++;
 		}
