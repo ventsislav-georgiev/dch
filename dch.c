@@ -14280,6 +14280,9 @@ out:
 		       p.cur);
 	if (va_pan_home(path, &p, title) == 0 && !r)
 		return 0;
+	if (p.dlg && r)	/* the switch failed, the prompt came on the way home */
+		return va_say(say_code[SAY_PROMPT], "%s", say_why[SAY_PROMPT]),
+		       -1;
 	if (p.dlg)	/* #907: the prompt came up on the way home */
 		return va_say(say_code[SAY_PROMPT], "the view moved to %s, but a "
 		       "permission prompt came up on the way back to the "
