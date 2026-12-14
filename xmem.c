@@ -1512,9 +1512,16 @@ xm_live_rows(struct xm_live *l, int mem)
 {
 	struct xm_req q = { l->agent, l->cfg, mem ? l->path : NULL, NULL, l->cwd,
 	                    NULL, NULL };
+	const char *sl = l->path ? strrchr(l->path, '/') : NULL;
 
 	xm_clear(&l->s);
 	xm_rows(&l->s, &q);
+	/* #913: unlisted, the memory directory is still xm_shell's to match:
+	** a command naming a memory file is a touch, as in the one-shot */
+	if (!mem && sl &&
+	    snprintf(l->s.memdir, sizeof l->s.memdir, "%.*s/memory",
+	             (int)(sl - l->path), l->path) >= (int)sizeof l->s.memdir)
+		l->s.memdir[0] = '\0';
 	(void)xm_bypaths(&l->s);	/* none: no instruction row by a shell */
 }
 
