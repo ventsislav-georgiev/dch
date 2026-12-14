@@ -389,7 +389,8 @@ xm_body_get(struct xm_bodies *c, const char *path, const struct stat *st,
 	struct xm_body *e;
 	uint64_t id[7];
 
-	if (!c || !(e = bsearch(path, c->v, c->sorted, sizeof *c->v, xm_bodycmp)))
+	if (!c || !c->v ||
+	    !(e = bsearch(path, c->v, c->sorted, sizeof *c->v, xm_bodycmp)))
 		return 0;
 	xm_ident(st, id);
 	if (memcmp(id, e->id, sizeof id))
@@ -413,9 +414,10 @@ xm_body_put(struct xm_bodies *c, const char *path, const struct stat *st,
 
 	if (!c || !(d = xm_dup(b, n)))
 		return;
-	if (!(e = bsearch(path, c->v, c->sorted, sizeof *c->v, xm_bodycmp)))
+	if (!c->v ||
+	    !(e = bsearch(path, c->v, c->sorted, sizeof *c->v, xm_bodycmp)))
 	{
-		if (c->n == c->cap)
+		if (c->n == c->cap || !c->v)	/* no v: none yet (#910) */
 		{
 			size_t cap = c->cap ? c->cap * 2 : 64;
 
@@ -462,7 +464,7 @@ xm_bodies_done(struct xm_bodies *c)
 			c->dirty = 1;
 		}
 	c->n = j;
-	if (c->sorted != c->n || c->dirty)
+	if (c->n && (c->sorted != c->n || c->dirty))
 		qsort(c->v, c->n, sizeof *c->v, xm_bodyord);
 	c->sorted = c->n;
 	c->gen++;

@@ -438,6 +438,8 @@ t_bodies(void)
 	st.st_ino = 2;
 	st.st_size = 5;
 	st.st_mode = S_IFREG | 0600;
+	CHECK("bodies: an empty cache misses, no NULL base to bsearch",
+	      !xm_body_get(c, "/m/a.md", &st, &got, &gn));
 	xm_body_put(c, "/m/b.md", &st, "bbbbb", 5);
 	xm_body_put(c, "/m/a.md", &st, "aa\0aa", 5);
 	CHECK("bodies: dirty after a put", xm_bodies_dirty(c));
