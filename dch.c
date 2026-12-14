@@ -8992,11 +8992,12 @@ static size_t sub_read0, *sub_readp = &sub_read0;	/* #892: shared */
 ** facts (its line "id mt bt ino size mmt") are kept with its name, and it
 ** is stat'ed again only once its dir changes; then a cold one whose meta
 ** has the same mtime (mmt) stays cold on that stat alone, any other old
-** one has its meta read. The file is .subdirs2, so a build still writing
-** .subdirs (format 1) does not undo it. */
+** one has its meta read. The file is .subdirs3, so a build still writing
+** .subdirs or .subdirs2 (formats 1, 2; 2 has no found ends, #909) does
+** not undo it. */
 enum { SD_COLD = 660 };
-struct sfile { char id[64]; time_t mt, bt, mmt; long long ino, sz;
-               int ok, reg, cold; };
+struct sfile { char id[64]; time_t mt, bt, mmt, emt; long long ino, sz,
+               esz; long end; int ok, reg, cold, est; };
 struct sdir { char *path; long long key[6]; int n, used, stat, keep, ld, wr,
               rs; struct sfile *f; };	/* rs: read in this process */
 /* SD_NAMES caps the names of one load (88 bytes each: 23 MB); a file
@@ -9014,14 +9015,18 @@ static int sd_pass;	/* in one --ls-json: a dir's stats are reused */
 #define SD_CT(s) (s).st_ctim
 #endif
 
-/* a name line of .subdirs2 and of sd_send: "id", a cold one "id mt bt
-** ino size mmt" (SD_COLD) */
+/* a name line of .subdirs3 and of sd_send: "id", a cold one "id mt bt
+** ino size mmt" (SD_COLD), one whose end sub_collect's second look found
+** "id =state end mt size" (#909) */
 static void
 sd_fput(FILE *f, const struct sfile *x)
 {
 	if (x->cold)
 		fprintf(f, "%s %lld %lld %lld %lld %lld\n", x->id, (long long)x->mt,
 		        (long long)x->bt, x->ino, x->sz, (long long)x->mmt);
+	else if (x->est)
+		fprintf(f, "%s =%d %ld %lld %lld\n", x->id, x->est, x->end,
+		        (long long)x->emt, x->esz);
 	else
 		fprintf(f, "%s\n", x->id);
 }
@@ -9039,6 +9044,14 @@ sd_fget(char *s, char *nl, struct sfile *x)
 	memcpy(x->id, s, (size_t)(ie - s));
 	if (!sp)
 		return 0;
+	if (sp[1] == '=')
+	{
+		x->est = (int)strtol(sp + 2, &q, 10);
+		x->end = strtol(q, &q, 10);
+		x->emt = (time_t)strtoll(q, &q, 10);
+		x->esz = strtoll(q, &q, 10);
+		return q == nl && x->est > 0 ? 0 : -1;
+	}
 	x->mt = (time_t)strtoll(sp, &q, 10);
 	x->bt = (time_t)strtoll(q, &q, 10);
 	x->ino = strtoll(q, &q, 10);
@@ -9069,7 +9082,7 @@ sd_load(void)
 
 	sd_state = 2;
 	if (!*sock_dir ||
-	    snprintf(p, sizeof p, "%s/.subdirs2", sock_dir) >= (int)sizeof p ||
+	    snprintf(p, sizeof p, "%s/.subdirs3", sock_dir) >= (int)sizeof p ||
 	    (fd = open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) < 0)
 		return;
 	if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
@@ -9079,7 +9092,7 @@ sd_load(void)
 	{
 		b[st.st_size] = '\0';
 		e = b + st.st_size;
-		bad = strncmp(b, "dch-subdirs 2\n", 14) != 0;
+		bad = strncmp(b, "dch-subdirs 3\n", 14) != 0;
 		for (s = b + 14; !bad && s < e; )
 		{
 			struct sdir d = { 0 }, *nv;
@@ -9160,9 +9173,9 @@ sd_save(void)
 	if (sd_state == 1 && i == sdn)
 		return;
 	if (!sd_state || !*sock_dir ||
-	    snprintf(tp, sizeof tp, "%s/.subdirs2.%ld.tmp", sock_dir,
+	    snprintf(tp, sizeof tp, "%s/.subdirs3.%ld.tmp", sock_dir,
 	             (long)getpid()) >= (int)sizeof tp ||
-	    snprintf(fp, sizeof fp, "%s/.subdirs2", sock_dir) >= (int)sizeof fp ||
+	    snprintf(fp, sizeof fp, "%s/.subdirs3", sock_dir) >= (int)sizeof fp ||
 	    (fd = open(tp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
 	               0600)) < 0)
 		return;
@@ -9172,7 +9185,7 @@ sd_save(void)
 		unlink(tp);
 		return;
 	}
-	fputs("dch-subdirs 2\n", f);
+	fputs("dch-subdirs 3\n", f);
 	for (i = 0; i < sdn; i++)
 	{
 		struct sdir *d = &sdv[i];
@@ -9324,6 +9337,9 @@ sd_scan(const char *dir)
 			*x = *o;	/* the same finished meta: still cold */
 			continue;
 		}
+		if (o && o->est)	/* its found end, checked against this stat */
+			x->est = o->est, x->end = o->end, x->emt = o->emt,
+			x->esz = o->esz;
 		snprintf(nm, sizeof nm, "agent-%s.jsonl", x->id);
 		x->ok = !fstatat(fd, nm, &st, 0);
 		x->reg = x->ok && S_ISREG(st.st_mode);
@@ -10250,7 +10266,7 @@ sub_type_is(const char *t, const char *w, size_t wl)
 ** every running one; else (none, two, no panel, a cut one) every row -1. */
 struct sag { char id[64], type[64], tu[128], desc[201];
              long started, end; long long key; time_t mt, fin;
-             int stop, state, row, bg, rb; };
+             int stop, state, row, bg, rb, di; };
 /* running, or ended but owning a live shell ("background", #758) */
 #define SAG_LIVE(s) (!(s)->state || (s)->bg)
 /* the stored desc was cut at its cap, so it matches only as a prefix */
@@ -10322,7 +10338,11 @@ sub_rows(struct sag *a, const int *ord, int no)
 ** owners of the row's live shells) is "background" (bg), read and listed
 ** whatever its age (#758). A listed one's launch (rb, sub_launch, #792)
 ** is read from that window, else, running and launched before it, from one
-** LOOK read at its start. sub_collect fills a[] and ord[] (both
+** LOOK read at its start. An end a second look found is final while
+** the agent file keeps its mtime and size: it is kept with the file's
+** name in .subdirs3 (sd_fput) and not looked for again (#909: two dead
+** agents cost 7.6 MB per call on a 1.5 GB transcript). sub_collect fills
+** a[] and ord[] (both
 ** SUB_CAND long) and returns how many are listed; put_subagents prints. */
 #define SUB_CAND 128
 static int
@@ -10334,7 +10354,7 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 	       CAP = FWD + BACK2 / 2, LOOK = 256 << 10 };
 	char dir[PATH_MAX], f[PATH_MAX + 100], *b = NULL, *b2 = NULL;
 	struct stat st;
-	struct sdir *d;
+	struct sdir *d = NULL;
 	time_t now = time(NULL), tmin = now;
 	size_t l = tp ? strlen(tp) : 0, r0 = tx_read;
 	ssize_t n = 0;
@@ -10354,6 +10374,7 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 			if (!sf->reg)
 				continue;
 			memcpy(s->id, sf->id, sizeof s->id);
+			s->di = di;
 			for (k = 0; k < nag && strcmp(ag[k], s->id); k++)
 				;
 			s->bg = k < nag;	/* owns a live shell: read whatever its age */
@@ -10418,8 +10439,12 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 		off_t at2, e2;
 
 		i = vis[v];
+		struct sfile *x = &d->f[a[i].di];
+
 		a[i].state = b ? sub_state(b, n, at, a[i].id, a[i].tu, a[i].mt,
 		                           &a[i].end) : 0;
+		if (!a[i].state && x->est && x->emt == x->mt && x->esz == x->sz)
+			a[i].state = x->est, a[i].end = x->end;	/* found before */
 		/* no end in the window, which starts after its last write: its
 		** end line lands within seconds of that write, so look there too
 		** (#748: a 10 h old agent stayed "running" for a day). b2 keeps
@@ -10478,6 +10503,11 @@ sub_collect(const char *tp, time_t cstart, struct sag *a, int *ord,
 					a[i].state = sub_state(b2, n2, w0, a[i].id, a[i].tu,
 					                       a[i].mt, &a[i].end);
 			}
+			/* kept for the next call: rs sends the dir from a forked
+			** row, ld 2 has sd_save write it */
+			if (a[i].state)
+				x->est = a[i].state, x->end = a[i].end, x->emt = x->mt,
+				x->esz = x->sz, d->rs = 1, d->ld = d->ld ? 2 : 0;
 		}
 		if (!a[i].state && a[i].fin)	/* finished, no end line seen */
 			a[i].state = a[i].stop ? 2 : 1, a[i].end = (long)a[i].fin;

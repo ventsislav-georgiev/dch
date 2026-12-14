@@ -1350,10 +1350,10 @@ def main():
               keys == ["shells", "subagents", "id", "type", "description",
                        "started", "state", "ended", "run_in_background",
                        "row"])
-        # #771: <sock dir>/.subdirs2 (#892) keeps each subagents dir's agent file
+        # #771: <sock dir>/.subdirs3 (#892, #909) keeps each subagents dir's agent file
         # names, keyed on the dir's dev, inode, mtime and ctime (a dir
         # changed in the last 2 s is not kept); every file is still stat'ed
-        sdc = os.path.join(tmp, "dch-%d" % os.getuid(), ".subdirs2")
+        sdc = os.path.join(tmp, "dch-%d" % os.getuid(), ".subdirs3")
 
         def cached():
             # {dir: (key line, [ids])} of a well-formed cache, else None
@@ -1363,7 +1363,7 @@ def main():
             except (OSError, UnicodeDecodeError):
                 return None
             ls, out = b.split("\n"), {}
-            if ls[0] != "dch-subdirs 2" or ls[-1] != "":
+            if ls[0] != "dch-subdirs 3" or ls[-1] != "":
                 return None
             i = 1
             try:
@@ -1411,7 +1411,7 @@ def main():
         check("#771: a garbage cache: the same list, rewritten whole (%s)"
               % sorted(g3), g3 == g2 and sad in (cached() or {}))
         key = c1.get(sad, ("",))[0]
-        forged = "dch-subdirs 2\n%s 1 %s\naRUN\n" % (key, sad)
+        forged = "dch-subdirs 3\n%s 1 %s\naRUN\n" % (key, sad)
         with open(sdc, "w") as f:	# a truncated one: 9 names, 1 there
             f.write(forged.replace(" 1 /", " 9 /"))
         g3 = sids()
@@ -1423,7 +1423,7 @@ def main():
         for what, n, tail in (("a wrapped count", 4294967297, "aRUN\n"),
                               ("an over-cap count", 262145, "a\n" * 262145)):
             with open(sdc, "w") as f:
-                f.write("dch-subdirs 2\n%s %d %s\n%s" % (key, n, sad, tail))
+                f.write("dch-subdirs 3\n%s %d %s\n%s" % (key, n, sad, tail))
             g3 = sids()
             tmps = [x for x in os.listdir(sdd) if x.endswith(".tmp")]
             check("#775: a cache with %s is dropped whole (%s; tmp %s)"
@@ -1445,7 +1445,7 @@ def main():
               list(g3) == ["aRUN"] and g4 == g2 and
               not os.path.islink(sdc) and open(fp).read() == forged)
         # #892: a finished agent last written over 11 min ago is cold: its
-        # facts are kept in .subdirs2 and it is not stat'ed again while its
+        # facts are kept in .subdirs3 and it is not stat'ed again while its
         # dir is unchanged; revived (meta rewritten by rename, then a
         # write) it is listed again
         old = int(time.time()) - 2000
@@ -1462,7 +1462,7 @@ def main():
         names = [("aRUN %d %d 1 1 %d" % (old - 90000, old - 90000, old)
                   if x.split()[0] == "aRUN" else x) for x in c5[1]]
         with open(sdc, "w") as f:
-            f.write("dch-subdirs 2\n%s %d %s\n%s\n"
+            f.write("dch-subdirs 3\n%s %d %s\n%s\n"
                     % (c5[0], len(names), sad, "\n".join(names)))
         g7 = sids()
         os.unlink(sdc)
@@ -1780,6 +1780,62 @@ def main():
         check("TaskStop'd agents after 1.3 MB lines, 4.7 MB before the "
               "end: killed and failed both end, with their times (%s)"
               % st, st == [("failed", tk), ("failed", tk - 4)])
+        # #909: an end a second look found is kept in .subdirs3 with the
+        # agent file's mtime and size and not looked for again (found
+        # with its end line since overwritten in place); a new mtime, or
+        # a new size at the same mtime, looks again
+        for fn in os.listdir(sad):
+            os.unlink(os.path.join(sad, fn))
+        te = int(time.time()) - 120
+        agent("aEND", "Explore", "e", te - 60, te)
+        ap = os.path.join(sad, "agent-aEND.jsonl")
+        asz = os.path.getsize(ap)
+        time.sleep(3.1)	# its dir kept: changed over 2 s ago
+
+        def st909():
+            g, _ = panel()
+            return (g.get("aEND", {}).get("state"),
+                    g.get("aEND", {}).get("ended"))
+        open(satp, "w").close()
+        e90 = st909()	# no end yet: its dir kept without one
+        with open(satp, "w") as f:	# then found with the dir unchanged
+            f.write(pad8(te - 5) * 100)
+            f.write(tres("toolu_aEND", te + 1))
+            f.write(pad8(te + 30) * 4700)
+        e91 = st909()
+        kept = [x.split() for x in (cached() or {}).get(sad, ("", []))[1]
+                if x.split()[0] == "aEND"]
+        with open(satp, "r+b") as f:
+            f.seek(f.read().index(b'"toolu_aEND"'))
+            f.write(b'"toolu_aXXX"')
+        e92 = st909()
+        open(os.path.join(sad, "x"), "w").close()	# its dir rescanned
+        time.sleep(3.1)	# and kept
+        e92b = st909()
+        os.utime(ap, (te + 1, te + 1))	# a new mtime, the same size
+        e93 = st909()
+        os.utime(ap, (te, te))	# back: the kept end holds again
+        e94 = st909()
+        with open(ap, "a") as f:
+            f.write("{}\n")
+        os.utime(ap, (te, te))	# the same mtime, a new size
+        e95 = st909()
+        c9 = (cached() or {}).get(sad, ("", []))
+        a9 = os.stat(ap)
+        nm = [x for x in c9[1] if x.split()[0] != "aEND"] + [
+            "aEND =-1 %d %d %d" % (te + 1, a9.st_mtime, a9.st_size)]
+        with open(sdc, "w") as f:	# a state no look gives: dropped whole
+            f.write("dch-subdirs 3\n%s %d %s\n%s\n"
+                    % (c9[0], len(nm), sad, "\n".join(nm)))
+        e96 = st909()
+        check("#909: a found end kept (%s), trusted with its end line gone "
+              "(%s), its dir rescanned (%s), looked for again on a new "
+              "mtime (%s), back (%s), a new size (%s); a kept state -1 is "
+              "dropped (%s)" % (kept, e92, e92b, e93, e94, e95, e96),
+              e90[0] != "done" and e91 == ("done", te + 1) and e92b == e91 and e96 == e95 and
+              kept == [["aEND", "=1", str(te + 1), str(te), str(asz)]] and
+              e92 == e91 and e93[0] != "done" and e94 == e91 and
+              e95[0] != "done")
         # #792: "run_in_background", the rule --view-agent refuses by: true
         # by the Agent call's input or its async_launched result alone,
         # false for a blocking call, no key with no tool_use; a blocking
