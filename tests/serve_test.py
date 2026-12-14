@@ -2105,8 +2105,12 @@ def main():
                     t = None
                 dt = time.time() - t0
                 c.close()
+                # the bound tells no wait from the holder's 60 s; one
+                # unshared --ls-json run under ASan took 0.80-1.02 s on
+                # macOS CI (#914)
+                lim = 3.0 if os.environ.get("DCH_TEST_NO_BUDGET") else 0.8
                 check("#769: a 0x03 list behind a held lock answers in "
-                      "well under 1 s", t == 0x11 and dt < 0.8, dt)
+                      "well under 1 s", t == 0x11 and dt < lim, dt)
             finally:
                 hk.kill()
                 hk.wait()
