@@ -472,6 +472,38 @@ t_bodies(void)
 	xm_bodies_free(z);
 }
 
+/* #913: --follow keeps a shell command's touch of a memory file, as the
+** one-shot does; #898 left the live set without the memory directory, so
+** xm_shell saw none (fuzz_xmem's print == live check on its claude seed) */
+static void
+t_live_shell(void)
+{
+	struct xm_req q = { "claude", "/nonexistent-913/cfg",
+	                    "/nonexistent-913/p/s.jsonl", NULL,
+	                    "/nonexistent-913", NULL, NULL };
+	struct xm_live *l = xm_live_new(&q);
+	static const char cmd[] = "echo x >> /nonexistent-913/p/memory/b.md";
+
+	CHECK("live shell: a live set", l != NULL);
+	if (!l)
+		return;
+	xm_shell(&l->s, cmd, sizeof cmd - 1, "c:0");
+	CHECK("live shell: a command naming a memory file is a wrote touch",
+	      l->tn == 1 && l->t[0].how == XM_WROTE &&
+	      !strcmp(l->t[0].path, "/nonexistent-913/p/memory/b.md"));
+	xm_live_free(l);
+	/* a directory past PATH_MAX: none, never a cut prefix */
+	if (!(q.path = malloc(PATH_MAX + 16)))
+		return;
+	memset((char *)q.path, 'a', PATH_MAX + 8);
+	memcpy((char *)q.path + PATH_MAX, "/s.jsonl", 9);
+	l = xm_live_new(&q);
+	CHECK("live shell: a too long directory is none",
+	      l && !l->s.memdir[0]);
+	xm_live_free(l);
+	free((char *)q.path);
+}
+
 int
 main(void)
 {
@@ -481,6 +513,7 @@ main(void)
 	t_many();
 	t_adv();
 	t_bodies();
+	t_live_shell();
 	printf("%s: %d failed\n", fails ? "FAIL" : "ok", fails);
 	return fails != 0;
 }
