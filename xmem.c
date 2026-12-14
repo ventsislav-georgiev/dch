@@ -417,7 +417,7 @@ xm_body_put(struct xm_bodies *c, const char *path, const struct stat *st,
 	if (!c->v ||
 	    !(e = bsearch(path, c->v, c->sorted, sizeof *c->v, xm_bodycmp)))
 	{
-		if (c->n == c->cap)
+		if (c->n == c->cap || !c->v)	/* no v: none yet (#910) */
 		{
 			size_t cap = c->cap ? c->cap * 2 : 64;
 
