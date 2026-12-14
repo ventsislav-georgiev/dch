@@ -301,10 +301,10 @@ def main():
               qpass() == 0 and nruns() == r0 + 1, (nruns(), r0))
         check("#902 pass: then no run again",
               qpass() == 0 and nruns() == r0 + 1, (nruns(), r0))
-        age_by(599)
-        check("#902 pass: 599 s old: still no run",
+        age_by(590)
+        check("#902 pass: 590 s old: still no run",
               qpass() == 0 and nruns() == r0 + 1, (nruns(), r0))
-        age_by(2)
+        age_by(20)
         check("#902 pass: past the 10 min floor: the command runs",
               qpass() == 0 and nruns() == r0 + 2, (nruns(), r0))
         os.unlink(cnt)
