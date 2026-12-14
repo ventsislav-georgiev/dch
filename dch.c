@@ -8699,16 +8699,17 @@ iso_epoch(const char *s)
 	return (long)timegm(&tm);
 }
 
-/* The epoch of the first "timestamp":"YYYY-MM-DDTHH:MM:SS…" (UTC) past the
-** first line start after `off` (`off` 0 is one), reading at most 1 MB;
-** -1 none. Lines are not parsed: this only places a window. */
+/* The epoch of the first "timestamp":"YYYY-MM-DDTHH:MM:SS…" (UTC) past
+** `off`, reading at most 1 MB; -1 none. That of the line holding `off`
+** when it is there: Claude Code writes a user line's last, after its
+** content, so skipping to the next line start missed a run of big ones
+** (#908). Lines are not parsed: this only places a window. */
 static long
 line_ts(int fd, off_t off)
 {
-	char b[8193], *s, *t;
+	char b[8193], *t;
 	ssize_t n;
 	off_t o;
-	int skip = off > 0;
 
 	for (o = off; o < off + (1 << 20); o += n - 40)
 	{
@@ -8716,12 +8717,8 @@ line_ts(int fd, off_t off)
 			return -1;
 		tx_read += (size_t)n;
 		b[n] = '\0';
-		s = b;
-		if (skip && !(s = memchr(b, '\n', (size_t)n)))
-			continue;
-		skip = 0;
 		/* a match in the last 40 bytes is read whole by the next chunk */
-		if ((t = mem_find(s, b + n, "\"timestamp\":\"", 13)) &&
+		if ((t = mem_find(b, b + n, "\"timestamp\":\"", 13)) &&
 		    (t + 32 <= b + n || n < (ssize_t)sizeof b - 1))
 			return iso_epoch(t + 13);
 		if (n < (ssize_t)sizeof b - 1)
@@ -8789,19 +8786,25 @@ content_with(struct json_parser *p, char *ls, char *le, const char *key,
 }
 
 /* A line start before t - 10 s in the file fd of `size` bytes (or 0), to
-** within 64 KB: a binary search by line "timestamp". */
+** within 64 KB: a binary search by line "timestamp". A probe inside a
+** line over 1 MB (a big tool result) sees no timestamp: it looks on past
+** that line, as halving down from it can land far before t (#908). */
 static off_t
 ts_seek(int fd, off_t size, time_t t)
 {
-	off_t lo = 0, hi, mid;
+	off_t lo = 0, hi, mid, p;
 	long ts;
 
 	for (hi = size; hi - lo > 65536; )
-		if ((ts = line_ts(fd, mid = lo + (hi - lo) / 2)) >= 0 &&
-		    ts < (long)t - 10)
-			lo = mid;
+	{
+		mid = lo + (hi - lo) / 2;
+		for (p = mid; (ts = line_ts(fd, p)) < 0 && p + (1 << 20) < hi; )
+			p += 1 << 20;
+		if (ts >= 0 && ts < (long)t - 10)
+			lo = p;
 		else
 			hi = mid;
+	}
 	return lo;
 }
 

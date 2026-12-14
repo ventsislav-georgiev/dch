@@ -1741,6 +1741,45 @@ def main():
             st = [g.get("aD%d" % i, {}).get("state") for i in range(10)]
             check("10 agents 4 s apart, %d KB 6-9 s after the newest: all "
                   "done (%s)" % (burst, st), st == ["done"] * 10)
+        # #908: TaskStop'd agents (meta without "finished"), their killed
+        # and failed notifications in a queue-operation enqueue, a
+        # queued_command attachment, no-timestamp blob lines and a remove
+        # 5 s later, after 6 lines of 1.3 MB stamped at their end, then
+        # 4.7 MB: both end (base: a probe inside a big line saw no
+        # timestamp and the binary search halved down, far before mt)
+        for fn in os.listdir(sad):
+            os.unlink(os.path.join(sad, fn))
+        tk = int(time.time()) - 120
+        agent("aTSK", "Explore", "k", tk - 60, tk)
+        agent("aTSF", "Plan", "f", tk - 59, tk - 4)
+        blob = jl2({"type": "api-request-blob", "pad": "b" * 300})
+        with open(satp, "w") as f:
+            f.write(pad8(tk - 100) * 2000)
+            for k in range(6):
+                f.write('{"type":"user","message":{"content":"%s"},'
+                        '"timestamp":"%s"}\n'
+                        % ("u" * (1300 << 10), iso2(tk - 50 + k)))
+            for aid, ta, stt in (("aTSF", tk - 4, "failed"),
+                                 ("aTSK", tk, "killed")):
+                n = note(aid, "toolu_" + aid, ta, stt)
+                f.write(n)
+                f.write(jl2({"type": "attachment", "timestamp": iso2(ta),
+                             "attachment": {"type": "queued_command",
+                                            "prompt": json.loads(n)
+                                            ["content"]}}))
+                f.write(blob)
+                f.write(pad8(ta))
+                f.write(jl2({"type": "queue-operation",
+                             "operation": "remove",
+                             "timestamp": iso2(ta + 5)}))
+                f.write(blob)
+            f.write(pad8(tk + 30) * 4700)
+        g, _ = panel()
+        st = [(g.get(i, {}).get("state"), g.get(i, {}).get("ended"))
+              for i in ("aTSK", "aTSF")]
+        check("TaskStop'd agents after 1.3 MB lines, 4.7 MB before the "
+              "end: killed and failed both end, with their times (%s)"
+              % st, st == [("failed", tk), ("failed", tk - 4)])
         # #792: "run_in_background", the rule --view-agent refuses by: true
         # by the Agent call's input or its async_launched result alone,
         # false for a blocking call, no key with no tool_use; a blocking
