@@ -13,6 +13,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 SAN="-fsanitize=address,undefined -fno-omit-frame-pointer"
+# clang where there is one (#911): gcc's ASan+UBSan runtime (13, Ubuntu)
+# writes UBSan reports to stderr whatever log_path says, so a report from a
+# verb a test spawned with stderr captured never reached $logs. A dead
+# --follow child showed only as failed rows, every night, for a week.
+[ -z "${CC:-}" ] && command -v clang >/dev/null 2>&1 && CC=clang && export CC
 # Fill uninitialized stack with a pattern so an unset read fails instead of
 # finding a leftover 0 (#147). gcc < 12 lacks the flag: add it only if accepted.
 echo 'int x;' | ${CC:-cc} -ftrivial-auto-var-init=pattern -x c -c -o /dev/null - 2>/dev/null &&
