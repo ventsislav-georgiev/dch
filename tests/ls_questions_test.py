@@ -751,7 +751,10 @@ def fair():
         if w[0] == "start":
             ok = ok and cur is None
             cur = float(w[1])
-            if len(w) > 2 and w[2] in starts and cur < t1:
+            # only runs while all 5 are up: fq1 runs alone while the rest
+            # spawn (5 runs, 2 of them fq1's, in that phase under ASan on
+            # macOS CI, #914)
+            if len(w) > 2 and w[2] in starts and t0 <= cur < t1:
                 starts[w[2]].append(cur)
         else:
             ok = ok and cur is not None
