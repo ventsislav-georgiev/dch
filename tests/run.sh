@@ -298,7 +298,14 @@ export TMPDIR="$DCH_TEST_TMP"
 wdreap(){ [ -z "${wdby:-}" ] || kill "$wdby" 2>/dev/null
     [ -z "${wdkl:-}" ] || { "$DCH" -k -- -kl >/dev/null 2>&1; kill "$wdkl" 2>/dev/null; }; }
 wdby= wdkl=
-trap 'wdreap; DCH_TEST_TMP=$RUN; runreap; rm -rf "${RUN:?}"' EXIT
+# #917: masters a killed or timed-out run left (the kit's stuckguard spares
+# dch*, --spawn masters detach): each carries DCHTEST_OWNER, its runner's pid;
+# sweep.sh stops those whose runner is gone, at start and at exit
+DCHTEST_OWNER=$$; export DCHTEST_OWNER
+SWEEP=$(dirname "$0")/sweep.sh
+sweep(){ sh "$SWEEP" | sed 's/^/  swept a dead run'\''s master: /'; }
+sweep
+trap 'wdreap; DCH_TEST_TMP=$RUN; runreap; rm -rf "${RUN:?}"; sweep' EXIT
 trap 'pyreap; for k in $prun; do preap "$k"; done; exit 130' INT TERM HUP
 export XDG_RUNTIME_DIR="$TMP"
 # DCH_SOCKET_DIR wins over XDG_RUNTIME_DIR: an inherited one would point the
@@ -621,6 +628,7 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
         pyrun "--stop: a quiet master after /exit, Ctrl-C twice at exiting" stop_more_test.py
     fi
     pyrun "-k/--stop signal exactly the session's master" kill_test.py
+    pyrun "sweep: a killed run's masters stop, live runs and sessions stay (#917)" sweep_test.py
     pyrun "a master spawned from another session drops its inherited fds (#400)" inherit_fd_test.py
     pyrun "attached client exits cleanly on SIGHUP/SIGTERM" hangup_test.py
     pyrun "records with odd bytes, long aliases and long argv read back" record_utf8_test.py
