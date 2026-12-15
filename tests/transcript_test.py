@@ -538,10 +538,10 @@ def main():
                 src = os.path.join(tmp, "late.jsonl")
                 with open(src, "w") as f:
                     f.write(filler(tn - 5, pre) + filler(tn + 100, 1200))
-                names = ["agent-aL62%02d.jsonl" % k for k in range(18)]
-                for nm in names:
+                agent_files = ["agent-aL62%02d.jsonl" % k for k in range(18)]
+                for nm in agent_files:
                     shutil.copyfile(src, os.path.join(sub, nm))
-                order = [n for n in os.listdir(sub) if n in names]
+                order = [n for n in os.listdir(sub) if n in agent_files]
                 a62 = order[-1][6:-6]
                 k62 = "bsh762x%d" % pre
                 p62 = bgown(a62, k62, tn - 1800)	# same inode
@@ -549,7 +549,7 @@ def main():
                     os.utime(os.path.join(sub, nm), (tn + 60, tn + 60))
                 check("#762 fixture (%s): the owner's file last in readdir "
                       "order" % shape,
-                      [n for n in os.listdir(sub) if n in names] == order)
+                      [n for n in os.listdir(sub) if n in agent_files] == order)
                 got = {s.get("id"): s for s in field(h, "shells") or []}
                 check("#762 (%s): owner's file after 17 1.2 MB files: agent "
                       "found (%s)" % (shape, got.get(k62)),
@@ -565,7 +565,7 @@ def main():
                 until(lambda: k62 not in
                       {s.get("id") for s in field(h, "shells") or []})
                 os.unlink(os.path.join(sub, "agent-%s.meta.json" % a62))
-                for nm in names:
+                for nm in agent_files:
                     os.unlink(os.path.join(sub, nm))
 
             # --- #487: C1 controls, edge rows, FIFOs, a bounded cost ------
@@ -664,17 +664,17 @@ def main():
             src = os.path.join(tmp, "bud.jsonl")
             with open(src, "w") as f:
                 f.write(filler(max(tb, tc) + 5, 1200))
-            names = ["agent-aBUD%02d.jsonl" % k for k in range(22)]
-            for nm in names:
+            agent_files = ["agent-aBUD%02d.jsonl" % k for k in range(22)]
+            for nm in agent_files:
                 shutil.copyfile(src, os.path.join(sub, nm))
-            order = [n for n in os.listdir(sub) if n in names]
+            order = [n for n in os.listdir(sub) if n in agent_files]
             for nm, sid_, t_ in ((order[4], "bctl", tc),
                                  (order[-1], "bbud", tb)):
                 with open(os.path.join(sub, nm), "r+") as f:	# same inode
                     f.truncate(0)
                     f.write(result("toolu_" + sid_, sid_, t_, nm[6:-6]))
             check("budget fixture: result files at readdir positions 4, 21",
-                  [n for n in os.listdir(sub) if n in names] == order)
+                  [n for n in os.listdir(sub) if n in agent_files] == order)
             got = {s.get("id"): s for s in (field(h, "shells") or [])
                    if isinstance(s, dict)}
             check("5th subagent file: shell found (%s)" % got.get("bctl"),
@@ -684,7 +684,7 @@ def main():
                   got.get("bbud") == {"id": "bbud", "pid": pb, "started": tb,
                                       "command": "sleep 120",
                                       **ox("bbud", pb)})
-            for nm in names:
+            for nm in agent_files:
                 os.unlink(os.path.join(sub, nm))
 
             # cost bounded per call (#487): 32 shells no transcript names x
@@ -1098,10 +1098,10 @@ def main():
                 src = os.path.join(tmp, "late.jsonl")
                 with open(src, "w") as f:
                     f.write(filler(t62 - 5, pre) + filler(t62 + 100, 1200))
-                names = ["agent-aM62%02d.jsonl" % k for k in range(13)]
-                for nm in names:
+                agent_files = ["agent-aM62%02d.jsonl" % k for k in range(13)]
+                for nm in agent_files:
                     shutil.copyfile(src, os.path.join(sub, nm))
-                order = [n for n in os.listdir(sub) if n in names]
+                order = [n for n in os.listdir(sub) if n in agent_files]
                 a62 = order[-1][6:-6]
                 tn = int(time.time())
                 magent(a62, tn - 900, [	# "w": the same inode
@@ -1109,7 +1109,7 @@ def main():
                     mres("toolu_762", t62, "b762")])
                 check("#762 fixture (%s): the monitor's file last in readdir "
                       "order" % shape,
-                      [n for n in os.listdir(sub) if n in names] == order)
+                      [n for n in os.listdir(sub) if n in agent_files] == order)
                 got = mons([p62]).get(p62, {})
                 check("#762 (%s): monitor's file after 12 1.2 MB files: id "
                       "and agent (%s)" % (shape, got),
@@ -1124,7 +1124,7 @@ def main():
                     os.kill(q, signal.SIGKILL)
                 until(lambda: p62 not in mons([p62]))
                 os.unlink(os.path.join(sub, "agent-%s.meta.json" % a62))
-                for nm in names:
+                for nm in agent_files:
                     os.unlink(os.path.join(sub, nm))
             os.unlink(os.path.join(sessdir, "%d.json" % hp))
             check("its record gone: no shells key", field(h, "shells") ==
@@ -1459,17 +1459,17 @@ def main():
               len(cl) == 1 and len(cl[0]) == 6 and "aCOLD" not in g5)
         # a hit: a forged cold line is trusted while the dir is unchanged
         # (aRUN is running; forged last written a day and more ago)
-        names = [("aRUN %d %d 1 1 %d" % (old - 90000, old - 90000, old)
+        sd_rows = [("aRUN %d %d 1 1 %d" % (old - 90000, old - 90000, old)
                   if x.split()[0] == "aRUN" else x) for x in c5[1]]
         with open(sdc, "w") as f:
             f.write("dch-subdirs 3\n%s %d %s\n%s\n"
-                    % (c5[0], len(names), sad, "\n".join(names)))
+                    % (c5[0], len(sd_rows), sad, "\n".join(sd_rows)))
         g7 = sids()
         os.unlink(sdc)
         check("#892: a cold line is trusted while its dir is unchanged "
               "(aRUN %s -> %s, back %s)" % (g5.get("aRUN"), g7.get("aRUN"),
                                             sids().get("aRUN")),
-              any(x.startswith("aRUN ") for x in names) and
+              any(x.startswith("aRUN ") for x in sd_rows) and
               g5.get("aRUN") == "running" and "aRUN" not in g7 and
               sids().get("aRUN") == "running")
         time.sleep(3.1)
