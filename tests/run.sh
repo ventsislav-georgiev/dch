@@ -298,7 +298,14 @@ export TMPDIR="$DCH_TEST_TMP"
 wdreap(){ [ -z "${wdby:-}" ] || kill "$wdby" 2>/dev/null
     [ -z "${wdkl:-}" ] || { "$DCH" -k -- -kl >/dev/null 2>&1; kill "$wdkl" 2>/dev/null; }; }
 wdby= wdkl=
-trap 'wdreap; DCH_TEST_TMP=$RUN; runreap; rm -rf "${RUN:?}"' EXIT
+# #917: masters a killed or timed-out run left (the kit's stuckguard spares
+# dch*, --spawn masters detach): each carries DCHTEST_OWNER, its runner's pid;
+# sweep.sh stops those whose runner is gone, at start and at exit
+DCHTEST_OWNER=$$; export DCHTEST_OWNER
+SWEEP=$(dirname "$0")/sweep.sh
+sweep(){ sh "$SWEEP" | sed 's/^/  swept a dead run'\''s master: /'; }
+sweep
+trap 'wdreap; DCH_TEST_TMP=$RUN; runreap; rm -rf "${RUN:?}"; sweep' EXIT
 trap 'pyreap; for k in $prun; do preap "$k"; done; exit 130' INT TERM HUP
 export XDG_RUNTIME_DIR="$TMP"
 # DCH_SOCKET_DIR wins over XDG_RUNTIME_DIR: an inherited one would point the
