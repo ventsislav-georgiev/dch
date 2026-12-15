@@ -22150,8 +22150,9 @@ xr_qs_store(unsigned long n)
 #define XR_QS_CAP (4L << 20)
 /* #902: the master's pass keeps the kept answer, no run, while its watch
 ** stamp is unchanged, up to this old: a file missing from questions_watch
-** hides a new question no longer than this */
-#define XR_QS_FLOOR_S 600L
+** hides a new question no longer than this. #915: 60 min, not 10 (about
+** 20 sessions ran ~95 runs an hour at 10 min, all on an unchanged stamp) */
+#define XR_QS_FLOOR_S 3600L
 
 /* #858: the live Claude's record (<cfg>/sessions/<pid>.json) the kept
 ** answer's sid came from, after the K line's numbers: xr_qs_fast reads the

@@ -9,7 +9,7 @@ changes) or a second Claude beside the first never gets the kept answer.
 refresh), or exact at any age while the questions_watch files' stamp holds
 (a written file, a created missing one, a changed line: refreshing again).
 #902: the master's pass (DCH_LIST_PASS=1) runs no command while the kept
-answer's watch stamp holds, up to 10 min old; dch --config knows
+answer's watch stamp holds, up to 60 min old (#915); dch --config knows
 questions_watch.
 
 Run:  python3 tests/xray_questions_warm_test.py   (uses ./dch; run.sh isolates)
@@ -301,19 +301,38 @@ def main():
               qpass() == 0 and nruns() == r0 + 1, (nruns(), r0))
         check("#902 pass: then no run again",
               qpass() == 0 and nruns() == r0 + 1, (nruns(), r0))
-        age_by(590)
-        check("#902 pass: 590 s old: still no run",
+        # #915: an hour of the master's 60 s passes, the watch unchanged:
+        # one run at the 60 min floor (the 10 min one ran six)
+        h0 = nruns()
+        for _ in range(60):
+            age_by(60)
+            qpass()
+        print("  #915 runs in one hour of passes, watch unchanged: %d"
+              % (nruns() - h0))
+        check("#915 pass: an hour, watch unchanged: one run, not six",
+              nruns() - h0 == 1, nruns() - h0)
+        r0 = nruns()
+        age_by(610)
+        check("#915 pass: 610 s old, watch unchanged: no run",
+              qpass() == 0 and nruns() == r0, (nruns(), r0))
+        age_by(1200)
+        open(led, "a").write("y")
+        check("#915 pass: a watched file written at 30 min: a run at once",
               qpass() == 0 and nruns() == r0 + 1, (nruns(), r0))
+        r0 = nruns()
+        age_by(3590)
+        check("#915 pass: 3590 s old: still no run",
+              qpass() == 0 and nruns() == r0, (nruns(), r0))
         age_by(20)
-        check("#902 pass: past the 10 min floor: the command runs",
-              qpass() == 0 and nruns() == r0 + 2, (nruns(), r0))
+        check("#915 pass: past the 60 min floor: the command runs",
+              qpass() == 0 and nruns() == r0 + 1, (nruns(), r0))
         os.unlink(cnt)
         check("#902 pass: no <sock>.questions count: the command runs",
-              qpass() == 0 and nruns() == r0 + 3 and os.path.exists(cnt),
+              qpass() == 0 and nruns() == r0 + 2 and os.path.exists(cnt),
               (nruns(), r0))
         watch_conf()
         check("#902 pass: no questions_watch: the command runs every pass",
-              qpass() == 0 and qpass() == 0 and nruns() == r0 + 5,
+              qpass() == 0 and qpass() == 0 and nruns() == r0 + 4,
               (nruns(), r0))
         # #902: dch --config knows questions_watch
         rs = (dch("--config", "questions_watch", led).returncode,
@@ -337,7 +356,7 @@ def main():
               rc == 0 and h.get("refreshing") is True and ok and
               nbg() == n + 1 and rc2 == 0 and h2.get("stale") is True and
               h2.get("warn") == "questions_command: exit 1" and
-              "refreshing" not in h2 and walks2 == [] and nruns() == r0 + 5 and
+              "refreshing" not in h2 and walks2 == [] and nruns() == r0 + 4 and
               len(rows2) == 3, (nbg(), nruns(), walks2, out2[:300]))
         os.unlink(os.path.join(T, "qfail"))
 
@@ -360,7 +379,7 @@ def main():
         check("the second record", until(lambda: len(recs()) == 2), recs())
         rc, h, rows, walks, out = read("xqw")
         check("two Claudes: the full path (walks), never the kept answer",
-              rc == 0 and "cached" not in h and nruns() == r0 + 6 and
+              rc == 0 and "cached" not in h and nruns() == r0 + 5 and
               h.get("session_id") not in (SID2, SID3) and
               "claude_find" in walks, (rc, nruns(), walks, out[:300]))
     finally:
