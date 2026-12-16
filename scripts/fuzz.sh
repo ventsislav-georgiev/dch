@@ -77,7 +77,18 @@ for t in $targets; do
 	# #709: per-unit cap so one slow input fails fast with an artifact instead of eating the job
 	"./fuzz_$t" -max_total_time="$secs" -timeout=25 -artifact_prefix="$art/$t-" \
 		-print_final_stats=1 "corpus/$t" 2>"$t.log" || {
-		tail -n 40 "$t.log"
+		# #918: the report from its ERROR line, so the stack top shows; a
+		# deep stack keeps its head and its end (the SUMMARY), not the end only
+		sed -n '/^==[0-9]*== *ERROR:/,$p' "$t.log" >"$t.rep"
+		[ -s "$t.rep" ] || tail -n 40 "$t.log" >"$t.rep"
+		n=$(wc -l <"$t.rep")
+		if [ "$n" -le 100 ]; then
+			cat "$t.rep"
+		else
+			head -n 60 "$t.rep"
+			echo "... $((n - 100)) lines cut ..."
+			tail -n 40 "$t.rep"
+		fi
 		echo "fuzz_$t FAILED: input in $art/" >&2
 		rc=1
 	}

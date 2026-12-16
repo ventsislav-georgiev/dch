@@ -15512,24 +15512,31 @@ pk_group_color(void *arg, const char *v)
 /* Is regex p too big to compile? glibc's regcomp copies an atom per `+`
 ** and per count of `{n,m}`, so stacked or nested repeats grow
 ** exponentially: `a++++...` (#616) ate gigabytes. Counts the copies, the
-** atoms of a (group) together; over PK_RECOPIES is too big. */
+** atoms of a (group) together; over PK_RECOPIES is too big. A `+` or a
+** count of an atom that can match empty is too big too: glibc's closure
+** walk over its copies is exponential, `((){,49}){8,}` ran for minutes
+** (#918). */
 #define PK_RECOPIES 1024
 static int
 pk_rebig(const char *p)
 {
 	size_t sum[32], last[32], f, m;	/* per open group: copies, last atom's */
+	size_t nn[32];	/* per open group: atoms of its branch empty can't match */
+	char lnul[32], gnul[32];	/* last atom, a done branch, can match empty */
 	char *e;
-	int d = 0;
+	int d = 0, z;
 
-	sum[0] = last[0] = 0;
+	sum[0] = last[0] = nn[0] = 0;
+	lnul[0] = gnul[0] = 0;
 	for (; *p; p++)
 	{
-		f = 0;
+		f = z = 0;
 		if (*p == '(')
 		{
 			if (++d == 32)
 				return 1;
-			sum[d] = last[d] = 0;
+			sum[d] = last[d] = nn[d] = 0;
+			lnul[d] = gnul[d] = 0;
 			continue;
 		}
 		if (*p == '+')
@@ -15548,26 +15555,38 @@ pk_rebig(const char *p)
 			}
 			/* the loop's p++ steps over the '}', never another */
 			p = *e == '}' ? e : e - 1;
+			z = !f;	/* {0,m}: the atom can match empty after it */
 			f = m > f ? m : f ? f : 1;
 			if (f > PK_RECOPIES)
 				return 1;
 		}
 		if (f)	/* the last atom repeated: f - 1 more copies */
 		{
+			if (f > 1 && lnul[d])
+				return 1;
 			sum[d] += last[d] * (f - 1);
 			last[d] *= f;
 		}
 		else if (*p == '|')
-			last[d] = 0;
-		else if (*p != '*' && *p != '?')
+		{
+			gnul[d] |= !nn[d];
+			last[d] = nn[d] = 0;
+			lnul[d] = 0;
+		}
+		else if (*p == '*' || *p == '?')
+			z = 1;
+		else
 		{
 			if (*p == ')' && d)
 			{
 				d--;	/* glibc copies an empty () too (#710) */
 				last[d] = sum[d + 1] ? sum[d + 1] : 1;
+				lnul[d] = gnul[d + 1] || !nn[d + 1];
 			}
 			else
-			{
+			{	/* ^ $ \b \< and a back reference can match empty */
+				lnul[d] = *p == '^' || *p == '$' || (*p == '\\' &&
+				          p[1] && strchr("bB<>`'123456789", p[1]));
 				if (*p == '\\' && p[1])
 					p++;
 				else if (*p == '[')	/* a bracket is one atom */
@@ -15582,7 +15601,13 @@ pk_rebig(const char *p)
 				}
 				last[d] = 1;
 			}
+			nn[d] += !lnul[d];
 			sum[d] += last[d];
+		}
+		if (z && !lnul[d])
+		{
+			lnul[d] = 1;
+			nn[d] -= nn[d] > 0;
 		}
 		if (sum[d] > PK_RECOPIES)
 			return 1;

@@ -874,6 +874,32 @@ def groups():
           "tab", tabs(s) == ["Sessions", "Ops", "History"], s.split("\n")[0])
     s = to_tab("pk13", "Sessions")
 
+    # a count of an atom that can match empty is text: only 441 copies, but
+    # glibc's regcomp recursed for minutes on ((){,49}){8,} (#918). Each
+    # Big pattern matches gr-api-qa as a regex (the outer * takes zero), so
+    # any one read as a regex shows its tab; each counts an atom that matches
+    # empty by one way: (), x?, an earlier branch, ^, $, a \ escape, a later
+    # branch, x{0,m}. Run is a regex that matches empty nowhere: its tab
+    # shows it still is one.
+    big = ["gr-api((){2,9})*-qa", "gr-api((a?){2,9})*-qa",
+           "gr-api((a?|b){2,9})*-qa", "gr-api(x(^){2,9})*-qa",
+           "gr-api(x($){2,9})*-qa", "gr-api((\\<){2,9})*-qa",
+           "gr-api((a|b?){2,9})*-qa"]
+    setcfg("".join("group = Big%d = %s\n" % (k, p)
+                   for k, p in enumerate(big)) +
+           "group = Run = gr-w(a?|b)*(eb){1,2}\n")
+    s = wait_screen("pk13", lambda s: "Run" in tabs(s))
+    check("#918: a count of (), a?, a?|b, ^, $, \\<, a|b? is text: no Big "
+          "tab", tabs(s) == ["Sessions", "Run", "History"], s.split("\n")[0])
+    s = to_tab("pk13", "Sessions")
+    setcfg("group = Big = gr-api((a{0,5}){2,9})*-qa\n"
+           "group = Bug = gr-api(((){,49}){8,})*-qa\ngroup = Dev = gr-web\n")
+    s = wait_screen("pk13", lambda s: "Dev" in tabs(s))
+    check("#918: a count of a{0,5}, and the fuzz input's ((){,49}){8,}, is "
+          "text: no Big tab", tabs(s) == ["Sessions", "Dev", "History"],
+          s.split("\n")[0])
+    s = to_tab("pk13", "Sessions")
+
     # every session in a group: the picker opens on it, not on empty Sessions
     setcfg("group = Everyone = .\n")
     picker("pk19", "160x30", "NO_COLOR=1", "TERM=xterm-256color")
