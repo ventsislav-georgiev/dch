@@ -198,26 +198,29 @@ SHELLS = []          # #889: the background shells an agent owns
 dismissed = None     # the screen knob a digit answered
 # #920: the "ask" knob draws Claude Code 2.1.355's folder-trust prompt
 # ("folder", "repository") or its model switch on a resumed conversation
-# ("switch"), its strings as in the 2.1.355 binary, in place of the
-# composer; "ask_on": "resume" draws it only in a claude started with
+# ("switch"), row for row as captured from the real screens, in place of
+# everything else; "ask_on": "resume" draws it only in a claude started with
 # --resume. Every key read while it is up is logged as ask_key; on the
 # trust prompt Enter (its default, "No, exit") and Esc exit, as Claude Code
 # does; any other key answers it.
+def ask_trust(what, *path):
+    return (["", "\u2500" * 78, " Trust this %s?" % what, "",
+             " " + os.getcwd()] + list(path) +
+            ["", " Files here can run code without asking. Learn more", "",
+             " \u276f No, exit", "   Yes, I trust this " + what, "",
+             " enter to confirm \u00b7 esc to cancel"])
+
+
 ASK = {
-    "folder": ["Accessing workspace:", "", os.getcwd(), "",
-               "Trust this folder?",
-               "Files here can run code without asking.", "",
-               "  1. Yes, I trust this folder", "\u276f 2. No, exit"],
-    "repository": ["Accessing workspace:", "", os.getcwd(), "",
-                   "Trust this repository?",
-                   "Files here can run code without asking.", "",
-                   "  1. Yes, I trust this repository",
-                   "\u276f 2. No, exit"],
-    "switch": ["Switch model?",
-               "This conversation is cached for the current model. "
-               "Switching to opus means the full history gets re-read.",
-               "Your next response will be slower and use more tokens", "",
-               "\u276f 1. Yes", "  2. No"],
+    "folder": ask_trust("folder"),
+    "repository": ask_trust("repository", " Opened from %s.wt" % os.getcwd()),
+    "switch": ["\u2594" * 75, "  Switch model?", "",
+               "  Your next response will be slower and use more tokens", "",
+               "  This conversation is cached for the current model. "
+               "Switching to Opus",
+               "  5.6 means the full history gets re-read.", "",
+               "  \u276f 1. Yes, switch to Opus 5.6", "    2. No, go back",
+               "", "  enter to confirm \u00b7 esc to cancel"],
 }
 ask_done = False
 
@@ -227,15 +230,6 @@ def ask_up(c):
             (c.get("ask_on") != "resume" or "--resume" in sys.argv))
 
 
-def ask_row(c, r):
-    """An option row as drawn: "ask_numbered": false drops its "N. "
-    (the real layout is not captured, so dch must read both)."""
-    if c.get("ask_numbered", True):
-        return r
-    b = r.lstrip(" \u276f")
-    if len(b) > 3 and b[0].isdigit() and b[1:3] == ". ":
-        return r[:len(r) - len(b)] + b[3:]
-    return r
 exit_up = []         # /exit's "Background work is running" prompt, its work
 
 
@@ -702,10 +696,8 @@ def torn(c):
 def paint(c):
     rows = ["  Claude Code v%s (fake)" % VERSION, ""] + transcript[-8:]
     if ask_up(c):
-        n = out.write(("\033[H\033[2J" + "\r\n".join(
-            rows + ["\u2500" * 60] + [" " + ask_row(c, r)
-                                      for r in ASK[c["ask"]]] +
-            ["", " Enter to confirm \u00b7 Esc to cancel"])).encode())
+        n = out.write(("\033[H\033[2J" + "\r\n".join(ASK[c["ask"]]) +
+                       "\033[?25l").encode())
         out.flush()
         return n
     if screen_up(c):

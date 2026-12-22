@@ -5070,8 +5070,9 @@ ask_skip(const char *p, const char *e, int caret)
 }
 
 /* [p, e) an option row: 1 "Yes...", 2 "No...", else 0. A selection caret
-** ("❯"/"›"/">") and an "N." number before the word are both optional: the
-** real layout is not captured, so either form counts (#920). */
+** ("❯"/"›"/">") and an "N." number before the word are both optional: in
+** 2.1.355 the trust prompt's rows are bare ("❯ No, exit"), the model
+** switch's numbered ("❯ 1. Yes, switch to ...") (#920). */
 static int
 ask_opt(const char *p, const char *e)
 {

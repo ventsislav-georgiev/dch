@@ -7,11 +7,11 @@ dch reads them as blocked: --ls-json gives state "blocked", the question as
 state_reason and "prompt": "trust" | "model_switch". --say skips them with
 reason "prompt". A restart that finds one on the screen, or whose relaunch
 (claude --resume) lands on one, stops at once with reason "prompt" and the
-question, and types nothing onto it (no Enter, no resume message). Both
-option layouts are covered: numbered ("1. Yes") and bare ("Yes").
+question, and types nothing onto it (no Enter, no resume message). The fake
+draws both as captured from 2.1.355: the trust prompt's options bare, "No,
+exit" first; the model switch's numbered, "1. Yes" first.
 
-Drives tests/fake_claude.py as `claude` (the "ask", "ask_on" and
-"ask_numbered" knobs), HOME and XDG_RUNTIME_DIR in a temp dir.
+Drives tests/fake_claude.py as `claude` (the "ask" and "ask_on" knobs), HOME and XDG_RUNTIME_DIR in a temp dir.
 
 Run:  python3 tests/restart_ask_test.py        (uses ./dch)
 """
@@ -117,18 +117,12 @@ def main():
             return finish(fails, tmp, names, pids)
 
         # --- A/B: the prompt on start; --ls-json and --say ----------------
-        for kind, numbered in (("folder", True), ("repository", True),
-                               ("switch", True), ("folder", False),
-                               ("switch", False)):
-            q, pk = Q[kind]
-            lay = "numbered" if numbered else "bare"
-            n = sess("ask" + kind[:3] + lay[0], ask=kind,
-                     ask_numbered=numbered)
+        for kind, (q, pk) in Q.items():
+            n = sess("ask" + kind[:3], ask=kind)
             s = up(n, text=q)
             scr = run("--read", n).stdout
-            check("%s (%s): the fake drew the prompt" % (kind, lay),
-                  s and q in scr and
-                  (("1. Yes" in scr) == numbered))
+            check("%s: the fake drew the prompt" % kind,
+                  s and q in scr and "esc to cancel" in scr)
             r = until(lambda: row(n).get("state") == "blocked" and row(n), 5)
             r = r or row(n)
             sr = run("--say", n, "--json", "--", "hello")
@@ -137,9 +131,9 @@ def main():
                 {k: r.get(k) for k in ("state", "state_source",
                                        "state_reason", "prompt")}),
                 [(o.get("result"), o.get("reason")) for o in objs]))
-            check("%s (%s): --ls-json state blocked, state_reason %r, "
+            check("%s: --ls-json state blocked, state_reason %r, "
                   "prompt %r; --say skipped, reason prompt, nothing typed" %
-                  (kind, lay, q, pk),
+                  (kind, q, pk),
                   (r.get("state"), r.get("state_source"),
                    r.get("state_reason"), r.get("prompt")) ==
                   ("blocked", "screen", q, pk) and
@@ -167,12 +161,8 @@ def main():
 
         # --- D: the relaunch (claude --resume) lands on the prompt --------
         ver = 2
-        for kind, numbered in (("folder", True), ("repository", True),
-                               ("switch", True), ("repository", False)):
-            q, pk = Q[kind]
-            lay = "numbered" if numbered else "bare"
-            n = sess("askd" + kind[:3] + lay[0], ask=kind, ask_on="resume",
-                     ask_numbered=numbered)
+        for kind, (q, pk) in Q.items():
+            n = sess("askd" + kind[:3], ask=kind, ask_on="resume")
             up(n)
             ver += 1
             with open(os.path.join(fc, "version"), "w") as f:
@@ -186,10 +176,10 @@ def main():
             if s2:
                 pids.add(s2["pid"])
             print("     | %s" % json.dumps(fin))
-            check("%s (%s): relaunch lands on the prompt: reason prompt, "
+            check("%s: relaunch lands on the prompt: reason prompt, "
                   "%r in the detail, under the step limit (%.1fs), nothing "
                   "typed onto it, the relaunched claude still up" %
-                  (kind, lay, q, took),
+                  (kind, q, took),
                   fin.get("reason") == "prompt" and
                   q in (fin.get("detail") or "") and took < 9.0 and
                   s2 is not None and "--resume" in s2["argv"] and
@@ -197,8 +187,8 @@ def main():
                   [e for e in keys(n, "line") if e["pid"] == s2["pid"]] == []
                   and alive(s2["pid"]))
             r2 = row(n)
-            check("%s (%s): --ls-json after the relaunch: blocked, %r, "
-                  "prompt %r" % (kind, lay, q, pk),
+            check("%s: --ls-json after the relaunch: blocked, %r, "
+                  "prompt %r" % (kind, q, pk),
                   (r2.get("state"), r2.get("state_reason"),
                    r2.get("prompt")) == ("blocked", q, pk))
             run("-k", n)
