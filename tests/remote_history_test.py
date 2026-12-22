@@ -48,7 +48,7 @@ BUDGET = 10.0 if os.environ.get("DCH_TEST_NO_BUDGET") else 1.5
 # marks, the line and paragraph separators (#167)
 CTL = re.compile("[\u200e\u200f\u061c\u2028\u2029\x00-\x09\x0b-\x1f\x7f-\x9f‪-‮⁦-⁩]")
 LS_KEYS = ["name", "alias", "harness", "activity_epoch", "state", "state_source",
-           "state_reason", "version",
+           "state_reason", "relaunch", "version",
            "agents", "meta", "meta_epoch", "auto_allowed",
            "claude_session_id", "transcript_path"]
 

@@ -65,7 +65,14 @@ State lives in $FAKE_CLAUDE_DIR:
                     record, as a Claude Code before them), footer (rows
                     painted below the footer: a status line, a shells
                     notice), emit (raw bytes written after each paint: a
-                    caret shape, a cursor show), emit_split (strings
+                    caret shape, a cursor show), nodraw (N: the first N
+                    --resume launches hide the cursor and hang without
+                    drawing until trust_raw is set, logged nodraw, #919), draw_ms (a --resume
+                    launch draws its first frame that late), trust_raw (a
+                    --resume launch draws the folder-trust prompt over
+                    whatever the screen held), exit_keep (/exit leaves the
+                    frame on screen),
+                    emit_split (strings
                     written after it one by one, 0.3 s apart: a sequence
                     split across pty reads); a peer change rewrites
                     the record
@@ -867,7 +874,10 @@ def submit(text, c, confirmed=False):
             # Ink styles the id apart, and a narrow pane hard-wraps it
             line = ("claude --resume \033[1m" + SID[:10] + "\033[22m" +
                     SID[10:20] + "\r\n" + SID[20:])
-        out.write(("\033[2J\033[H\033[2mResume this session with:\033[22m\r\n"
+        # exit_keep (#919): the frame, its typed /exit too, stays on screen
+        # and the resume line goes below it
+        wipe = "\r\n" * 5 if c.get("exit_keep") else "\033[2J\033[H"
+        out.write((wipe + "\033[2mResume this session with:\033[22m\r\n"
                    "\033[2m" + line + "\033[22m\r\n").encode())
         out.flush()
         log(ev="exit")
@@ -900,6 +910,43 @@ else:
     if os.environ.get("MCP_CONNECTION_NONBLOCKING") == "0":
         time.sleep(max(0, MCP_AT - time.time()))
     set_status("idle")
+# nodraw (#919): the first N --resume launches hang before drawing, after
+# hiding the cursor (a relaunched Claude that never painted its first frame,
+# fleet restart cases 2/2b); 99 never draws, 1 draws only after the retry.
+# The count lives in <session>.nodrawn. SIGTERM still ends it (bye).
+if "--resume" in args and ctl().get("nodraw"):
+    hung = int(slurp(SESS + ".nodrawn", "0") or "0")
+    if hung < int(ctl()["nodraw"]):
+        with open(os.path.join(D, SESS + ".nodrawn"), "w") as f:
+            f.write(str(hung + 1))
+        log(ev="nodraw")
+        out.write(b"\033[?25l")
+        out.flush()
+        while not ctl().get("trust_raw"):    # set later: draws it then
+            time.sleep(1)
+# trust_raw (#919): a --resume launch draws Claude Code 2.1.355's folder-trust
+# prompt as captured: from the top left, each row erased to its end, nothing
+# below it erased, so a frame the terminal still held stays under it. Every
+# byte read while it is up is logged (trust_key); it never goes away.
+if "--resume" in args and ctl().get("trust_raw"):
+    w = os.get_terminal_size(0).columns
+    out.write(("\033[?25l\033[H" + "\r\n".join(r + "\033[K" for r in [
+        "\u2500" * w, " Trust this folder?", "", " " + os.getcwd(), "",
+        " Files here can run code without asking. Learn more", "",
+        " \u276f No, exit", "   Yes, I trust this folder", "",
+        " enter to confirm \u00b7 esc to cancel"])).encode())
+    out.flush()
+    log(ev="trust")
+    while True:
+        k = os.read(0, 4096)
+        if not k:
+            bye(0)
+        log(ev="trust_key", text=k.decode("utf-8", "replace"))
+# draw_ms (#919): a --resume launch that is slow, not hung: it draws that late
+if "--resume" in args and ctl().get("draw_ms"):
+    out.write(b"\033[?25l")
+    out.flush()
+    time.sleep(ctl()["draw_ms"] / 1000.0)
 last = None
 peer_last = json.dumps(ctl().get("peer"))
 buf = b""

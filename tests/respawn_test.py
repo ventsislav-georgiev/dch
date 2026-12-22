@@ -137,9 +137,11 @@ def main():
         check("socket inode unchanged", os.lstat(asock).st_ino == ino0)
         check("old child's exit code reported (3)",
               c1 and c1["exit_code"] == 3 and c1["exit_signal"] is None)
-        check("mirror keeps the old output and shows the new child's",
+        # #919: the respawn clears the screen, so the old child's last frame
+        # is never read as the new child's (its output stays in --cmd's tail)
+        check("mirror drops the old output and shows the new child's",
               seen(a, "second_child") and
-              (not MIRROR or "bye_a" in screen(a)))
+              (not MIRROR or "bye_a" not in screen(a)))
         check("new child got the launch cwd",
               until(lambda: os.path.exists(cwd_out) and
                     open(cwd_out).read().strip() == os.path.realpath(proj)))
@@ -213,6 +215,89 @@ def main():
         check("held: resize received while held reaches the new pty",
               seen(h, "33 111"))
         check("held: mirror shows the respawned child", seen(h, "held_respawned"))
+
+        # --- #919: the old child's title and the relaunch marker go with it
+        w, wsock = sess("rsy")
+        wgo = os.path.join(tmp, "marker.go")
+
+        def side(ext):
+            try:
+                with open(wsock + ext) as f:
+                    return f.read()
+            except OSError:
+                return None
+
+        spawn(w, "sh", "-c", "printf '\\033]0;OLD_TITLE\\007'; "
+              "read x; exit 0")
+        check("title: the first child's title is in the sidecar",
+              until(lambda: "OLD_TITLE" in (side(".title") or "")))
+        run("--respawn", w, "--", "sh", "-c",
+            "while [ ! -e '%s' ]; do sleep 0.05; done" % wgo)
+        run("--send", w, "\n")
+        check("marker: a silent respawned child reads relaunching",
+              until(lambda: side(".relaunch") == "relaunching\n"))
+        check("title: gone with the child that set it (%r)" % side(".title"),
+              side(".title") is None)
+        run("--respawn", w)
+        open(wgo, "w").close()
+        check("marker: held", until(lambda: (cmd(w) or {}).get("state") ==
+                                    "held"))
+        check("marker: gone once the silent child is (%r)" %
+              side(".relaunch"), side(".relaunch") is None)
+
+        # --- #919: a live upgrade (the master execs itself) keeps the draw
+        # watch: the marker outlives it and goes once the child draws. The
+        # never_drew text is written in place, as a restart that gave up does.
+        def ls_row(n):
+            r = run("--ls-json")
+            rows = json.loads(r.stdout) if r.returncode == 0 else []
+            return next((x for x in rows if x.get("name") == n), {})
+
+        for base, mark in (("rsup1", "relaunching"),
+                           ("rsup2", "never_drew it drew nothing")):
+            word = mark.split()[0]
+            x, xsock = sess(base)
+            xgo = os.path.join(tmp, base + ".go")
+            spawn(x, "sh", "-c", "read x; exit 0")
+            run("--respawn", x, "--", "sh", "-c", "while [ ! -e '%s' ]; do "
+                "sleep 0.05; done; echo UP_DRAWN; sleep 30" % xgo)
+            run("--send", x, "\n")
+
+            def xmark():
+                try:
+                    with open(xsock + ".relaunch") as f:
+                        return f.read()
+                except OSError:
+                    return None
+
+            until(lambda: xmark() == "relaunching\n")
+            if word == "never_drew":
+                with open(xsock + ".relaunch", "r+") as f:
+                    f.truncate()
+                    f.write(mark + "\n")
+            cpid = (cmd(x) or {}).get("pid")
+            r = run("--restart", x, "-f")
+            lr = ls_row(x)
+            check("upgrade while %s: rc 0, same child, the marker stays "
+                  "(rc %d, %r, state %r)" % (word, r.returncode, xmark(),
+                                            lr.get("state")),
+                  r.returncode == 0 and cpid and
+                  (cmd(x) or {}).get("pid") == cpid and
+                  xmark() == mark + "\n" and lr.get("relaunch") == word and
+                  (lr.get("state_source") == "restart") ==
+                  (word == "never_drew"))
+            open(xgo, "w").close()
+            check("upgrade while %s: the child draws" % word,
+                  seen(x, "UP_DRAWN"))
+            until(lambda: xmark() is None, 3.0)
+            lr = ls_row(x)
+            check("upgrade while %s: drawn, so relaunch null and not blocked "
+                  "by the restart (%r, state %r, source %r)" % (
+                      word, lr.get("relaunch"), lr.get("state"),
+                      lr.get("state_source")),
+                  xmark() is None and "relaunch" in lr and
+                  lr["relaunch"] is None and lr.get("state") != "blocked" and
+                  lr.get("state_source") != "restart")
 
         # --- hold timeout ends the session --------------------------------
         t, tsock = sess("rst")
@@ -375,8 +460,10 @@ def main():
               ((cmd(md) or {}).get("argv") or [""])[-1])
         seen(md, "fresh_mark")
         scr = screen(md)
-        check("mode reset: mirror back on the primary screen",
-              not MIRROR or ("primary_mark" in scr and "fresh_mark" in scr
+        # #919: back on the primary screen, which the respawn then cleared:
+        # primary_mark went with the rest of the old child's output
+        check("mode reset: mirror back on the primary screen, cleared",
+              not MIRROR or ("fresh_mark" in scr and "primary_mark" not in scr
                              and "alt_mark" not in scr))
         mpid, mfd = pty.fork()
         if mpid == 0:
