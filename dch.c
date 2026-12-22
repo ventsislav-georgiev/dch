@@ -1308,7 +1308,8 @@ static long env_ms(const char *key, long dflt);
 ** master's <sock>.relaunch): RL_NONE, RL_DRAWING ("relaunching": its
 ** relaunched child drew nothing yet) or RL_NEVER ("never_drew <reason>",
 ** written by a restart that gave up; the reason into why). *at: when a
-** relaunching claude started, epoch ms from the second line, 0 unknown. */
+** relaunching agent started, epoch ms from the second line, 0 unknown; why
+** is then its kind, "claude" or "codex". */
 enum { RL_NONE, RL_DRAWING, RL_NEVER };
 static const char *const rl_word[] = { NULL, "relaunching", "never_drew" };
 
@@ -1329,8 +1330,9 @@ relaunch_file(const char *sock, char *why, size_t whysz, long long *at)
 	close(fd);
 	b[n > 0 ? n : 0] = '\0';
 	l = strcspn(b, "\n");
-	if (b[l])
-		*at = atoll(b + l + 1);
+	if (b[l] && (*at = atoll(b + l + 1)) > 0 && whysz)
+		snprintf(why, whysz, "%s", strstr(b + l + 1, " codex")
+		                           ? "codex" : "claude");
 	b[l] = '\0';
 	if (!strncmp(b, "never_drew", 10))
 	{
@@ -1341,7 +1343,7 @@ relaunch_file(const char *sock, char *why, size_t whysz, long long *at)
 	return !strcmp(b, "relaunching") ? RL_DRAWING : RL_NONE;
 }
 
-/* relaunch_file for a reader of the state (#921): a claude started longer
+/* relaunch_file for a reader of the state (#921): an agent started longer
 ** ago than a restart watches one and its retry (draw + step + draw) has
 ** nobody left to write never_drew, so it reads that. */
 static int
@@ -1357,9 +1359,9 @@ relaunch_read(const char *sock, char *why, size_t whysz, long long *at)
 	if (wall_ms() - *at <= lim)
 		return rl;
 	if (whysz)
-		snprintf(why, whysz, "the relaunched claude drew nothing within "
+		snprintf(why, whysz, "the relaunched %s drew nothing within "
 		         "%llds and no dch --restart watches it any more",
-		         lim / 1000);
+		         strcmp(why, "codex") ? "claude" : "codex", lim / 1000);
 	return RL_NEVER;
 }
 
@@ -11947,6 +11949,8 @@ resume_id(const unsigned char *t, size_t n, const char *key, char *out,
 ** the resolved path. */
 #define CL_KNOWN_MAX 8192
 
+static unsigned long long xr_fnv(unsigned long long h, const char *s);
+
 /* A recorded launch of key's binary at real: 1, its version in out. */
 static int
 launch_known(const char *file, const char *key, const char *real, char *out,
@@ -11974,7 +11978,32 @@ launch_known(const char *file, const char *key, const char *real, char *out,
 	return 0;
 }
 
-/* Record it, by rename; the lines that no longer fit go. Under the lock. */
+/* The record's own lock, for its read to its rename: another binary's line
+** must not be lost. -1 when not had within 2 s: nothing is recorded then
+** and the next restart asks again. */
+static int
+launch_rlock(const char *file)
+{
+	char p[PATH_MAX + 64];
+	int fd, k;
+
+	snprintf(p, sizeof p, "%s.lock", file);
+	if ((fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0)
+		return -1;
+	for (k = 0; flock(fd, LOCK_EX | LOCK_NB) != 0; k++)
+	{
+		if (k == 100)
+		{
+			close(fd);
+			return -1;
+		}
+		poll(NULL, 0, 20);
+	}
+	return fd;
+}
+
+/* Record it, by rename; the lines that no longer fit go. Under
+** launch_rlock. */
 static void
 launch_record(const char *file, const char *key, const char *real,
               const char *ver)
@@ -12130,11 +12159,11 @@ launch_run(char *exe, const char *mpath, const char *mcwd, int lk,
 ** After it that binary has run once on this machine (#921): macOS endpoint
 ** security can hold a new binary's first exec for minutes, before main(),
 ** so that launch is this `claude --version`, the old claude running on
-** untouched. One at a time machine-wide (a flock beside the record); the
-** others wait, then read the record. Recorded, by path and stat, only when
-** the resolved path names the version (.../versions/2.1.355, a Caskroom or
-** mise dir): a wrapper or shim stays the same file while the claude behind
-** it changes, so that one is asked each time.
+** untouched. One at a time per binary, machine-wide (a flock beside the
+** record); the others wait, then read the record. Recorded, by path and
+** stat, only when the resolved path names the version (.../versions/2.1.355,
+** a Caskroom or mise dir): a wrapper or shim stays the same file while the
+** claude behind it changes, so that one is asked each time.
 ** 0; -1 no version to be had; -2 the launch failed or outlasted
 ** DCH_AGENT_LAUNCH_MS, why says which. *waited, 0 at first: set, and said,
 ** once it takes over 2 s. */
@@ -12145,11 +12174,11 @@ claude_installed(const char *tok, const char *mpath, const char *mcwd,
 {
 	static char late[PATH_MAX + 128];	/* this run's one that timed out */
 	char exe[2048], real[PATH_MAX], dir[PATH_MAX], file[PATH_MAX + 32];
-	char lock[PATH_MAX + 40], key[128], key2[128], buf[256], *sp;
+	char lock[PATH_MAX + 64], key[128], key2[128], buf[256], *sp;
 	char id[PATH_MAX + 128];
 	long lim = env_ms("DCH_AGENT_LAUNCH_MS", 600000);
 	long long t0 = wall_ms(), end = t0 + lim;
-	int st, lk = -1, up;
+	int st, lk = -1, rl, up;
 
 	exe[0] = file[0] = '\0';
 	if (strchr(tok, '/'))
@@ -12167,7 +12196,9 @@ claude_installed(const char *tok, const char *mpath, const char *mcwd,
 		if (dch_dir_private(dir) == 0)
 		{
 			snprintf(file, sizeof file, "%s/claude-launched", dir);
-			snprintf(lock, sizeof lock, "%s.lock", file);
+			/* hashed: a path is too long for a file name */
+			snprintf(lock, sizeof lock, "%s.%016llx.lock", file,
+			         xr_fnv(1469598103934665603ULL, real));
 			if (launch_known(file, key, real, out, outsz))
 				return 0;
 			lk = open(lock, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -12195,8 +12226,12 @@ claude_installed(const char *tok, const char *mpath, const char *mcwd,
 		sp[strcspn(sp, " \t\r\n")] = '\0';
 		/* not one replaced while it ran */
 		if (isdigit((unsigned char)sp[0]) && lk >= 0 && strstr(real, sp) &&
-		    launch_key(real, key2, sizeof key2) == 0 && !strcmp(key, key2))
+		    launch_key(real, key2, sizeof key2) == 0 &&
+		    !strcmp(key, key2) && (rl = launch_rlock(file)) >= 0)
+		{
 			launch_record(file, key, real, sp);
+			close(rl);
+		}
 	}
 	if (lk >= 0)
 		close(lk);
@@ -13406,6 +13441,46 @@ restart_agents(int force, const char *only, int json)
 	return fails + unready;
 }
 
+/* #921: minutes may lie between the check that listed a and its pause (the
+** first launch of another session's new binary): is a->cpid still its
+** agent? 0 yes, or a silent master (the gate's to report); 1 reported as
+** skipped, 2 as failed, nothing typed. A replaced agent fails a --stop: the
+** session it was to end still runs. */
+static int
+ag_changed(struct agent *a)
+{
+	struct cmd_info ci;
+	const char *pre = a->stop || a->json ? "" : "skipped — ";
+	int st = cmd_query(a->path, &ci), ran, same;
+
+	if (ag_quiet(a, st))
+		return 0;
+	if (st != 0)
+	{
+		a->code = a->codex ? "codex_exited" : "claude_exited";
+		ag_say(a, 1, "the session ended before its pause; nothing typed");
+		return 2;
+	}
+	ran = strcmp(ci.state, "running") == 0;
+	same = ci.pid > 0 && proc_depth(a->cpid, ci.pid) >= 0;
+	if (!ran)
+	{
+		a->code = "respawn_pending";
+		a->res = "skipped";
+		ag_say(a, 0, "%sa respawn is pending (%s)", pre, ci.state);
+	}
+	else if (!same)
+	{
+		a->code = "agent_changed";
+		a->res = a->stop ? "failed" : "skipped";
+		ag_say(a, a->stop, "%sits %s (pid %ld) was replaced or exited "
+		       "since it was checked; nothing typed", pre, AG_WHO(a),
+		       a->cpid);
+	}
+	cmd_info_free(&ci);
+	return !ran ? 1 : same ? 0 : a->stop ? 2 : 1;
+}
+
 /* Pause every agent in ag[0..na), then wait on them all at once: one slow
 ** agent must not hold up the rest. Returns how many failed. */
 static int
@@ -13433,7 +13508,7 @@ ag_run(struct agent *ag, int na, const char *pmsg, const char *rmsg)
 	for (k = 0; k < na; k++)
 	{
 		struct agent *a = &ag[k];
-		int g;
+		int g, ch;
 
 		a->rmsg = rmsg;
 		ag_mode(a, 1);	/* the pause message: Tab into a Codex */
@@ -13446,6 +13521,12 @@ ag_run(struct agent *ag, int na, const char *pmsg, const char *rmsg)
 			ag_say(a, 1, "interrupted (signal %d) before its pause; "
 			       "nothing typed", (int)ag_sig);
 			fails++;
+			continue;
+		}
+		/* before the gate's answer: a new claude's screen is not a's */
+		if ((ch = ag_changed(a)) != 0)
+		{
+			fails += ch == 2;
 			continue;
 		}
 		if (g != CG_EMPTY)

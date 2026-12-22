@@ -17,7 +17,7 @@ the notes name what was seen; no Ctrl-C byte, ever.
 
 Run:  python3 tests/stop_codex_test.py        (uses ./dch)
 """
-import json, os, shutil, subprocess, sys, tempfile, time
+import json, os, shutil, signal, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
@@ -370,6 +370,46 @@ def main():
               j.get("agent") == "codex" and
               "/quit" not in "".join(keys(d)), (out, err))
         run("-k", n)
+
+        # 10. (#921) the other two change while the first one's pause is
+        # being typed (its TUI held by SIGSTOP)
+        s3 = [sess("chg%d" % i, "idle", extra={"FAKE_CODEX_SNAP_TID": t})
+              for i, t in enumerate((T1, T2, T3))]
+        (a, _, _), (b, bd, _), (c, _, _) = s3
+        pid = {x: json.loads(run("--cmd", x).stdout)["pid"] for x in (a, b)}
+        tui = int(subprocess.run(["pgrep", "-P", str(pid[a])],
+                                 capture_output=True, text=True).stdout)
+        pr = subprocess.Popen([DCH, "--stop", a, b, c, "--json"], cwd=tmp,
+                              env=env, stdout=subprocess.PIPE, text=True)
+        l = pr.stdout.readline()
+        os.kill(tui, signal.SIGSTOP)
+        try:
+            run("--respawn", b, "--", "codex", "--no-daemon")
+            os.kill(pid[b], signal.SIGKILL)
+            run("-k", c)
+            up = until(lambda: len(argvs(bd)) == 2 and
+                       json.loads(run("--cmd", b).stdout)["pid"] != pid[b])
+            held = '"pausing"' in l and pr.poll() is None
+        finally:
+            os.kill(tui, signal.SIGCONT)
+        try:
+            out, _ = pr.communicate(timeout=90)
+        except subprocess.TimeoutExpired:
+            pr.kill()
+            out, _ = pr.communicate()
+        f = {o["name"]: o for o in map(json.loads, out.splitlines())
+             if "result" in o}
+        check("changed: a codex replaced meanwhile: failed/agent_changed, "
+              "named codex, exit 1, nothing typed",
+              up and held and pr.returncode == 1 and
+              f[b]["result"] == "failed" and
+              f[b]["reason"] == "agent_changed" and
+              "its codex (pid %d) was" % pid[b] in f[b]["detail"] and
+              keys(bd) == [], (l, out, keys(bd)))
+        check("changed: a codex session ended meanwhile: failed/codex_exited",
+              f[c]["result"] == "failed" and
+              f[c]["reason"] == "codex_exited", out)
+        run("-k", b)
 
         bad = [x for x in dirs if os.path.exists(os.path.join(x, "CTRL-C"))
                or any("\x03" in s for s in keys(x))]

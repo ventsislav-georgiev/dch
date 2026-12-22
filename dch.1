@@ -3055,7 +3055,10 @@ typed into a session's shell
 .B /exit
 would hand the shell back to run whatever followed
 .B claude
-on its line), a session with a pending respawn, and the session running the
+on its line), a session with a pending respawn, one whose agent was replaced
+after dch had checked it
+.RB ( agent_changed ),
+and the session running the
 command. A positional prompt argument is dropped on resume (see
 .BR \-\-revive );
 after an option dch does not know, followed by a word, the whole command is
@@ -3274,7 +3277,7 @@ detail),
 .IB name ": failed \(em " why
 .RB ( no_session ", " old_master ", " claude_unreadable ", " not_foreground ", " prompt ,
 .BR draft ", " queued ", " not_typed ", " not_idle ", " exit_failed ", " claude_exited ,
-.BR end_failed )
+.BR codex_exited ", " agent_changed ", " end_failed )
 or
 .IB name ": interrupted \(em " why .
 A failure leaves the session running and types a resume message into its

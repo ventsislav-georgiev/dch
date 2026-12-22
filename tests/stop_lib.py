@@ -851,6 +851,63 @@ def main(part):
                                      text=True).stdout.strip()
                 return int(out)
 
+            # --- #921: the second session changes while the first one's pause
+            # message is being typed (its claude held by SIGSTOP)
+            def stop_two(base, change):
+                w, _ = spawn_held(base + "a", 3000)
+                m, _ = spawn_held(base + "b", 3000)
+                wpid = starts(w)[0]["pid"]
+                proc = subprocess.Popen([DCH, "--stop", w, m, "--json"],
+                                        stdout=subprocess.PIPE, text=True,
+                                        env=dict(os.environ,
+                                                 DCH_AGENT_REENTER_MS="8000"))
+                l = proc.stdout.readline()
+                os.kill(wpid, signal.SIGSTOP)
+                try:
+                    check("%s: the first is being paused" % base,
+                          '"pausing"' in l and w in l)
+                    change(m)
+                    held = proc.poll() is None
+                finally:
+                    os.kill(wpid, signal.SIGCONT)
+                out = proc.communicate(timeout=90)[0]
+                print("     | " + out.rstrip().replace("\n", "\n     | "))
+                f = finals(ndjson(out))
+                check("%s: the first is stopped" % base, held and
+                      f.get(w, {}).get("result") == "ok")
+                names.remove(w)
+                return m, proc.returncode, f.get(m, {})
+
+            def replace(m):
+                run("--respawn", m, "--", "claude")
+                os.kill(starts(m)[0]["pid"], signal.SIGKILL)
+                up(m, 1)
+
+            m, rc, f = stop_two("chg", replace)
+            check("a claude replaced meanwhile: failed/agent_changed, exit 1, "
+                  "the new one runs on, nothing typed (%r, rc %s)" % (f, rc),
+                  rc == 1 and f.get("result") == "failed" and
+                  f.get("reason") == "agent_changed" and
+                  "its claude (pid %d) was" % starts(m)[0]["pid"] in
+                  f.get("detail", "") and cmd(m) is not None and
+                  len(starts(m)) == 2 and alive(starts(m)[1]["pid"]) and
+                  typed(m) == [])
+            quiet = []
+
+            def silence(m):
+                quiet.append(master_pid(m))
+                os.kill(quiet[0], signal.SIGSTOP)
+            try:
+                m, rc, f = stop_two("qui", silence)
+            finally:
+                for p in quiet:
+                    os.kill(p, signal.SIGCONT)
+            check("a master gone silent meanwhile is not a session that ended: "
+                  "failed/no_screen, exit 1, nothing typed (%r, rc %s)" % (
+                      f, rc), rc == 1 and f.get("result") == "failed" and
+                  f.get("reason") == "no_screen" and
+                  until(lambda: cmd(m)) and typed(m) == [])
+
             q, sidq = spawn_held("stq", 3000, exit_ms=1500)
             mq = master_pid(q)
             proc = subprocess.Popen([DCH, "--stop", q], stdout=subprocess.PIPE,

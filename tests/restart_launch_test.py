@@ -15,13 +15,17 @@ version_ctl knobs; claude is a symlink into versions/2.0.0, as installed.
      session untouched, no child left, --all waits the limit out once.
   E  a killed dch leaves no lock; its child ends by itself.
   F  the session ended, or got a respawn, during the wait: seen before typing.
+  H  the same, or its claude was replaced, for the sessions --all had checked
+     before it waited for another one's binary.
+  I  one lock per binary: a hung one does not hold a healthy one back; the
+     shared record is written under its own lock.
   G  <sock>.relaunch "relaunching" reads working/restart, --wait --state idle
      does not return; with an old start time it reads never_drew; without a
      time it stays relaunching.
 
 Run:  python3 tests/restart_launch_test.py        (uses ./dch)
 """
-import fcntl, json, os, shutil, signal, stat, subprocess, sys, tempfile, time
+import fcntl, glob, json, os, shutil, signal, stat, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
@@ -132,12 +136,12 @@ def main():
             return {}
         return next((x for x in rows if x.get("name") == n), {})
 
-    def sess(base, **ctl):
+    def sess(base, cmd="claude", **ctl):
         n = base + TAG
         names.append(n)
         put(n + ".ctl", json.dumps(ctl))
         put("version", "1.0.0")
-        subprocess.run([DCH, "--spawn", n, "--size", "100x30", "claude"],
+        subprocess.run([DCH, "--spawn", n, "--size", "100x30", cmd],
                        capture_output=True, check=True)
         ok = until(lambda: "auto mode on" in run("--read", n).stdout)
         put("version", "2.0.0")
@@ -175,13 +179,28 @@ def main():
         s = starts(n)
         return len(s) == 1 and alive(s[0]["pid"]) and not typed(n)
 
-    def lock_free():
-        with open(known + ".lock", "a") as f:
-            try:
+    def grab(paths):
+        """flock every path; the open files, or None when one is held"""
+        fs = [open(p, "a") for p in paths]
+        try:
+            for f in fs:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return True
-            except OSError:
-                return False
+            return fs
+        except OSError:
+            let_go(fs)
+            return None
+
+    def let_go(fs):
+        for f in fs or ():
+            f.close()
+
+    def bin_locks():         # one per binary, named by a hash of its path
+        return glob.glob(known + ".*.lock")
+
+    def lock_free():
+        fs = grab(bin_locks())
+        let_go(fs)
+        return bool(fs)
 
     try:
         install()
@@ -218,7 +237,7 @@ def main():
               stat.S_IMODE(os.stat(known).st_mode) == 0o600 and
               not [x for x in os.listdir(os.path.dirname(known))
                    if x.startswith("claude-launched.") and
-                   x != "claude-launched.lock"])
+                   not x.endswith(".lock")])
 
         # --- C: known, replaced, and a path that does not name the version
         version_ctl()
@@ -308,10 +327,10 @@ def main():
               ("failed", "binary_not_ready") and len(runs()) - n0 == 1)
         version_ctl()
         n0 = len(runs())
-        with open(known + ".lock", "a") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            rc, out, objs = finish(restart(d, "--json",
-                                           DCH_AGENT_LAUNCH_MS="1500"))
+        fs = grab(bin_locks())
+        rc, out, objs = finish(restart(d, "--json",
+                                       DCH_AGENT_LAUNCH_MS="1500"))
+        let_go(fs)
         check("D: the lock held elsewhere past the limit: binary_not_ready, "
               "not run (%r)" % (result(objs, d),), len(runs()) == n0 and
               result(objs, d) == ("failed", "binary_not_ready") and
@@ -359,6 +378,116 @@ def main():
               result(objs, d2) == ("failed", "claude_exited"))
         version_ctl()
 
+        # --- H, I: a second binary, held in its --version ---
+        for n in names:
+            subprocess.run([DCH, "-k", n], capture_output=True)
+        other = os.path.join(tmp, "other", "2.0.0")
+        os.mkdir(os.path.dirname(other))
+        install(other)
+        # each session its own claude link, so that the one --all takes last
+        # (in directory order) gets the held binary
+        links, hs = {}, []
+        for i in range(4):
+            l = os.path.join(tmp, "h%d" % i, "claude")
+            os.mkdir(os.path.dirname(l))
+            os.symlink(exe, l)
+            n = sess("nlh%d" % i, l)
+            links[n] = l
+            hs.append(n)
+        finish(restart(hs[0], "-f"))           # exe: launched and recorded
+        sdir = [b for b, _, fs in os.walk(tmp) if hs[0] + ".sock.ver" in fs][0]
+        order = [x[:-5] for x in os.listdir(sdir) if x[:-5] in hs and
+                 x.endswith(".sock")]
+        gone, armed, moved, last = order
+        os.unlink(links[last])
+        os.symlink(other, links[last])
+        n0 = {n: len(starts(n)) for n in hs}
+        t0 = {n: len(typed(n)) for n in hs}
+        put("version_hold", "/other/")
+        p = subprocess.Popen([DCH, "--restart", "--all", "-f",
+                              "--include-agents", "--json"],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True)
+        procs.append(p)
+        while True:
+            l = p.stdout.readline()
+            if not l or '"phase":"preparing"' in l:
+                break
+        check("H: --all waits for the second binary, on the last session "
+              "(%r)" % l, last in l)
+        subprocess.run([DCH, "-k", gone], capture_output=True)
+        run("--respawn", armed)
+        rc, out, objs = finish(restart(moved, "-f", "--json"))
+        check("I: a healthy binary is restarted while another one hangs (rc "
+              "%s, %r)" % (rc, result(objs, moved)), rc == 0 and
+              result(objs, moved) == ("ok", "") and p.poll() is None)
+        n1, t1 = len(starts(moved)), len(typed(moved))
+        os.unlink(os.path.join(fc, "version_hold"))
+        rc, out, objs = finish(p)
+        check("H: a claude replaced meanwhile: agent_changed, nothing typed "
+              "into the new one (%r, %r)" % (
+                  result(objs, moved), typed(moved)[t1:]),
+              result(objs, moved) == ("skipped", "agent_changed") and
+              (len(starts(moved)), len(typed(moved))) == (n1, t1))
+        check("H: a respawn armed meanwhile: respawn_pending, nothing typed "
+              "(%r)" % (result(objs, armed),), result(objs, armed) == (
+                  "skipped", "respawn_pending") and
+              len(typed(armed)) == t0[armed])
+        check("H: a session ended meanwhile: claude_exited, rc 1 (%r, rc %s)"
+              % (result(objs, gone), rc), rc == 1 and
+              result(objs, gone) == ("failed", "claude_exited"))
+        check("H: the last one is restarted (%r)" % (result(objs, last),),
+              result(objs, last) == ("ok", "") and
+              len(starts(last)) == n0[last] + 1)
+        run("--respawn", armed, "--cancel")
+
+        # a hung first launch and a healthy new binary, both unknown
+        install(other)
+        install()
+        put("version_hold", "/other/")
+        v0 = len(runs())
+        p = restart(last, "-f", "--json", DCH_AGENT_LAUNCH_MS="25000")
+        until(lambda: len(runs()) > v0)
+        rc, out, objs = finish(restart(moved, "-f", "--json",
+                                       DCH_AGENT_LAUNCH_MS="4000"))
+        check("I: a hung binary does not hold a healthy new one back (rc %s, "
+              "%r)" % (rc, result(objs, moved)), rc == 0 and
+              result(objs, moved) == ("ok", "") and p.poll() is None and
+              len(runs()) == v0 + 2)
+
+        # the record is written under its own lock, both entries kept
+        def recorded():
+            with open(known) as f:
+                return [l.split()[-1] for l in f]
+
+        with open(other) as f:       # this inode, not a line of an older one
+            ino = " %d " % os.fstat(f.fileno()).st_ino
+        fs = grab([known + ".lock"])
+        os.unlink(os.path.join(fc, "version_hold"))
+        until(lambda: not alive(runs()[v0]))
+        time.sleep(0.5)
+        with open(known) as f:
+            early = ino in f.read()
+        let_go(fs)
+        rc, out, objs = finish(p)
+        with open(known) as f:
+            late = ino in f.read()
+        check("I: the record waits for its lock and keeps the other's line "
+              "(%s, %s, %r)" % (early, late, recorded()),
+              fs and not early and late and exe in recorded() and
+              result(objs, last) == ("ok", ""))
+        install(other)
+        fs = grab([known + ".lock"])
+        rc, out, objs = finish(restart(last, "-f", "--json"))
+        let_go(fs)
+        with open(other) as f:
+            ino = " %d " % os.fstat(f.fileno()).st_ino
+        with open(known) as f:
+            late = ino in f.read()
+        check("I: the record's lock never had: restarted, not recorded (rc "
+              "%s, %r)" % (rc, result(objs, last)), fs and not late and
+              result(objs, last) == ("ok", ""))
+
         # --- G: the marker of a relaunch nobody watches any more ---
         g = sess("nlg", nodraw=99)
         t0 = time.time() * 1000
@@ -389,13 +518,14 @@ def main():
             txt = []
         check("G: the marker's first line is as before, the start time on "
               "the second (%r)" % txt, len(txt) == 3 and
-              txt[0] == "relaunching" and txt[1].isdigit() and
-              t0 <= int(txt[1]) <= time.time() * 1000)
+              txt[0] == "relaunching" and txt[1].endswith(" claude") and
+              t0 <= int(txt[1].split()[0]) <= time.time() * 1000)
         os.utime(mark)      # as touch_sidecars: the mtime is no age
         r = row(g, **near)
         check("G: older than draw + step + draw: never_drew, blocked (%r)" % (
             three(r),), three(r) == ("blocked", "restart", "never_drew") and
-              "no dch --restart watches" in (r.get("state_reason") or ""))
+              "the relaunched claude drew nothing" in
+              (r.get("state_reason") or ""))
         with open(mark, "w") as f:
             f.write("relaunching\n")
         r = row(g, **near)

@@ -571,14 +571,16 @@ title_write(void)
 ** latched off): the first output counts as drawn. */
 static int relaunch_wait;
 
-/* v: the program started, NULL when the watch is over. A claude's start
-** time goes on a second line (#921), for a reader to see that no restart
-** watches it any more; not the mtime, which touch_sidecars refreshes. Any
-** other program may stay silent for good and gets no time. */
+/* v: the program started, NULL when the watch is over. An agent's start
+** time and kind go on a second line (#921), "<epoch ms> claude" or "...
+** codex", for a reader to see that no restart watches it any more; not the
+** mtime, which touch_sidecars refreshes. Any other program may stay silent
+** for good and gets no time. */
 static void
 relaunch_mark(char **v)
 {
 	char path[1100];
+	const char *who = NULL;
 	struct timeval t;
 	int fd, n = 0;
 
@@ -598,8 +600,12 @@ relaunch_mark(char **v)
 		n++;
 	gettimeofday(&t, NULL);
 	if (dch_claude_tok(v, n) < n)
-		dprintf(fd, "relaunching\n%lld\n", (long long)t.tv_sec * 1000 +
-		        t.tv_usec / 1000);
+		who = "claude";
+	else if (dch_codex_tui_word(v) >= 0)
+		who = "codex";
+	if (who)
+		dprintf(fd, "relaunching\n%lld %s\n", (long long)t.tv_sec * 1000 +
+		        t.tv_usec / 1000, who);
 	else
 		dprintf(fd, "relaunching\n");
 	close(fd);

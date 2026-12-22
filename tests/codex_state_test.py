@@ -188,6 +188,30 @@ def main():
             f.write("relaunching\n")
         expect("idle, but relaunching", n, "working", "restart")
         os.unlink(mark)
+        # #921: relaunched for real, a Codex that never draws (no TUI): its
+        # start time ends the wait, as a claude's does
+        h, _ = "cxhung" + TAG, names.append("cxhung" + TAG)
+        go = os.path.join(tmp, "hung.go")
+        run("--spawn", h, "sh", "-c", "while [ ! -e '%s' ]; do sleep 0.05; "
+            "done" % go, extra={"FAKE_CODEX_TUI": ""})
+        run("--respawn", h, "--", "codex", "--no-daemon")
+        open(go, "w").close()
+        until(lambda: row(h).get("relaunch") == "relaunching" and
+              row(h).get("agent") == "codex", 10)
+        expect("a codex relaunched just now", h, "working", "restart")
+        near = {"DCH_AGENT_DRAW_MS": "100", "DCH_AGENT_STEP_MS": "100"}
+        time.sleep(0.4)
+        r = [x for x in json.loads(run("--ls-json", extra=near).stdout)
+             if x["name"] == h][0]
+        check("a codex that never drew: blocked/restart/never_drew, named",
+              (r["state"], r["state_source"], r["relaunch"]) ==
+              ("blocked", "restart", "never_drew") and
+              "the relaunched codex drew nothing" in
+              (r["state_reason"] or ""), r)
+        r = run("--wait", h, "--state", "idle,blocked", "--timeout", "3000",
+                extra=near)
+        check("--wait --state idle,blocked returns on it", r.returncode == 0,
+              (r.returncode, r.stdout))
         # an approval is never persisted: the screen's blocked wins
         rollout("task_started")
         setmode(d, "dialog")
