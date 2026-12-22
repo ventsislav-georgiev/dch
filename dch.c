@@ -1296,6 +1296,37 @@ state_file_path(const char *name, char *buf, size_t bufsz)
 	return (n < 0 || (size_t)n >= bufsz) ? -1 : 0;
 }
 
+/* The relaunch draw watch of the session at socket path sock (#919, the
+** master's <sock>.relaunch): RL_NONE, RL_DRAWING ("relaunching": its
+** relaunched child drew nothing yet) or RL_NEVER ("never_drew <reason>",
+** written by a restart that gave up; the reason into why). */
+enum { RL_NONE, RL_DRAWING, RL_NEVER };
+static const char *const rl_word[] = { NULL, "relaunching", "never_drew" };
+
+static int
+relaunch_read(const char *sock, char *why, size_t whysz)
+{
+	char p[1200], b[600];
+	int fd, n;
+
+	if (whysz)
+		why[0] = '\0';
+	if (snprintf(p, sizeof p, "%s.relaunch", sock) >= (int)sizeof p ||
+	    (fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0)
+		return RL_NONE;
+	n = (int)read(fd, b, sizeof b - 1);
+	close(fd);
+	b[n > 0 ? n : 0] = '\0';
+	b[strcspn(b, "\n")] = '\0';
+	if (!strncmp(b, "never_drew", 10))
+	{
+		if (whysz)
+			snprintf(why, whysz, "%s", b[10] ? b + 11 : "");
+		return RL_NEVER;
+	}
+	return !strcmp(b, "relaunching") ? RL_DRAWING : RL_NONE;
+}
+
 /* Path of the metadata sidecar (written by --meta, e.g. from a status line).
 ** Returns 0 on success, -1 on truncation. */
 static int
@@ -8593,6 +8624,20 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 	*src = "report";
 	if (rep && strcmp(rep, "done") == 0)
 		return rep;
+	/* #919: a relaunch that never drew, even after its retry, needs you
+	** whatever its record or blank screen say */
+	{
+		static char rw[600];
+		char sp[1100];
+
+		session_sock_path(name, sp, sizeof sp);
+		if (relaunch_read(sp, rw, sizeof rw) == RL_NEVER)
+		{
+			*src = "restart";
+			*why = rw[0] ? rw : NULL;
+			return "blocked";
+		}
+	}
 	scr_dead = 0;
 	det = detect_state(name, &cdet, &cmp);
 	/* claude < 0: look the agent up here, after the screen, and not when
@@ -11167,7 +11212,15 @@ struct agent
 	char cwd[PATH_MAX];
 	const char *rmsg;	/* the resume message: a Codex's PROMPT */
 	char mwarn[512];	/* #823: memory_dir_command's warning, "" none */
+	/* #919: when the relaunched claude must have drawn; the pid of the
+	** one killed for drawing nothing (its one retry), 0 none */
+	long long draw_by;
+	long hung;
 };
+/* #919: how long a relaunched claude may stay without drawing a character
+** before it counts as hung: the composer wait's default (DCH_AGENT_STEP_MS),
+** env DCH_AGENT_DRAW_MS */
+#define AG_DRAW_MS 60000L
 #define AG_WHO(a)  ((a)->codex ? "codex" : "claude")
 #define AG_QUIT(a) ((a)->codex ? "/quit" : "/exit")
 #define AG_RCMD(a) ((a)->codex ? "codex resume" : "claude --resume")
@@ -12145,6 +12198,7 @@ ag_relaunch(struct agent *a)
 	if (st == DCH_ST_OK || ag_quiet(a, st))
 	{
 		a->step = AG_START;
+		a->draw_by = wall_ms() + env_ms("DCH_AGENT_DRAW_MS", AG_DRAW_MS);
 		return 0;
 	}
 	respawn_req(a->path, 'c', NULL, 0);
@@ -12452,6 +12506,72 @@ codex_tok(char **argv, int argc)
 	return at >= 0 && at < argc ? at : argc;
 }
 
+/* #919: the relaunched claude at pid drew nothing by its draw time. The
+** first time: arm a hold, SIGTERM exactly that pid, and let AG_START's held
+** path relaunch it with --resume (ag_relaunch, the one place a relaunch is
+** armed: a pre-launch wait goes there). The resume message was never typed,
+** so it is typed once, after the retry draws. Else, or when the kill does
+** not take (stuck: why), the session needs you: its .relaunch turns
+** "never_drew <reason>" (state blocked); only rewritten in place, so a
+** claude that drew meanwhile (the master removed it) is waited for again.
+** Returns 1 when it ended in failure. */
+static int
+ag_nodraw(struct agent *a, long pid, long step, const char *stuck)
+{
+	char why[400], p[1200];
+	long dw = env_ms("DCH_AGENT_DRAW_MS", AG_DRAW_MS) / 1000;
+	int fd;
+
+	if (!a->hung && !stuck)
+	{
+		int held = respawn_req(a->path, 'h', NULL, 0) == DCH_ST_OK;
+
+		/* it drew while the hold was armed: never kill a process that
+		** has anything on screen (a trust prompt, say) */
+		if (held && relaunch_read(a->path, NULL, 0) != RL_DRAWING)
+		{
+			respawn_req(a->path, 'c', NULL, 0);
+			return 0;
+		}
+		if (held && kill((pid_t)pid, SIGTERM) == 0)
+		{
+			a->hung = pid;
+			a->deadline = wall_ms() + step;
+			snprintf(a->note + strlen(a->note), sizeof a->note -
+			         strlen(a->note), " (the first relaunch, pid %ld, drew "
+			         "nothing within %lds: killed it and relaunched once)",
+			         pid, dw);
+			return 0;
+		}
+		respawn_req(a->path, 'c', NULL, 0);	/* live: only disarms */
+		snprintf(why, sizeof why, "pid %ld drew nothing within %lds and "
+		         "could not be killed for a retry", pid, dw);
+	}
+	else if (stuck)
+		snprintf(why, sizeof why, "pid %ld drew nothing within %lds and %s",
+		         pid, dw, stuck);
+	else
+		snprintf(why, sizeof why, "it drew nothing within %lds, again after "
+		         "pid %ld was killed and relaunched once", dw, a->hung);
+	if (snprintf(p, sizeof p, "%s.relaunch", a->path) >= (int)sizeof p ||
+	    (fd = open(p, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC)) < 0)
+	{
+		if (!stuck)
+			return 0;	/* it drew: the composer wait goes on */
+	}
+	else
+	{
+		dprintf(fd, "never_drew %s\n", why);
+		close(fd);
+	}
+	a->code = "never_drew";
+	ag_say(a, 1, "relaunched with --resume %s, but %s; needs you: kill pid "
+	       "%ld, then resume with no message; resume message not typed%s",
+	       a->id, why, pid,
+	       a->note);
+	return 1;
+}
+
 /* One poll of one agent. Returns 1 when it ended in failure. */
 static int
 ag_tick(struct agent *a, long tmo, long settle, const char *resume)
@@ -12520,6 +12640,16 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 		** the session read held, then applied after all. Disarm it once,
 		** or claude's next exit would relaunch it again. Not held, so 'c'
 		** only disarms (a held session would end on it). */
+		/* #919: the hung claude killed for its retry is not reaped yet;
+		** the hold armed for it is ours, not a late duplicate */
+		if (a->hung > 0 && ci.pid == a->hung)
+		{
+			cmd_info_free(&ci);
+			if (now < a->deadline)
+				return 0;
+			respawn_req(a->path, 'c', NULL, 0);
+			return ag_nodraw(a, a->hung, step, "did not exit on SIGTERM");
+		}
 		if (strcmp(ci.state, "armed") == 0)
 			respawn_req(a->path, 'c', NULL, 0);
 		/* Codex: the resume message went as its PROMPT; it is back once
@@ -12540,6 +12670,16 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 			ag_say(a, 1, "relaunched with codex resume %s, but no codex "
 			       "runs in the session within %s", a->id, step_s);
 			return 1;
+		}
+		/* #919: the relaunched claude drew nothing (its master's draw
+		** watch): kill it and relaunch once, or give up as needs-you */
+		if ((now >= a->draw_by || now >= a->deadline) && ci.pid > 0 &&
+		    relaunch_read(a->path, NULL, 0) == RL_DRAWING)
+		{
+			long pid = ci.pid;
+
+			cmd_info_free(&ci);
+			return ag_nodraw(a, pid, step, NULL);
 		}
 		/* #920: a trust or model-switch prompt takes Enter and Esc as an
 		** answer (the trust one's default exits): stop, it is the human's */
@@ -27483,6 +27623,19 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		put_json_str(swhy);
 	else
 		fputs("null", stdout);
+	{
+		/* #919: "relaunching" until a relaunched agent draws,
+		** "never_drew" once its restart gave up (state blocked) */
+		char rsp[1100];
+		int rl;
+
+		session_sock_path(sl->v[k], rsp, sizeof rsp);
+		rl = relaunch_read(rsp, NULL, 0);
+		if (rl != RL_NONE)
+			printf(",\"relaunch\":\"%s\"", rl_word[rl]);
+		else
+			fputs(",\"relaunch\":null", stdout);
+	}
 	/* #920: a trust or model-switch prompt; state_reason its question */
 	if (swhy == scr_ask && scr_ask_kind)
 		printf(",\"prompt\":\"%s\"", ask_kind[scr_ask_kind]);

@@ -353,7 +353,7 @@ unlink_socket(void)
 	                                ".allowed", ".questions", ".questions.json",
 	                                ".questions.refresh", ".schedules",
 	                                ".schedules.state", ".title", ".memdir",
-	                                ".perf" };
+	                                ".perf", ".relaunch" };
 	struct stat st;
 	char side[1100];
 	size_t i;
@@ -559,6 +559,59 @@ title_write(void)
 		(void)w;
 	}
 	close(fd);
+}
+
+/* ---- the relaunch draw watch (#919) -----------------------------------
+** <sockname>.relaunch says "relaunching" from a respawn until the new
+** child puts a visible character on the mirror's screen (cleared at the
+** respawn; escapes alone, a hidden cursor say, draw nothing). A restart
+** whose relaunch never drew rewrites it in place (no O_CREAT: a child that
+** drew meanwhile removed it) to "never_drew <reason>"; --ls-json shows
+** both. The next respawn or the master's exit removes it. No mirror (lite,
+** latched off): the first output counts as drawn. */
+static int relaunch_wait;
+
+static void
+relaunch_mark(int on)
+{
+	char path[1100];
+	int fd;
+
+	relaunch_wait = on;
+	if (sidecar_path(".relaunch", path, sizeof path) < 0)
+		return;
+	if (!on)
+	{
+		unlink(path);
+		return;
+	}
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+	          0600);
+	if (fd < 0)
+		return;
+	{
+		ssize_t w = write(fd, "relaunching\n", 12);
+		(void)w;
+	}
+	close(fd);
+}
+
+static void
+relaunch_check(void)
+{
+	char *s = NULL;
+	size_t n = 0, i = 0;
+
+	if (dch_vt_enabled() &&
+	    dch_vt_snapshot(DCH_VT_FMT_PLAIN, 0, &s, &n) == 0)
+	{
+		while (i < n && (unsigned char)s[i] <= ' ')
+			i++;
+		dch_vt_buf_free(s);
+		if (i == n)
+			return;
+	}
+	relaunch_mark(0);
 }
 
 /* Scan pty output for OSC sequences (ESC ] ... BEL or ESC \). */
@@ -2197,7 +2250,7 @@ touch_sidecars(void)
 	                                ".allowed", ".questions", ".questions.json",
 	                                ".questions.refresh", ".schedules",
 	                                ".schedules.state", ".title", ".memdir",
-	                                ".perf" };
+	                                ".perf", ".relaunch" };
 	struct timespec times[2];
 	char path[1100];
 	size_t i;
@@ -2840,6 +2893,8 @@ process_pty_buf(const unsigned char *buf, size_t len)
 	/* Feed the terminal mirror AFTER the flush loop: attached clients
 	** keep first claim on the wake's time budget. */
 	dch_vt_feed(buf, len);
+	if (relaunch_wait)
+		relaunch_check();
 	/* No terminal got these bytes (nothing attached, or the first attach's
 	** drain): the mirror answers the program's DECRQM 2026 and XTVERSION,
 	** or a headless start never turns synchronized output on (#273). */
@@ -4499,14 +4554,16 @@ respawn_live(void)
 ** and again on the primary), the alt screen itself (only if it is on —
 ** 1049l when off would still restore a saved cursor), every tracked
 ** input-reporting mode, DECCKM/keypad (the mirror encodes --keys arrows from
-** them), cursor visibility and SGR. The screen contents stay: the old
-** child's exit output (its resume line) remains readable above the new
-** child's first frame. Routed through process_pty_buf, so dec_on/kbd_u are
-** cleared by the same trackers that set them. */
+** them), cursor visibility and SGR. Then the visible screen is cleared
+** (#919): the old child's last frame (with the /exit a restart typed) is
+** never served by --read or --ls-json as the new child's state; its exit
+** output is in exit_tail and, where the terminal scrolls a clear, history.
+** Routed through process_pty_buf, so dec_on/kbd_u are cleared by the same
+** trackers that set them. */
 static void
 reset_child_modes(void)
 {
-	char seq[256];
+	char seq[320];
 	int n, k;
 
 	mode_carry_len = 0;	/* the dead child's unfinished sequence */
@@ -4520,7 +4577,7 @@ reset_child_modes(void)
 			n += snprintf(seq + n, sizeof seq - (size_t)n,
 			              "\033[?%dl", dec_modes[k]);
 	n += snprintf(seq + n, sizeof seq - (size_t)n,
-	              "\033[?1l\033>\033[?25h\033[0m%s",
+	              "\033[?1l\033>\033[?25h\033[0m\033[H\033[2J%s",
 	              kbd_m_len ? "\033[>4m" : "");
 	process_pty_buf((const unsigned char *)seq, (size_t)n);
 	kbd_m_len = 0;	/* the ESC[>4m reset was just "remembered" as a set */
@@ -4549,6 +4606,7 @@ respawn_start(char **v)
 	dch_trace("respawn child=%d fd=%d", (int)the_pty.pid, the_pty.fd);
 	memdir_side(v, 0);
 	reset_child_modes();
+	relaunch_mark(1);	/* after the clear: nothing drawn yet (#919) */
 
 	if (cur_argv_owned)
 		free(cur_argv);
@@ -4596,6 +4654,12 @@ respawn_consume(int status)
 		unlink(meta);
 	if (sidecar_path(".allowed", meta, sizeof meta) == 0)
 		unlink(meta);
+	/* #919: so does its window title (Claude's "✳ " reads idle) */
+	title_cur[0] = '\0';
+	title_dirty = 0;
+	if (sidecar_path(".title", meta, sizeof meta) == 0)
+		unlink(meta);
+	relaunch_mark(0);
 	free(aa_ident);
 	aa_ident = NULL;
 	exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
