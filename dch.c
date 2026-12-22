@@ -12514,13 +12514,18 @@ codex_tok(char **argv, int argc)
 ** not take (stuck: why), the session needs you: its .relaunch turns
 ** "never_drew <reason>" (state blocked); only rewritten in place, so a
 ** claude that drew meanwhile (the master removed it) is waited for again.
+** Stuck, the SIGTERM may still be pending (a launch the OS holds before it
+** runs) and kill it later: the relaunch stays armed, so that exit starts
+** claude --resume instead of ending the session. Limit: the arm lasts
+** DCH_RESPAWN_TTL_MS (300 s); held longer than the draw time + the step
+** limit + that, the session is still lost.
 ** Returns 1 when it ended in failure. */
 static int
 ag_nodraw(struct agent *a, long pid, long step, const char *stuck)
 {
 	char why[400], p[1200];
 	long dw = env_ms("DCH_AGENT_DRAW_MS", AG_DRAW_MS) / 1000;
-	int fd;
+	int fd, refused = 0;
 
 	if (!a->hung && !stuck)
 	{
@@ -12548,8 +12553,17 @@ ag_nodraw(struct agent *a, long pid, long step, const char *stuck)
 		         "could not be killed for a retry", pid, dw);
 	}
 	else if (stuck)
+	{
 		snprintf(why, sizeof why, "pid %ld drew nothing within %lds and %s",
 		         pid, dw, stuck);
+		/* Armed before the marker is written: an exit in between starts
+		** the new claude, whose "relaunching" is then overwritten until
+		** it draws (that removes the file). The other order could leave
+		** "relaunching" with nobody to end it. A refusal is reported
+		** there, under this code. */
+		a->code = "never_drew";
+		refused = ag_relaunch(a);
+	}
 	else
 		snprintf(why, sizeof why, "it drew nothing within %lds, again after "
 		         "pid %ld was killed and relaunched once", dw, a->hung);
@@ -12564,11 +12578,13 @@ ag_nodraw(struct agent *a, long pid, long step, const char *stuck)
 		dprintf(fd, "never_drew %s\n", why);
 		close(fd);
 	}
+	if (refused)
+		return 1;
 	a->code = "never_drew";
 	ag_say(a, 1, "relaunched with --resume %s, but %s; needs you: kill pid "
-	       "%ld, then resume with no message; resume message not typed%s",
-	       a->id, why, pid,
-	       a->note);
+	       "%ld, %s; resume message not typed%s", a->id, why, pid,
+	       stuck ? "which relaunches it (after 5 min: resume with no message)"
+	       : "then resume with no message", a->note);
 	return 1;
 }
 
@@ -12647,7 +12663,6 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 			cmd_info_free(&ci);
 			if (now < a->deadline)
 				return 0;
-			respawn_req(a->path, 'c', NULL, 0);
 			return ag_nodraw(a, a->hung, step, "did not exit on SIGTERM");
 		}
 		if (strcmp(ci.state, "armed") == 0)

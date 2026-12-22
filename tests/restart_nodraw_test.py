@@ -14,7 +14,9 @@ the cursor and hang):
   B  nodraw 1 (draws after the retry): the hung pid is killed, the retry
      draws, the resume message is typed exactly once, relaunch back to null.
   C  the hung pid lingers 1.5 s after SIGTERM: still retried once.
-  D  SIGTERM never takes: no retry, never_drew naming SIGTERM, hold dropped.
+  D  SIGTERM never takes: never_drew naming SIGTERM, a relaunch left armed.
+  G  SIGTERM takes only after the give-up (a launch the OS held): one
+     never_drew, then that exit starts claude --resume in the same session.
   E  a relaunch that draws after 0.7 s is left alone.
   F  the relaunch draws a trust prompt from the top without clearing below:
      no old row shows under it, it is not killed and nothing is typed on it.
@@ -260,7 +262,7 @@ def main():
               len(st) == 3 and res == [st[2]["pid"]])
 
         # --- D: SIGTERM does not take (a launch held before main): no
-        # retry, the hold is dropped, needs you with the reason ---
+        # retry, a relaunch is left armed, needs you with the reason ---
         d, ok = sess("ndd", nodraw=99)
         check("D: the fake drew its first frame before the restart", ok)
         p = subprocess.Popen([DCH, "--restart", d, "--include-agents",
@@ -279,8 +281,49 @@ def main():
             r.get("state_reason"),),
               r.get("state") == "blocked" and
               "did not exit on SIGTERM" in (r.get("state_reason") or ""))
-        check("D: its hold was dropped (--cmd state %r)" % (cmd_state(d),),
-              cmd_state(d) == "running")
+        check("D: a relaunch is left armed (--cmd state %r)" % (cmd_state(d),),
+              cmd_state(d) == "armed")
+
+        # --- G: as D, but the pid dies of the SIGTERM 2.5 s after the
+        # give-up: the session must outlive it ---
+        g, ok = sess("ndg", nodraw=1)
+        check("G: the fake drew its first frame before the restart", ok)
+        p = subprocess.Popen([DCH, "--restart", g, "--include-agents",
+                              "--json"], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True,
+                             env=dict(os.environ, DCH_AGENT_STEP_MS="5000"))
+        until(lambda: len(starts(g)) >= 2, 30)
+        setctl(g, nodraw=1, die_ms=7500)
+        rc, out = finish_restart(p)
+        st = starts(g)
+        late = len(st) == 2 and alive(st[1]["pid"])
+        setctl(g, nodraw=1)
+        res = [l for l in out.splitlines() if '"result"' in l and
+               '"phase"' not in l]
+        check("G: gave up while the pid still ran: rc 1, one result, "
+              "never_drew (rc %s, alive %s: %r)" % (rc, late, res),
+              rc == 1 and late and len(res) == 1 and
+              '"reason":"never_drew"' in res[0].replace(" ", ""))
+        until(lambda: len(st) == 2 and not alive(st[1]["pid"]), 8)
+        until(lambda: len(starts(g)) >= 3, 3)
+        st = starts(g)
+        check("G: the late exit starts one new claude, --resume with the same "
+              "id (%r)" % [s["argv"] for s in st[1:]],
+              len(st) == 3 and not alive(st[1]["pid"]) and
+              alive(st[2]["pid"]) and "--resume" in st[2]["argv"] and
+              st[2]["argv"] == st[1]["argv"])
+        check("G: the session exists and it draws",
+              until(lambda: "auto mode on" in screen(g), 5))
+        until(lambda: row(g).get("relaunch", 1) is None, 3)
+        r = row(g)
+        check("G: relaunch back to null, no longer blocked (%r)" % {
+            k: r.get(k) for k in ("state", "relaunch")},
+              "relaunch" in r and r["relaunch"] is None and
+              r.get("state") != "blocked")
+        check("G: the resume message typed at most once (%r)" % typed(g),
+              sum(t.startswith(RESUME) for _, t in typed(g)) <= 1)
+        check("G: the arm is used up (--cmd state %r)" % (cmd_state(g),),
+              cmd_state(g) == "running")
 
         # --- E: a slow relaunch that draws within the draw time is not
         # taken for hung ---
