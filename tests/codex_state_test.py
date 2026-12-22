@@ -180,6 +180,14 @@ def main():
         expect("v2 alias turn_started", n, "working", "codex")
         rollout("turn_started", "turn_complete")
         expect("v2 alias turn_complete", n, "idle", "codex")
+        # #921: a relaunched Codex that drew nothing yet; its marker has no
+        # start time. Written by hand: this master watches no relaunch
+        mark = [os.path.join(b, n + ".sock.relaunch")
+                for b, _, fs in os.walk(tmp) if n + ".sock.ver" in fs][0]
+        with open(mark, "w") as f:
+            f.write("relaunching\n")
+        expect("idle, but relaunching", n, "working", "restart")
+        os.unlink(mark)
         # an approval is never persisted: the screen's blocked wins
         rollout("task_started")
         setmode(d, "dialog")

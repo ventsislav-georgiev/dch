@@ -1345,16 +1345,16 @@ relaunch_file(const char *sock, char *why, size_t whysz, long long *at)
 ** ago than a restart watches one and its retry (draw + step + draw) has
 ** nobody left to write never_drew, so it reads that. */
 static int
-relaunch_read(const char *sock, char *why, size_t whysz)
+relaunch_read(const char *sock, char *why, size_t whysz, long long *at)
 {
-	long long at, lim;
-	int rl = relaunch_file(sock, why, whysz, &at);
+	long long lim;
+	int rl = relaunch_file(sock, why, whysz, at);
 
-	if (rl != RL_DRAWING || at <= 0)
+	if (rl != RL_DRAWING || *at <= 0)
 		return rl;
 	lim = 2LL * env_ms("DCH_AGENT_DRAW_MS", AG_DRAW_MS) +
 	      env_ms("DCH_AGENT_STEP_MS", 60000);
-	if (wall_ms() - at <= lim)
+	if (wall_ms() - *at <= lim)
 		return rl;
 	if (whysz)
 		snprintf(why, whysz, "the relaunched claude drew nothing within "
@@ -8641,6 +8641,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 	char p[1300];
 	const char *rep = NULL, *det, *cdet, *res, *ct = NULL, *tt;
 	int cmp, rl;
+	long long at;
 
 	*why = NULL;
 	if (state_file_path(name, p, sizeof(p)) == 0)
@@ -8667,7 +8668,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 		char sp[1100];
 
 		session_sock_path(name, sp, sizeof sp);
-		if ((rl = relaunch_read(sp, rw, sizeof rw)) == RL_NEVER)
+		if ((rl = relaunch_read(sp, rw, sizeof rw, &at)) == RL_NEVER)
 		{
 			*src = "restart";
 			*why = rw[0] ? rw : NULL;
@@ -8694,7 +8695,9 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 		if (scr_ask_kind)	/* #920: its question */
 			*why = scr_ask;
 	}
-	else if (rl == RL_DRAWING)	/* #921: nothing on screen yet, whatever its record says */
+	/* #921: an agent with nothing on screen yet, whatever its record says;
+	** any other program (no start time) may stay silent for good */
+	else if (rl == RL_DRAWING && (at > 0 || claude > 0 || cx > 0))
 		res = "working", *src = "restart";
 	else if (rep)
 		res = rep;
@@ -27908,10 +27911,11 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		/* #919: "relaunching" until a relaunched agent draws,
 		** "never_drew" once its restart gave up or is gone (state blocked) */
 		char rsp[1100];
+		long long at;
 		int rl;
 
 		session_sock_path(sl->v[k], rsp, sizeof rsp);
-		rl = relaunch_read(rsp, NULL, 0);
+		rl = relaunch_read(rsp, NULL, 0, &at);
 		if (rl != RL_NONE)
 			printf(",\"relaunch\":\"%s\"", rl_word[rl]);
 		else
