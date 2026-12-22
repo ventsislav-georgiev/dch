@@ -245,6 +245,60 @@ def main():
         check("marker: gone once the silent child is (%r)" %
               side(".relaunch"), side(".relaunch") is None)
 
+        # --- #919: a live upgrade (the master execs itself) keeps the draw
+        # watch: the marker outlives it and goes once the child draws. The
+        # never_drew text is written in place, as a restart that gave up does.
+        def ls_row(n):
+            r = run("--ls-json")
+            rows = json.loads(r.stdout) if r.returncode == 0 else []
+            return next((x for x in rows if x.get("name") == n), {})
+
+        for base, mark in (("rsup1", "relaunching"),
+                           ("rsup2", "never_drew it drew nothing")):
+            word = mark.split()[0]
+            x, xsock = sess(base)
+            xgo = os.path.join(tmp, base + ".go")
+            spawn(x, "sh", "-c", "read x; exit 0")
+            run("--respawn", x, "--", "sh", "-c", "while [ ! -e '%s' ]; do "
+                "sleep 0.05; done; echo UP_DRAWN; sleep 30" % xgo)
+            run("--send", x, "\n")
+
+            def xmark():
+                try:
+                    with open(xsock + ".relaunch") as f:
+                        return f.read()
+                except OSError:
+                    return None
+
+            until(lambda: xmark() == "relaunching\n")
+            if word == "never_drew":
+                with open(xsock + ".relaunch", "r+") as f:
+                    f.truncate()
+                    f.write(mark + "\n")
+            cpid = (cmd(x) or {}).get("pid")
+            r = run("--restart", x, "-f")
+            lr = ls_row(x)
+            check("upgrade while %s: rc 0, same child, the marker stays "
+                  "(rc %d, %r, state %r)" % (word, r.returncode, xmark(),
+                                            lr.get("state")),
+                  r.returncode == 0 and cpid and
+                  (cmd(x) or {}).get("pid") == cpid and
+                  xmark() == mark + "\n" and lr.get("relaunch") == word and
+                  (lr.get("state_source") == "restart") ==
+                  (word == "never_drew"))
+            open(xgo, "w").close()
+            check("upgrade while %s: the child draws" % word,
+                  seen(x, "UP_DRAWN"))
+            until(lambda: xmark() is None, 3.0)
+            lr = ls_row(x)
+            check("upgrade while %s: drawn, so relaunch null and not blocked "
+                  "by the restart (%r, state %r, source %r)" % (
+                      word, lr.get("relaunch"), lr.get("state"),
+                      lr.get("state_source")),
+                  xmark() is None and "relaunch" in lr and
+                  lr["relaunch"] is None and lr.get("state") != "blocked" and
+                  lr.get("state_source") != "restart")
+
         # --- hold timeout ends the session --------------------------------
         t, tsock = sess("rst")
         tgo = os.path.join(tmp, "holdto.go")

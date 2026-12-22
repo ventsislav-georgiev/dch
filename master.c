@@ -5513,6 +5513,15 @@ master_adopt(void)
 		else if (resume.snap)
 			dch_vt_feed(resume.snap, resume.snaplen);
 	}
+	/* A relaunched child that had not drawn before the exec is still
+	** watched: its next output re-checks the re-seeded mirror (#919). */
+	{
+		char path[1100];
+
+		relaunch_wait = sidecar_path(".relaunch", path,
+		                             sizeof path) == 0 &&
+		    access(path, F_OK) == 0;
+	}
 	xray_check();
 	if (resume.ringfd >= 0 && !xray_fd_ok(resume.ringfd))
 		dch_trace("xray handover fd=%d rejected", resume.ringfd);
