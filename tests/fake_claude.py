@@ -67,7 +67,7 @@ State lives in $FAKE_CLAUDE_DIR:
                     notice), emit (raw bytes written after each paint: a
                     caret shape, a cursor show), nodraw (N: the first N
                     --resume launches hide the cursor and hang without
-                    drawing, logged nodraw, #919), draw_ms (a --resume
+                    drawing until trust_raw is set, logged nodraw, #919), draw_ms (a --resume
                     launch draws its first frame that late), trust_raw (a
                     --resume launch draws the folder-trust prompt over
                     whatever the screen held), exit_keep (/exit leaves the
@@ -922,7 +922,7 @@ if "--resume" in args and ctl().get("nodraw"):
         log(ev="nodraw")
         out.write(b"\033[?25l")
         out.flush()
-        while True:
+        while not ctl().get("trust_raw"):    # set later: draws it then
             time.sleep(1)
 # trust_raw (#919): a --resume launch draws Claude Code 2.1.355's folder-trust
 # prompt as captured: from the top left, each row erased to its end, nothing

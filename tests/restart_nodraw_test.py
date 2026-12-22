@@ -209,6 +209,22 @@ def main():
         check("A: the resume message was never typed (%r)" % typed(a),
               not any(t.startswith(RESUME) for _, t in typed(a)))
 
+        # the hung retry draws a trust prompt after all: the question takes
+        # over from the never_drew reason (#920)
+        setctl(a, nodraw=99, trust_raw=1)
+        until(lambda: row(a).get("prompt"), 8)
+        r = row(a)
+        check("A: a prompt drawn after never_drew: blocked with its question, "
+              "relaunch null, its pid alive (%r)" % {k: r.get(k) for k in (
+                  "state", "state_source", "state_reason", "prompt",
+                  "relaunch")},
+              r.get("state") == "blocked" and
+              r.get("state_source") == "screen" and
+              r.get("state_reason") == "Trust this folder?" and
+              r.get("prompt") == "trust" and "relaunch" in r and
+              r["relaunch"] is None and len(st) == 3 and
+              alive(st[2]["pid"]))
+
         # --- B: the retry draws: recovered, resume typed once ---
         b, ok = sess("ndb", nodraw=1)
         check("B: the fake drew its first frame before the restart", ok)
@@ -304,6 +320,12 @@ def main():
               not any(t.startswith(RESUME) for _, t in typed(f)))
         check("F: --ls-json relaunch null: it drew",
               "relaunch" in row(f) and row(f)["relaunch"] is None)
+        r = row(f)
+        check("F: it needs you: state blocked, reason \"Trust this folder?\", "
+              "prompt trust (%r)" % {k: r.get(k) for k in (
+                  "state", "state_source", "state_reason", "prompt")},
+              r.get("state") == "blocked" and r.get("prompt") == "trust" and
+              r.get("state_reason") == "Trust this folder?")
     finally:
         for n in names:
             subprocess.run([DCH, "-k", n], capture_output=True)
