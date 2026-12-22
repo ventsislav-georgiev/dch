@@ -593,6 +593,7 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
     pyrun "respawn keeps the session across a child exit" respawn_test.py
     pyrun "--restart --include-agents restarts stale Claude agents" agent_restart_test.py
     pyrun "--restart --include-agents: stalled master to self-restart" agent_restart_more_test.py
+    pyrun "trust and model-switch prompts read blocked, nothing typed (#920)" restart_ask_test.py
     pyrun "--history/--revive bring dead sessions back" revive_test.py
     pyrun "--history/--revive, prune to --json" revive_more_test.py
     pyrun "--revive never starts two claudes on one id" revive_sid_test.py

@@ -196,6 +196,40 @@ ctrl_d = 0.0         # the first Ctrl-D of an exit's two
 turn_end = 0.0
 SHELLS = []          # #889: the background shells an agent owns
 dismissed = None     # the screen knob a digit answered
+# #920: the "ask" knob draws Claude Code 2.1.355's folder-trust prompt
+# ("folder", "repository") or its model switch on a resumed conversation
+# ("switch"), row for row as captured from the real screens, in place of
+# everything else; "ask_on": "resume" draws it only in a claude started with
+# --resume. Every key read while it is up is logged as ask_key; on the
+# trust prompt Enter (its default, "No, exit") and Esc exit, as Claude Code
+# does; any other key answers it.
+def ask_trust(what, *path):
+    return (["", "\u2500" * 78, " Trust this %s?" % what, "",
+             " " + os.getcwd()] + list(path) +
+            ["", " Files here can run code without asking. Learn more", "",
+             " \u276f No, exit", "   Yes, I trust this " + what, "",
+             " enter to confirm \u00b7 esc to cancel"])
+
+
+ASK = {
+    "folder": ask_trust("folder"),
+    "repository": ask_trust("repository", " Opened from %s.wt" % os.getcwd()),
+    "switch": ["\u2594" * 75, "  Switch model?", "",
+               "  Your next response will be slower and use more tokens", "",
+               "  This conversation is cached for the current model. "
+               "Switching to Opus",
+               "  5.6 means the full history gets re-read.", "",
+               "  \u276f 1. Yes, switch to Opus 5.6", "    2. No, go back",
+               "", "  enter to confirm \u00b7 esc to cancel"],
+}
+ask_done = False
+
+
+def ask_up(c):
+    return (c.get("ask") in ASK and not ask_done and
+            (c.get("ask_on") != "resume" or "--resume" in sys.argv))
+
+
 exit_up = []         # /exit's "Background work is running" prompt, its work
 
 
@@ -661,6 +695,11 @@ def torn(c):
 
 def paint(c):
     rows = ["  Claude Code v%s (fake)" % VERSION, ""] + transcript[-8:]
+    if ask_up(c):
+        n = out.write(("\033[H\033[2J" + "\r\n".join(ASK[c["ask"]]) +
+                       "\033[?25l").encode())
+        out.flush()
+        return n
     if screen_up(c):
         n = out.write(("\033[H\033[2J" + "\r\n".join(rows + c["screen"]))
                       .encode())
@@ -961,6 +1000,11 @@ while True:
                 set_status("shell" if c.get("shell") else "idle")
             elif exit_up:
                 pass               # the prompt takes no other key
+            elif ask_up(c):
+                log(ev="ask_key", text=ch.decode("latin-1"))
+                if c["ask"] != "switch" and ch in (b"\r", b"\x1b"):
+                    bye(0)         # "No, exit" (the default) or Esc
+                ask_done = True
             elif screen_up(c):
                 log(ev="key", text=ch.decode("latin-1"))
                 if ch.isdigit() and not c.get("sticky"):
