@@ -196,6 +196,46 @@ ctrl_d = 0.0         # the first Ctrl-D of an exit's two
 turn_end = 0.0
 SHELLS = []          # #889: the background shells an agent owns
 dismissed = None     # the screen knob a digit answered
+# #920: the "ask" knob draws Claude Code 2.1.355's folder-trust prompt
+# ("folder", "repository") or its model switch on a resumed conversation
+# ("switch"), its strings as in the 2.1.355 binary, in place of the
+# composer; "ask_on": "resume" draws it only in a claude started with
+# --resume. Every key read while it is up is logged as ask_key; on the
+# trust prompt Enter (its default, "No, exit") and Esc exit, as Claude Code
+# does; any other key answers it.
+ASK = {
+    "folder": ["Accessing workspace:", "", os.getcwd(), "",
+               "Trust this folder?",
+               "Files here can run code without asking.", "",
+               "  1. Yes, I trust this folder", "\u276f 2. No, exit"],
+    "repository": ["Accessing workspace:", "", os.getcwd(), "",
+                   "Trust this repository?",
+                   "Files here can run code without asking.", "",
+                   "  1. Yes, I trust this repository",
+                   "\u276f 2. No, exit"],
+    "switch": ["Switch model?",
+               "This conversation is cached for the current model. "
+               "Switching to opus means the full history gets re-read.",
+               "Your next response will be slower and use more tokens", "",
+               "\u276f 1. Yes", "  2. No"],
+}
+ask_done = False
+
+
+def ask_up(c):
+    return (c.get("ask") in ASK and not ask_done and
+            (c.get("ask_on") != "resume" or "--resume" in sys.argv))
+
+
+def ask_row(c, r):
+    """An option row as drawn: "ask_numbered": false drops its "N. "
+    (the real layout is not captured, so dch must read both)."""
+    if c.get("ask_numbered", True):
+        return r
+    b = r.lstrip(" \u276f")
+    if len(b) > 3 and b[0].isdigit() and b[1:3] == ". ":
+        return r[:len(r) - len(b)] + b[3:]
+    return r
 exit_up = []         # /exit's "Background work is running" prompt, its work
 
 
@@ -661,6 +701,13 @@ def torn(c):
 
 def paint(c):
     rows = ["  Claude Code v%s (fake)" % VERSION, ""] + transcript[-8:]
+    if ask_up(c):
+        n = out.write(("\033[H\033[2J" + "\r\n".join(
+            rows + ["\u2500" * 60] + [" " + ask_row(c, r)
+                                      for r in ASK[c["ask"]]] +
+            ["", " Enter to confirm \u00b7 Esc to cancel"])).encode())
+        out.flush()
+        return n
     if screen_up(c):
         n = out.write(("\033[H\033[2J" + "\r\n".join(rows + c["screen"]))
                       .encode())
@@ -961,6 +1008,11 @@ while True:
                 set_status("shell" if c.get("shell") else "idle")
             elif exit_up:
                 pass               # the prompt takes no other key
+            elif ask_up(c):
+                log(ev="ask_key", text=ch.decode("latin-1"))
+                if c["ask"] != "switch" and ch in (b"\r", b"\x1b"):
+                    bye(0)         # "No, exit" (the default) or Esc
+                ask_done = True
             elif screen_up(c):
                 log(ev="key", text=ch.decode("latin-1"))
                 if ch.isdigit() and not c.get("sticky"):

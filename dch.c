@@ -4889,6 +4889,9 @@ static int scr_dead;	/* the last screen_tail got no answer (#556) */
 ** agents count and its state read the same screen); ls_row clears it */
 static int scr_keep, scr_kn;
 static char *scr_kraw, scr_kpath[1100];
+static char scr_ask[256];	/* #920: scr_ask_note */
+static int scr_ask_kind;
+static void scr_ask_note(char *fold, const char *rtail);
 
 /* The last DET_LINES non-empty visible lines, folded (tail_fold), or NULL
 ** when there is no screen. *novt is set when the master has no terminal
@@ -4900,6 +4903,7 @@ screen_tail(const char *path, int *novt)
 	int n;
 
 	*novt = 0;
+	scr_ask_kind = 0, scr_ask[0] = '\0';
 	if (scr_keep && scr_kraw && !strcmp(path, scr_kpath))
 		n = scr_kn, raw = NULL;
 	else if (!(raw = malloc(DET_CAP + 1)))
@@ -4923,6 +4927,8 @@ screen_tail(const char *path, int *novt)
 		return NULL;
 	}
 	fold = tail_fold(raw, (size_t)n);
+	if (fold)	/* #920: fold is raw's tail, byte for byte */
+		scr_ask_note(fold, raw + n - strlen(fold));
 	if (raw != scr_kraw)
 		free(raw);
 	return fold;
@@ -5019,8 +5025,8 @@ codex_composer_find(char *txt, char **end)
 ** count: text above it is transcript, and a reply quoting "Do you want to
 ** proceed?" is not a prompt. No composer (a dialog, another harness): the
 ** whole text counts. */
-static int
-det_blocker(char *fold)
+static char *
+det_from(char *fold)
 {
 	char *end, *c, *from = fold;
 
@@ -5030,10 +5036,141 @@ det_blocker(char *fold)
 	         !(c[4] >= '0' && c[4] <= '9' &&
 	           c[4 + strspn(c + 4, "0123456789")] == '.'))
 		from = end;
+	return from;
+}
+
+/* #920: Claude Code's folder-trust prompt (2.1.355's strings: "Trust this
+** folder?", "Trust this repository?", "Trust this repository and your home
+** folder?", "Add and trust this folder?") and its model switch on a
+** resumed conversation ("Switch model?" ... "the full history gets
+** re-read"): the question alone on its row, then a "Yes..." and a
+** "No..." option row (caret and "N." number optional) within ASK_ROWS rows
+** below it. Enter or Esc answers
+** either (the trust prompt's default, "No, exit", ends the session), so it
+** waits for a human. Case-blind (folded or raw text): ask_kind's index,
+** *qs and *ql (when qs) the question row, trimmed; 0 none. */
+#define ASK_ROWS 12
+static const char *const ask_kind[] = { "", "trust", "model_switch" };
+
+/* p past blanks and a frame's "│"; caret too: a "❯"/"›"/">" */
+static const char *
+ask_skip(const char *p, const char *e, int caret)
+{
+	for (;;)
+		if (p < e && (*p == ' ' || *p == '\t'))
+			p++;
+		else if (e - p >= 3 && (!memcmp(p, "\xe2\x94\x82", 3) ||
+		                        (caret && (!memcmp(p, "\xe2\x9d\xaf", 3) ||
+		                                   !memcmp(p, "\xe2\x80\xba", 3)))))
+			p += 3;
+		else if (caret && p < e && *p == '>')
+			p++;
+		else
+			return p;
+}
+
+/* [p, e) an option row: 1 "Yes...", 2 "No...", else 0. A selection caret
+** ("❯"/"›"/">") and an "N." number before the word are both optional: the
+** real layout is not captured, so either form counts (#920). */
+static int
+ask_opt(const char *p, const char *e)
+{
+	const char *d;
+
+	p = ask_skip(p, e, 1);
+	for (d = p; p < e && *p >= '0' && *p <= '9'; p++)
+		;
+	if (p > d)
+	{
+		if (p >= e || *p != '.')
+			return 0;
+		p = ask_skip(p + 1, e, 0);
+	}
+	if (e - p >= 3 && !strncasecmp(p, "yes", 3) &&
+	    (e - p == 3 || !isalpha((unsigned char)p[3])))
+		return 1;
+	if (e - p >= 2 && !strncasecmp(p, "no", 2) &&
+	    (e - p == 2 || !isalpha((unsigned char)p[2])))
+		return 2;
+	return 0;
+}
+
+static int
+det_ask(const char *txt, const char **qs, size_t *ql)
+{
+	const char *p = txt, *e, *nl, *q = NULL, *hq = NULL;
+	size_t n = 0, hn = 0;
+	int k = 0, hit = 0, seen = 0, rows = 0, o;
+
+	for (; *p; p = nl + 1)
+	{
+		nl = strchr(p, '\n');
+		e = nl ? nl : p + strlen(p);
+		while (e > p && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r'))
+			e--;
+		p = ask_skip(p, e, 0);
+		if (e - p >= 3 && !memcmp(e - 3, "\xe2\x94\x82", 3))	/* "│" */
+			for (e -= 3; e > p && e[-1] == ' '; e--)
+				;
+		if (p < e && e[-1] == '?' && e - p <= 200 &&
+		    (!strncasecmp(p, "trust ", 6) ||
+		     !strncasecmp(p, "add and trust ", 14) ||
+		     (e - p == 13 && !strncasecmp(p, "switch model?", 13))))
+		{
+			k = p[0] == 's' || p[0] == 'S' ? 2 : 1;
+			q = p, n = (size_t)(e - p), seen = rows = 0;
+		}
+		else if (k && p < e && ++rows <= ASK_ROWS &&
+		         (o = ask_opt(p, e)) && (seen |= o) == 3)
+			hit = k, hq = q, hn = n, k = 0;
+		if (!nl)
+			break;
+	}
+	if (hit && qs)
+		*qs = hq, *ql = hn;
+	return hit;
+}
+
+static int
+det_blocker(char *fold)
+{
+	char *from = det_from(fold);
 
 	return det_match(det_blocked,
-	                 sizeof(det_blocked) / sizeof(det_blocked[0]), from);
+	                 sizeof(det_blocked) / sizeof(det_blocked[0]), from) ||
+	       det_ask(from, NULL, NULL);
 }
+
+/* #920: the question of the prompt det_ask found on the screen the last
+** screen_tail read (below its composer), in the screen's own case; its
+** ask_kind index in scr_ask_kind, 0 none */
+static void
+scr_ask_note(char *fold, const char *rtail)
+{
+	const char *qs;
+	size_t ql;
+
+	scr_ask[0] = '\0';
+	if (!(scr_ask_kind = det_ask(det_from(fold), &qs, &ql)))
+		return;
+	if (ql >= sizeof scr_ask)
+		ql = sizeof scr_ask - 1;
+	memcpy(scr_ask, rtail + (qs - fold), ql);
+	scr_ask[dch_utf8_trim(scr_ask, ql)] = '\0';
+}
+
+#ifdef HAVE_LIBGHOSTTY_VT	/* only the agent restart step calls it */
+/* #920: a trust or model-switch prompt on the screen at path: its ask_kind
+** index (the question in scr_ask), 0 none or no screen */
+static int
+ask_on_screen(const char *path)
+{
+	int novt;
+
+	free(screen_tail(path, &novt));
+	return scr_ask_kind;
+}
+#endif
 
 /* ---- auto-allow: Claude Code's plain permission prompt (#074) ---------
 **
@@ -8470,7 +8607,11 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 	else
 		cmp = 0;
 	if (det && strcmp(det, "blocked") == 0)
+	{
 		res = det, *src = "screen";
+		if (scr_ask_kind)	/* #920: its question */
+			*why = scr_ask;
+	}
 	else if (rep)
 		res = rep;
 	else if (cx > 0 && (ct = codex_turn(cx)))
@@ -12399,6 +12540,18 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 			       "runs in the session within %s", a->id, step_s);
 			return 1;
 		}
+		/* #920: a trust or model-switch prompt takes Enter and Esc as an
+		** answer (the trust one's default exits): stop, it is the human's */
+		if (ask_on_screen(a->path))
+		{
+			cmd_info_free(&ci);
+			a->code = "prompt";
+			ag_say(a, 1, "relaunched with --resume %s, but claude asks "
+			       "\"%s\" (%s prompt), which waits for you; nothing "
+			       "typed, resume message not typed", a->id, scr_ask,
+			       ask_kind[scr_ask_kind]);
+			return 1;
+		}
 		g = CG_UNKNOWN;
 		busy = ci.pid > 0 && claude_find(ci.pid, 1, &r) > 0;
 		if (busy && !(busy = strcmp(r.status, "idle") != 0) &&
@@ -12874,9 +13027,15 @@ ag_run(struct agent *ag, int na, const char *pmsg, const char *rmsg)
 		{
 			a->res = g == CG_NOVT ? "skipped" : NULL;
 			a->code = cg_code[g == CG_NOVT ? CG_UNKNOWN : g];
-			ag_say(a, g != CG_NOVT, g == CG_NOVT ? "skipped — the session "
-			       "has no terminal mirror" : "%s; nothing typed",
-			       g == CG_NOVT ? "" : cg_why[g]);
+			if (g == CG_DIALOG && ask_on_screen(a->path))	/* #920 */
+				ag_say(a, 1, "claude asks \"%s\" (%s prompt), which "
+				       "waits for you; nothing typed", scr_ask,
+				       ask_kind[scr_ask_kind]);
+			else
+				ag_say(a, g != CG_NOVT, g == CG_NOVT ? "skipped — the "
+				       "session has no terminal mirror"
+				       : "%s; nothing typed",
+				       g == CG_NOVT ? "" : cg_why[g]);
 			fails += g != CG_NOVT;
 			continue;
 		}
@@ -27323,6 +27482,9 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		put_json_str(swhy);
 	else
 		fputs("null", stdout);
+	/* #920: a trust or model-switch prompt; state_reason its question */
+	if (swhy == scr_ask && scr_ask_kind)
+		printf(",\"prompt\":\"%s\"", ask_kind[scr_ask_kind]);
 	printf(",\"version\":\"%s\",\"agents\":%d"
 	       ",\"meta\":%s,\"meta_epoch\":%ld",
 	       version_or_empty(sl->v[k]),
