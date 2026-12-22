@@ -284,8 +284,9 @@ def main():
                   r.returncode == 0 and cpid and
                   (cmd(x) or {}).get("pid") == cpid and
                   xmark() == mark + "\n" and lr.get("relaunch") == word and
-                  (lr.get("state_source") == "restart") ==
-                  (word == "never_drew"))
+                  lr.get("state_source") == "restart" and
+                  lr.get("state") == ("blocked" if word == "never_drew"
+                                      else "working"))
             open(xgo, "w").close()
             check("upgrade while %s: the child draws" % word,
                   seen(x, "UP_DRAWN"))

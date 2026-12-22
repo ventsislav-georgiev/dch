@@ -16,6 +16,8 @@ logs bash and leaves it.
 
 State lives in $FAKE_CLAUDE_DIR:
   version           installed version (read at start and by --version)
+  version_ctl       JSON knobs of --version: sleep, rc, linger; version_runs
+                    gets a line per run (#921)
   <session>.ctl     JSON knobs the test flips while the fake runs:
                     shell, subagents, busy (queued: messages queued),
                     dialog, draft, noexit, crash,
@@ -105,6 +107,17 @@ def slurp(name, default=""):
 
 VERSION = slurp("version", "0.0.0")
 if sys.argv[1:2] == ["--version"]:
+    # version_ctl: JSON knobs of a first launch (#921): sleep (seconds
+    # before it answers), rc, linger (a child keeps its stdout that long);
+    # each run's pid goes to version_runs
+    with open(os.path.join(D, "version_runs"), "a") as f:
+        f.write("%d\n" % os.getpid())
+    vc = json.loads(slurp("version_ctl", "{}"))
+    time.sleep(vc.get("sleep", 0))
+    if vc.get("linger"):
+        subprocess.Popen(["sleep", str(vc["linger"])])
+    if vc.get("rc"):
+        sys.exit(vc["rc"])
     print(VERSION + " (Claude Code)")
     sys.exit(0)
 

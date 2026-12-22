@@ -1296,19 +1296,30 @@ state_file_path(const char *name, char *buf, size_t bufsz)
 	return (n < 0 || (size_t)n >= bufsz) ? -1 : 0;
 }
 
+static long long wall_ms(void);
+static long env_ms(const char *key, long dflt);
+
+/* #919: how long a relaunched claude may stay without drawing a character
+** before it counts as hung: the composer wait's default (DCH_AGENT_STEP_MS),
+** env DCH_AGENT_DRAW_MS */
+#define AG_DRAW_MS 60000L
+
 /* The relaunch draw watch of the session at socket path sock (#919, the
 ** master's <sock>.relaunch): RL_NONE, RL_DRAWING ("relaunching": its
 ** relaunched child drew nothing yet) or RL_NEVER ("never_drew <reason>",
-** written by a restart that gave up; the reason into why). */
+** written by a restart that gave up; the reason into why). *at: when a
+** relaunching claude started, epoch ms from the second line, 0 unknown. */
 enum { RL_NONE, RL_DRAWING, RL_NEVER };
 static const char *const rl_word[] = { NULL, "relaunching", "never_drew" };
 
 static int
-relaunch_read(const char *sock, char *why, size_t whysz)
+relaunch_file(const char *sock, char *why, size_t whysz, long long *at)
 {
 	char p[1200], b[600];
+	size_t l;
 	int fd, n;
 
+	*at = 0;
 	if (whysz)
 		why[0] = '\0';
 	if (snprintf(p, sizeof p, "%s.relaunch", sock) >= (int)sizeof p ||
@@ -1317,7 +1328,10 @@ relaunch_read(const char *sock, char *why, size_t whysz)
 	n = (int)read(fd, b, sizeof b - 1);
 	close(fd);
 	b[n > 0 ? n : 0] = '\0';
-	b[strcspn(b, "\n")] = '\0';
+	l = strcspn(b, "\n");
+	if (b[l])
+		*at = atoll(b + l + 1);
+	b[l] = '\0';
 	if (!strncmp(b, "never_drew", 10))
 	{
 		if (whysz)
@@ -1325,6 +1339,28 @@ relaunch_read(const char *sock, char *why, size_t whysz)
 		return RL_NEVER;
 	}
 	return !strcmp(b, "relaunching") ? RL_DRAWING : RL_NONE;
+}
+
+/* relaunch_file for a reader of the state (#921): a claude started longer
+** ago than a restart watches one and its retry (draw + step + draw) has
+** nobody left to write never_drew, so it reads that. */
+static int
+relaunch_read(const char *sock, char *why, size_t whysz)
+{
+	long long at, lim;
+	int rl = relaunch_file(sock, why, whysz, &at);
+
+	if (rl != RL_DRAWING || at <= 0)
+		return rl;
+	lim = 2LL * env_ms("DCH_AGENT_DRAW_MS", AG_DRAW_MS) +
+	      env_ms("DCH_AGENT_STEP_MS", 60000);
+	if (wall_ms() - at <= lim)
+		return rl;
+	if (whysz)
+		snprintf(why, whysz, "the relaunched claude drew nothing within "
+		         "%llds and no dch --restart watches it any more",
+		         lim / 1000);
+	return RL_NEVER;
 }
 
 /* Path of the metadata sidecar (written by --meta, e.g. from a status line).
@@ -8591,7 +8627,7 @@ title_state(const char *name, int claude, long cx)
 ** re-validated on read so a hand-mangled file never leaks into
 ** --status/--ls-json. `claude`: the session's agent is a Claude Code; rec
 ** its foreground record, or NULL; cx the session's Codex when it is the
-** agent, else 0. *src: "report", "claude", "codex", "title", "screen" or "output"; *why: the record's waitingFor, its idle-with-background status
+** agent, else 0. *src: "report", "restart" (the relaunch draw watch), "claude", "codex", "title", "screen" or "output"; *why: the record's waitingFor, its idle-with-background status
 ** (shell, agent, monitor), "compacting", or NULL. */
 static const struct crec *state_agent(const char *name, int *claude,
                                       long *cx);
@@ -8604,7 +8640,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 	static char st[40];
 	char p[1300];
 	const char *rep = NULL, *det, *cdet, *res, *ct = NULL, *tt;
-	int cmp;
+	int cmp, rl;
 
 	*why = NULL;
 	if (state_file_path(name, p, sizeof(p)) == 0)
@@ -8631,7 +8667,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 		char sp[1100];
 
 		session_sock_path(name, sp, sizeof sp);
-		if (relaunch_read(sp, rw, sizeof rw) == RL_NEVER)
+		if ((rl = relaunch_read(sp, rw, sizeof rw)) == RL_NEVER)
 		{
 			*src = "restart";
 			*why = rw[0] ? rw : NULL;
@@ -8658,6 +8694,8 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 		if (scr_ask_kind)	/* #920: its question */
 			*why = scr_ask;
 	}
+	else if (rl == RL_DRAWING)	/* #921: nothing on screen yet, whatever its record says */
+		res = "working", *src = "restart";
 	else if (rep)
 		res = rep;
 	else if (cx > 0 && (ct = codex_turn(cx)))
@@ -11217,10 +11255,6 @@ struct agent
 	long long draw_by;
 	long hung;
 };
-/* #919: how long a relaunched claude may stay without drawing a character
-** before it counts as hung: the composer wait's default (DCH_AGENT_STEP_MS),
-** env DCH_AGENT_DRAW_MS */
-#define AG_DRAW_MS 60000L
 #define AG_WHO(a)  ((a)->codex ? "codex" : "claude")
 #define AG_QUIT(a) ((a)->codex ? "/quit" : "/exit")
 #define AG_RCMD(a) ((a)->codex ? "codex resume" : "claude --resume")
@@ -11905,30 +11939,125 @@ resume_id(const unsigned char *t, size_t n, const char *key, char *out,
 	return hit ? 0 : -1;
 }
 
-/* `claude --version` of the binary the relaunch will run: the token itself
-** when it has a '/' (relative to the session's cwd), else the first match on
-** the MASTER's PATH, which is the env the respawned argv gets. */
-static int
-claude_installed(const char *tok, const char *mpath, const char *mcwd,
-                 char *out, size_t outsz)
-{
-	char exe[2048], buf[256], *sp;
-	struct pollfd pfd;
-	long long end;
-	size_t got = 0;
-	int fd[2], status;
-	pid_t pid;
+/* #921: the known launches, "<dev> <ino> <size> <mtime> <version> <path>"
+** a line, the newest first. key is the first four with a space after; real
+** the resolved path. */
+#define CL_KNOWN_MAX 8192
 
-	exe[0] = '\0';
-	if (strchr(tok, '/'))
-		snprintf(exe, sizeof exe, "%s%s%s", tok[0] == '/' ? "" : mcwd,
-		         tok[0] == '/' ? "" : "/", tok);
-	else
-		path_lookup(tok, mpath, mcwd, exe, sizeof exe);
-	if (!exe[0] || pipe(fd) < 0)
+/* A recorded launch of key's binary at real: 1, its version in out. */
+static int
+launch_known(const char *file, const char *key, const char *real, char *out,
+             size_t outsz)
+{
+	char b[CL_KNOWN_MAX + 1], *l, *nx, *p;
+	int fd = open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0)
+		return 0;
+	n = read(fd, b, sizeof b - 1);
+	close(fd);
+	b[n > 0 ? n : 0] = '\0';
+	for (l = b; (nx = strchr(l, '\n')); l = nx + 1)
+	{
+		*nx = '\0';
+		if (strncmp(l, key, strlen(key)) != 0 ||
+		    !(p = strchr(l += strlen(key), ' ')) || strcmp(p + 1, real) != 0)
+			continue;
+		*p = '\0';
+		snprintf(out, outsz, "%s", l);
+		return 1;
+	}
+	return 0;
+}
+
+/* Record it, by rename; the lines that no longer fit go. Under the lock. */
+static void
+launch_record(const char *file, const char *key, const char *real,
+              const char *ver)
+{
+	char b[CL_KNOWN_MAX + 1], tmp[PATH_MAX + 32];
+	int fd, n, ok;
+	ssize_t r = 0;
+
+	n = snprintf(b, sizeof b, "%s%s %s\n", key, ver, real);
+	if (n >= (int)sizeof b || strchr(real, '\n') ||
+	    snprintf(tmp, sizeof tmp, "%s.%d", file, (int)getpid()) >=
+	        (int)sizeof tmp)
+		return;
+	if ((fd = open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)) >= 0)
+	{
+		r = read(fd, b + n, sizeof b - 1 - (size_t)n);
+		close(fd);
+	}
+	for (n += r > 0 ? (int)r : 0; b[n - 1] != '\n'; n--)
+		;
+	unlink(tmp);
+	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+	               0600)) < 0)
+		return;
+	ok = write(fd, b, (size_t)n) == n;
+	if (close(fd) != 0 || !ok || rename(tmp, file) != 0)
+		unlink(tmp);
+}
+
+/* The stat key of the binary at real; 0, or -1. */
+static int
+launch_key(const char *real, char *key, size_t cap)
+{
+	struct stat st;
+	const struct timespec *m;
+
+	if (stat(real, &st) != 0)
 		return -1;
-	pid = fork();
-	if (pid < 0)
+#ifdef __APPLE__
+	m = &st.st_mtimespec;
+#else
+	m = &st.st_mtim;
+#endif
+	snprintf(key, cap, "%llu %llu %lld %lld.%09ld ",
+	         (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
+	         (long long)st.st_size, (long long)m->tv_sec, (long)m->tv_nsec);
+	return 0;
+}
+
+/* One wait step of claude_installed, begun at t0: past 2 s name's caller is
+** told, once. 1 once the time is up. */
+static int
+launch_wait(const char *name, int json, long long t0, long long end,
+            int *waited)
+{
+	if (!*waited && wall_ms() - t0 >= 2000)
+	{
+		*waited = 1;
+		json_phase(name, "preparing", json);
+		if (!json)
+			printf("%s: waiting for the first launch of a new claude "
+			       "binary\n", name);
+		fflush(stdout);
+	}
+	return wall_ms() >= end;
+}
+
+/* `exe --version`, in its own process group, its first line's start into
+** buf; lk, the lock, is not the child's. Its wait status, -1 when it could
+** not be started, -2 when killed at `end`. */
+static int
+launch_run(char *exe, const char *mpath, const char *mcwd, int lk,
+           const char *name, int json, long long t0, long long end,
+           int *waited, char *buf, size_t bufsz)
+{
+	char junk[256];
+	size_t got = 0;
+	struct pollfd pfd;
+	int fd[2], status = 0, k;
+	pid_t pid, w = 0;
+	ssize_t r;
+
+	buf[0] = '\0';
+	if (pipe(fd) < 0)
+		return -1;
+	if ((pid = fork()) < 0)
 	{
 		close(fd[0]);
 		close(fd[1]);
@@ -11939,6 +12068,13 @@ claude_installed(const char *tok, const char *mpath, const char *mcwd,
 		char *av[] = { exe, "--version", NULL };
 		int nul = open("/dev/null", O_RDWR);
 
+		/* not left to O_CLOEXEC: the exec itself may be held */
+		if (lk >= 0)
+			close(lk);
+		setpgid(0, 0);
+		/* a killed dch leaves nobody else to end it */
+		signal(SIGALRM, SIG_DFL);
+		alarm((unsigned)((end - t0) / 1000) + 2);
 		dup2(fd[1], 1);
 		if (nul >= 0)
 		{
@@ -11953,40 +12089,128 @@ claude_installed(const char *tok, const char *mpath, const char *mcwd,
 		execv(exe, av);
 		_exit(127);
 	}
+	setpgid(pid, pid);
 	close(fd[1]);
-	/* ponytail: a 10 s cap; a --version that hangs is not one to trust */
-	end = wall_ms() + 10000;
+	fcntl(fd[0], F_SETFL, O_NONBLOCK);
 	pfd.fd = fd[0];
 	pfd.events = POLLIN;
-	while (got < sizeof buf - 1 && wall_ms() < end &&
-	       poll(&pfd, 1, 200) >= 0)
+	for (;;)
 	{
-		ssize_t r;
-
-		if (!(pfd.revents & (POLLIN | POLLHUP)))
-			continue;
-		r = read(fd[0], buf + got, sizeof buf - 1 - got);
-		if (r <= 0)
+		/* asked first, so what it wrote before its exit is read below */
+		w = waitpid(pid, &status, WNOHANG);
+		while ((r = got < bufsz - 1 ? read(fd[0], buf + got, bufsz - 1 - got)
+		                            : read(fd[0], junk, sizeof junk)) > 0)
+			if (got < bufsz - 1)
+				got += (size_t)r;
+		if (w != 0 && !(w < 0 && errno == EINTR))
 			break;
-		got += (size_t)r;
+		if (launch_wait(name, json, t0, end, waited))
+		{
+			kill(-pid, SIGKILL);
+			/* a launch the OS holds may not die at once: not waited for */
+			for (k = 0; k < 100 && waitpid(pid, &status, WNOHANG) == 0; k++)
+				poll(NULL, 0, 20);
+			close(fd[0]);
+			return -2;
+		}
+		/* at its end of file only the exit is left to wait for */
+		poll(&pfd, r == 0 ? 0 : 1, r == 0 ? 20 : 100);
 	}
 	close(fd[0]);
-	while (waitpid(pid, &status, WNOHANG) == 0)
-	{
-		if (wall_ms() >= end)
-		{
-			kill(pid, SIGKILL);
-			waitpid(pid, &status, 0);
-			return -1;
-		}
-		poll(NULL, 0, 20);
-	}
 	buf[got] = '\0';
+	return w == pid ? status : -1;
+}
+
+/* The version of the claude binary the relaunch will run: the token itself
+** when it has a '/' (relative to the session's cwd), else the first match on
+** the MASTER's PATH, which is the env the respawned argv gets.
+** After it that binary has run once on this machine (#921): macOS endpoint
+** security can hold a new binary's first exec for minutes, before main(),
+** so that launch is this `claude --version`, the old claude running on
+** untouched. One at a time machine-wide (a flock beside the record); the
+** others wait, then read the record. Recorded, by path and stat, only when
+** the resolved path names the version (.../versions/2.1.355, a Caskroom or
+** mise dir): a wrapper or shim stays the same file while the claude behind
+** it changes, so that one is asked each time.
+** 0; -1 no version to be had; -2 the launch failed or outlasted
+** DCH_AGENT_LAUNCH_MS, why says which. *waited, 0 at first: set, and said,
+** once it takes over 2 s. */
+static int
+claude_installed(const char *tok, const char *mpath, const char *mcwd,
+                 char *out, size_t outsz, const char *name, int json,
+                 int *waited, char *why, size_t whysz)
+{
+	static char late[PATH_MAX + 128];	/* this run's one that timed out */
+	char exe[2048], real[PATH_MAX], dir[PATH_MAX], file[PATH_MAX + 32];
+	char lock[PATH_MAX + 40], key[128], key2[128], buf[256], *sp;
+	char id[PATH_MAX + 128];
+	long lim = env_ms("DCH_AGENT_LAUNCH_MS", 600000);
+	long long t0 = wall_ms(), end = t0 + lim;
+	int st, lk = -1, up;
+
+	exe[0] = file[0] = '\0';
+	if (strchr(tok, '/'))
+		snprintf(exe, sizeof exe, "%s%s%s", tok[0] == '/' ? "" : mcwd,
+		         tok[0] == '/' ? "" : "/", tok);
+	else
+		path_lookup(tok, mpath, mcwd, exe, sizeof exe);
+	if (!exe[0] || !realpath(exe, real) || launch_key(real, key, sizeof key))
+		return -1;
+	/* the state dir, above sessions/; without it no record and no lock */
+	if (dch_history_dir(dir, sizeof dir, NULL, 1) == 0 &&
+	    (sp = strrchr(dir, '/')))
+	{
+		*sp = '\0';
+		if (dch_dir_private(dir) == 0)
+		{
+			snprintf(file, sizeof file, "%s/claude-launched", dir);
+			snprintf(lock, sizeof lock, "%s.lock", file);
+			if (launch_known(file, key, real, out, outsz))
+				return 0;
+			lk = open(lock, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+		}
+	}
+	/* the next sessions of an --all do not wait the limit out again */
+	snprintf(id, sizeof id, "%s%s", key, real);
+	up = strcmp(late, id) == 0;
+	while (!up && lk >= 0 && flock(lk, LOCK_EX | LOCK_NB) != 0 &&
+	       (errno == EWOULDBLOCK || errno == EINTR))
+		if (!(up = launch_wait(name, json, t0, end, waited)))
+			poll(NULL, 0, 100);
+	if (!up && lk >= 0 && launch_known(file, key, real, out, outsz))
+	{
+		close(lk);
+		return 0;
+	}
+	st = up ? -2 : launch_run(exe, mpath, mcwd, lk, name, json, t0, end,
+	                          waited, buf, sizeof buf);
 	/* "2.1.299 (Claude Code)" */
-	sp = buf + strspn(buf, " \t\r\n");
-	sp[strcspn(sp, " \t\r\n")] = '\0';
-	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
-	    !isdigit((unsigned char)sp[0]))
+	sp = buf;
+	if (st == 0)
+	{
+		sp += strspn(buf, " \t\r\n");
+		sp[strcspn(sp, " \t\r\n")] = '\0';
+		/* not one replaced while it ran */
+		if (isdigit((unsigned char)sp[0]) && lk >= 0 && strstr(real, sp) &&
+		    launch_key(real, key2, sizeof key2) == 0 && !strcmp(key, key2))
+			launch_record(file, key, real, sp);
+	}
+	if (lk >= 0)
+		close(lk);
+	if (st == -2)
+	{
+		snprintf(late, sizeof late, "%s", id);
+		snprintf(why, whysz, "did not finish within %lds", lim / 1000);
+		return -2;
+	}
+	if (st > 0)
+	{
+		snprintf(why, whysz, WIFSIGNALED(st) ? "died on signal %d"
+		         : "exited with status %d", WIFSIGNALED(st) ? WTERMSIG(st)
+		                                                    : WEXITSTATUS(st));
+		return -2;
+	}
+	if (st < 0 || !isdigit((unsigned char)sp[0]))
 		return -1;
 	snprintf(out, outsz, "%s", sp);
 	return 0;
@@ -12525,6 +12749,7 @@ ag_nodraw(struct agent *a, long pid, long step, const char *stuck)
 {
 	char why[400], p[1200];
 	long dw = env_ms("DCH_AGENT_DRAW_MS", AG_DRAW_MS) / 1000;
+	long long at;
 	int fd, refused = 0;
 
 	if (!a->hung && !stuck)
@@ -12533,7 +12758,7 @@ ag_nodraw(struct agent *a, long pid, long step, const char *stuck)
 
 		/* it drew while the hold was armed: never kill a process that
 		** has anything on screen (a trust prompt, say) */
-		if (held && relaunch_read(a->path, NULL, 0) != RL_DRAWING)
+		if (held && relaunch_file(a->path, NULL, 0, &at) != RL_DRAWING)
 		{
 			respawn_req(a->path, 'c', NULL, 0);
 			return 0;
@@ -12593,7 +12818,7 @@ static int
 ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 {
 	long step = env_ms("DCH_AGENT_STEP_MS", 60000);
-	long long now = wall_ms();
+	long long now = wall_ms(), at;
 	char step_s[32];
 	struct crec r;
 	int g, ready, idle, busy;
@@ -12689,7 +12914,7 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 		/* #919: the relaunched claude drew nothing (its master's draw
 		** watch): kill it and relaunch once, or give up as needs-you */
 		if ((now >= a->draw_by || now >= a->deadline) && ci.pid > 0 &&
-		    relaunch_read(a->path, NULL, 0) == RL_DRAWING)
+		    relaunch_file(a->path, NULL, 0, &at) == RL_DRAWING)
 		{
 			long pid = ci.pid;
 
@@ -12942,7 +13167,7 @@ restart_agents(int force, const char *only, int json)
 	const char *pmsg = getenv("DCH_PAUSE_MSG"), *rmsg = getenv("DCH_RESUME_MSG");
 	const char *self = getenv("DCH_SESSION");
 	char selfb[256], onlyb[256], want[64] = "";
-	int na = 0, k, fails, said = 0;
+	int na = 0, k, fails, said = 0, again = -1, unready = 0;
 
 	if (!pmsg || !*pmsg)
 		pmsg = ag_pause_msg;
@@ -12986,6 +13211,14 @@ restart_agents(int force, const char *only, int json)
 			           json);
 			said++;
 			continue;
+		}
+		if (st != 0 && again == k)
+		{
+			stop_print(a->name, "failed", "claude_exited", "the session "
+			           "ended while its new claude binary was launched for "
+			           "the first time; nothing typed", "", "", json);
+			unready++;
+			said++;
 		}
 		if (st != 0)
 			continue;	/* dead socket: nothing to restart */
@@ -13067,10 +13300,43 @@ restart_agents(int force, const char *only, int json)
 		         strcmp(mcwd, jcwd) != 0)
 			skip = "claude's cwd is not the session's launch cwd",
 			code = "cwd_mismatch";
-		else if (claude_installed(a->argv[a->tok], mpath, mcwd, a->want,
-		                          sizeof a->want) < 0)
-			skip = "cannot run `claude --version` as the session "
-			       "would (its PATH and cwd)", code = "version_unknown";
+		else
+		{
+			char why[80];
+			int waited = again == k;	/* told already */
+			int v = claude_installed(a->argv[a->tok], mpath, mcwd,
+			                         a->want, sizeof a->want,
+			                         a->name, json, &waited, why,
+			                         sizeof why);
+
+			/* minutes may have passed: the session is looked at again,
+			** once, before anything is typed into it */
+			if (waited && v == 0 && again != k)
+			{
+				again = k--;
+				said--;
+				cmd_info_free(&a->ci);
+				continue;
+			}
+			if (v == -2)
+			{
+				char d[300];
+
+				snprintf(d, sizeof d, "the new claude binary is not ready: "
+				         "its first `claude --version` %s; nothing typed, "
+				         "claude %s keeps running", why, r.ver);
+				stop_ag = "claude";
+				stop_print(a->name, "failed", "binary_not_ready", d, "",
+				           "", json);
+				stop_ag = NULL;
+				unready++;
+				cmd_info_free(&a->ci);
+				continue;
+			}
+			if (v < 0)
+				skip = "cannot run `claude --version` as the session "
+				       "would (its PATH and cwd)", code = "version_unknown";
+		}
 		stop_ag = cx > 0 ? "codex" : "claude";
 		if (skip)
 		{
@@ -13134,7 +13400,7 @@ restart_agents(int force, const char *only, int json)
 	for (k = 0; k < na; k++)
 		cmd_info_free(&ag[k].ci);
 	free(ag);
-	return fails;
+	return fails + unready;
 }
 
 /* Pause every agent in ag[0..na), then wait on them all at once: one slow
@@ -27640,7 +27906,7 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		fputs("null", stdout);
 	{
 		/* #919: "relaunching" until a relaunched agent draws,
-		** "never_drew" once its restart gave up (state blocked) */
+		** "never_drew" once its restart gave up or is gone (state blocked) */
 		char rsp[1100];
 		int rl;
 

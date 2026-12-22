@@ -595,6 +595,7 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
     pyrun "--restart --include-agents: stalled master to self-restart" agent_restart_more_test.py
     pyrun "--restart: a relaunch that never draws is retried once (#919)" restart_nodraw_test.py
     pyrun "trust and model-switch prompts read blocked, nothing typed (#920)" restart_ask_test.py
+    pyrun "--restart launches a new claude binary once before it types (#921)" restart_launch_test.py
     pyrun "--history/--revive bring dead sessions back" revive_test.py
     pyrun "--history/--revive, prune to --json" revive_more_test.py
     pyrun "--revive never starts two claudes on one id" revive_sid_test.py

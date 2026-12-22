@@ -3114,7 +3114,9 @@ per session from the master pass
 then
 .RI { name ", " phase }
 lines
-.RB ( pausing ", " exiting ", " relaunching ", " resuming )
+.RB ( preparing ,
+the first launch of a new claude binary when it takes over 2 s;
+.BR pausing ", " exiting ", " relaunching ", " resuming )
 and one
 .RI { name ", " result ", " reason ", " detail ", " session_id }
 per session from the agent step; no summary lines. The shapes and reason
@@ -4961,6 +4963,15 @@ How long an agent may take to pause (default 600000), for
 .B \-\-include\-agents
 and
 .BR \-\-stop .
+.TP
+.B DCH_AGENT_LAUNCH_MS
+How long the first launch of a new claude binary
+.RB ( "claude \-\-version" ,
+run by
+.B \-\-include\-agents
+before anything is typed) may take (default 600000). Past it, or when it
+fails, the session is left as it is, reported
+.BR binary_not_ready .
 .TP
 .B DCH_AGENT_SETTLE_MS
 How long an agent must stay ready before

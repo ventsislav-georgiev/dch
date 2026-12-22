@@ -584,7 +584,9 @@ error (`--history` and `--agent-list` take their own).
 - **Phase** — `{"name","phase"}` as a session reaches each step:
   `--stop` `pausing`, `exiting` (Claude as the command only), `ending`;
   `--restart --include-agents`
-  `pausing`, `exiting`, `relaunching`, `resuming`; `--revive` `starting`,
+  `preparing` (only when the first launch of a new claude binary takes over
+  2 s: nothing is typed yet), `pausing`, `exiting`, `relaunching`,
+  `resuming`; `--revive` `starting`,
   `resuming` (only with the mirror and without `--no-message`: otherwise no
   resume message is typed).
 - **Result** — one per session, after its phases:
@@ -627,7 +629,7 @@ error (`--history` and `--agent-list` take their own).
 | `newer` | restart | The session's master runs a newer dch than this one; `--restart` does not move it down (`--all`: `skipped`, `<n>`: `failed`) unless `-f`. |
 | `respawn_pending` | stop, restart | A `--respawn` is armed or held. |
 | `not_idle` | stop, restart, revive | Claude did not go idle in time. |
-| `claude_exited` | stop, restart | Claude exited while pausing. |
+| `claude_exited` | stop, restart | Claude exited while pausing, or the session ended during `preparing`. |
 | `exit_failed` | stop, restart | `/exit` could not be typed or did not end Claude, or Claude crashed on it. |
 | `codex_exited` | stop, restart | Codex exited while pausing. |
 | `codex_daemon` | stop, restart | A Codex attached to its daemon (no `--no-daemon`) or started with `--remote`: `/quit` would leave its turn running, so it is left alone, nothing typed (`skipped`). |
@@ -644,6 +646,7 @@ error (`--history` and `--agent-list` take their own).
 | `in_shell` | restart | Claude was typed into the session's shell, not run as its command: `/exit` would hand the shell back to run whatever followed `claude` on its line. |
 | `cwd_mismatch` | restart | Claude's cwd is not the session's launch cwd. |
 | `version_unknown` | restart | `claude --version` could not be run as the relaunch would. |
+| `binary_not_ready` | restart | `failed`: the first launch of the claude binary the relaunch would run (`claude --version`) failed, or did not finish within `DCH_AGENT_LAUNCH_MS`. Nothing typed, the old Claude keeps running. |
 | `cwd_unknown` | restart | A Codex's cwd (the relaunch's `-C`) cannot be read. |
 | `relaunch_failed` | restart, revive | The relaunch was refused, could not be typed, or Claude never showed its composer. |
 | `not_updated` | restart | Relaunched and resumed, but still on the old version. |
@@ -812,7 +815,7 @@ Resolution order, per query:
 2. A **detected** `blocked` beats any reported state except `done`: a live permission prompt on screen is ground truth, and this also rescues sessions whose harness hook died mid-turn and left a stale `working` behind.
 3. Otherwise the reported state; else, for a Claude Code in the terminal's foreground with a record that has a `status` (2.1.332 has it), that status; else, for a Codex, its rollout's last turn event; else the detected state (with a Claude Code in the terminal's foreground, or one whose process groups cannot be read, its prompt box reads `idle`; with several Claudes under one shell, any one in front counts, and only a single one uses its record; a suspended Claude's last frame left above the shell does not count, #809, #813); else the output heuristic.
 
-`--ls-json` names the step in `state_source` (`report`, `claude`, `codex`, `screen`, `output`) and adds `state_reason` (see `--ls-json`). Limits: a Claude Code whose record has no `status` (older versions), a Claude in the background (Ctrl-Z) or two Claudes under one session fall back to the screen, then the output heuristic. A Codex with no mapped thread (see `--xray`), no plain `.jsonl` rollout, or no turn event in the rollout's last 256 KB (a tool output line longer than that) falls back to the screen rules, then the output heuristic. Codex never writes an approval request into its rollout, so a Codex's `blocked` is the screen's (step 2). A thread whose Codex died mid-turn and was resumed has `task_started` last: it reads `working` until its next turn event. Since 1.243.0 (#808) the master mirrors the program's last OSC 0/2 window title to `<sock>.title`, and a Claude's or Codex's title spinner (herdr's rule) is a step (`state_source` `title`). 1.246.0 (#818): the file is written once per pty read and not for a spinner frame alone (leading or trailing), a title keeps only well-formed UTF-8, and `-k` removes `.title`, `.ver` and `.allowed` too. #919: a respawn clears the mirror, and each local `--ls-json` row has `relaunch`, right after `state_reason`: `"relaunching"` from a respawn until the new program puts a visible character on screen (the master keeps it in `<sock>.relaunch`), `"never_drew"` when `--restart` relaunched an agent that showed nothing for 60 s, killed and relaunched it once, and the retry showed nothing either, else `null`. A `never_drew` session is `blocked` with `state_source` `restart` and the reason in `state_reason`. A program that has drawn anything, a prompt say, is never killed for this.
+`--ls-json` names the step in `state_source` (`report`, `restart`, `claude`, `codex`, `screen`, `output`) and adds `state_reason` (see `--ls-json`). Limits: a Claude Code whose record has no `status` (older versions), a Claude in the background (Ctrl-Z) or two Claudes under one session fall back to the screen, then the output heuristic. A Codex with no mapped thread (see `--xray`), no plain `.jsonl` rollout, or no turn event in the rollout's last 256 KB (a tool output line longer than that) falls back to the screen rules, then the output heuristic. Codex never writes an approval request into its rollout, so a Codex's `blocked` is the screen's (step 2). A thread whose Codex died mid-turn and was resumed has `task_started` last: it reads `working` until its next turn event. Since 1.243.0 (#808) the master mirrors the program's last OSC 0/2 window title to `<sock>.title`, and a Claude's or Codex's title spinner (herdr's rule) is a step (`state_source` `title`). 1.246.0 (#818): the file is written once per pty read and not for a spinner frame alone (leading or trailing), a title keeps only well-formed UTF-8, and `-k` removes `.title`, `.ver` and `.allowed` too. #919: a respawn clears the mirror, and each local `--ls-json` row has `relaunch`, right after `state_reason`: `"relaunching"` from a respawn until the new program puts a visible character on screen (the master keeps it in `<sock>.relaunch`), `"never_drew"` when `--restart` relaunched an agent that showed nothing for 60 s, killed and relaunched it once, and the retry showed nothing either, else `null`. A `relaunching` session is `working` with `state_source` `restart` (a reported `done` and a prompt on screen go first). A `never_drew` session is `blocked` with `state_source` `restart` and the reason in `state_reason`. A relaunched claude older than two draw limits and a step limit (`DCH_AGENT_DRAW_MS`, `DCH_AGENT_STEP_MS`; 180 s) that still drew nothing reads `never_drew` too: the `dch --restart` that watched it is gone (its start time, epoch ms, is the second line of `<sock>.relaunch`). A program that has drawn anything, a prompt say, is never killed for this.
 
 Honest limits: detection reads the terminal body text, not window titles,
 so a harness that shows its busy indicator only in the title falls back to
@@ -3681,6 +3684,14 @@ session only. The step is opt-in: without `--include-agents`, `--restart`
    and its working directory the session's. The agent is *stale* when the
    record's version differs from what that `claude` (resolved on the master's
    `PATH`) reports for `--version`; `-f` restarts current agents too.
+   A claude binary not seen on this machine before is first launched once as
+   `claude --version`, before anything is typed: macOS endpoint security can
+   hold that launch for minutes, and the old Claude works on meanwhile. dch
+   says `waiting for the first launch of a new claude binary`; restarts running at
+   the same time share the one launch. A binary whose path names its version
+   (`…/versions/2.1.355`) is then recorded in
+   `~/.local/state/dch/claude-launched`; any other, a wrapper say, is asked on
+   every restart. Codex has no such step.
 2. **Pause.** Each stale agent gets the pause message, typed only when its
    composer is on screen and empty — never over a draft, a queued message, a
    permission prompt or a dialog. Enter is pressed only once the text shows
@@ -3744,6 +3755,7 @@ and the session ends.
 | `DCH_PAUSE_MSG` | `pause all work, i need to restart you. …` | Text typed to pause an agent. |
 | `DCH_RESUME_MSG` | `resume all work. …` | Text typed after the relaunch. |
 | `DCH_AGENT_TIMEOUT_MS` | `600000` | How long an agent may take to pause. |
+| `DCH_AGENT_LAUNCH_MS` | `600000` | How long the first launch of a new claude binary may take before anything is typed. |
 | `DCH_AGENT_SETTLE_MS` | `3000` | How long it must stay ready before `/exit`. |
 | `DCH_AGENT_SHELL_MS` | `60000` | How long the record may read `shell` after the pause before the agent counts as idle. `/exit` then stops that shell. |
 | `DCH_AGENT_LAND_MS` | `30000` | How long dch waits for typed text to show in the composer before giving up without pressing Enter. The wait ends as soon as it shows; a just-resumed Claude under load can take seconds. |
