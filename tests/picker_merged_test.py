@@ -5,6 +5,7 @@ column and the digits right-aligned. Self-isolating (own XDG_RUNTIME_DIR).
 
 Run:  python3 tests/picker_merged_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import os, pty, re, select, shutil, struct, subprocess, sys, tempfile, time
 import fcntl, termios
 

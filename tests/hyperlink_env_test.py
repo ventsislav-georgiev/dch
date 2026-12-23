@@ -24,6 +24,7 @@ of a program a shell inside the session starts:
 
 Run:  python3 tests/hyperlink_env_test.py            (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import glob, json, os, re, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -194,7 +195,8 @@ def shipped_check():
     except OSError as e:
         print("skip Claude Code's shipped check (%s)" % e)
         return
-    if b"supportsHyperlink" not in data:
+    # 2.1.355 ships compiled: the names are there, the source is not
+    if b"supportsHyperlink" not in data or b"FORCE_HYPERLINK:" not in data:
         print("skip Claude Code's shipped check (not a bundle read here)")
         return
     lc = re.search(rb"\.LC_TERMINAL;if\(\w+&&(\w+)\.includes\(\w+\)\)"

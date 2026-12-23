@@ -15,6 +15,7 @@ is skipped/no_screen, nothing typed, exit 0.
 
 Run:  python3 tests/say_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, socket, stat, subprocess, sys, tempfile
 import threading, time
 

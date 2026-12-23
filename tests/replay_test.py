@@ -15,6 +15,7 @@ attaching client sees had to come from the master's mirror.
 Run:  python3 tests/replay_test.py            (uses ./dch)
       DCH=/path/to/dch python3 tests/replay_test.py
 """
+import isolate  # noqa: F401  first (#930)
 import os, sys, pty, signal, select, time, errno, tempfile, socket, struct, shutil, subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))

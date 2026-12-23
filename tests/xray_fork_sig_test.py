@@ -22,6 +22,7 @@ shell has no refs without the mirror).
 
 Run:  python3 tests/xray_fork_sig_test.py      (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, pty, select, shutil, signal, subprocess, sys, tempfile
 import termios, time
 

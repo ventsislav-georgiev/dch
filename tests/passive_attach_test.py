@@ -20,6 +20,7 @@ Self-isolating (own XDG_RUNTIME_DIR).
 
 Run:  python3 tests/passive_attach_test.py          (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import os, sys, json, time, fcntl, struct, termios, socket
 import shutil, signal, tempfile, threading, subprocess
 

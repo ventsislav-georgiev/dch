@@ -5,6 +5,7 @@ for run time; that file runs 6, the chord itself, and lists what both cover).
 
 Run:  python3 tests/xray_remote_chord_more_test.py      (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

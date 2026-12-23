@@ -353,6 +353,9 @@ const struct dch_conf config_keys[] = {
 	/* #507: #N, o/r#N and issue/pull URLs resolved by gh (read-only) */
 	{ "xray_github", 1, "true", NULL,
 	  "X-ray looks up GitHub issues and pull requests with gh" },
+	/* #928: --restart --include-agents, counted over all dch processes */
+	{ "restart_agents_max", 0, "3", NULL,
+	  "Agents relaunched at the same time, at most; 0: no limit" },
 };
 _Static_assert(sizeof config_keys / sizeof *config_keys == NCONF,
                "picker.h's NCONF counts config_keys");
@@ -5408,6 +5411,38 @@ ask_on_screen(const char *path)
 	else
 		return NULL;
 	return b;
+}
+
+/* #932: a relaunched claude can draw the old conversation first, whose end
+** may quote a prompt, and its composer a moment later: one read does not
+** make a prompt. Zeroed at first; one per session waited for. */
+#define ASK_STAND_MS 1000
+struct ask_seen
+{
+	long long at;		/* when ask was first read, 0 none */
+	char ask[sizeof scr_ask + 80];
+};
+
+/* Read the screen at path. 0: no prompt; 1: one that may still go, so type
+** nothing and read again; 2: s->ask, the same on every read for
+** ASK_STAND_MS, or on the last one before deadline. */
+static int
+ask_stands(struct ask_seen *s, const char *path, long long deadline)
+{
+	const char *ask = ask_on_screen(path);
+	long long now = wall_ms();
+
+	if (!ask)
+	{
+		s->at = 0;
+		return 0;
+	}
+	if (!s->at || strcmp(s->ask, ask) != 0)
+	{
+		s->at = now;
+		snprintf(s->ask, sizeof s->ask, "%s", ask);
+	}
+	return now - s->at >= ASK_STAND_MS || now >= deadline ? 2 : 1;
 }
 #endif
 
@@ -11432,6 +11467,7 @@ struct agent
 	long cpid;
 	char ver[64], want[64], sid[64], id[64], note[480], why[120];
 	enum { AG_WAIT, AG_EXIT, AG_START, AG_DONE } step;
+	int slot, queued;	/* #928: its slot's fd, -1 none; told it waits */
 	long long t_sent, ok_since, deadline;
 	/* --stop: no relaunch; the session ends instead */
 	int stop, json;
@@ -11450,6 +11486,7 @@ struct agent
 	** one killed for drawing nothing (its one retry), 0 none */
 	long long draw_by;
 	long hung;
+	struct ask_seen ask;	/* #932: the prompt its new claude shows */
 };
 #define AG_WHO(a)  ((a)->codex ? "codex" : "claude")
 #define AG_QUIT(a) ((a)->codex ? "/quit" : "/exit")
@@ -12344,6 +12381,18 @@ launch_run(char *exe, const char *mpath, const char *mcwd, int lk,
 	return w == pid ? status : -1;
 }
 
+/* The state dir, above sessions/, made when missing: 0, -1 not usable. */
+static int
+state_dir(char *dir, size_t cap)
+{
+	char *s;
+
+	if (dch_history_dir(dir, cap, NULL, 1) < 0 || !(s = strrchr(dir, '/')))
+		return -1;
+	*s = '\0';
+	return dch_dir_private(dir);
+}
+
 /* The version of the claude binary the relaunch will run: the token itself
 ** when it has a '/' (relative to the session's cwd), else the first match on
 ** the MASTER's PATH, which is the env the respawned argv gets.
@@ -12379,21 +12428,16 @@ claude_installed(const char *tok, const char *mpath, const char *mcwd,
 		path_lookup(tok, mpath, mcwd, exe, sizeof exe);
 	if (!exe[0] || !realpath(exe, real) || launch_key(real, key, sizeof key))
 		return -1;
-	/* the state dir, above sessions/; without it no record and no lock */
-	if (dch_history_dir(dir, sizeof dir, NULL, 1) == 0 &&
-	    (sp = strrchr(dir, '/')))
+	/* without the state dir no record and no lock */
+	if (state_dir(dir, sizeof dir) == 0)
 	{
-		*sp = '\0';
-		if (dch_dir_private(dir) == 0)
-		{
-			snprintf(file, sizeof file, "%s/claude-launched", dir);
-			/* hashed: a path is too long for a file name */
-			snprintf(lock, sizeof lock, "%s.%016llx.lock", file,
-			         xr_fnv(1469598103934665603ULL, real));
-			if (launch_known(file, key, real, out, outsz))
-				return 0;
-			lk = open(lock, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-		}
+		snprintf(file, sizeof file, "%s/claude-launched", dir);
+		/* hashed: a path is too long for a file name */
+		snprintf(lock, sizeof lock, "%s.%016llx.lock", file,
+		         xr_fnv(1469598103934665603ULL, real));
+		if (launch_known(file, key, real, out, outsz))
+			return 0;
+		lk = open(lock, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
 	}
 	/* the next sessions of an --all do not wait the limit out again */
 	snprintf(id, sizeof id, "%s%s", key, real);
@@ -12477,6 +12521,65 @@ ag_codex_words(char *d, size_t cap)
 	snprintf(d, cap, "%s", out);
 }
 
+/* #928: at most restart_agents_max agents are between their /exit and the
+** relaunched one's first draw, machine-wide for this user: each holds a
+** flock on one of that many files, so a dead dch holds none. O_CLOEXEC and
+** xcmd's close loop keep them from memory_dir_command's child, the only one
+** forked meanwhile; the relaunch itself is the master's fork, not ours. */
+#define SLOTS_DEF 3
+#define SLOTS_MAX 64
+
+/* The limit: 0 is none, over SLOTS_MAX is that, no number the default. */
+static int
+slot_limit(void)
+{
+	char v[64], *e;
+	long n;
+
+	if (dch_config_get("restart_agents_max", v, sizeof v) <= 0 ||
+	    !isdigit((unsigned char)v[0]) || (n = strtol(v, &e, 10), *e))
+		return SLOTS_DEF;
+	return n > SLOTS_MAX ? SLOTS_MAX : (int)n;
+}
+
+/* Has a its slot? Never waits: 0 when all are taken. No limit, or no usable
+** folder: yes, without one. */
+static int
+slot_get(struct agent *a)
+{
+	char dir[PATH_MAX], p[PATH_MAX + 32];
+	int n, fd, e;
+
+	if (a->stop || (n = slot_limit()) == 0 ||
+	    state_dir(dir, sizeof dir) < 0)
+		return 1;
+	while (n-- > 0)
+	{
+		snprintf(p, sizeof p, "%s/restart-slot.%d", dir, n);
+		if ((fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+		               0600)) < 0)
+			return 1;
+		if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+		{
+			a->slot = fd;
+			return 1;
+		}
+		e = errno;
+		close(fd);
+		if (e != EWOULDBLOCK && e != EINTR)
+			return 1;
+	}
+	return 0;
+}
+
+static void
+slot_free(struct agent *a)
+{
+	if (a->slot >= 0)
+		close(a->slot);
+	a->slot = -1;
+}
+
 /* One report line per agent; done = it reached a terminal state. */
 static DCH_PRINTF(3, 4) void
 ag_say(struct agent *a, int failed, const char *fmt, ...)
@@ -12510,6 +12613,7 @@ ag_say(struct agent *a, int failed, const char *fmt, ...)
 	stop_ag = NULL;
 	json_mwarn = NULL;
 	a->step = AG_DONE;
+	slot_free(a);
 }
 
 /* Type the resume message. After /exit's prompt stopped background work
@@ -12603,12 +12707,12 @@ tail_lines(const unsigned char *t, size_t n, int want, char *out,
 ** quiet, -4 with the socket still there is a refused connect (a full
 ** listen backlog). Only a missing socket means the session ended. */
 static int
-ag_quiet(const struct agent *a, int st)
+ag_quiet(const char *path, int st)
 {
 	struct stat sb;
 
 	return st == -1 || st == -2 ||
-	       (st == -4 && (stat(a->path, &sb) == 0 || errno != ENOENT));
+	       (st == -4 && (stat(path, &sb) == 0 || errno != ENOENT));
 }
 
 /* Respawn the held session as claude --resume <id>. A master that did not
@@ -12648,7 +12752,7 @@ ag_relaunch(struct agent *a)
 	st = nv ? respawn_req(a->path, 'a', nv, nc) : -3;
 	free(nv);
 	free(m);
-	if (st == DCH_ST_OK || ag_quiet(a, st))
+	if (st == DCH_ST_OK || ag_quiet(a->path, st))
 	{
 		a->step = AG_START;
 		a->draw_by = wall_ms() + env_ms("DCH_AGENT_DRAW_MS", AG_DRAW_MS);
@@ -12713,7 +12817,7 @@ ag_exited(struct agent *a, const char *step_s)
 	int st;
 
 	st = cmd_query(a->path, &ci);
-	if (ag_quiet(a, st))
+	if (ag_quiet(a->path, st))
 	{
 		if (wall_ms() < a->deadline)
 			return 0;
@@ -12815,7 +12919,7 @@ stop_exited(struct agent *a, const char *step_s, const char *resume)
 		       "message %s", step_s, a->note, why, ag_resume(a, resume));
 		return 1;
 	}
-	if (!gone && ag_quiet(a, st))
+	if (!gone && ag_quiet(a->path, st))
 	{
 		if (wall_ms() < a->deadline)
 			return 0;
@@ -13050,8 +13154,7 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 	long long now = wall_ms(), at;
 	char step_s[32];
 	struct crec r;
-	int g, ready, idle, busy;
-	const char *ask;
+	int g, ready, idle, busy, settled, slot;
 
 	snprintf(step_s, sizeof step_s, "%lds", step / 1000);
 	ag_mode(a, 0);
@@ -13078,7 +13181,7 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 		struct cmd_info ci;
 		int st = cmd_query(a->path, &ci);
 
-		if (ag_quiet(a, st))
+		if (ag_quiet(a->path, st))
 		{
 			if (now < a->deadline)
 				return 0;
@@ -13151,14 +13254,19 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 			cmd_info_free(&ci);
 			return ag_nodraw(a, pid, step, NULL);
 		}
+		/* #928: it drew: the next restart may begin */
+		if (relaunch_file(a->path, NULL, 0, &at) != RL_DRAWING)
+			slot_free(a);
 		/* #920: a trust or model-switch prompt takes Enter and Esc as an
 		** answer (the trust one's default exits): stop, it is the human's */
-		if ((ask = ask_on_screen(a->path)))
+		if ((g = ask_stands(&a->ask, a->path, a->deadline)) != 0)
 		{
 			cmd_info_free(&ci);
+			if (g == 1)
+				return 0;
 			a->code = "prompt";
 			ag_say(a, 1, "relaunched with --resume %s, but %s; nothing "
-			       "typed, resume message not typed", a->id, ask);
+			       "typed, resume message not typed", a->id, a->ask.ask);
 			return 1;
 		}
 		g = CG_UNKNOWN;
@@ -13215,6 +13323,9 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 	}
 
 	/* AG_WAIT: is the pause consumed and the agent idle, for a while? */
+	/* #928: its slot first, so what is checked below holds at the /exit */
+	settled = a->ok_since && now - a->ok_since >= settle;
+	slot = settled && slot_get(a);
 	if (a->codex ? kill((pid_t)a->cpid, 0) < 0
 	             : claude_find(a->cpid, 0, &r) == 0 || r.pid != a->cpid)
 	{
@@ -13259,10 +13370,27 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 	else
 		snprintf(a->why, sizeof a->why, "idle, settling");
 	if (!ready)
+	{
 		a->ok_since = 0;
+		slot_free(a);
+	}
 	else if (!a->ok_since)
 		a->ok_since = now;
-	if (ready && now - a->ok_since >= settle)
+	if (ready && settled && !slot)
+	{
+		/* not the agent's fault: its time limit starts over */
+		a->deadline = now + tmo;
+		if (a->queued++ == 0)
+		{
+			json_phase(a->name, "queued", a->json);
+			if (!a->json)
+				printf("%s: paused, waiting for other agent restarts to "
+				       "finish\n", a->name);
+			fflush(stdout);
+		}
+		return 0;
+	}
+	if (ready && settled)
 	{
 		const char *why;
 		char cxh[1200], cxt[64];
@@ -13643,7 +13771,7 @@ ag_changed(struct agent *a)
 	const char *pre = a->stop || a->json ? "" : "skipped — ";
 	int st = cmd_query(a->path, &ci), ran, same;
 
-	if (ag_quiet(a, st))
+	if (ag_quiet(a->path, st))
 		return 0;
 	if (st != 0)
 	{
@@ -13702,6 +13830,7 @@ ag_run(struct agent *ag, int na, const char *pmsg, const char *rmsg)
 		const char *ask;
 
 		a->rmsg = rmsg;
+		a->slot = -1;
 		ag_mode(a, 1);	/* the pause message: Tab into a Codex */
 		g = ag_sig ? CG_UNKNOWN : claude_gate(a->path);
 
@@ -18532,7 +18661,7 @@ static const char *
 revive_message(struct hrec *r, const char *msg, const char **code)
 {
 	static char why[400];
-	const char *ask;
+	struct ask_seen ask = {0};
 	char path[1100];
 	struct cmd_info ci;
 	struct crec c;
@@ -18541,24 +18670,32 @@ revive_message(struct hrec *r, const char *msg, const char **code)
 	session_sock_path(r->as, path, sizeof path);
 	for (;;)
 	{
-		int ok;
+		int st, ok, up;
 
 		if (ty_sig)
 		{
 			*code = say_code[SAY_INTERRUPTED];
 			return say_why[SAY_INTERRUPTED];
 		}
-		ok = cmd_query(path, &ci) == 0;
+		st = cmd_query(path, &ci);
+		ok = st == 0;
+		/* XI131: gone, so do not hold up the others of --all */
+		if (!ok && !ag_quiet(path, st))
+		{
+			*code = "claude_exited";
+			return "it exited and the session ended";
+		}
 
 		/* #923: a startup prompt is the human's, as for a restart */
-		if (ok && (ask = ask_on_screen(path)))
+		up = ok ? ask_stands(&ask, path, r->deadline) : 0;
+		if (up == 2)
 		{
 			cmd_info_free(&ci);
-			snprintf(why, sizeof why, "%s; nothing typed", ask);
+			snprintf(why, sizeof why, "%s; nothing typed", ask.ask);
 			*code = cg_code[CG_DIALOG];
 			return why;
 		}
-		if (ok && ci.pid > 0 && claude_find(ci.pid, 1, &c) > 0 &&
+		if (ok && !up && ci.pid > 0 && claude_find(ci.pid, 1, &c) > 0 &&
 		    strcmp(c.status, "idle") == 0 &&
 		    (g = claude_gate(path)) == CG_EMPTY)
 		{

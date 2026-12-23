@@ -28,6 +28,7 @@ passes through. Each view runs on a pty this test owns.
 
 Run:  python3 tests/xray_claudes_test.py      (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import fcntl, json, os, pty, re, select, shutil, signal, struct, subprocess
 import sys, tempfile, termios, time
 

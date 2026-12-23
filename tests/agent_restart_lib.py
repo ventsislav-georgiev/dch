@@ -24,6 +24,7 @@ session runs claude and the flag is given.
 
 Run:  python3 tests/agent_restart_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, signal, socket, stat, subprocess, sys, tempfile
 import threading, time, traceback
 

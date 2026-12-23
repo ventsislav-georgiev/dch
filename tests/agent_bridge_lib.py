@@ -1,5 +1,6 @@
 """Native-agent bridge regression. Run with DCH=/path/to/dch python3 this-file."""
 
+import isolate  # noqa: F401  first (#930)
 import hashlib
 import json
 import os

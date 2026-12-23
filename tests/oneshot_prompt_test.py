@@ -14,6 +14,7 @@ state dir all temporary.
 
 Run:  python3 tests/oneshot_prompt_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, stat, subprocess, sys, tempfile, time, traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))

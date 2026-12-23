@@ -34,6 +34,7 @@ still stop.
 
 Run:  python3 tests/stop_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, signal, socket, stat, subprocess, sys, tempfile
 import threading, time, traceback
 

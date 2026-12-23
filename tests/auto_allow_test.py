@@ -27,6 +27,7 @@ passes on a dch without auto-allow. On dch-lite (no terminal mirror):
 
 Run:  python3 tests/auto_allow_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, stat, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -189,7 +190,7 @@ def main():
                "define_command = ",
                "questions_command = ", "answer_command = ",
                "questions_watch = ",
-               "xray_github = true"])
+               "xray_github = true", "restart_agents_max = 3"])
         r = run("--config", "auto_allow")
         check("--config <key> unset: exit 1, nothing printed, no error",
               r.returncode == 1 and r.stdout == r.stderr == "")

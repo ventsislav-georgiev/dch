@@ -15,6 +15,7 @@ the mirror one (the same on a lite build).
 
 Run:  python3 tests/mode_split_test.py            (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import binascii, os, sys, shutil, signal, subprocess, tempfile, time
 from kbd_altscreen_test import drain, detach, spawn
 

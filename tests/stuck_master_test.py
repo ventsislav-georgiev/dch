@@ -26,6 +26,7 @@ XDG_RUNTIME_DIR).
 
 Run:  python3 tests/stuck_master_test.py          (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import os, sys, json, glob, time, signal, socket, tempfile, subprocess
 import shutil, pty, re, struct, fcntl, termios
 from select import select as fdselect

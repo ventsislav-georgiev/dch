@@ -17,6 +17,7 @@ missing (#173).
 
 Run:  python3 tests/xray_ring_test.py       (uses ./dch; run.sh isolates it)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, re, resource, shutil, socket, struct, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

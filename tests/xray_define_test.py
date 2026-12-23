@@ -29,6 +29,7 @@ PROJ-5 only mentioned), `dch --xray xv-cl --ref <ref> --json` and the card:
 
 Run:  python3 tests/xray_define_test.py      (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 from xray_view_lib import *  # noqa: F401,F403 (harness, fixtures, T)
 
 CONFIG = ENV["DCH_CONFIG"]

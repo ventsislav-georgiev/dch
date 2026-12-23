@@ -25,6 +25,7 @@ is no gate to stop: skipped.
 
 Run:  python3 tests/verb_signal_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, select, shutil, signal, stat, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

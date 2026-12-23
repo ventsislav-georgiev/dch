@@ -12,6 +12,7 @@ On dch-lite: --run into the fake keeps the burst, exit 0.
 
 Run:  python3 tests/run_agent_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, stat, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

@@ -10,6 +10,7 @@ writes
 <-x master pid> <-x master 2 pid>"
 there and hangs until the watchdog ends it. Without: passes at once.
 """
+import isolate  # noqa: F401  first (#930)
 import os, signal, socket, struct, subprocess, sys, tempfile, time
 
 out = os.environ.get("DCH_WD_PIDS")

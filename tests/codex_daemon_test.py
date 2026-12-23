@@ -14,6 +14,7 @@ started it, so its shell snapshots look like that session's own.
 Run with DCH=/path/to/dch python3 this-file.
 """
 
+import isolate  # noqa: F401  first (#930)
 import json
 import os
 from pathlib import Path

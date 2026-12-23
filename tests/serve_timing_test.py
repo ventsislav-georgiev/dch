@@ -5,6 +5,7 @@ rule (#246).
 
 Run:  python3 tests/serve_timing_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import serve_lib as lib
 from serve_lib import *
 

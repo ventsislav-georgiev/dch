@@ -27,6 +27,7 @@ a losing master's own normal exit still cleans up as always.
 
 Run:  python3 tests/socket_heal_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import os, shutil, signal, stat, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

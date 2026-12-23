@@ -18,6 +18,7 @@ up, as on a 1.4 GB transcript.
 
 Run:  python3 tests/xray_follow_schedules_state_test.py   (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, sys
 
 from xray_cli_lib import *  # noqa: E402,F401,F403

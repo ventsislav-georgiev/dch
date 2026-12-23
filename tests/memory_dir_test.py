@@ -15,6 +15,7 @@ HOME, the runtime dir, the state dir and the config all temporary.
 
 Run:  python3 tests/memory_dir_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, stat, subprocess, sys, tempfile, time, traceback
 import uuid
 

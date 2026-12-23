@@ -23,6 +23,7 @@ the real one is attached too. Self-isolating (own XDG_RUNTIME_DIR).
 
 Run:  python3 tests/scrollback_test.py            (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import os, sys, time, json, fcntl, struct, termios, socket, select
 import shutil, signal, tempfile, threading, subprocess
 

@@ -15,6 +15,7 @@ Drives tests/fake_claude.py as `claude` (the "ask" and "ask_on" knobs), HOME and
 
 Run:  python3 tests/restart_ask_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, sys, time
 
 from agent_restart_lib import (DCH, TAG, run, until, ndjson, agent_finals,

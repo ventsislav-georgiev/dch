@@ -11,6 +11,7 @@ with DCH_ST_UNSUP get no keys, not 0s. Self-isolating (own XDG_RUNTIME_DIR).
 
 Run:  python3 tests/ls_json_size_test.py          (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import os, sys, json, time, fcntl, struct, termios, socket
 import shutil, signal, tempfile, threading, subprocess
 

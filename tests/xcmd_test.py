@@ -12,6 +12,7 @@ SIGTERM, env and cwd, no shell expansion of the config line, EINTR.
 
 Run:  python3 tests/xcmd_test.py        (CC from ./Makefile, else cc)
 """
+import isolate  # noqa: F401  first (#930)
 import glob, json, os, re, shutil, signal, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

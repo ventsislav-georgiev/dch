@@ -14,6 +14,12 @@ on a prompt, and a revived agent that never draws.
      relaunch "relaunching"), after the limits blocked and never_drew, and
      its usual state once it draws. A new session and a revived program that
      is no agent stay as they were.
+  F  #932: a relaunched claude that first draws the old conversation, which
+     ends in a quoted menu or trust prompt, and its composer 150 or 800 ms
+     later: --revive and --restart send the message. Quoted first, a prompt
+     of its own after: that one is reported.
+  G  --restart of several: the one at a prompt fails, the others have their
+     message. Several at a prompt are reported together.
 
 Nothing is typed onto any prompt, with `auto_allow = true` in the config.
 Drives tests/fake_claude.py as `claude`; HOME, the runtime and the state dir
@@ -21,7 +27,9 @@ are temporary. The codex row of E is in stop_codex_test.py.
 
 Run:  python3 tests/startup_prompt_test.py        (uses ./dch)
 """
-import json, os, shutil, stat, subprocess, sys, tempfile, time, traceback
+import isolate  # noqa: F401  first (#930)
+import json, os, shutil, signal, stat, subprocess, sys, tempfile, time
+import traceback
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -317,6 +325,162 @@ def main():
                   "(rc %d, %r)" % (n, r.returncode, st(s)),
                   "relaunch" in s and s["relaunch"] is None and
                   s.get("state_source") != "restart")
+            drop(n)
+
+        # --- F -----------------------------------------------------------
+        trust = ["Trust this folder?", "", "  \u276f No, exit",
+                 "    Yes, I trust this folder", "", "  " + HINTS]
+        quoted = {"menu": ["\u23fa It shows:"] + MENU,
+                  "trust": ["\u23fa It shows:"] + trust}
+
+        def relaunch(verb, n, **ctl):
+            """--revive of a planted n, or --restart of a live one, whose
+            new claude has the knobs ctl; its result line."""
+            if verb == "--revive":
+                plant(n)
+                setctl(n, **ctl)
+                return final(run("--revive", n, "--json"))
+            version("1.0.0")
+            spawn(n, "claude", **ctl)
+            until(lambda: "auto mode on" in screen(n), 15)
+            version("2.0.0")
+            return final(run("--restart", n, "--include-agents", "--json"))
+
+        def typed_new(n):
+            """What the relaunched claude was typed."""
+            pid = (events(n, "start") or [{}])[-1].get("pid")
+            return [e for e in events(n, "line", "key", "ask_key")
+                    if e.get("pid") == pid]
+
+        for verb in ("--revive", "--restart"):
+            for what, rows in quoted.items():
+                for ms in (800, 150):
+                    n = "f%s%s%d" % (verb[4:6], what, ms)
+                    f = relaunch(verb, n, first=[[ms, rows]], above=rows)
+                    check("F %s, %s quoted, the composer %d ms later: ok, "
+                          "one message (%r)" % (verb, what, ms, f),
+                          f.get("result") == "ok" and events(n, "first") and
+                          len(typed_new(n)) == 1)
+                    drop(n)
+            # it goes and comes back: its second starts again
+            n = "f%sback" % verb[4:6]
+            f = relaunch(verb, n, first=[[500, trust], [900, ["Loading"]],
+                                         [500, trust]])
+            check("F %s, a quoted prompt twice, then the composer: ok, one "
+                  "message (%r)" % (verb, f), f.get("result") == "ok" and
+                  len(typed_new(n)) == 1)
+            drop(n)
+            # two prompts: the first goes before it has stood long enough
+            n = "f%stwo" % verb[4:6]
+            f = relaunch(verb, n, first=[[600, trust]], ask="switch",
+                         ask_on="resume")
+            check("F %s, a trust prompt, then a model switch: that one is "
+                  "reported, nothing typed (%r)" % (verb, f),
+                  f.get("reason") == "prompt" and "Switch model?" in
+                  f.get("detail", "") and not typed_new(n))
+            drop(n)
+            # prompts that never stand long enough: the step limit still ends
+            # it, on the one then up
+            n = "f%sflip" % verb[4:6]
+            if verb == "--revive":
+                plant(n)
+                setctl(n, ask="folder")
+            else:
+                version("1.0.0")
+                spawn(n, "claude", ask="folder", ask_on="resume")
+                until(lambda: "auto mode on" in screen(n), 15)
+                version("2.0.0")
+            p = subprocess.Popen(
+                [DCH, verb, n, "--json"] + (
+                    ["--include-agents"] if verb == "--restart" else []),
+                stdout=subprocess.PIPE, text=True,
+                env=dict(os.environ, DCH_AGENT_STEP_MS="4000"))
+            until(lambda: len(events(n, "start")) == (
+                1 if verb == "--revive" else 2), 20)
+            t0, k = time.time(), 0
+            while p.poll() is None and time.time() - t0 < 10:
+                k += 1
+                setctl(n, ask=("folder", "repository")[k % 2],
+                       ask_on="resume")
+                time.sleep(0.4)
+            took = time.time() - t0
+            out = p.communicate(timeout=30)[0]
+            f = final(subprocess.CompletedProcess([], 0, out, ""))
+            check("F %s, prompts that keep changing: reported at the step "
+                  "limit (%.1fs), nothing typed (%r)" % (verb, took, f),
+                  2.5 < took < 8 and f.get("reason") == "prompt" and
+                  not typed_new(n))
+            drop(n)
+
+        # a claude that ends before its composer: said at once, not after
+        # the step limit
+        for what, ctl in (("silent", dict(draw_ms=60000)),
+                          ("at a prompt", dict(first=[[60000, trust]]))):
+            n = "fend%s" % what[:2]
+            plant(n)
+            setctl(n, **ctl)
+            p = subprocess.Popen([DCH, "--revive", n, "--json"],
+                                 stdout=subprocess.PIPE, text=True)
+            pid = (until(lambda: events(n, "start"), 20) or [{}])[-1].get(
+                "pid")
+            if what != "silent":
+                until(lambda: events(n, "first"), 10)
+            t0 = time.time()
+            if pid:
+                os.kill(pid, signal.SIGKILL)
+            out = p.communicate(timeout=90)[0]
+            took = time.time() - t0
+            f = final(subprocess.CompletedProcess([], 0, out, ""))
+            check("F --revive, a claude that ends %s: claude_exited at once "
+                  "(%.1fs, %r)" % (what, took, f), pid and took < 10 and
+                  f.get("result") == "failed" and
+                  f.get("reason") == "claude_exited" and
+                  "the session ended" in f.get("detail", ""))
+            drop(n)
+
+        # --- G -----------------------------------------------------------
+        version("1.0.0")
+        ns = ["g0", "g1", "g2"]
+        for n in ns:
+            spawn(n, "claude", **(dict(ask="folder", ask_on="resume")
+                                  if n == "g1" else {}))
+        for n in ns:
+            until(lambda: "auto mode on" in screen(n), 15)
+        version("2.0.0")
+        r = run("--restart", "--all", "--include-agents", "--json")
+        res = {}
+        for l in r.stdout.splitlines():
+            o = json.loads(l)
+            if "result" in o and "phase" not in o:
+                res[o.get("name")] = (o["result"], o.get("reason"))
+        check("G three restarted, one at a trust prompt: that one fails, the "
+              "others are ok (%r)" % res,
+              [res.get(n, ("",))[0] for n in ns] == ["ok", "failed", "ok"]
+              and res["g1"][1] == "prompt")
+        check("G ... nothing typed onto it, one message to each other",
+              [len(typed_new(n)) for n in ns] == [1, 0, 1])
+        for n in ns:
+            drop(n)
+        # each waits on its own clock: one after the other would be 3 s
+        version("1.0.0")
+        ns = ["h0", "h1", "h2", "h3"]
+        for n in ns:
+            spawn(n, "claude", ask="folder", ask_on="resume")
+        for n in ns:
+            until(lambda: "auto mode on" in screen(n), 15)
+        version("2.0.0")
+        p = subprocess.Popen([DCH, "--restart", "--all", "--include-agents",
+                              "--json"], stdout=subprocess.PIPE, text=True)
+        at = []
+        for l in p.stdout:
+            o = json.loads(l)
+            if o.get("reason") == "prompt" and "phase" not in o:
+                at.append(time.time())
+        p.wait(30)
+        check("G four at a prompt: reported together (%r s)" % [
+            round(t - at[0], 1) for t in at], len(at) == 4 and
+            at[-1] - at[0] < 2.5)
+        for n in ns:
             drop(n)
     except Exception:
         traceback.print_exc()

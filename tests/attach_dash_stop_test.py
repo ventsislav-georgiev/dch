@@ -28,6 +28,7 @@ Skipped, with the reason, where no dash exists.
 
 Run:  python3 tests/attach_dash_stop_test.py       (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import errno, fcntl, os, pty, select, shlex, shutil, signal, struct
 import subprocess, sys, tempfile, termios, time
 

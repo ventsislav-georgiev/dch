@@ -13,6 +13,7 @@ SIGWINCH. A second client attaching must produce a WINCH and zero KEYs.
 Run:  python3 tests/attach_test.py            (uses ./dch)
       DCH=/path/to/dch python3 tests/attach_test.py
 """
+import isolate  # noqa: F401  first (#930)
 import os, sys, pty, signal, select, time, errno
 
 HERE = os.path.dirname(os.path.abspath(__file__))

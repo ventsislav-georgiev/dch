@@ -41,6 +41,7 @@ rule of spec 4.3 (requests_checks), with a relay (Proxy) that hides
 
 Run:  python3 tests/remote_client_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import errno, json, os, re, select, shutil, signal, socket
 import struct, subprocess, sys, tempfile, threading, time
 from serve_lib import fake_ts

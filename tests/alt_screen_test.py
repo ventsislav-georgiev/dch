@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """The child, not dch, owns DEC alternate-screen mode 1049."""
+import isolate  # noqa: F401  first (#930)
 import errno, os, pty, select, signal, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

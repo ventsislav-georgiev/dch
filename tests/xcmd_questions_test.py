@@ -12,6 +12,7 @@ excludes (exit 2). Temp HOME, DCH_CONFIG, runtime dir.
 
 Run:  python3 tests/xcmd_questions_test.py        (uses ./dch; run.sh isolates)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))

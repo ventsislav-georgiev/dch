@@ -70,6 +70,7 @@ Covers:
 
 Run:  python3 tests/xray_remote_view_test.py      (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

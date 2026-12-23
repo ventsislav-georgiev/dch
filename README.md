@@ -586,7 +586,8 @@ error (`--history` and `--agent-list` take their own).
   `--stop` `pausing`, `exiting` (Claude as the command only), `ending`;
   `--restart --include-agents`
   `preparing` (only when the first launch of a new claude binary takes over
-  2 s: nothing is typed yet), `pausing`, `exiting`, `relaunching`,
+  2 s: nothing is typed yet), `pausing`, `queued` (once, only when the paused
+  agent waits for other agent restarts to finish), `exiting`, `relaunching`,
   `resuming`; `--revive` `starting`,
   `resuming` (only with the mirror and without `--no-message`: otherwise no
   resume message is typed).
@@ -630,7 +631,7 @@ error (`--history` and `--agent-list` take their own).
 | `newer` | restart | The session's master runs a newer dch than this one; `--restart` does not move it down (`--all`: `skipped`, `<n>`: `failed`) unless `-f`. |
 | `respawn_pending` | stop, restart | A `--respawn` is armed or held. |
 | `not_idle` | stop, restart, revive | Claude did not go idle in time. |
-| `claude_exited` | stop, restart | Claude exited while pausing, or its session ended before the pause message was typed. |
+| `claude_exited` | stop, restart, revive | Claude exited while pausing, or its session ended before the pause message (`--revive`: the resume message) was typed. |
 | `agent_changed` | stop, restart | The Claude or Codex that dch had checked was replaced by another one, or exited, before the pause message was typed. Nothing is typed into the new one. `--stop`: `failed`, as the session still runs; `--restart`: `skipped`. |
 | `exit_failed` | stop, restart | `/exit` could not be typed or did not end Claude, or Claude crashed on it. |
 | `codex_exited` | stop, restart | Codex exited while pausing, or its session ended before the pause message was typed. |
@@ -1026,6 +1027,7 @@ running sessions.
 | `answer_command` | a program and its arguments, run with no shell, the qid last and the answer on its stdin: records your answer to an open question (`--answer`). Its exit is the contract: 0 answered, 5 or 3 not open any more, 4 no such question, 2 refused the qid or text, any other failed (see [Answering](#answering-answer_command)). Your own config only; through `dch serve` the host's | empty |
 | `define_command` | a program and its arguments, run with no shell, the ref last: X-ray's definition of a ref no transcript defines (see [Your own definitions](#your-own-definitions-define_command)). Your own config only; through `dch serve` the host's | empty |
 | `xray_github` | `true`/`false`: X-ray looks up a `#N`, `owner/repo#N` or GitHub issue/pull URL with your `gh` (title and state; see [Refs](#refs)) | `true` |
+| `restart_agents_max` | how many agents `--restart --include-agents` relaunches at the same time, over all dch processes of yours on the machine (see [Restarting Claude Code agents](#restarting-claude-code-agents)); `0`: no limit, over `64` counts as `64`, not a number as `3` | `3` |
 
 ```sh
 dch --config                         # the path, then every known key's effective value
@@ -3717,6 +3719,19 @@ session only. The step is opt-in: without `--include-agents`, `--restart`
    record at `shell`, not `idle`. Claude Code can report `shell` for a shell
    the agent cannot see or stop, so once the record has read `shell` for
    `DCH_AGENT_SHELL_MS` after the pause, the agent counts as idle.
+
+   At most three agents, Claude or Codex, are relaunched at the same time on
+   one machine, counted over every `dch --restart` you run there
+   ([`restart_agents_max`](#config-file) changes that). An agent takes its turn
+   when it is ready, right before `/exit`. With no turn free it stays paused
+   and dch says `paused, waiting for other agent restarts to finish`; if it goes
+   busy again it is waited on again. This wait has no time limit and does not
+   count against `DCH_AGENT_TIMEOUT_MS`. The turn ends when the relaunched
+   Claude has drawn its first screen, or when the restart ended (a Codex: when
+   its restart ended). A turn is a lock on
+   `~/.local/state/dch/restart-slot.<n>`, so a dch that is killed gives it back.
+   Without a usable folder there is no limit. `--stop` and `--revive` are not
+   limited.
 4. **Restart.** dch arms a hold on the session, types `/exit`, and reads the
    session id from the last `claude --resume <id>` line Claude prints on exit.
    If `/exit` brings up Claude Code's "Background work is running" prompt,
@@ -3990,7 +4005,9 @@ ended and to re-read its ledger, re-arm its monitors and carry on
 nothing is typed into it, and the result is `ok` with `resume message not sent
 (--no-message)`). A Claude that asks something first (trust this folder, switch
 model, resume from a summary) is left at its prompt: the result is `failed`
-with reason `prompt`, at once, and nothing is typed. A Claude or Codex that has
+with reason `prompt` once the prompt has stood for a second (sooner it may be a
+quote in the old conversation, drawn before the composer), and nothing is
+typed. `--restart --include-agents` does the same. A Claude or Codex that has
 drawn nothing yet reads `working` in `--ls-json`, with `relaunch`
 `"relaunching"`. dch-lite revives and resumes but cannot see the
 composer, so it says the message was not sent. The caller's own Claude

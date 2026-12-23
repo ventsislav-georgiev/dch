@@ -27,6 +27,7 @@ how it is checked off Windows; CI runs it against dch.exe.
 
 Run:  python tests/windows_client_test.py      (DCH, else ./dch.exe or ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

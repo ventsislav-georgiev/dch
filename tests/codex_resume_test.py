@@ -16,6 +16,7 @@ Codex runs; HOME, the runtime and state dirs are temporary.
 
 Run:  python3 tests/codex_resume_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, re, shutil, signal, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

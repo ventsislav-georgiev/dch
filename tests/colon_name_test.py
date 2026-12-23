@@ -23,6 +23,7 @@ configs name hosts, so there is no discovery; PATH has no tailscale).
 
 Run:  python3 tests/colon_name_test.py            (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, pty, re, select, shutil, signal, subprocess, sys, tempfile
 import termios, time
 

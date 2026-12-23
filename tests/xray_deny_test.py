@@ -31,6 +31,7 @@ its subdir and a project under the HOME.
 
 Run:  python3 tests/xray_deny_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, re, shutil, signal, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

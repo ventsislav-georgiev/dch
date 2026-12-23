@@ -14,6 +14,7 @@ whole thing exactly once.
 
 Run:  python3 tests/restart_partial_test.py       (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import os, sys, socket, subprocess, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

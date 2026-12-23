@@ -3,6 +3,7 @@ remote_client_test.py (split for run time; that file holds the helpers).
 
 Run:  python3 tests/remote_client_more_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import sys
 from remote_client_test import main
 

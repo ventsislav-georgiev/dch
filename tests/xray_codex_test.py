@@ -27,6 +27,7 @@ masters running tests/fake_codex.c as `codex`, all under a temp HOME:
 
 Run:  python3 tests/xray_codex_test.py          (uses ./dch; run.sh isolates)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, re, shutil, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

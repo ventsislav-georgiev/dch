@@ -13,6 +13,7 @@ Covers the leftover-socket bug and the attach-first hot path:
 Run:  python3 tests/spawn_test.py            (uses ./dch)
       DCH=/path/to/dch python3 tests/spawn_test.py
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, sys, pty, subprocess, signal, select, time, errno, socket, tempfile, shutil
 
 HERE = os.path.dirname(os.path.abspath(__file__))

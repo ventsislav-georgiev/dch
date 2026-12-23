@@ -13,6 +13,7 @@ refuses us; a closed port is an unreachable one. Nothing else is dialled.
 Each view runs on a pty this test owns (pty.fork), so it needs no terminal
 mirror on the client.
 """
+import isolate  # noqa: F401  first (#930)
 import fcntl, json, os, pty, re, select, shutil, signal, socket, struct
 import subprocess, sys, tempfile, termios, threading, time
 

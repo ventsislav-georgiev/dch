@@ -17,6 +17,7 @@ takes fixed paths only.
 
 Run:  python3 tests/xray_resolve_test.py        (uses ./dch; run.sh isolates)
 """
+import isolate  # noqa: F401  first (#930)
 import fcntl, json, os, pty, re, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
