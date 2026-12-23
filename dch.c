@@ -355,7 +355,7 @@ const struct dch_conf config_keys[] = {
 	  "X-ray looks up GitHub issues and pull requests with gh" },
 	/* #928: --restart --include-agents, counted over all dch processes */
 	{ "restart_agents_max", 0, "3", NULL,
-	  "Agents restarted at the same time, at most; 0: no limit" },
+	  "Agents relaunched at the same time, at most; 0: no limit" },
 };
 _Static_assert(sizeof config_keys / sizeof *config_keys == NCONF,
                "picker.h's NCONF counts config_keys");
@@ -11466,7 +11466,7 @@ struct agent
 	char work[200];		/* what that prompt listed (exit_prompt) */
 	long cpid;
 	char ver[64], want[64], sid[64], id[64], note[480], why[120];
-	enum { AG_WAIT, AG_EXIT, AG_START, AG_DONE, AG_SLOT } step;
+	enum { AG_WAIT, AG_EXIT, AG_START, AG_DONE } step;
 	int slot, queued;	/* #928: its slot's fd, -1 none; told it waits */
 	long long t_sent, ok_since, deadline;
 	/* --stop: no relaunch; the session ends instead */
@@ -12521,6 +12521,65 @@ ag_codex_words(char *d, size_t cap)
 	snprintf(d, cap, "%s", out);
 }
 
+/* #928: at most restart_agents_max agents are between their /exit and the
+** relaunched one's first draw, machine-wide for this user: each holds a
+** flock on one of that many files, so a dead dch holds none. O_CLOEXEC and
+** xcmd's close loop keep them from memory_dir_command's child, the only one
+** forked meanwhile; the relaunch itself is the master's fork, not ours. */
+#define SLOTS_DEF 3
+#define SLOTS_MAX 64
+
+/* The limit: 0 is none, over SLOTS_MAX is that, no number the default. */
+static int
+slot_limit(void)
+{
+	char v[64], *e;
+	long n;
+
+	if (dch_config_get("restart_agents_max", v, sizeof v) <= 0 ||
+	    !isdigit((unsigned char)v[0]) || (n = strtol(v, &e, 10), *e))
+		return SLOTS_DEF;
+	return n > SLOTS_MAX ? SLOTS_MAX : (int)n;
+}
+
+/* Has a its slot? Never waits: 0 when all are taken. No limit, or no usable
+** folder: yes, without one. */
+static int
+slot_get(struct agent *a)
+{
+	char dir[PATH_MAX], p[PATH_MAX + 32];
+	int n, fd, e;
+
+	if (a->stop || (n = slot_limit()) == 0 ||
+	    state_dir(dir, sizeof dir) < 0)
+		return 1;
+	while (n-- > 0)
+	{
+		snprintf(p, sizeof p, "%s/restart-slot.%d", dir, n);
+		if ((fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+		               0600)) < 0)
+			return 1;
+		if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+		{
+			a->slot = fd;
+			return 1;
+		}
+		e = errno;
+		close(fd);
+		if (e != EWOULDBLOCK && e != EINTR)
+			return 1;
+	}
+	return 0;
+}
+
+static void
+slot_free(struct agent *a)
+{
+	if (a->slot >= 0)
+		close(a->slot);
+	a->slot = -1;
+}
+
 /* One report line per agent; done = it reached a terminal state. */
 static DCH_PRINTF(3, 4) void
 ag_say(struct agent *a, int failed, const char *fmt, ...)
@@ -12554,6 +12613,7 @@ ag_say(struct agent *a, int failed, const char *fmt, ...)
 	stop_ag = NULL;
 	json_mwarn = NULL;
 	a->step = AG_DONE;
+	slot_free(a);
 }
 
 /* Type the resume message. After /exit's prompt stopped background work
@@ -13086,74 +13146,6 @@ ag_nodraw(struct agent *a, long pid, long step, const char *stuck)
 	return 1;
 }
 
-/* #928: at most restart_agents_max agents are between their pause and the
-** relaunched one's first draw, machine-wide for this user: each holds a
-** flock on one of that many files, so a dead dch holds none. O_CLOEXEC and
-** xcmd's close loop keep them from memory_dir_command's child, the only one
-** forked meanwhile; the relaunch itself is the master's fork, not ours. */
-#define SLOTS_DEF 3
-#define SLOTS_MAX 64
-
-/* The limit: 0 is none, over SLOTS_MAX is that, no number the default. */
-static int
-slot_limit(void)
-{
-	char v[64], *e;
-	long n;
-
-	if (dch_config_get("restart_agents_max", v, sizeof v) <= 0 ||
-	    !isdigit((unsigned char)v[0]) || (n = strtol(v, &e, 10), *e))
-		return SLOTS_DEF;
-	return n > SLOTS_MAX ? SLOTS_MAX : (int)n;
-}
-
-/* Has a its slot? Never waits: 0 when all are taken, said once. No limit, or
-** no usable folder: yes, without one. */
-static int
-slot_get(struct agent *a)
-{
-	char dir[PATH_MAX], p[PATH_MAX + 32];
-	int n, fd, e;
-
-	if (a->stop || (n = slot_limit()) == 0 ||
-	    state_dir(dir, sizeof dir) < 0)
-		return 1;
-	while (n-- > 0)
-	{
-		snprintf(p, sizeof p, "%s/restart-slot.%d", dir, n);
-		if ((fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
-		               0600)) < 0)
-			return 1;
-		if (flock(fd, LOCK_EX | LOCK_NB) == 0)
-		{
-			a->slot = fd;
-			return 1;
-		}
-		e = errno;
-		close(fd);
-		if (e != EWOULDBLOCK && e != EINTR)
-			return 1;
-	}
-	if (!a->queued)
-	{
-		a->queued = 1;
-		json_phase(a->name, "queued", a->json);
-		if (!a->json)
-			printf("%s: waiting for other agent restarts to finish\n",
-			       a->name);
-		fflush(stdout);
-	}
-	return 0;
-}
-
-static void
-slot_free(struct agent *a)
-{
-	if (a->slot >= 0)
-		close(a->slot);
-	a->slot = -1;
-}
-
 /* One poll of one agent. Returns 1 when it ended in failure. */
 static int
 ag_tick(struct agent *a, long tmo, long settle, const char *resume)
@@ -13162,7 +13154,7 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 	long long now = wall_ms(), at;
 	char step_s[32];
 	struct crec r;
-	int g, ready, idle, busy;
+	int g, ready, idle, busy, settled, slot;
 
 	snprintf(step_s, sizeof step_s, "%lds", step / 1000);
 	ag_mode(a, 0);
@@ -13331,6 +13323,9 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 	}
 
 	/* AG_WAIT: is the pause consumed and the agent idle, for a while? */
+	/* #928: its slot first, so what is checked below holds at the /exit */
+	settled = a->ok_since && now - a->ok_since >= settle;
+	slot = settled && slot_get(a);
 	if (a->codex ? kill((pid_t)a->cpid, 0) < 0
 	             : claude_find(a->cpid, 0, &r) == 0 || r.pid != a->cpid)
 	{
@@ -13375,10 +13370,27 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 	else
 		snprintf(a->why, sizeof a->why, "idle, settling");
 	if (!ready)
+	{
 		a->ok_since = 0;
+		slot_free(a);
+	}
 	else if (!a->ok_since)
 		a->ok_since = now;
-	if (ready && now - a->ok_since >= settle)
+	if (ready && settled && !slot)
+	{
+		/* not the agent's fault: its time limit starts over */
+		a->deadline = now + tmo;
+		if (a->queued++ == 0)
+		{
+			json_phase(a->name, "queued", a->json);
+			if (!a->json)
+				printf("%s: paused, waiting for other agent restarts to "
+				       "finish\n", a->name);
+			fflush(stdout);
+		}
+		return 0;
+	}
+	if (ready && settled)
 	{
 		const char *why;
 		char cxh[1200], cxt[64];
@@ -13787,68 +13799,8 @@ ag_changed(struct agent *a)
 	return !ran ? 1 : same ? 0 : a->stop ? 2 : 1;
 }
 
-/* Type the pause message into a, looked at again first. 1 when it ended in
-** failure. */
-static int
-ag_pause(struct agent *a, const char *pmsg, long tmo)
-{
-	int g, ch;
-	const char *ask;
-
-	ag_mode(a, 1);	/* the pause message: Tab into a Codex */
-	g = ag_sig ? CG_UNKNOWN : claude_gate(a->path);
-
-	if (ag_sig)
-	{
-		a->res = "interrupted";
-		a->code = "signal";
-		ag_say(a, 1, "interrupted (signal %d) before its pause; "
-		       "nothing typed", (int)ag_sig);
-		return 1;
-	}
-	/* before the gate's answer: a new claude's screen is not a's */
-	if ((ch = ag_changed(a)) != 0)
-		return ch == 2;
-	if (g != CG_EMPTY)
-	{
-		a->res = g == CG_NOVT ? "skipped" : NULL;
-		a->code = cg_code[g == CG_NOVT ? CG_UNKNOWN : g];
-		if (g == CG_DIALOG && (ask = ask_on_screen(a->path)))	/* #920 */
-			ag_say(a, 1, "%s; nothing typed", ask);
-		else
-			ag_say(a, g != CG_NOVT, g == CG_NOVT ? "skipped — the "
-			       "session has no terminal mirror"
-			       : "%s; nothing typed",
-			       g == CG_NOVT ? "" : cg_why[g]);
-		return g != CG_NOVT;
-	}
-	/* Stamped before the push: a status written after it proves
-	** the agent has seen the message. */
-	a->t_sent = wall_ms();
-	a->deadline = a->t_sent + tmo;
-	a->step = AG_WAIT;
-	snprintf(a->why, sizeof a->why, "no status yet");
-	json_phase(a->name, "pausing", a->json);
-	if ((g = ag_type(a->path, pmsg, 1)) != 0)
-	{
-		a->code = "not_typed";
-		ag_say(a, 1, g == -2 ? "the pause message did not land in the "
-		       "composer; Enter not pressed" : g == -3 ? "the pause "
-		       "message stayed in the composer through every Enter"
-		       : "could not type the pause message");
-		return 1;
-	}
-	if (a->stop || a->json)
-		return 0;
-	printf("%s: pause message sent; waiting for %s%s%s to go idle\n",
-	       a->name, AG_WHO(a), a->ver[0] ? " " : "", a->ver);
-	fflush(stdout);
-	return 0;
-}
-
 /* Pause every agent in ag[0..na), then wait on them all at once: one slow
-** agent must not hold up the rest. A restart's agent waits for its slot
-** (#928) in the same loop, the others going on. Returns how many failed. */
+** agent must not hold up the rest. Returns how many failed. */
 static int
 ag_run(struct agent *ag, int na, const char *pmsg, const char *rmsg)
 {
@@ -13873,23 +13825,73 @@ ag_run(struct agent *ag, int na, const char *pmsg, const char *rmsg)
 
 	for (k = 0; k < na; k++)
 	{
-		ag[k].rmsg = rmsg;
-		ag[k].step = AG_SLOT;
-		ag[k].slot = -1;
+		struct agent *a = &ag[k];
+		int g, ch;
+		const char *ask;
+
+		a->rmsg = rmsg;
+		a->slot = -1;
+		ag_mode(a, 1);	/* the pause message: Tab into a Codex */
+		g = ag_sig ? CG_UNKNOWN : claude_gate(a->path);
+
+		if (ag_sig)
+		{
+			a->res = "interrupted";
+			a->code = "signal";
+			ag_say(a, 1, "interrupted (signal %d) before its pause; "
+			       "nothing typed", (int)ag_sig);
+			fails++;
+			continue;
+		}
+		/* before the gate's answer: a new claude's screen is not a's */
+		if ((ch = ag_changed(a)) != 0)
+		{
+			fails += ch == 2;
+			continue;
+		}
+		if (g != CG_EMPTY)
+		{
+			a->res = g == CG_NOVT ? "skipped" : NULL;
+			a->code = cg_code[g == CG_NOVT ? CG_UNKNOWN : g];
+			if (g == CG_DIALOG &&
+			    (ask = ask_on_screen(a->path)))	/* #920 */
+				ag_say(a, 1, "%s; nothing typed", ask);
+			else
+				ag_say(a, g != CG_NOVT, g == CG_NOVT ? "skipped — the "
+				       "session has no terminal mirror"
+				       : "%s; nothing typed",
+				       g == CG_NOVT ? "" : cg_why[g]);
+			fails += g != CG_NOVT;
+			continue;
+		}
+		/* Stamped before the push: a status written after it proves
+		** the agent has seen the message. */
+		a->t_sent = wall_ms();
+		a->deadline = a->t_sent + tmo;
+		a->step = AG_WAIT;
+		snprintf(a->why, sizeof a->why, "no status yet");
+		json_phase(a->name, "pausing", a->json);
+		if ((g = ag_type(a->path, pmsg, 1)) != 0)
+		{
+			a->code = "not_typed";
+			ag_say(a, 1, g == -2 ? "the pause message did not land in the "
+			       "composer; Enter not pressed" : g == -3 ? "the pause "
+			       "message stayed in the composer through every Enter"
+			       : "could not type the pause message");
+			fails++;
+			continue;
+		}
+		if (a->stop || a->json)
+			continue;
+		printf("%s: pause message sent; waiting for %s%s%s to go idle\n",
+		       a->name, AG_WHO(a), a->ver[0] ? " " : "", a->ver);
+		fflush(stdout);
 	}
 	do
 	{
 		live = 0;
-		/* not in the loop below: a slot freed there is up for the other
-		** dch processes until the next poll */
 		for (k = 0; k < na; k++)
-			if (ag[k].step == AG_SLOT && (ag_sig || slot_get(&ag[k])))
-				fails += ag_pause(&ag[k], pmsg, tmo);
-		for (k = 0; k < na; k++)
-		{
-			if (ag[k].step == AG_SLOT)
-				live = 1;
-			else if (ag[k].step == AG_WAIT && ag_sig)
+			if (ag[k].step == AG_WAIT && ag_sig)
 			{
 				/* Past AG_WAIT the hold is armed: those finish, bounded
 				** by DCH_AGENT_STEP_MS. */
@@ -13935,9 +13937,6 @@ ag_run(struct agent *ag, int na, const char *pmsg, const char *rmsg)
 				fails += ag_tick(&ag[k], tmo, settle, rmsg);
 				live += ag[k].step != AG_DONE;
 			}
-			if (ag[k].step == AG_DONE)
-				slot_free(&ag[k]);
-		}
 		if (live)
 			poll(NULL, 0, AG_POLL_MS);
 	} while (live);
