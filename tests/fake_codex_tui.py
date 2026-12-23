@@ -30,6 +30,10 @@ def mode():
 
 
 def paint(m, draft, hist, queued):
+    if m == "blank":    # #923: hung before its first frame
+        sys.stdout.write("\x1b[?25l")
+        sys.stdout.flush()
+        return
     rows = [">_ OpenAI Codex (v0.167.2)", ""] + ["› " + h for h in hist]
     if m == "none":
         rows += ["Loading..."]

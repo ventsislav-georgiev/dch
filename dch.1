@@ -3318,6 +3318,10 @@ their argv, with their Claude Code resumed via
 .I id
 (relaunched as the command, or typed into the revived shell) and told to
 carry on.
+A Claude that asks something first (trust this folder, switch model, resume
+from a summary) is left at its prompt: failed at once with reason
+.BR prompt ,
+nothing typed.
 .B \-\-env
 .IR K = V
 (as
