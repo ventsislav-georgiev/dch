@@ -531,6 +531,7 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
     pyrun "state of a Claude: idle through redraws, record and screen, state_source (#806)" agent_state_test.py
     pyrun "state of a Codex: its rollout's last turn event, state_source codex (#807)" codex_state_test.py
     pyrun "a stopped master with a full backlog hangs no verb (#265)" stuck_master_test.py
+    pyrun "a block: its state is the last --report, its marker outlives restart, respawn, revive (#927)" block_state_test.py
     pyrun "master self-heals a deleted socket" socket_heal_test.py
     pyrun "native agent bridge public CLI and wire protocol" agent_bridge_test.py
     pyrun "native agent bridge: the hung queue dropped at its deadline" agent_bridge_more_test.py
