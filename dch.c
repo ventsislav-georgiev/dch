@@ -3643,7 +3643,8 @@ usage(void)
 	    "                                             tool shell or Monitor\n"
 	    "                                             (an --ls-json shells id)\n"
 	    "                                             and its tree\n"
-	    "  dch --ls-json    like -lj but JSON, adds \"state\"; --remote\n"
+	    "  dch --ls-json    like -lj but JSON, adds \"state\" and\n"
+	    "                   \"program_status\" (OSC 7501); --remote\n"
 	    "                   adds remote rows, each with a \"host\";\n"
 	    "                   --follow: again, one line, on each change\n"
 	    "  dch --perf-log [--json]                    slow operations (over\n"
@@ -4656,6 +4657,7 @@ ctl_next_frame(int s, struct ctl_reader *r, int idle_ms,
 			     r->buf[0] == MSG_READ_CURSOR ||
 			     r->buf[0] == MSG_READ_META ||
 			     r->buf[0] == MSG_CMD_STAT ||
+			     r->buf[0] == MSG_CMD_STATUS ||
 			     r->buf[0] == MSG_RING_HDR) ? flen : 0;
 
 			if (plen > PKT_MAX)
@@ -7195,6 +7197,8 @@ struct cmd_info
 	int stat;			/* 1: the master sent MSG_CMD_STAT */
 	unsigned int rows, cols, clients;	/* pty winsize, attached */
 	unsigned int passive;		/* passive clients (#566); 0 from older */
+	char ps[DCH_CMD_STATUS_MAX];	/* MSG_CMD_STATUS's payload (#938) */
+	size_t ps_len;			/* 0: no record, or an older master */
 };
 
 static void
@@ -7247,6 +7251,15 @@ cmd_query_f(const char *path, struct cmd_info *ci, unsigned char flags)
 				              (unsigned int)payload[5] << 8;
 				ci->passive = len < DCH_CMD_STAT_LEN2 ? 0
 				    : payload[6] | (unsigned int)payload[7] << 8;
+			}
+			continue;
+		}
+		if (type == MSG_CMD_STATUS)
+		{
+			if (len <= sizeof ci->ps)
+			{
+				memcpy(ci->ps, payload, len);
+				ci->ps_len = len;
 			}
 			continue;
 		}
@@ -28551,6 +28564,53 @@ xray_main(int argc, char **argv)
 
 /* ---- main ----------------------------------------------------------- */
 
+/* The row's program status (#938), from ls_prep's MSG_CMD: ls_row runs right
+** after it, in the same process. */
+static char ls_ps[DCH_CMD_STATUS_MAX];
+static size_t ls_ps_len;
+
+/* "program_status": null, or what the program reported over OSC 7501. */
+static void
+ls_put_status(void)
+{
+	enum { STATE, KIND, PROGRESS, SINCE, CHILDREN, APP, MSG, NF };
+	unsigned char *q = (unsigned char *)ls_ps;
+	char *f[NF];
+	int i;
+
+	fputs(",\"program_status\":", stdout);
+	for (i = 0; i < NF; i++)
+		if (!(f[i] = cmd_field(&q, (unsigned char *)ls_ps + ls_ps_len)))
+		{
+			fputs("null", stdout);
+			return;
+		}
+	fputs("{\"state\":", stdout);
+	put_json_str(f[STATE]);
+	fputs(",\"kind\":", stdout);
+	if (*f[KIND])
+		put_json_str(f[KIND]);
+	else
+		fputs("null", stdout);
+	fputs(",\"app\":", stdout);
+	if (*f[APP])
+		put_json_str(f[APP]);
+	else
+		fputs("null", stdout);
+	fputs(",\"msg\":", stdout);
+	if (*f[MSG])
+		put_json_str(f[MSG]);
+	else
+		fputs("null", stdout);
+	fputs(",\"progress\":", stdout);
+	if (atoi(f[PROGRESS]) >= 0)
+		printf("%d", atoi(f[PROGRESS]));
+	else
+		fputs("null", stdout);
+	printf(",\"since\":%lld,\"children\":%d}", atoll(f[SINCE]),
+	       atoi(f[CHILDREN]));
+}
+
 /* Row k's inputs (#892), read in the child that builds it: its master's
 ** pid, pty size and clients (#099) by one MSG_CMD, rows/cols/clients or -1;
 ** the Claude under its child (the root --stop joins from), procStart
@@ -28566,14 +28626,18 @@ ls_prep(const struct slist *sl, int k, const struct crec_rows *cr,
 	char d[16][1100], sp[1100];
 	int nd, i, j;
 
+	ls_ps_len = 0;
 	if (!cr->v)
 		return;
 	cr->v[k].verify = 1;
 	if (sz)
 		sz[k][0] = -1;
 	session_sock_path(sl->v[k], sp, sizeof sp);
-	if (cmd_query_f(sp, &ci, DCH_CMD_F_STAT | DCH_CMD_F_PASSIVE) != 0)
+	if (cmd_query_f(sp, &ci, DCH_CMD_F_STAT | DCH_CMD_F_PASSIVE |
+	                DCH_CMD_F_STATUS) != 0)
 		return;
+	memcpy(ls_ps, ci.ps, ci.ps_len);
+	ls_ps_len = ci.ps_len;
 	if (sz && ci.stat)
 	{
 		sz[k][0] = ci.rows;
@@ -28806,6 +28870,7 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 	else
 		fputs("null", stdout);
 	printf(",\"block\":%s", isbl ? dch_block_json(&bl) : "null");
+	ls_put_status();
 	printf(",\"agent\":%s%s%s", ag ? "\"" : "", ag ? ag : "null",
 	       ag ? "\"" : "");
 	/* after the others, so every key before keeps its place;

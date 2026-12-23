@@ -2894,6 +2894,197 @@ focus_drop(struct client *p, unsigned char *o, const unsigned char *b,
 	return c;
 }
 
+/* ---- program status (OSC 7501, #938) --------------------------------------
+** What the program says about itself: the root record, and which child
+** records work. The texts are session content: never into a trace. */
+static const char *const ps_state[] = { "idle", "working", "done", "blocked",
+                                        "error" };
+static const char *const ps_kind[] = { "", "permission", "question", "auth" };
+#define PS_KIDS 64		/* child records kept; the oldest report goes */
+#define PS_ID_MAX 128		/* an id's bytes (the protocol's own limit) */
+
+static struct ps_root
+{
+	int on, state, kind, progress;
+	long long since;	/* epoch s its last change was reported */
+	char app[DCH_PS_APP_MAX + 1], msg[DCH_PS_MSG_MAX + 1];
+} ps_root;
+
+static struct ps_kid
+{
+	int state;
+	char id[PS_ID_MAX + 1];
+} ps_kid[PS_KIDS];		/* oldest report first */
+static int ps_nkid;
+
+static void
+ps_clear(void)
+{
+	ps_root.on = ps_nkid = 0;
+}
+
+static void
+ps_kid_drop(int i)
+{
+	memmove(ps_kid + i, ps_kid + i + 1,
+	        (size_t)(--ps_nkid - i) * sizeof *ps_kid);
+}
+
+/* The program ended, or a shell prompts again: nothing works or waits. */
+static void
+ps_ended(void)
+{
+	int i;
+
+	if (ps_root.state == DCH_PS_WORKING || ps_root.state == DCH_PS_BLOCKED)
+		ps_root.on = 0;
+	for (i = ps_nkid; i-- > 0; )
+		if (ps_kid[i].state == DCH_PS_WORKING ||
+		    ps_kid[i].state == DCH_PS_BLOCKED)
+			ps_kid_drop(i);
+}
+
+/* Record (or replace) child id as the newest. */
+static void
+ps_kid_put(const char *id, size_t n, int state)
+{
+	int i;
+
+	if (n > PS_ID_MAX)
+		return;
+	for (i = 0; i < ps_nkid; i++)
+		if (strlen(ps_kid[i].id) == n && !memcmp(ps_kid[i].id, id, n))
+			break;
+	if (i < ps_nkid)
+		ps_kid_drop(i);
+	else if (ps_nkid == PS_KIDS)
+		ps_kid_drop(0);
+	memcpy(ps_kid[ps_nkid].id, id, n);
+	ps_kid[ps_nkid].id[n] = '\0';
+	ps_kid[ps_nkid++].state = state;
+}
+
+/* A code point no caller may see from a message: a control, or invisible
+** formatting (bidi, zero width, fillers, variation selectors, tags). */
+static int
+ps_hidden(unsigned long u)
+{
+	static const unsigned long r[][2] = {
+		{ 0, 0x1f }, { 0x7f, 0x9f }, { 0xad, 0xad }, { 0x34f, 0x34f },
+		{ 0x61c, 0x61c }, { 0x115f, 0x1160 }, { 0x17b4, 0x17b5 },
+		{ 0x180b, 0x180f }, { 0x200b, 0x200f }, { 0x2028, 0x202e },
+		{ 0x2060, 0x206f }, { 0x3164, 0x3164 }, { 0xfe00, 0xfe0f },
+		{ 0xfeff, 0xfeff }, { 0xffa0, 0xffa0 }, { 0xfff9, 0xfffb },
+		{ 0x1bca0, 0x1bca3 }, { 0x1d173, 0x1d17a },
+		{ 0xe0000, 0xe0fff } };
+	size_t i;
+
+	for (i = 0; i < sizeof r / sizeof *r; i++)
+		if (u >= r[i][0] && u <= r[i][1])
+			return 1;
+	return 0;
+}
+
+/* s without hidden code points or bad UTF-8 into o, at most max bytes, cut
+** between code points. */
+static void
+ps_text(char *o, size_t max, struct dch_ps_str s)
+{
+	size_t i, l, k, w = 0;
+
+	for (i = 0; i < s.n; i += l ? l : 1)
+	{
+		const unsigned char *b = (const unsigned char *)s.p + i;
+		unsigned long u;
+
+		if (!(l = dch_utf8_len(b, s.n - i)))
+			continue;
+		u = l == 1 ? b[0] : b[0] & (0x7fu >> l);
+		for (k = 1; k < l; k++)
+			u = u << 6 | (b[k] & 0x3f);
+		if (ps_hidden(u))
+			continue;
+		if (w + l > max)
+			break;
+		memcpy(o + w, b, l);
+		w += l;
+	}
+	o[w] = '\0';
+}
+
+/* One report from the mirror, during dch_vt_feed. */
+static void
+ps_report(const struct dch_ps_report *g)
+{
+	struct ps_root r;
+	int i;
+
+	if (g->state == DCH_PS_PROMPT)
+		ps_ended();
+	else if (g->state == DCH_PS_CLEAR && !g->id.n)
+		ps_clear();
+	else if (g->state == DCH_PS_CLEAR)
+	{
+		for (i = ps_nkid; i-- > 0; )
+			if (!strncmp(ps_kid[i].id, g->id.p, g->id.n) &&
+			    (!ps_kid[i].id[g->id.n] || ps_kid[i].id[g->id.n] == '/'))
+				ps_kid_drop(i);
+	}
+	else if (g->id.n)
+		ps_kid_put(g->id.p, g->id.n, g->state);
+	else
+	{
+		memset(&r, 0, sizeof r);	/* whole: compared below */
+		r.on = 1;
+		r.state = g->state;
+		r.kind = g->kind;
+		r.progress = g->progress;
+		ps_text(r.app, DCH_PS_APP_MAX, g->app);
+		ps_text(r.msg, DCH_PS_MSG_MAX, g->msg);
+		r.since = ps_root.since;
+		if (!ps_root.on || r.state != ps_root.state ||
+		    r.kind != ps_root.kind || r.progress != ps_root.progress ||
+		    strcmp(r.app, ps_root.app) || strcmp(r.msg, ps_root.msg))
+			r.since = (long long)time(NULL);
+		ps_root = r;
+	}
+}
+
+/* b as the clients get it: the program's OSC 7501 query is the mirror's to
+** answer (#938), so its '?' becomes a '!', a body no terminal answers or
+** keeps. A byte for a byte, so a query split across reads needs no hold.
+** b itself (the mirror's) stays as it is; without a mirror nothing here
+** answers and the query goes through. Returns b or a static copy. */
+static const unsigned char *
+ps_mask(const unsigned char *b, size_t n)
+{
+	static const char q[] = "\033]7501;?";
+	static unsigned char out[BUFSIZE];
+	static size_t at;	/* bytes of q matched, kept across reads */
+	const unsigned char *r = b, *e;
+	size_t i;
+
+	for (i = 0; i < n; i++)
+	{
+		if (!at)
+		{
+			if (!(e = memchr(b + i, '\033', n - i)))
+				break;
+			i = (size_t)(e - b);
+		}
+		at = b[i] == (unsigned char)q[at] ? at + 1 : b[i] == '\033';
+		if (at < sizeof q - 1)
+			continue;
+		at = 0;
+		if (!dch_vt_enabled() || n > sizeof out)
+			continue;
+		if (r == b)
+			r = memcpy(out, b, n);
+		out[i] = '!';
+	}
+	return r;
+}
+
 /* One pty output buffer: track modes, queue to attached clients, feed the
 ** mirror. Shared by pty_activity (select wake) and drain_pty (gate-open /
 ** pre-read sync). */
@@ -2901,7 +3092,7 @@ static void
 process_pty_buf(const unsigned char *buf, size_t len)
 {
 	struct client *p, *next;
-	const unsigned char *rep;
+	const unsigned char *rep, *out = ps_mask(buf, len);
 	size_t nrep;
 	int seen = 0;
 
@@ -2978,7 +3169,7 @@ process_pty_buf(const unsigned char *buf, size_t len)
 		** it got a chance to flush. flush on an empty queue is a no-op; the
 		** trailing flush pushes what we just queued out the same iteration. */
 		if (flush_client(p) < 0 ||
-		    queue_to_client(p, buf, len) < 0 ||
+		    queue_to_client(p, out, len) < 0 ||
 		    flush_client(p) < 0)
 			remove_client(p);
 		else
@@ -2992,8 +3183,9 @@ process_pty_buf(const unsigned char *buf, size_t len)
 		relaunch_check();
 	/* No terminal got these bytes (nothing attached, or the first attach's
 	** drain): the mirror answers the program's DECRQM 2026 and XTVERSION,
-	** or a headless start never turns synchronized output on (#273). */
-	if (!seen && (nrep = dch_vt_replies(&rep)) > 0)
+	** or a headless start never turns synchronized output on (#273). The
+	** OSC 7501 query it answers always: no terminal got that (ps_mask). */
+	if ((nrep = dch_vt_replies(seen, &rep)) > 0)
 		(void)pty_input(rep, nrep);
 	/* No xray_wake() here: this runs inside handle_packet (drain_pty),
 	** and a wake can drop the client being handled. The main loop wakes. */
@@ -3075,6 +3267,7 @@ vt_latch_off(void)
 	dch_vt_capture_flush();
 	ring_append(&xring, RING_K_GAP, 0, (uint32_t)time(NULL), "latch", 5);
 	dch_vt_free();
+	ps_clear();	/* no report comes any more */
 	vt_latched_off = 1;
 }
 
@@ -4074,6 +4267,9 @@ struct resume_state
 	char sid[18];		/* its session_id */
 	struct rlimit core;	/* the child's RLIMIT_CORE (core_orig) */
 	int core_saved;
+	struct ps_root ps;	/* the program's status and child records (#938) */
+	struct ps_kid pk[PS_KIDS];
+	int npk;
 };
 static struct resume_state resume;
 
@@ -4175,6 +4371,18 @@ restart_save(const char *path, int lfd, int ackfd, int ringfd, int core)
 		fprintf(f, "core %llu %llu\n",
 		        (unsigned long long)core_orig.rlim_cur,
 		        (unsigned long long)core_orig.rlim_max);
+	/* lines of their own: an older image skips them, an older blob has none */
+	if (ps_root.on)
+	{
+		fprintf(f, "pstat %d %d %d %lld", ps_root.state, ps_root.kind,
+		        ps_root.progress, ps_root.since);
+		hex_encode((unsigned char *)ps_root.app, strlen(ps_root.app), hex);
+		fprintf(f, " x%s", hex);
+		hex_encode((unsigned char *)ps_root.msg, strlen(ps_root.msg), hex);
+		fprintf(f, " x%s\n", hex);
+	}
+	for (i = 0; i < ps_nkid; i++)
+		fprintf(f, "pkid %d %s\n", ps_kid[i].state, ps_kid[i].id);
 	/* Attached clients ride across as bare fds. fd > 2 because the daemon
 	** re-points 0/1/2 at /dev/null on the way back up.
 	**
@@ -4393,6 +4601,33 @@ restart_load(void)
 					    strlen(k) == DCH_SWKEY_LEN)
 						memcpy(resume.ckey[i], k,
 						       sizeof k);
+				continue;
+			}
+		}
+		{
+			struct ps_root *s = &resume.ps;
+			char a[2 * DCH_PS_APP_MAX + 2], m[2 * DCH_PS_MSG_MAX + 2];
+			struct ps_kid kd;
+			int na, nm;
+
+			if (sscanf(line, "pstat %d %d %d %lld %65s %401s", &s->state,
+			           &s->kind, &s->progress, &s->since, a, m) == 6)
+			{
+				na = hex_decode(a + 1, (unsigned char *)s->app,
+				                DCH_PS_APP_MAX);
+				nm = hex_decode(m + 1, (unsigned char *)s->msg,
+				                DCH_PS_MSG_MAX);
+				s->app[na > 0 ? na : 0] = '\0';
+				s->msg[nm > 0 ? nm : 0] = '\0';
+				/* a state or kind this image does not know: none */
+				s->on = s->state >= 0 && s->state <= DCH_PS_ERROR &&
+				    s->kind >= 0 && s->kind <= DCH_PS_K_AUTH;
+				continue;
+			}
+			if (sscanf(line, "pkid %d %128s", &kd.state, kd.id) == 2)
+			{
+				if (resume.npk < PS_KIDS)
+					resume.pk[resume.npk++] = kd;
 				continue;
 			}
 		}
@@ -4757,6 +4992,7 @@ respawn_consume(int status)
 		unlink(meta);
 	relaunch_mark(NULL);
 	block_unreport();
+	ps_ended();
 	free(aa_ident);
 	aa_ident = NULL;
 	exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
@@ -4843,6 +5079,27 @@ do_respawn(struct client *p, const unsigned char *req, unsigned int len)
 	return queue_status(p, MSG_ACK, DCH_ST_OK);
 }
 
+/* MSG_CMD_STATUS (dtach.h) when there is a root record; -1: client gone. */
+static int
+ps_send(struct client *p)
+{
+	char b[DCH_CMD_STATUS_MAX];
+	int i, n = 0, k;
+
+	if (!ps_root.on)
+		return 0;
+	for (i = 0; i < ps_nkid; i++)
+		n += ps_kid[i].state == DCH_PS_WORKING;
+	k = snprintf(b, sizeof b, "%s%c%s%c%d%c%lld%c%d%c%s%c%s%c",
+	             ps_state[ps_root.state], 0, ps_kind[ps_root.kind], 0,
+	             ps_root.progress, 0, ps_root.since, 0, n, 0, ps_root.app,
+	             0, ps_root.msg, 0);
+	if (k < 0 || (size_t)k >= sizeof b)
+		return 0;
+	return queue_frame(p, MSG_CMD_STATUS, (unsigned int)k,
+	                   (const unsigned char *)b, (size_t)k);
+}
+
 /* Serve MSG_CMD: pid, state, last exit status, current argv, exit tail.
 ** With DCH_CMD_F_STAT, first the pty winsize and the attached-client count
 ** (MSG_CMD_STAT): read-only, so --ls-json gets them in the same round trip. */
@@ -4880,6 +5137,8 @@ do_cmd(struct client *p, const unsigned char *payload, unsigned int plen)
 		if (queue_frame(p, MSG_CMD_STAT, sl, st, sl) < 0)
 			return -1;
 	}
+	if (plen >= 1 && (payload[0] & DCH_CMD_F_STATUS) && ps_send(p) < 0)
+		return -1;
 	for (total = 0; cur_argv && cur_argv[argc]; argc++)
 		total += strlen(cur_argv[argc]) + 1;
 	hl = snprintf(head, sizeof head, "%ld%c%s%c%d%c%d%c%d%c",
@@ -5610,6 +5869,13 @@ master_adopt(void)
 		else if (resume.snap)
 			dch_vt_feed(resume.snap, resume.snaplen);
 	}
+	/* after the feed, which is no report of the program's */
+	if (dch_vt_enabled())
+	{
+		ps_root = resume.ps;
+		memcpy(ps_kid, resume.pk, sizeof ps_kid);
+		ps_nkid = resume.npk;
+	}
 	/* A relaunched child that had not drawn before the exec is still
 	** watched: its next output re-checks the re-seeded mirror (#919). */
 	{
@@ -5769,6 +6035,7 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 	signal(SIGCHLD, die);
 	dch_bridge_prepare(argv, resume.valid);
 
+	dch_vt_on_status(ps_report);
 	if (resume.valid)
 	{
 		master_adopt();

@@ -140,8 +140,15 @@ dch_vt_clear(void)
 }
 
 size_t
-dch_vt_replies(const unsigned char **out)
+dch_vt_replies(int seen, const unsigned char **out)
 {
+	(void)seen;
 	*out = NULL;
 	return 0;
+}
+
+void
+dch_vt_on_status(void (*fn)(const struct dch_ps_report *))
+{
+	(void)fn;
 }
