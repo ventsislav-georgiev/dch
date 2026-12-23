@@ -72,7 +72,9 @@ State lives in $FAKE_CLAUDE_DIR:
                     caret shape, a cursor show), nodraw (N: the first N
                     --resume launches hide the cursor and hang without
                     drawing until trust_raw is set, logged nodraw, #919), draw_ms (a --resume
-                    launch draws its first frame that late), trust_raw (a
+                    launch draws its first frame that late), first (a
+                    --resume launch draws frames of rows alone before the
+                    rest, each logged first, #932), trust_raw (a
                     --resume launch draws the folder-trust prompt over
                     whatever the screen held), exit_keep (/exit leaves the
                     frame on screen),
@@ -995,6 +997,15 @@ if "--resume" in args and ctl().get("draw_ms"):
     out.write(b"\033[?25l")
     out.flush()
     time.sleep(ctl()["draw_ms"] / 1000.0)
+# first (#932), [[ms, rows], ...]: a --resume launch draws only these rows, the
+# end of the old conversation, each for ms, then the rest of its screen. Keys
+# typed meanwhile are read, and logged, once that is up.
+for ms, rows in ctl().get("first", []) if "--resume" in args else []:
+    out.write(("\033[?25l\033[H\033[2J" +
+               "\r\n".join(rows)).encode())
+    out.flush()
+    log(ev="first")
+    time.sleep(ms / 1000.0)
 last = None
 peer_last = json.dumps(ctl().get("peer"))
 buf = b""

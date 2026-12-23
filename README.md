@@ -3990,7 +3990,9 @@ ended and to re-read its ledger, re-arm its monitors and carry on
 nothing is typed into it, and the result is `ok` with `resume message not sent
 (--no-message)`). A Claude that asks something first (trust this folder, switch
 model, resume from a summary) is left at its prompt: the result is `failed`
-with reason `prompt`, at once, and nothing is typed. A Claude or Codex that has
+with reason `prompt` once the prompt has stood for a second (sooner it may be a
+quote in the old conversation, drawn before the composer), and nothing is
+typed. `--restart --include-agents` does the same. A Claude or Codex that has
 drawn nothing yet reads `working` in `--ls-json`, with `relaunch`
 `"relaunching"`. dch-lite revives and resumes but cannot see the
 composer, so it says the message was not sent. The caller's own Claude

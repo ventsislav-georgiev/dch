@@ -5409,6 +5409,38 @@ ask_on_screen(const char *path)
 		return NULL;
 	return b;
 }
+
+/* #932: a relaunched claude can draw the old conversation first, whose end
+** may quote a prompt, and its composer a moment later: one read does not
+** make a prompt. Zeroed at first; one per session waited for. */
+#define ASK_STAND_MS 1000
+struct ask_seen
+{
+	long long at;		/* when ask was first read, 0 none */
+	char ask[sizeof scr_ask + 80];
+};
+
+/* Read the screen at path. 0: no prompt; 1: one that may still go, so type
+** nothing and read again; 2: s->ask, the same on every read for
+** ASK_STAND_MS, or on the last one before deadline. */
+static int
+ask_stands(struct ask_seen *s, const char *path, long long deadline)
+{
+	const char *ask = ask_on_screen(path);
+	long long now = wall_ms();
+
+	if (!ask)
+	{
+		s->at = 0;
+		return 0;
+	}
+	if (!s->at || strcmp(s->ask, ask) != 0)
+	{
+		s->at = now;
+		snprintf(s->ask, sizeof s->ask, "%s", ask);
+	}
+	return now - s->at >= ASK_STAND_MS || now >= deadline ? 2 : 1;
+}
 #endif
 
 /* ---- auto-allow: Claude Code's plain permission prompt (#074) ---------
@@ -11450,6 +11482,7 @@ struct agent
 	** one killed for drawing nothing (its one retry), 0 none */
 	long long draw_by;
 	long hung;
+	struct ask_seen ask;	/* #932: the prompt its new claude shows */
 };
 #define AG_WHO(a)  ((a)->codex ? "codex" : "claude")
 #define AG_QUIT(a) ((a)->codex ? "/quit" : "/exit")
@@ -13051,7 +13084,6 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 	char step_s[32];
 	struct crec r;
 	int g, ready, idle, busy;
-	const char *ask;
 
 	snprintf(step_s, sizeof step_s, "%lds", step / 1000);
 	ag_mode(a, 0);
@@ -13153,12 +13185,14 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 		}
 		/* #920: a trust or model-switch prompt takes Enter and Esc as an
 		** answer (the trust one's default exits): stop, it is the human's */
-		if ((ask = ask_on_screen(a->path)))
+		if ((g = ask_stands(&a->ask, a->path, a->deadline)) != 0)
 		{
 			cmd_info_free(&ci);
+			if (g == 1)
+				return 0;
 			a->code = "prompt";
 			ag_say(a, 1, "relaunched with --resume %s, but %s; nothing "
-			       "typed, resume message not typed", a->id, ask);
+			       "typed, resume message not typed", a->id, a->ask.ask);
 			return 1;
 		}
 		g = CG_UNKNOWN;
@@ -18532,7 +18566,7 @@ static const char *
 revive_message(struct hrec *r, const char *msg, const char **code)
 {
 	static char why[400];
-	const char *ask;
+	struct ask_seen ask = {0};
 	char path[1100];
 	struct cmd_info ci;
 	struct crec c;
@@ -18541,7 +18575,7 @@ revive_message(struct hrec *r, const char *msg, const char **code)
 	session_sock_path(r->as, path, sizeof path);
 	for (;;)
 	{
-		int ok;
+		int ok, up;
 
 		if (ty_sig)
 		{
@@ -18551,14 +18585,15 @@ revive_message(struct hrec *r, const char *msg, const char **code)
 		ok = cmd_query(path, &ci) == 0;
 
 		/* #923: a startup prompt is the human's, as for a restart */
-		if (ok && (ask = ask_on_screen(path)))
+		up = ok ? ask_stands(&ask, path, r->deadline) : 0;
+		if (up == 2)
 		{
 			cmd_info_free(&ci);
-			snprintf(why, sizeof why, "%s; nothing typed", ask);
+			snprintf(why, sizeof why, "%s; nothing typed", ask.ask);
 			*code = cg_code[CG_DIALOG];
 			return why;
 		}
-		if (ok && ci.pid > 0 && claude_find(ci.pid, 1, &c) > 0 &&
+		if (ok && !up && ci.pid > 0 && claude_find(ci.pid, 1, &c) > 0 &&
 		    strcmp(c.status, "idle") == 0 &&
 		    (g = claude_gate(path)) == CG_EMPTY)
 		{
