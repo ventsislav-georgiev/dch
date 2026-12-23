@@ -266,14 +266,15 @@ def main():
     expect("4 children that work, a root that is done", "a", "idle",
            "program", None)
 
-    # 4: under a shell with job control, and in one group with a shell
+    # 4: under a shell with job control, and in one group with a shell. "\n":
+    # a killed program leaves the tty raw, and dash has no line editor
     spawn("j", "--", "/bin/sh", "-i")
     spawn("g", "--", "/bin/sh", "-c", '"$@"; read x; echo $x; read x', "sh",
           *argv("g0"))
     for n, d, how in (("j", "j0", "killed"), ("j", "j1", "suspended"),
                       ("g", "g0", "killed")):
         if n == "j":
-            run("--send", n, " ".join(argv(d)) + "\r")
+            run("--send", n, " ".join(argv(d)) + "\n")
         until(lambda: read(d, "pid"))
         said(d, osc("state=blocked" + msg("why")))
         expect("4 %s: in front" % d, n, "blocked", "program", "why")
@@ -286,13 +287,13 @@ def main():
         check("4 ... --status neither", until(
             lambda: run("--status", n).stdout.strip() == "idle", 9))
     # idle is stale too when another program is in front
-    run("--send", "j", " ".join(argv("j2")) + "\r")
+    run("--send", "j", " ".join(argv("j2")) + "\n")
     until(lambda: read("j2", "pid"))
     said("j2", osc("state=idle"))
     expect("4 j2: in front", "j", "idle", "program", None)
     os.kill(int(read("j2", "pid")), signal.SIGKILL)
     until(lambda: told("j")[1] != "program", 5)
-    run("--send", "j", " ".join(argv("j3")) + "\r")
+    run("--send", "j", " ".join(argv("j3")) + "\n")
     until(lambda: read("j3", "pid"))
     said("j3", b"compiling\r\n")
     check("4 the next program does not get the last one's idle",
