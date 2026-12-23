@@ -3038,7 +3038,10 @@ on screen and empty; Enter follows only once the text (or Claude's
 .B [Pasted text #N]
 placeholder) shows in the composer row, and the same holds for
 .B /exit
-and the resume message. All agents are paused first and then waited on
+and the resume message. At most
+.B restart_agents_max
+agents (3) restart at the same time, over all dch processes; the others wait
+before anything is typed. The ones that have their turn are paused and then waited on
 together. An agent is ready when its record reads idle, it has visibly taken
 the pause message, no subagents show on its agent panel, and that holds for a
 settle window. A record that has read
@@ -3148,6 +3151,8 @@ then
 lines
 .RB ( preparing ,
 the first launch of a new claude binary when it takes over 2 s;
+.BR queued ,
+the session waits for other agent restarts to finish;
 .BR pausing ", " exiting ", " relaunching ", " resuming )
 and one
 .RI { name ", " result ", " reason ", " detail ", " session_id }
@@ -4571,6 +4576,15 @@ never on disk, never in core dumps.
 A terminal's own clear\-screen key may not clear X\-ray: it clears the
 window and sends nothing to the shell; run
 .BR clear .
+.TP
+.B restart_agents_max
+How many agents
+.B \-\-restart \-\-include\-agents
+restarts at the same time, over all your dch processes on the machine
+(default 3).
+.B 0
+is no limit, a value over 64 counts as 64, one that is not a number as 3.
+The others wait, their old agent running on, before anything is typed.
 .TP
 .B tasks_command
 A program and its arguments (split by dch: whitespace, single and double

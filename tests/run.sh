@@ -598,6 +598,8 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
     pyrun "trust and model-switch prompts read blocked, nothing typed (#920)" restart_ask_test.py
     pyrun "any startup prompt reads blocked; --revive stops on one, a blank one is relaunching (#923)" startup_prompt_test.py
     pyrun "--restart launches a new claude binary once before it types (#921)" restart_launch_test.py
+    pyrun "--restart: at most N agents restart at once, over all dch processes (#928)" restart_slots_test.py
+    pyrun "--restart: the agent slots: setting, waiting, freed on failure and death (#928)" restart_slots_more_test.py
     pyrun "--history/--revive bring dead sessions back" revive_test.py
     pyrun "--history/--revive, prune to --json" revive_more_test.py
     pyrun "--revive never starts two claudes on one id" revive_sid_test.py

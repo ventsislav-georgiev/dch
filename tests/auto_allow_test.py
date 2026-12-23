@@ -189,7 +189,7 @@ def main():
                "define_command = ",
                "questions_command = ", "answer_command = ",
                "questions_watch = ",
-               "xray_github = true"])
+               "xray_github = true", "restart_agents_max = 3"])
         r = run("--config", "auto_allow")
         check("--config <key> unset: exit 1, nothing printed, no error",
               r.returncode == 1 and r.stdout == r.stderr == "")

@@ -586,7 +586,8 @@ error (`--history` and `--agent-list` take their own).
   `--stop` `pausing`, `exiting` (Claude as the command only), `ending`;
   `--restart --include-agents`
   `preparing` (only when the first launch of a new claude binary takes over
-  2 s: nothing is typed yet), `pausing`, `exiting`, `relaunching`,
+  2 s: nothing is typed yet), `queued` (once, only when the session waits for
+  other agent restarts to finish: nothing is typed yet), `pausing`, `exiting`, `relaunching`,
   `resuming`; `--revive` `starting`,
   `resuming` (only with the mirror and without `--no-message`: otherwise no
   resume message is typed).
@@ -1026,6 +1027,7 @@ running sessions.
 | `answer_command` | a program and its arguments, run with no shell, the qid last and the answer on its stdin: records your answer to an open question (`--answer`). Its exit is the contract: 0 answered, 5 or 3 not open any more, 4 no such question, 2 refused the qid or text, any other failed (see [Answering](#answering-answer_command)). Your own config only; through `dch serve` the host's | empty |
 | `define_command` | a program and its arguments, run with no shell, the ref last: X-ray's definition of a ref no transcript defines (see [Your own definitions](#your-own-definitions-define_command)). Your own config only; through `dch serve` the host's | empty |
 | `xray_github` | `true`/`false`: X-ray looks up a `#N`, `owner/repo#N` or GitHub issue/pull URL with your `gh` (title and state; see [Refs](#refs)) | `true` |
+| `restart_agents_max` | how many agents `--restart --include-agents` restarts at the same time, over all dch processes of yours on the machine (see [Restarting Claude Code agents](#restarting-claude-code-agents)); `0`: no limit, over `64` counts as `64`, not a number as `3` | `3` |
 
 ```sh
 dch --config                         # the path, then every known key's effective value
@@ -3703,13 +3705,27 @@ session only. The step is opt-in: without `--include-agents`, `--restart`
    (`…/versions/2.1.355`) is then recorded in
    `~/.local/state/dch/claude-launched`; any other, a wrapper say, is asked on
    every restart. Codex has no such step.
+
+   At most three agents, Claude or Codex, restart at the same time on one
+   machine, counted over every `dch --restart` you run there
+   ([`restart_agents_max`](#config-file) changes that). The others wait before
+   anything is typed: the old agent works on, and dch says
+   `waiting for other agent restarts to finish`. The wait has no time limit;
+   Ctrl-C ends it. An agent has its turn from its pause until the relaunched
+   one has drawn its first screen, or until its restart ended (a Codex: until
+   its restart ended). When its turn comes it is looked at again: one that was
+   replaced meanwhile is left alone (`agent_changed`). A turn is a lock on
+   `~/.local/state/dch/restart-slot.<n>`, so a dch that is killed gives it back.
+   Without a usable folder there is no limit. Masters are not limited, nor are
+   `--stop` and `--revive`.
+
 2. **Pause.** Each stale agent gets the pause message, typed only when its
    composer is on screen and empty — never over a draft, a queued message, a
    permission prompt or a dialog. Enter is pressed only once the text shows
    in the composer row (or Claude's `[Pasted text #N]` placeholder does); a
    prompt that comes up in between gets no Enter, and the agent is reported
-   as failed. The same check guards `/exit` and the resume message. All
-   agents are paused first, then waited on together.
+   as failed. The same check guards `/exit` and the resume message. The
+   agents that have their turn are paused, then waited on together.
 3. **Wait.** An agent is ready when its record says `idle`, it has visibly
    taken the pause message (it went busy, or its record changed after the
    message with nothing left queued), no subagents show on the agent panel,

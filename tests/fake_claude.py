@@ -147,7 +147,7 @@ PROC_START = subprocess.run(
 
 
 def log(**ev):
-    ev["pid"] = PID
+    ev["pid"], ev["t"] = PID, time.time()
     with open(LOG, "a") as f:
         f.write(json.dumps(ev) + "\n")
 

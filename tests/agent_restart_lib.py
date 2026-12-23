@@ -94,7 +94,11 @@ def main(part):
         os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR)
     with open(os.path.join(fc, "version"), "w") as f:
         f.write("1.0.0")
+    # all of them at once: its rows change one session while the others pause
+    with open(os.path.join(tmp, "config"), "w") as f:
+        f.write("restart_agents_max = 0\n")
     os.environ.update(HOME=home, XDG_RUNTIME_DIR=tmp, FAKE_CLAUDE_DIR=fc,
+                      DCH_CONFIG=os.path.join(tmp, "config"),
                       PATH=bindir + os.pathsep + os.environ["PATH"],
                       DCH_AGENT_SETTLE_MS="500", DCH_AGENT_STEP_MS="10000",
                       DCH_AGENT_TIMEOUT_MS="30000")

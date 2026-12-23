@@ -79,7 +79,7 @@ def main():
     shutil.copy(os.path.join(HERE, "fake_claude.py"), claude)
     os.chmod(claude, os.stat(claude).st_mode | stat.S_IXUSR)
     with open(os.path.join(tmp, "config"), "w") as f:
-        f.write("auto_allow = true\n")
+        f.write("auto_allow = true\nrestart_agents_max = 0\n")
     for k in list(os.environ):
         if k.startswith(("CLAUDE", "DCH_", "Malloc")):
             del os.environ[k]
