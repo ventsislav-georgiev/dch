@@ -11,6 +11,7 @@ HOME, the runtime dir and the state dir all temporary.
 
 Run:  python3 tests/revive_name_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, stat, subprocess, sys, tempfile, time, traceback
 import uuid
 

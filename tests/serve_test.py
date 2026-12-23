@@ -36,6 +36,7 @@ slots 20 s past their ctl timeout.
 
 Run:  python3 tests/serve_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import serve_lib as lib
 from serve_lib import *
 

@@ -18,6 +18,7 @@ CODEX_HOME of fixture rollouts; no Codex ever runs.
 
 Run:  python3 tests/xray_codex_ended_test.py    (uses ./dch; run.sh isolates)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

@@ -11,6 +11,7 @@ are in xray_view_lib.py.
 
 Run:  python3 tests/xray_view_test.py      (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 from xray_view_lib import *  # noqa: F401,F403 (harness, fixtures, T)
 
 

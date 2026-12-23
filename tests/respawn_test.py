@@ -9,6 +9,7 @@ raw output it wrote since the arm.
 
 Run:  python3 tests/respawn_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, pty, select, shutil, signal, socket, struct, subprocess
 import sys
 import tempfile, time

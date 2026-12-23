@@ -3,6 +3,7 @@ tailscale, the dch serve starter, the frame helpers. setup() builds a temp
 tree and returns its locals (names in NAMES); cleanup(L) kills what is left; verdict(L)
 prints the verdict and exits 1 on a failure.
 """
+import isolate  # noqa: F401  first (#930)
 import calendar, json, os, re, shutil, signal, socket, struct, subprocess, sys
 import tempfile, time
 

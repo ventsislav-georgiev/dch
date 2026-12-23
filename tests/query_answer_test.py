@@ -33,6 +33,7 @@ dch-lite has no mirror: (a), (c) and (d) get nothing, as before.
 
 Run:  python3 tests/query_answer_test.py            (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, pty, select, shutil, socket, subprocess, sys, tempfile
 import threading, time
 

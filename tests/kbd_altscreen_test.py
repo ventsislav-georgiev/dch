@@ -24,6 +24,7 @@ copy it across 1049h/l. Two consequences dch has to respect:
 
 Run:  python3 tests/kbd_altscreen_test.py            (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import errno, os, pty, re, select, signal, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

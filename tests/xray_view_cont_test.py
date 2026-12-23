@@ -15,6 +15,7 @@ in its own raw mode.
 
 Run:  python3 tests/xray_view_cont_test.py            (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import errno, os, pty, select, shutil, signal, struct, subprocess, sys
 import tempfile, termios, time, fcntl
 

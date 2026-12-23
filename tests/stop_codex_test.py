@@ -17,6 +17,7 @@ the notes name what was seen; no Ctrl-C byte, ever.
 
 Run:  python3 tests/stop_codex_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, signal, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

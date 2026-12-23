@@ -15,6 +15,7 @@ runtime dir.
 
 Run:  python3 tests/ls_schedules_test.py        (uses ./dch; run.sh isolates)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, sys, time
 
 from xray_cli_lib import *  # noqa: E402,F401,F403

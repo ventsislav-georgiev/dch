@@ -26,6 +26,7 @@ The view says prompt, never chapter (#295): the tab is Prompts, the footer
 
 Run:  python3 tests/xray_reader_next_test.py      (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import fcntl, json, os, pty, re, select, shutil, signal, struct, subprocess
 import sys, tempfile, termios, time
 

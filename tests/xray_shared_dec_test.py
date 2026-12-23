@@ -14,6 +14,7 @@ transcripts only.
 
 Run:  python3 tests/xray_shared_dec_test.py    (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, sys, time
 
 from xray_cli_lib import *  # noqa: E402,F401,F403

@@ -25,6 +25,7 @@ version_ctl knobs; claude is a symlink into versions/2.0.0, as installed.
 
 Run:  python3 tests/restart_launch_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import fcntl, glob, json, os, shutil, signal, stat, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

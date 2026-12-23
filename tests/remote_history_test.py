@@ -33,6 +33,7 @@ leaves no host route for the next pick.
 
 Run:  python3 tests/remote_history_test.py      (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, re, shutil, socket, struct, subprocess, sys, tempfile
 import threading, time
 

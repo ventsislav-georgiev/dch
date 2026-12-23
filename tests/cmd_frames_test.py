@@ -7,6 +7,7 @@ second time. The sanitizer CI job turns that into a hard failure.
 
 Run:  python3 tests/cmd_frames_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import os, socket, struct, subprocess, sys, tempfile, threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))

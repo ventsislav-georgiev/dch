@@ -30,6 +30,7 @@ until the pty takes it.
 
 Run:  python3 tests/send_busy_pty_test.py      (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import errno, json, os, pty, select, shutil, signal, subprocess, sys
 import tempfile, termios, time
 

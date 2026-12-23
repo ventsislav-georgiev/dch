@@ -22,6 +22,7 @@ asks on stdin, answers on stdout, on a fake Claude and a fixture transcript.
 
 Run:  python3 tests/xray_requests_local_test.py   (uses ./dch; run.sh isolates)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, select, shutil, subprocess, sys, time
 
 from xray_cli_lib import *  # noqa: E402,F401,F403

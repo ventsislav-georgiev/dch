@@ -16,6 +16,7 @@ Budgets (localhost AF_UNIX, generous to stay green on loaded CI):
 Run:  python3 tests/perf_test.py        (uses ./dch)
       DCH=/path/to/dch python3 tests/perf_test.py
 """
+import isolate  # noqa: F401  first (#930)
 import os, sys, pty, signal, select, time, errno, socket, tempfile, shutil
 
 HERE = os.path.dirname(os.path.abspath(__file__))

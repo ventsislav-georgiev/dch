@@ -31,6 +31,7 @@ its saved state <sock>.schedules.state, over fake transcripts only.
 
 Run:  python3 tests/xray_schedules_state_test.py    (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, stat, sys
 
 from xray_cli_lib import *  # noqa: E402,F401,F403

@@ -28,6 +28,7 @@ the runtime dir and the state dir are all temporary.
 
 Run:  python3 tests/history_pin_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, subprocess, sys, tempfile, time, traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))

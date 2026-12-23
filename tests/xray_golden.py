@@ -64,6 +64,7 @@ Run:  python3 tests/xray_golden.py            (uses ./dch)
                                                MANIFEST: review the diff)
       python3 tests/xray_golden.py <case>...  (only those cases)
 """
+import isolate  # noqa: F401  first (#930)
 import hashlib, json, os, re, shutil, socket, struct, subprocess, sys
 import tempfile, threading, time
 

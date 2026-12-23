@@ -34,6 +34,7 @@ Covers, in order:
 Run:  python3 tests/switch_test.py            (uses ./dch)
       DCH=/path/to/dch python3 tests/switch_test.py
 """
+import isolate  # noqa: F401  first (#930)
 import os, sys, pty, signal, select, time, errno, re, subprocess, tempfile, threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))

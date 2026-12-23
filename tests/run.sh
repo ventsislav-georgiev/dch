@@ -310,7 +310,12 @@ trap 'pyreap; for k in $prun; do preap "$k"; done; exit 130' INT TERM HUP
 export XDG_RUNTIME_DIR="$TMP"
 # DCH_SOCKET_DIR wins over XDG_RUNTIME_DIR: an inherited one would point the
 # suite at the caller's live sessions.
-unset DCH_SOCKET_DIR DCH_SESSION
+# With it goes all an agent session leaves; tests/isolate.py has the names (#930).
+export DCH_CANARY=1      # a row below checks that it goes
+drop=$(python3 "$(dirname "$0")/isolate.py" --drop) || exit 1
+unset DCH_SOCKET_DIR DCH_SESSION $drop
+export HOME="$TMP/home"
+mkdir "$HOME" || exit 1
 # --revive would run the developer's login shell (#057): revive_test.py covers it
 export DCH_LOGIN_ENV=0
 # Session records go to $XDG_STATE_HOME/dch/sessions: keep them out of ~.
@@ -324,6 +329,12 @@ export DCH_NO_REMOTE=1
 export DCH_NO_GITHUB=1
 SOCKDIR="$TMP/dch-$(id -u)"
 mkdir -p "$SOCKDIR"
+
+# --- every test file keeps itself off the user's sessions (#930) -----------
+check "nothing of the caller's session or HOME is left" "${DCH_CANARY-gone} $HOME" "gone $TMP/home"
+iso=$(python3 "$(dirname "$0")/isolate.py" --check 2>&1) \
+    && ok "every test file imports isolate first" \
+    || bad "every test file imports isolate first ($iso)"
 
 # --- usage advertises -rl --------------------------------------------------
 "$DCH" -h 2>&1 | grep -q -- '-rl' && ok "usage lists -rl" || bad "usage lists -rl"
@@ -635,6 +646,7 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
         pyrun "--stop: a quiet master after /exit, Ctrl-C twice at exiting" stop_more_test.py
     fi
     pyrun "-k/--stop signal exactly the session's master" kill_test.py
+    pyrun "a test run by hand gets a folder of its own (#930)" isolate_test.py
     pyrun "sweep: a killed run's masters stop, live runs and sessions stay (#917)" sweep_test.py
     pyrun "a master spawned from another session drops its inherited fds (#400)" inherit_fd_test.py
     pyrun "attached client exits cleanly on SIGHUP/SIGTERM" hangup_test.py

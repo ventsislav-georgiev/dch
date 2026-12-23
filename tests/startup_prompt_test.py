@@ -27,6 +27,7 @@ are temporary. The codex row of E is in stop_codex_test.py.
 
 Run:  python3 tests/startup_prompt_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, signal, stat, subprocess, sys, tempfile, time
 import traceback
 import uuid

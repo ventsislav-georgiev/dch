@@ -1,6 +1,7 @@
 """Shared by tests/xray_shell_test.py, xray_claude_test.py and xray_follow_test.py
 (split from the one xray_cli_test.py): the isolated env, check(), the dch and
 xray runners, and the helpers more than one of them uses."""
+import isolate  # noqa: F401  first (#930)
 import json, os, random, re, shutil, socket, stat, struct, subprocess, sys
 import tempfile, threading, time, atexit, signal
 

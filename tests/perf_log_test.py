@@ -13,6 +13,7 @@ Self-isolating (own XDG_RUNTIME_DIR); never a real Claude.
 
 Run:  python3 tests/perf_log_test.py          (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import os, sys, json, time, signal, shutil, tempfile, threading, subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))

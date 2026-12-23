@@ -30,6 +30,7 @@ ignored, the stream stays up).
 
 Run:  python3 tests/remote_view_query_test.py            (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import fcntl, json, os, pty, re, select, shutil, signal, socket, struct
 import subprocess, sys, tempfile, termios, time
 

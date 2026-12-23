@@ -16,6 +16,7 @@ waits past the window and continues it.
 
 Run:  python3 tests/attach_chord_late_test.py      (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import errno, fcntl, os, pty, select, shutil, signal, struct, subprocess
 import sys, tempfile, termios, time
 

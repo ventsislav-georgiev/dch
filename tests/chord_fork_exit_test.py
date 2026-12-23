@@ -25,6 +25,7 @@ runtime that refuses the preload).
 
 Run:  python3 tests/chord_fork_exit_test.py      (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import os, pty, select, shutil, signal, subprocess, sys, tempfile
 import termios, time
 

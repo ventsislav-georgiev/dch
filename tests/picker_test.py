@@ -63,6 +63,7 @@ and --keys types into it. Covers:
 Run:  python3 tests/picker_test.py            (uses ./dch)
       DCH=/path/to/dch python3 tests/picker_test.py
 """
+import isolate  # noqa: F401  first (#930)
 import errno, json, os, pty, re, shutil, signal, subprocess, sys, tempfile, time
 from select import select as fdselect
 

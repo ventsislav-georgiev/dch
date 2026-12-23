@@ -27,6 +27,7 @@ passes on a dch without auto-allow. On dch-lite (no terminal mirror):
 
 Run:  python3 tests/auto_allow_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, stat, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

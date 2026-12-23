@@ -10,6 +10,7 @@ plain format carries none.
 Run:  python3 tests/osc8_test.py            (uses ./dch)
       DCH=/path/to/dch python3 tests/osc8_test.py
 """
+import isolate  # noqa: F401  first (#930)
 import os, re, sys, pty, signal, select, time, errno, subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))

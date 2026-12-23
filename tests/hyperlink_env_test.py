@@ -24,6 +24,7 @@ of a program a shell inside the session starts:
 
 Run:  python3 tests/hyperlink_env_test.py            (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import glob, json, os, re, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))

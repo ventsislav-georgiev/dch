@@ -24,6 +24,7 @@ byte passes through exactly.
 
 Run:  python3 tests/focus_test.py           (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import os, sys, pty, fcntl, termios, struct, signal, select, threading, time
 import subprocess
 

@@ -9,6 +9,7 @@ Older: restarted.
 
 Run:  python3 tests/restart_newer_test.py       (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))

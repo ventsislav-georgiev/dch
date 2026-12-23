@@ -18,6 +18,7 @@ host:name. Temp HOME, DCH_CONFIG, runtime dirs.
 
 Run:  python3 tests/xray_answer_test.py        (uses ./dch; run.sh isolates)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, re, shutil, signal, socket, struct, subprocess, sys
 import tempfile, time
 

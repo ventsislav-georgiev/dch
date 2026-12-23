@@ -14,6 +14,7 @@ below is that regression.
 Run:  python3 tests/resize_idle_test.py          (uses ./dch)
       DCH=/path/to/dch python3 tests/resize_idle_test.py
 """
+import isolate  # noqa: F401  first (#930)
 import os, sys, fcntl, termios, struct, subprocess, threading, time, signal
 
 HERE = os.path.dirname(os.path.abspath(__file__))

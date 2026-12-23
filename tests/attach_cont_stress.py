@@ -13,6 +13,7 @@ Not in tests/run.sh: 300 iterations take about a minute. Run isolated:
   DCH=./dch python3 tests/attach_cont_stress.py [N]    (default 300)
 Exit 0 only with no member left stopped and the q re-arm back (directly,
 or after the STOP+CONT that frees a kernel wedge: RESULT wedge=True)."""
+import isolate  # noqa: F401  first (#930)
 import os, shutil, signal, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import attach_cont_test as A  # noqa: E402

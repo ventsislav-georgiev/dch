@@ -6,6 +6,7 @@ seam and a resize.
 Split from xray_cli_test.py; helpers in tests/xray_cli_lib.py.
 Run:  python3 tests/xray_follow_test.py          (uses ./dch; run.sh isolates)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, random, re, shutil, signal, socket, stat, struct
 import subprocess, sys
 import tempfile, threading, time

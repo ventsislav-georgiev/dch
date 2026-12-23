@@ -3,6 +3,7 @@ for what the two files cover between them (split for run time).
 
 Run:  python3 tests/restart_slots_more_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import sys
 from restart_slots_lib import main
 

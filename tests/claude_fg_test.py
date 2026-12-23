@@ -28,6 +28,7 @@ auto-allow checks are skipped.
 
 Run:  python3 tests/claude_fg_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, signal, stat, subprocess, sys, tempfile, termios
 import time
 

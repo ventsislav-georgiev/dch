@@ -23,6 +23,7 @@ picker are skipped.
 
 Run:  python3 tests/block_state_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, signal, subprocess, sys, tempfile, threading, time
 import traceback
 from concurrent.futures import ThreadPoolExecutor

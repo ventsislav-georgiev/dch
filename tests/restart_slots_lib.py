@@ -25,6 +25,7 @@ agents at once, then takes one of N slots (flock on
 A and B are restart_slots_test.py, the rest restart_slots_more_test.py. A and
 E run beside the other rows, in a runtime and a state folder of their own.
 """
+import isolate  # noqa: F401  first (#930)
 import fcntl, json, os, shutil, signal, subprocess, sys, tempfile, time
 import traceback
 

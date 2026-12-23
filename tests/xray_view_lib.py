@@ -171,6 +171,7 @@ Covers:
      oox, reach the session; an o 1 s after the attach does; a plain -a's
      o 100 ms after attaching does.
 """
+import isolate  # noqa: F401  first (#930)
 import base64, fcntl, json, os, pty, re, select, shutil, signal, struct
 import subprocess, sys, tempfile, termios, time, unicodedata
 

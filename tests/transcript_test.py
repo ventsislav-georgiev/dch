@@ -63,6 +63,7 @@ off the panel, none with an ended one on it), not the panel's rows.
 
 Run:  python3 tests/transcript_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import calendar
 import json, shlex, os, shutil, signal, stat, subprocess, sys, tempfile, time
 

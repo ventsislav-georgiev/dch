@@ -18,6 +18,7 @@ as <sock>.xray.state, over fake transcripts only.
 
 Run:  python3 tests/xray_result_state_test.py    (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, stat, subprocess, sys
 
 from xray_cli_lib import *  # noqa: E402,F401,F403

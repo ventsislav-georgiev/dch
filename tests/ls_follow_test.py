@@ -38,6 +38,7 @@ one; the 16 and the 17th followers get a box that scales with the runner.
 
 Run:  python3 tests/ls_follow_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import glob, json, os, re, select, signal, socket, struct, subprocess, sys
 import tempfile, threading, time
 

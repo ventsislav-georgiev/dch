@@ -20,6 +20,7 @@ HOME and the runtime dir are temporary.
 
 Run:  python3 tests/agent_state_test.py        (uses ./dch)
 """
+import isolate  # noqa: F401  first (#930)
 import json, os, shutil, signal, stat, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
