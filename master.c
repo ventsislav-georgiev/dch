@@ -571,16 +571,23 @@ title_write(void)
 ** latched off): the first output counts as drawn. */
 static int relaunch_wait;
 
+/* v: the program started, NULL when the watch is over. An agent's start
+** time and kind go on a second line (#921), "<epoch ms> claude" or "...
+** codex", for a reader to see that no restart watches it any more; not the
+** mtime, which touch_sidecars refreshes. Any other program may stay silent
+** for good and gets no time. */
 static void
-relaunch_mark(int on)
+relaunch_mark(char **v)
 {
 	char path[1100];
-	int fd;
+	const char *who = NULL;
+	struct timeval t;
+	int fd, n = 0;
 
-	relaunch_wait = on;
+	relaunch_wait = v != NULL;
 	if (sidecar_path(".relaunch", path, sizeof path) < 0)
 		return;
-	if (!on)
+	if (!v)
 	{
 		unlink(path);
 		return;
@@ -589,10 +596,18 @@ relaunch_mark(int on)
 	          0600);
 	if (fd < 0)
 		return;
-	{
-		ssize_t w = write(fd, "relaunching\n", 12);
-		(void)w;
-	}
+	while (v[n])
+		n++;
+	gettimeofday(&t, NULL);
+	if (dch_claude_tok(v, n) < n)
+		who = "claude";
+	else if (dch_codex_tui_word(v) >= 0)
+		who = "codex";
+	if (who)
+		dprintf(fd, "relaunching\n%lld %s\n", (long long)t.tv_sec * 1000 +
+		        t.tv_usec / 1000, who);
+	else
+		dprintf(fd, "relaunching\n");
 	close(fd);
 }
 
@@ -611,7 +626,7 @@ relaunch_check(void)
 		if (i == n)
 			return;
 	}
-	relaunch_mark(0);
+	relaunch_mark(NULL);
 }
 
 /* Scan pty output for OSC sequences (ESC ] ... BEL or ESC \). */
@@ -4606,7 +4621,7 @@ respawn_start(char **v)
 	dch_trace("respawn child=%d fd=%d", (int)the_pty.pid, the_pty.fd);
 	memdir_side(v, 0);
 	reset_child_modes();
-	relaunch_mark(1);	/* after the clear: nothing drawn yet (#919) */
+	relaunch_mark(v);	/* after the clear: nothing drawn yet (#919) */
 
 	if (cur_argv_owned)
 		free(cur_argv);
@@ -4659,7 +4674,7 @@ respawn_consume(int status)
 	title_dirty = 0;
 	if (sidecar_path(".title", meta, sizeof meta) == 0)
 		unlink(meta);
-	relaunch_mark(0);
+	relaunch_mark(NULL);
 	free(aa_ident);
 	aa_ident = NULL;
 	exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;

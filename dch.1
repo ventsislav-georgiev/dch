@@ -3055,7 +3055,10 @@ typed into a session's shell
 .B /exit
 would hand the shell back to run whatever followed
 .B claude
-on its line), a session with a pending respawn, and the session running the
+on its line), a session with a pending respawn, one whose agent was replaced
+after dch had checked it
+.RB ( agent_changed ),
+and the session running the
 command. A positional prompt argument is dropped on resume (see
 .BR \-\-revive );
 after an option dch does not know, followed by a word, the whole command is
@@ -3114,7 +3117,9 @@ per session from the master pass
 then
 .RI { name ", " phase }
 lines
-.RB ( pausing ", " exiting ", " relaunching ", " resuming )
+.RB ( preparing ,
+the first launch of a new claude binary when it takes over 2 s;
+.BR pausing ", " exiting ", " relaunching ", " resuming )
 and one
 .RI { name ", " result ", " reason ", " detail ", " session_id }
 per session from the agent step; no summary lines. The shapes and reason
@@ -3272,7 +3277,7 @@ detail),
 .IB name ": failed \(em " why
 .RB ( no_session ", " old_master ", " claude_unreadable ", " not_foreground ", " prompt ,
 .BR draft ", " queued ", " not_typed ", " not_idle ", " exit_failed ", " claude_exited ,
-.BR end_failed )
+.BR codex_exited ", " agent_changed ", " end_failed )
 or
 .IB name ": interrupted \(em " why .
 A failure leaves the session running and types a resume message into its
@@ -4961,6 +4966,15 @@ How long an agent may take to pause (default 600000), for
 .B \-\-include\-agents
 and
 .BR \-\-stop .
+.TP
+.B DCH_AGENT_LAUNCH_MS
+How long the first launch of a new claude binary
+.RB ( "claude \-\-version" ,
+run by
+.B \-\-include\-agents
+before anything is typed) may take (default 600000). Past it, or when it
+fails, the session is left as it is, reported
+.BR binary_not_ready .
 .TP
 .B DCH_AGENT_SETTLE_MS
 How long an agent must stay ready before

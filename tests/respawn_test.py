@@ -271,6 +271,17 @@ def main():
                     return None
 
             until(lambda: xmark() == "relaunching\n")
+            if word == "relaunching":
+                # #921: a silent program that is no agent may stay silent
+                # for good: its state is the output heuristic's
+                until(lambda: ls_row(x).get("state") == "idle", 10)
+                lr = ls_row(x)
+                check("a silent program, no agent: idle/output while "
+                      "relaunch is relaunching (%r)" % [lr.get(k) for k in (
+                          "state", "state_source", "relaunch")],
+                      lr.get("state") == "idle" and
+                      lr.get("state_source") == "output" and
+                      lr.get("relaunch") == "relaunching")
             if word == "never_drew":
                 with open(xsock + ".relaunch", "r+") as f:
                     f.truncate()
