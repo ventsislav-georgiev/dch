@@ -2067,6 +2067,10 @@ init_pty(char **argv, int statusfd)
 		signal(SIGPIPE, SIG_DFL);
 		signal(SIGXFSZ, SIG_DFL);
 		signal(SIGHUP, SIG_DFL);
+		/* a script's `dch --spawn ... &` starts with these two
+		** ignored: ^C did nothing in the session (#931) */
+		signal(SIGINT, SIG_DFL);
+		signal(SIGQUIT, SIG_DFL);
 		signal(SIGTTIN, SIG_DFL);
 		signal(SIGTTOU, SIG_DFL);
 		/* the master's SIGCHLD handler must not see the probe exit */
