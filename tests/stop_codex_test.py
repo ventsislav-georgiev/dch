@@ -166,11 +166,28 @@ def main():
         check("idle: the record ended stopped with the codex id",
               rc.get("end") == "stopped" and
               (rc.get("codex") or {}).get("thread_id") == T1, rc)
+        with open(os.path.join(d, "mode"), "w") as f:
+            f.write("blank")
         r = run("--revive", n, extra=e)
         got = until(lambda: len(argvs(d)) > 1 and argvs(d)[1])
         check("idle: --revive relaunches codex resume <id> -C <cwd>",
               got and got[1:5] == ["resume", T1, "-C", tmp] and
               "--no-daemon" in got, (r.stdout, r.stderr, got))
+
+        # #923: the revived codex drew nothing yet
+        def look():
+            rows = json.loads(run("--ls-json").stdout or "[]")
+            o = next((o for o in rows if o.get("name") == n), {})
+            return [o.get(k, "no key") for k in ("state", "state_source",
+                                                 "relaunch")]
+        got = look()
+        check("idle: a revived codex that drew nothing reads working, "
+              "relaunching", got == ["working", "restart", "relaunching"], got)
+        with open(os.path.join(d, "mode"), "w") as f:
+            f.write("idle")
+        got = until(lambda: look()[2] is None and look()) or look()
+        check("idle: ... relaunch null once it draws",
+              got[2] is None and got[1] != "restart", got)
         run("-k", n)
 
         # 2. no exit line: the thread id seen live

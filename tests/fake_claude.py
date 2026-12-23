@@ -227,7 +227,11 @@ dismissed = None     # the screen knob a digit answered
 # everything else; "ask_on": "resume" draws it only in a claude started with
 # --resume. Every key read while it is up is logged as ask_key; on the
 # trust prompt Enter (its default, "No, exit") and Esc exit, as Claude Code
-# does; any other key answers it.
+# does; any other key answers it. #923: "home" is the trust prompt of a
+# worktree, whose question is the longest, "resume" the menu on resuming a
+# long conversation; both are built from 2.1.355's strings, their layout is
+# the captured prompts'. Rows wider than the pane wrap at words, indented, as
+# Claude Code wraps them.
 def ask_trust(what, *path):
     return (["", "\u2500" * 78, " Trust this %s?" % what, "",
              " " + os.getcwd()] + list(path) +
@@ -246,8 +250,33 @@ ASK = {
                "  5.6 means the full history gets re-read.", "",
                "  \u276f 1. Yes, switch to Opus 5.6", "    2. No, go back",
                "", "  enter to confirm \u00b7 esc to cancel"],
+    "home": ask_trust("repository and your home folder"),
+    "resume": ["\u2594" * 75, "  Resuming the full session uses a lot of your "
+               "usage limits. Resuming from a summary uses less.", "",
+               "  \u276f 1. Resume from summary (instant, recommended)",
+               "    2. Resume full session as-is",
+               "", "  enter to confirm \u00b7 esc to cancel"],
 }
 ask_done = False
+
+
+def ask_rows(rows):
+    w = os.get_terminal_size(0).columns - 1
+    res = []
+    for r in rows:
+        ind = r[:len(r) - len(r.lstrip(" "))]
+        if " " not in r.strip():
+            res.append(r[:w])
+            continue
+        cur = ind + r.split()[0]
+        for word in r.split()[1:]:
+            if len(cur) + 1 + len(word) > w:
+                res.append(cur)
+                cur = ind + word
+            else:
+                cur += " " + word
+        res.append(cur)
+    return res
 
 
 def ask_up(c):
@@ -721,7 +750,8 @@ def torn(c):
 def paint(c):
     rows = ["  Claude Code v%s (fake)" % VERSION, ""] + transcript[-8:]
     if ask_up(c):
-        n = out.write(("\033[H\033[2J" + "\r\n".join(ASK[c["ask"]]) +
+        n = out.write(("\033[H\033[2J" +
+                       "\r\n".join(ask_rows(ASK[c["ask"]])) +
                        "\033[?25l").encode())
         out.flush()
         return n

@@ -1360,7 +1360,7 @@ relaunch_read(const char *sock, char *why, size_t whysz, long long *at)
 		return rl;
 	if (whysz)
 		snprintf(why, whysz, "the relaunched %s drew nothing within "
-		         "%llds and no dch --restart watches it any more",
+		         "%llds and no dch command watches it any more",
 		         strcmp(why, "codex") ? "claude" : "codex", lim / 1000);
 	return RL_NEVER;
 }
@@ -4960,6 +4960,7 @@ static int scr_keep, scr_kn;
 static char *scr_kraw, scr_kpath[1100];
 static char scr_ask[256];	/* #920: scr_ask_note */
 static int scr_ask_kind;
+static int scr_foot;	/* #923: that screen ends in a prompt's hints (det_foot) */
 static void scr_ask_note(char *fold, const char *rtail);
 
 /* The last DET_LINES non-empty visible lines, folded (tail_fold), or NULL
@@ -4972,7 +4973,7 @@ screen_tail(const char *path, int *novt)
 	int n;
 
 	*novt = 0;
-	scr_ask_kind = 0, scr_ask[0] = '\0';
+	scr_ask_kind = scr_foot = 0, scr_ask[0] = '\0';
 	if (scr_keep && scr_kraw && !strcmp(path, scr_kpath))
 		n = scr_kn, raw = NULL;
 	else if (!(raw = malloc(DET_CAP + 1)))
@@ -5201,6 +5202,71 @@ det_ask(const char *txt, const char **qs, size_t *ql)
 	return hit;
 }
 
+/* A whole hint of the "·"-separated hints line b? */
+static int
+foot_hint(const char *b, const char *hint)
+{
+	const char *p, *q;
+
+	for (p = b; (p = strstr(p, hint)); p++)
+	{
+		q = p + strlen(hint);
+		if ((p == b || (p - b >= 3 && !memcmp(p - 3, "\xc2\xb7 ", 3))) &&
+		    (!*q || !strncmp(q, " \xc2\xb7", 3)))
+			return 1;
+	}
+	return 0;
+}
+
+/* #923: any other Claude Code prompt ("Resume from summary ...", a trust
+** question wrapped over two rows), by what they share: the last non-empty
+** row is the hints line "enter to confirm · esc to cancel" (other hints
+** may stand beside them; word-wrapped over up to FOOT_ROWS rows on a
+** narrow screen), and at most ASK_ROWS rows above it an option row holds
+** the caret, indented: a shell prompt's "❯" is at column 0. Prose or a
+** command's output that quotes the hints has no such row. txt is folded. */
+#define FOOT_ROWS 4
+static int
+det_foot(const char *txt)
+{
+	const char *e = txt + strlen(txt), *ls, *p, *q;
+	char b[512] = "", t[512];
+	int rows = 0, up = 0, hit = 0;
+
+	for (; e > txt; e = ls > txt ? ls - 1 : txt)
+	{
+		for (ls = e; ls > txt && ls[-1] != '\n'; ls--)
+			;
+		for (p = ls; p < e && (*p == ' ' || *p == '\t'); p++)
+			;
+		for (q = e; q > p && (q[-1] == ' ' || q[-1] == '\t' ||
+		                      q[-1] == '\r'); q--)
+			;
+		if (hit)
+		{
+			if (p > ls && q - p > 4 && !memcmp(p, "\xe2\x9d\xaf ", 4))
+				return 1;
+			if (p < q && ++up >= ASK_ROWS)
+				return 0;
+			continue;
+		}
+		if (p == q)
+		{
+			if (rows)
+				return 0;	/* the last block is no hints line */
+			continue;
+		}
+		if (++rows > FOOT_ROWS ||
+		    snprintf(t, sizeof t, "%.*s%s%s", (int)(q - p), p,
+		             *b ? " " : "", b) >= (int)sizeof t)
+			return 0;
+		memcpy(b, t, sizeof b);
+		hit = foot_hint(b, "enter to confirm") &&
+		      foot_hint(b, "esc to cancel");
+	}
+	return 0;
+}
+
 static int
 det_blocker(char *fold)
 {
@@ -5208,7 +5274,7 @@ det_blocker(char *fold)
 
 	return det_match(det_blocked,
 	                 sizeof(det_blocked) / sizeof(det_blocked[0]), from) ||
-	       det_ask(from, NULL, NULL);
+	       det_ask(from, NULL, NULL) || det_foot(from);
 }
 
 /* #920: the question of the prompt det_ask found on the screen the last
@@ -5217,11 +5283,13 @@ det_blocker(char *fold)
 static void
 scr_ask_note(char *fold, const char *rtail)
 {
-	const char *qs;
-	size_t ql;
+	const char *qs = NULL;
+	size_t ql = 0;
 
 	scr_ask[0] = '\0';
-	if (!(scr_ask_kind = det_ask(det_from(fold), &qs, &ql)))
+	scr_ask_kind = det_ask(det_from(fold), &qs, &ql);
+	scr_foot = det_foot(det_from(fold));
+	if (!scr_ask_kind)
 		return;
 	if (ql >= sizeof scr_ask)
 		ql = sizeof scr_ask - 1;
@@ -5229,16 +5297,27 @@ scr_ask_note(char *fold, const char *rtail)
 	scr_ask[dch_utf8_trim(scr_ask, ql)] = '\0';
 }
 
-#ifdef HAVE_LIBGHOSTTY_VT	/* only the agent restart step calls it */
-/* #920: a trust or model-switch prompt on the screen at path: its ask_kind
-** index (the question in scr_ask), 0 none or no screen */
-static int
+#ifdef HAVE_LIBGHOSTTY_VT	/* only the agent restart and revive call it */
+/* #920, #923: the prompt on the screen at path that waits for a human, for a
+** result line: a trust or model-switch one by its question, any other
+** "enter to confirm · esc to cancel" one by those hints; NULL none or no
+** screen. Static buffer. */
+static const char *
 ask_on_screen(const char *path)
 {
+	static char b[sizeof scr_ask + 80];
 	int novt;
 
 	free(screen_tail(path, &novt));
-	return scr_ask_kind;
+	if (scr_ask_kind)
+		snprintf(b, sizeof b, "claude asks \"%s\" (%s prompt), which "
+		         "waits for you", scr_ask, ask_kind[scr_ask_kind]);
+	else if (scr_foot)
+		snprintf(b, sizeof b, "claude shows a prompt (enter to confirm, "
+		         "esc to cancel), which waits for you");
+	else
+		return NULL;
+	return b;
 }
 #endif
 
@@ -12860,6 +12939,7 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 	char step_s[32];
 	struct crec r;
 	int g, ready, idle, busy;
+	const char *ask;
 
 	snprintf(step_s, sizeof step_s, "%lds", step / 1000);
 	ag_mode(a, 0);
@@ -12961,14 +13041,12 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 		}
 		/* #920: a trust or model-switch prompt takes Enter and Esc as an
 		** answer (the trust one's default exits): stop, it is the human's */
-		if (ask_on_screen(a->path))
+		if ((ask = ask_on_screen(a->path)))
 		{
 			cmd_info_free(&ci);
 			a->code = "prompt";
-			ag_say(a, 1, "relaunched with --resume %s, but claude asks "
-			       "\"%s\" (%s prompt), which waits for you; nothing "
-			       "typed, resume message not typed", a->id, scr_ask,
-			       ask_kind[scr_ask_kind]);
+			ag_say(a, 1, "relaunched with --resume %s, but %s; nothing "
+			       "typed, resume message not typed", a->id, ask);
 			return 1;
 		}
 		g = CG_UNKNOWN;
@@ -13509,6 +13587,7 @@ ag_run(struct agent *ag, int na, const char *pmsg, const char *rmsg)
 	{
 		struct agent *a = &ag[k];
 		int g, ch;
+		const char *ask;
 
 		a->rmsg = rmsg;
 		ag_mode(a, 1);	/* the pause message: Tab into a Codex */
@@ -13533,10 +13612,9 @@ ag_run(struct agent *ag, int na, const char *pmsg, const char *rmsg)
 		{
 			a->res = g == CG_NOVT ? "skipped" : NULL;
 			a->code = cg_code[g == CG_NOVT ? CG_UNKNOWN : g];
-			if (g == CG_DIALOG && ask_on_screen(a->path))	/* #920 */
-				ag_say(a, 1, "claude asks \"%s\" (%s prompt), which "
-				       "waits for you; nothing typed", scr_ask,
-				       ask_kind[scr_ask_kind]);
+			if (g == CG_DIALOG &&
+			    (ask = ask_on_screen(a->path)))	/* #920 */
+				ag_say(a, 1, "%s; nothing typed", ask);
 			else
 				ag_say(a, g != CG_NOVT, g == CG_NOVT ? "skipped — the "
 				       "session has no terminal mirror"
@@ -18337,7 +18415,8 @@ revive_type_launch(struct hrec *r)
 static const char *
 revive_message(struct hrec *r, const char *msg, const char **code)
 {
-	static char why[160];
+	static char why[400];
+	const char *ask;
 	char path[1100];
 	struct cmd_info ci;
 	struct crec c;
@@ -18355,6 +18434,14 @@ revive_message(struct hrec *r, const char *msg, const char **code)
 		}
 		ok = cmd_query(path, &ci) == 0;
 
+		/* #923: a startup prompt is the human's, as for a restart */
+		if (ok && (ask = ask_on_screen(path)))
+		{
+			cmd_info_free(&ci);
+			snprintf(why, sizeof why, "%s; nothing typed", ask);
+			*code = cg_code[CG_DIALOG];
+			return why;
+		}
 		if (ok && ci.pid > 0 && claude_find(ci.pid, 1, &c) > 0 &&
 		    strcmp(c.status, "idle") == 0 &&
 		    (g = claude_gate(path)) == CG_EMPTY)
@@ -27989,7 +28076,7 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 	else
 		fputs("null", stdout);
 	{
-		/* #919: "relaunching" until a relaunched agent draws,
+		/* #919: "relaunching" until a relaunched or revived agent draws,
 		** "never_drew" once its restart gave up or is gone (state blocked) */
 		char rsp[1100];
 		long long at;

@@ -562,7 +562,8 @@ title_write(void)
 }
 
 /* ---- the relaunch draw watch (#919) -----------------------------------
-** <sockname>.relaunch says "relaunching" from a respawn until the new
+** <sockname>.relaunch says "relaunching" from a respawn, or from the start
+** of a claude or codex that --revive resumes (#923), until the new
 ** child puts a visible character on the mirror's screen (cleared at the
 ** respawn; escapes alone, a hidden cursor say, draw nothing). A restart
 ** whose relaunch never drew rewrites it in place (no O_CREAT: a child that
@@ -570,6 +571,18 @@ title_write(void)
 ** both. The next respawn or the master's exit removes it. No mirror (lite,
 ** latched off): the first output counts as drawn. */
 static int relaunch_wait;
+
+/* The agent argv v runs as its command: "claude", "codex", NULL none. */
+static const char *
+agent_word(char **v)
+{
+	int n = 0;
+
+	while (v[n])
+		n++;
+	return dch_claude_tok(v, n) < n ? "claude"
+	       : dch_codex_tui_word(v) >= 0 ? "codex" : NULL;
+}
 
 /* v: the program started, NULL when the watch is over. An agent's start
 ** time and kind go on a second line (#921), "<epoch ms> claude" or "...
@@ -580,9 +593,9 @@ static void
 relaunch_mark(char **v)
 {
 	char path[1100];
-	const char *who = NULL;
+	const char *who;
 	struct timeval t;
-	int fd, n = 0;
+	int fd;
 
 	relaunch_wait = v != NULL;
 	if (sidecar_path(".relaunch", path, sizeof path) < 0)
@@ -596,14 +609,8 @@ relaunch_mark(char **v)
 	          0600);
 	if (fd < 0)
 		return;
-	while (v[n])
-		n++;
 	gettimeofday(&t, NULL);
-	if (dch_claude_tok(v, n) < n)
-		who = "claude";
-	else if (dch_codex_tui_word(v) >= 0)
-		who = "codex";
-	if (who)
+	if ((who = agent_word(v)))
 		dprintf(fd, "relaunching\n%lld %s\n", (long long)t.tv_sec * 1000 +
 		        t.tv_usec / 1000, who);
 	else
@@ -5771,6 +5778,10 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 				       strerror(e));
 			exit(1);
 		}
+		/* #923: a revived agent's first launch is watched as a relaunch
+		** is; not the shell a claude is typed into, which draws */
+		if ((rec_seed || rec_cx[0]) && agent_word(argv))
+			relaunch_mark(argv);
 
 		/* Start the terminal mirror at the pty's initial 80x24;
 		** MSG_WINCH / MSG_REDRAW keep it in sync. Failure (or
