@@ -21,6 +21,9 @@ agents at once, then takes one of N slots (flock on
      that drew, before it is done; never two at once.
   G  a Codex waits for a slot, paused; --stop does not wait; no usable slot
      file or folder: no limit.
+  H  #934: who waits names the holders its slot files tell of (C: none, F: a
+     real dch, suspended); of bad files none; one suspended later is said
+     once more. Its slots and sessions are its own, beside C to E.
 
 A and B are restart_slots_test.py, the rest restart_slots_more_test.py. A and
 E run beside the other rows, in a runtime and a state folder of their own.
@@ -161,6 +164,12 @@ def main(more=False):
                 DCH_CONFIG=os.path.join(tmp, "r", "config"))
     os.mkdir(side["XDG_RUNTIME_DIR"], 0o700)
 
+    side3 = dict(XDG_RUNTIME_DIR=os.path.join(tmp, "h"),
+                 XDG_STATE_HOME=os.path.join(tmp, "h", "state"),
+                 DCH_CONFIG=os.path.join(tmp, "h", "config"))
+    os.mkdir(side3["XDG_RUNTIME_DIR"], 0o700)
+    taken, sleeps = [], []
+
     def restart(what, *more, **env):
         rs.append(Restart(tmp, what, *more, **env))
         return rs[-1]
@@ -278,8 +287,57 @@ def main(more=False):
     def second():
         ss, ff = (["%s%d" % (c, i) for i in range(3)] for c in "sf")
         s0, s1, s2 = ss
-        check("the fakes are up", spawn(ff, **side) and spawn(ss))
+        h0, h1, h2 = hh = ["h%d" % i for i in range(3)]
+        check("the fakes are up", spawn(ff, **side) and spawn(ss) and
+              spawn(hh, **side3))
         put("version", "2.0.0")
+
+        # --- H, its end is looked at after E ---
+        for _ in range(3):
+            sleeps.append(subprocess.Popen(["sleep", "300"]))
+        p, q, dead = (x.pid for x in sleeps)
+        sleeps[2].kill()
+        sleeps[2].wait()
+        st3 = side3["XDG_STATE_HOME"]
+        os.makedirs(os.path.join(st3, "dch"), 0o700, exist_ok=True)
+        for k, text in enumerate([
+                b"%d %s\n" % (p, b"x" * (1 << 20)), b"", b"garbage\n", b"\n",
+                b"%d torn" % p, b"%d\n" % p, b"%d \n" % p, b"+%d plus\n" % p,
+                b"0 zero\n",
+                b"-1 minus\n", b"4294967297 wraps\n", b"9" * 25 + b" big\n",
+                b"%d \x1b[31mred\n" % p, b"%d two\nlines\n" % p,
+                b"%d nul\0x\n" % p, b"%d a/b\n" % p, b"%d \xff\n" % p,
+                b"%d dead\n" % dead] + [b"%d g%d\n" % (q if i == 3 else p, i)
+                                        for i in range(5)]):
+            f = open(slot(k, st3), "wb")
+            taken.append(f)
+            f.write(text)
+            f.flush()
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        limit(str(len(taken)), side3["DCH_CONFIG"])
+        hj = restart(h0, "--json", **side3)
+        ht = restart(h1, **side3)
+
+        def held_by(r):
+            return ["holders" in o and [(h["name"], h["pid"], h["suspended"])
+                                        for h in o["holders"]]
+                    for o in r.objs() if o.get("phase") == "queued"]
+
+        def says(r):
+            return [l.split(WAITS)[1] for l in r.out().splitlines()
+                    if WAITS in l]
+
+        by = [("g%d" % i, q if i == 3 else p, False) for i in (4, 3, 2, 1, 0)]
+        line = [": g4 (dch pid %d), g3 (dch pid %d), g2 (dch pid %d) and 2 "
+                "more" % (p, q, p)]
+        until(lambda: held_by(hj) and says(ht))
+        check("H: --json names the holders, of a bad slot file none (%r)" %
+              held_by(hj), held_by(hj) == [by])
+        check("H: the line names three and counts the rest (%r)" % says(ht),
+              says(ht) == line)
+        seen_at = time.time()
+        os.kill(q, signal.SIGSTOP)
+        hl = restart(h2, **side3)
 
         # --- E, its end is looked at below ---
         ctl(ff[0], noexit=True)
@@ -300,6 +358,10 @@ def main(more=False):
               rc == 1 and r.result(s0) == ("interrupted", "signal") and
               r.phases(s0) == ["pausing", "queued"] and
               typed(s0) == [PAUSE, RESUME])
+        check("C: the slot files of an older dch, empty, name none (%r)" %
+              held_by(r), held_by(r) == [[]])
+        check("H: a holder suspended is not looked for at every poll",
+              len(held_by(hj)) == 1 or time.time() - seen_at > 4)
         until(lambda: PAUSE in typed(ff[2]))
         ctl(ff[2], busy=True)
 
@@ -319,6 +381,18 @@ def main(more=False):
         time.sleep(0.6)
         drop(3)
         check("D: = many is not over 3: waits with 3 held", waiting(ss))
+
+        # --- H, 5 s after its first line ---
+        by = [("g3", q, True), by[0]] + by[2:]
+        line.append(": g3 (dch pid %d, suspended), g4 (dch pid %d), g2 (dch "
+                    "pid %d) and 2 more" % (q, p, p))
+        until(lambda: len(held_by(hj)) > 1 and len(says(ht)) > 1 and says(hl))
+        check("H: a holder suspended later is said again, first (%r, %r)" % (
+            held_by(hj)[1:], says(ht)[1:]),
+            held_by(hj)[1:] == [by] and says(ht) == line)
+        os.kill(p, signal.SIGSTOP)
+        said = time.time()
+
         limit("-1")
         check("D: = -1 neither", waiting(ss))
         old = events(s2, "start")[-1]["pid"]
@@ -347,6 +421,12 @@ def main(more=False):
         # E: the two that fail have had the slot, one after the other
         until(lambda: e.out().count('"exiting"') == 2)
         ctl(ff[2])
+        time.sleep(max(0, said + 5.6 - time.time()))
+        check("H: ... once; one suspended before the first line is said in "
+              "it (%r)" % says(hl), len(held_by(hj)) == len(says(ht)) == 2 and
+              says(hl) == line[1:])
+        for x in (ht, hl):
+            x.p.send_signal(signal.SIGINT)
         rc = r.end()
         res = [r.result(n) for n in (s0, s1)]
         check("D: 3 held: = 4 has one left, = 0 has no limit (rc %s, %r)" % (
@@ -360,6 +440,22 @@ def main(more=False):
               [("failed", "exit_failed"), ("failed", "never_drew"),
                ("ok", "")])
 
+        # --- H, its end ---
+        rcs = [ht.end(10), hl.end(10)]
+        check("H: ctrl+c while it waits: the resume message typed (rc %r)" %
+              rcs, rcs == [1, 1] and
+              typed(h1) == typed(h2) == [PAUSE, RESUME])
+        ctl(h0, exit_ms=600)
+        taken[0].close()        # the 1 MB one
+        until(lambda: "/exit" in typed(h0))
+        with open(slot(0, st3)) as f:
+            text = f.read()
+        rc = hj.end()
+        check("H: a slot file is the next holder's, whole, and empty once "
+              "free (%r, rc %s)" % (text[:80], rc), rc == 0 and
+              text == "%d h0\n" % hj.p.pid and
+              os.path.getsize(slot(0, st3)) == 0)
+
         # --- F: limit 1 ---
         limit("1")
         put("version", "3.0.0")
@@ -367,8 +463,11 @@ def main(more=False):
         ctl(s1, exit_ms=600)
         a = restart(s0, "--json")
         holds = until(lambda: "/exit" in typed(s0)[-1:])
+        a.p.send_signal(signal.SIGSTOP)
         b = restart(s1, "--json")
         waits = b.phase("queued") and a.running()
+        check("F: a suspended dch is named as the holder (%r)" % held_by(b),
+              held_by(b) == [[(s0, a.p.pid, True)]])
         a.p.kill()
         until(lambda: "/exit" in typed(s1)[-1:])
         ctl(s1, busy=True)          # the new one draws, but is not idle
@@ -380,7 +479,8 @@ def main(more=False):
               "%s)" % (rc, b.phases(s1), top), holds and waits and rc == 0 and
               b.running() and top == 1 and b.phases(s1) ==
               ["pausing", "queued", "exiting", "relaunching"])
-        check("F: who waits says it once", c.out().count(WAITS) == 1)
+        check("F: who waits says it once, and for whom (%r)" % says(c),
+              says(c) == [": %s (dch pid %d)" % (s1, b.p.pid)])
         ctl(s1)
         check("F: ... and it ends ok", b.end() == 0)
         run("--respawn", s0, "--cancel")    # the killed one left its hold
@@ -440,10 +540,14 @@ def main(more=False):
         fails[0] += 1
     finally:
         drop()
+        for f in taken:
+            f.close()
+        for x in [r.p for r in rs] + sleeps:
+            if x.poll() is None:
+                x.send_signal(signal.SIGCONT)
+                x.kill()
+            x.wait()
         for r in rs:
-            if r.running():
-                r.p.kill()
-            r.p.wait()
             r.f.close()
         for n, env in names:
             subprocess.run([DCH, "-k", n], capture_output=True, timeout=30,

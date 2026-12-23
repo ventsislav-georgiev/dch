@@ -65,7 +65,11 @@ dch \- detachable terminal sessions with a headless agent API
 .RB [ \-\-include\-agents
 .RB [ \-\-codex\-drop\-provider ]
 .RB [ \-\-codex\-config
-.IR K = V ]...]
+.IR K = V ]...
+.RB [ \-\-model
+.IR m ]
+.RB [ \-\-effort
+.IR e ]]
 .RB [ \-f ]
 .RB [ \-\-json ]
 .br
@@ -81,6 +85,10 @@ dch \- detachable terminal sessions with a headless agent API
 .RB [ \-\-codex\-drop\-provider ]
 .RB [ \-\-codex\-config
 .IR K = V ]...
+.RB [ \-\-model
+.IR m ]
+.RB [ \-\-effort
+.IR e ]
 .RB [ \-\-json ]
 .br
 .BR "dch \-\-pin" | \-\-unpin
@@ -427,6 +435,20 @@ for an ordinary session and
 for a block (see
 .BR \-\-spawn ),
 with \(dq\(dq for what was not given; only local rows have it.
+.I prompt
+is there only while a session is blocked at a startup prompt of Claude Code
+that dch knows:
+.B trust
+or
+.B model_switch
+.RI ( state_reason
+is its question), or
+.B resume_summary
+(the menu on resuming a long conversation,
+.I state_reason
+null).
+More words can come: an unknown one means a startup prompt that waits for a
+person.
 .I cwd
 is last: the directory the session started in, from its live history
 record, or
@@ -3048,7 +3070,10 @@ settle window. A record that has read
 after the pause counts as idle. At most
 .B restart_agents_max
 agents (3) are relaunched at the same time, over all dch processes; a ready
-one stays paused until it is its turn. dch then holds the session, types
+one stays paused until it is its turn, and dch says which sessions, by which dch
+pid, it waits for. A suspended dch keeps its turns; it is marked
+.BR suspended :
+continue it or end it. dch then holds the session, types
 .BR /exit ,
 answers
 .B 1
@@ -3064,7 +3089,13 @@ line Claude prints, and relaunches the original command with
 .I id
 inserted after the
 .B claude
-token. Any
+token, then
+.B \-\-model
+and
+.B \-\-effort
+(see
+.BR \-\-revive ).
+Any
 .BR \-\-resume ,
 .BR \-r ,
 .BR \-\-continue ,
@@ -3153,7 +3184,12 @@ lines
 the first launch of a new claude binary when it takes over 2 s;
 .BR pausing ;
 .BR queued ,
-the paused agent waits for other agent restarts to finish;
+the paused agent waits for other agent restarts to finish, with
+.BR holders ,
+an array of
+.RI { name ", " pid ", " suspended }
+(the session, the dch process restarting it), said again once when a holder is
+suspended later;
 .BR exiting ", " relaunching ", " resuming )
 and one
 .RI { name ", " result ", " reason ", " detail ", " session_id }
@@ -3428,6 +3464,35 @@ with their count. The new session's record keeps the argv it ran, so a later
 revive without the flags keeps the drop and the appended words. Allowed over
 .BR "dch serve" ,
 checked there too.
+.B \-\-model
+.I m
+and
+.B \-\-effort
+.I e
+(here and with
+.BR "\-\-restart \-\-include\-agents" )
+are passed to the relaunched Claude as its own launch flags after
+.B \-\-resume
+.IR id ,
+in place of any the command had. Nothing is typed and no settings file is
+written. Without
+.B \-\-effort
+dch passes the effort the conversation last ran at, read from its transcript;
+the command stays as it is when there is none, or when it has an
+.B \-\-effort
+and no turn ran since that Claude started. Without
+.B \-\-model
+none is passed: Claude keeps it when it resumes. Each value is one word of at
+most 128 printable ASCII characters, not starting with
+.BR \- ,
+else exit 2 and nothing is touched. They become part of the session's command,
+so a later restart or revive keeps the model, and the effort until the
+conversation runs at another one. They do not change which agents
+.B \-\-restart
+takes: an up to date one needs
+.BR \-f .
+A Codex runs without them and its result says so. Not allowed with a remote
+name.
 A revive under another name
 .RB ( \-\-as ,
 or
@@ -4461,8 +4526,9 @@ Print the key's value; exit 1 when it is unset.
 .BI "dch \-\-config " "key value"
 Set it: the file is rewritten whole (a temp file renamed over it), every other
 line and comment kept, the parent directory created. An unknown key, a
-boolean key given anything but true/false/1/0/yes/no/on/off, or a choice key
-given a value not its own, exits 1. The picker's settings view writes the same
+boolean key given anything but true/false/1/0/yes/no/on/off, a choice key
+given a value not its own, a restart_agents_max that is not all digits, or an
+xray_ring that is no size, exits 1. The picker's settings view writes the same
 way.
 .TP
 .BI "dch \-\-config " key " \-\-unset"

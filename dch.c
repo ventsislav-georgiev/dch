@@ -415,6 +415,16 @@ config_show(int k, char *v, size_t cap, int *set)
 	return *set ? v : config_keys[k].def;
 }
 
+/* What a number key takes, for the refusal; NULL: k is none (#934). */
+static const char *
+config_takes(int k)
+{
+	return !strcmp(config_keys[k].key, "restart_agents_max")
+	       ? "a number, 0 for no limit"
+	       : !strcmp(config_keys[k].key, "xray_ring")
+	       ? "a size from 0 (off) to 16M" : NULL;
+}
+
 /* Set key k to s, or remove it (s NULL): `dch --config` and the picker's
 ** settings view both write here. Every other line stays (comments too), the
 ** key's first line is replaced and its later ones dropped, and it lands
@@ -432,7 +442,10 @@ config_set(int k, const char *s)
 	if (s && (strpbrk(s, "\r\n") || strlen(s) > 900 ||
 	          (config_keys[k].is_bool && !config_bool_word(s)) ||
 	          (config_keys[k].choices &&
-	           !config_choice(config_keys[k].choices, s))))
+	           !config_choice(config_keys[k].choices, s)) ||
+	          (!strcmp(key, "restart_agents_max") &&
+	           (!*s || s[strspn(s, "0123456789")])) ||
+	          (!strcmp(key, "xray_ring") && ring_parse_size(s) < 0)))
 	{
 		errno = EINVAL;
 		return -1;
@@ -630,6 +643,8 @@ config_main(int argc, char **argv)
 	else if (errno == EINVAL && config_keys[k].choices)
 		fprintf(stderr, "dch: %s takes %s\n", key,
 		        config_keys[k].choices);
+	else if (errno == EINVAL && config_takes(k))
+		fprintf(stderr, "dch: %s takes %s\n", key, config_takes(k));
 	else if (errno == EINVAL)
 		fprintf(stderr, "dch: %s: one line, at most 900 bytes\n", key);
 	else
@@ -3595,6 +3610,11 @@ usage(void)
 	    "                                             drop its recorded\n"
 	    "                                             model_provider(s) -c\n"
 	    "                                             words, add -c K=V (16)\n"
+	    "  dch --revive|--restart --include-agents ... [--model <m>]\n"
+	    "      [--effort <e>]                         Claude's launch flags for\n"
+	    "                                             the resumed Claude; no\n"
+	    "                                             --effort: the one it last\n"
+	    "                                             ran at\n"
 	    "  dch --say <name>...|--all [--json] -- <text...>\n"
 	    "                                             type a message into\n"
 	    "                                             each session's Claude\n"
@@ -5211,9 +5231,13 @@ det_from(char *fold)
 ** below it. Enter or Esc answers
 ** either (the trust prompt's default, "No, exit", ends the session), so it
 ** waits for a human. Case-blind (folded or raw text): ask_kind's index,
-** *qs and *ql (when qs) the question row, trimmed; 0 none. */
+** qs (when set) the question row, trimmed; 0 none. #933: a trust question
+** may wrap over two rows, qs[0] and qs[1], only with foot, the caret row of
+** the hints line below (det_foot), in its options: so it blocks nothing
+** det_foot does not. */
 #define ASK_ROWS 12
-static const char *const ask_kind[] = { "", "trust", "model_switch" };
+static const char *const ask_kind[] = { "", "trust", "model_switch",
+                                        "resume_summary" };
 
 /* p past blanks and a frame's "│"; caret too: a "❯"/"›"/">" */
 static const char *
@@ -5232,24 +5256,28 @@ ask_skip(const char *p, const char *e, int caret)
 			return p;
 }
 
-/* [p, e) an option row: 1 "Yes...", 2 "No...", else 0. A selection caret
-** ("❯"/"›"/">") and an "N." number before the word are both optional: in
-** 2.1.355 the trust prompt's rows are bare ("❯ No, exit"), the model
-** switch's numbered ("❯ 1. Yes, switch to ...") (#920). */
-static int
-ask_opt(const char *p, const char *e)
+/* An option row's text: p past a selection caret ("❯"/"›"/">") and an "N."
+** number, both optional: in 2.1.355 the trust prompt's rows are bare ("❯
+** No, exit"), the model switch's numbered ("❯ 1. Yes, switch to ...")
+** (#920). e when a number has no ".". */
+static const char *
+ask_text(const char *p, const char *e)
 {
 	const char *d;
 
 	p = ask_skip(p, e, 1);
 	for (d = p; p < e && *p >= '0' && *p <= '9'; p++)
 		;
-	if (p > d)
-	{
-		if (p >= e || *p != '.')
-			return 0;
-		p = ask_skip(p + 1, e, 0);
-	}
+	if (p == d)
+		return p;
+	return p < e && *p == '.' ? ask_skip(p + 1, e, 0) : e;
+}
+
+/* [p, e) an option row: 1 "Yes...", 2 "No...", else 0 */
+static int
+ask_opt(const char *p, const char *e)
+{
+	p = ask_text(p, e);
 	if (e - p >= 3 && !strncasecmp(p, "yes", 3) &&
 	    (e - p == 3 || !isalpha((unsigned char)p[3])))
 		return 1;
@@ -5259,12 +5287,19 @@ ask_opt(const char *p, const char *e)
 	return 0;
 }
 
-static int
-det_ask(const char *txt, const char **qs, size_t *ql)
+struct ask_part
 {
-	const char *p = txt, *e, *nl, *q = NULL, *hq = NULL;
-	size_t n = 0, hn = 0;
-	int k = 0, hit = 0, seen = 0, rows = 0, o;
+	const char *p;
+	size_t n;
+};
+
+static int
+det_ask(const char *txt, const char *foot, struct ask_part qs[2])
+{
+	const char *p = txt, *e, *nl;
+	/* the question, the hit's, and a row that may be a first half */
+	struct ask_part q[2] = {{0}}, hq[2] = {{0}}, w = {0};
+	int k = 0, hit = 0, seen = 0, rows = 0, o, trust, end;
 
 	for (; *p; p = nl + 1)
 	{
@@ -5276,22 +5311,38 @@ det_ask(const char *txt, const char **qs, size_t *ql)
 		if (e - p >= 3 && !memcmp(e - 3, "\xe2\x94\x82", 3))	/* "│" */
 			for (e -= 3; e > p && e[-1] == ' '; e--)
 				;
-		if (p < e && e[-1] == '?' && e - p <= 200 &&
-		    (!strncasecmp(p, "trust ", 6) ||
-		     !strncasecmp(p, "add and trust ", 14) ||
+		trust = !strncasecmp(p, "trust ", 6) ||
+		        !strncasecmp(p, "add and trust ", 14);
+		end = p < e && e[-1] == '?';
+		if (end && e - p <= 200 &&
+		    (trust ||
 		     (e - p == 13 && !strncasecmp(p, "switch model?", 13))))
 		{
 			k = p[0] == 's' || p[0] == 'S' ? 2 : 1;
-			q = p, n = (size_t)(e - p), seen = rows = 0;
+			q[0].p = p, q[0].n = (size_t)(e - p);
+			q[1].n = 0, seen = rows = 0;
+		}
+		else if (end && foot && w.p && w.n + 1 + (size_t)(e - p) <= 200)
+		{
+			k = 1;
+			q[0] = w;
+			q[1].p = p, q[1].n = (size_t)(e - p), seen = rows = 0;
 		}
 		else if (k && p < e && ++rows <= ASK_ROWS &&
 		         (o = ask_opt(p, e)) && (seen |= o) == 3)
-			hit = k, hq = q, hn = n, k = 0;
+		{
+			if (!q[1].n || (foot && foot > q[1].p && foot <= p))
+				hit = k, memcpy(hq, q, sizeof hq);
+			k = 0;
+		}
+		w.p = trust && p < e && !memchr(p, '?', (size_t)(e - p))
+		      ? p : NULL;
+		w.n = (size_t)(e - p);
 		if (!nl)
 			break;
 	}
 	if (hit && qs)
-		*qs = hq, *ql = hn;
+		memcpy(qs, hq, sizeof hq);
 	return hit;
 }
 
@@ -5311,15 +5362,15 @@ foot_hint(const char *b, const char *hint)
 	return 0;
 }
 
-/* #923: any other Claude Code prompt ("Resume from summary ...", a trust
-** question wrapped over two rows), by what they share: the last non-empty
+/* #923: any other Claude Code prompt, by what they share: the last non-empty
 ** row is the hints line "enter to confirm · esc to cancel" (other hints
 ** may stand beside them; word-wrapped over up to FOOT_ROWS rows on a
 ** narrow screen), and at most ASK_ROWS rows above it an option row holds
 ** the caret, indented: a shell prompt's "❯" is at column 0. Prose or a
-** command's output that quotes the hints has no such row. txt is folded. */
+** command's output that quotes the hints has no such row. txt is folded.
+** That caret row, NULL none. */
 #define FOOT_ROWS 4
-static int
+static const char *
 det_foot(const char *txt)
 {
 	const char *e = txt + strlen(txt), *ls, *p, *q;
@@ -5338,26 +5389,65 @@ det_foot(const char *txt)
 		if (hit)
 		{
 			if (p > ls && q - p > 4 && !memcmp(p, "\xe2\x9d\xaf ", 4))
-				return 1;
+				return ls;
 			if (p < q && ++up >= ASK_ROWS)
-				return 0;
+				return NULL;
 			continue;
 		}
 		if (p == q)
 		{
 			if (rows)
-				return 0;	/* the last block is no hints line */
+				return NULL;	/* the last block is no hints line */
 			continue;
 		}
 		if (++rows > FOOT_ROWS ||
 		    snprintf(t, sizeof t, "%.*s%s%s", (int)(q - p), p,
 		             *b ? " " : "", b) >= (int)sizeof t)
-			return 0;
+			return NULL;
 		memcpy(b, t, sizeof b);
 		hit = foot_hint(b, "enter to confirm") &&
 		      foot_hint(b, "esc to cancel");
 	}
-	return 0;
+	return NULL;
+}
+
+/* #933: the menu on resuming a long conversation: "Resume from summary" and
+** "Resume full session" rows among the options round foot, det_foot's caret
+** row in txt (rows with no empty one between; 2.1.280 has a third, "Don't
+** ask me again") */
+static int
+det_resume(const char *txt, const char *foot)
+{
+	static const char *const opt[] = { "resume from summary",
+	                                   "resume full session" };
+	const char *p = foot, *e, *t;
+	size_t k, n;
+	int seen = 0;
+
+	if (!foot)
+		return 0;
+	for (; p > txt; p = e)
+	{
+		for (e = p - 1; e > txt && e[-1] != '\n'; e--)
+			;
+		if (e + strspn(e, " \t\r") >= p - 1)
+			break;
+	}
+	for (; *p; p = *e ? e + 1 : e)
+	{
+		e = p + strcspn(p, "\n");
+		if (p + strspn(p, " \t\r") >= e)
+			break;
+		t = ask_text(p, e);
+		for (k = 0; k < 2; k++)
+		{
+			n = strlen(opt[k]);
+			if ((size_t)(e - t) >= n && !strncmp(t, opt[k], n) &&
+			    !isalnum((unsigned char)t[n]))
+				seen |= 1 << k;
+		}
+	}
+	return seen == 3;
 }
 
 static int
@@ -5370,24 +5460,35 @@ det_blocker(char *fold)
 	       det_ask(from, NULL, NULL) || det_foot(from);
 }
 
-/* #920: the question of the prompt det_ask found on the screen the last
-** screen_tail read (below its composer), in the screen's own case; its
-** ask_kind index in scr_ask_kind, 0 none */
+/* #920: the prompt on the screen the last screen_tail read (below its
+** composer): its ask_kind index in scr_ask_kind, 0 none, and det_ask's
+** question in the screen's own case, two rows joined with a blank, in
+** scr_ask; "" for the resume menu, which asks none (#933) */
 static void
 scr_ask_note(char *fold, const char *rtail)
 {
-	const char *qs = NULL;
-	size_t ql = 0;
+	struct ask_part q[2];
+	const char *from = det_from(fold), *foot = det_foot(from);
+	size_t n = 0;
+	int k;
 
 	scr_ask[0] = '\0';
-	scr_ask_kind = det_ask(det_from(fold), &qs, &ql);
-	scr_foot = det_foot(det_from(fold));
-	if (!scr_ask_kind)
+	scr_foot = foot != NULL;
+	if (det_resume(from, foot))
+	{
+		scr_ask_kind = 3;
 		return;
-	if (ql >= sizeof scr_ask)
-		ql = sizeof scr_ask - 1;
-	memcpy(scr_ask, rtail + (qs - fold), ql);
-	scr_ask[dch_utf8_trim(scr_ask, ql)] = '\0';
+	}
+	if (!(scr_ask_kind = det_ask(from, foot, q)))
+		return;
+	for (k = 0; k < 2 && q[k].n; k++)	/* at most 200 bytes */
+	{
+		if (k)
+			scr_ask[n++] = ' ';
+		memcpy(scr_ask + n, rtail + (q[k].p - fold), q[k].n);
+		n += q[k].n;
+	}
+	scr_ask[dch_utf8_trim(scr_ask, n)] = '\0';
 }
 
 #ifdef HAVE_LIBGHOSTTY_VT	/* only the agent restart and revive call it */
@@ -5402,7 +5503,7 @@ ask_on_screen(const char *path)
 	int novt;
 
 	free(screen_tail(path, &novt));
-	if (scr_ask_kind)
+	if (scr_ask[0])
 		snprintf(b, sizeof b, "claude asks \"%s\" (%s prompt), which "
 		         "waits for you", scr_ask, ask_kind[scr_ask_kind]);
 	else if (scr_foot)
@@ -7852,7 +7953,7 @@ psnap_cmp(const void *a, const void *b)
 #endif
 
 static long
-proc_stat(long pid, long *tpgid, long *tdev)
+proc_stat(long pid, long *tpgid, long *tdev, int *stop)
 {
 #ifdef __APPLE__
 	struct kinfo_proc kp;
@@ -7876,23 +7977,28 @@ proc_stat(long pid, long *tpgid, long *tdev)
 		*tpgid = kp.kp_eproc.e_tpgid;
 	if (tdev)
 		*tdev = kp.kp_eproc.e_tdev;
+	if (stop)
+		*stop = kp.kp_proc.p_stat == SSTOP;
 	return kp.kp_eproc.e_ppid;
 #else
 	char p[64], buf[512], *rp;
 	FILE *f;
 	long pp = -1, tp = -1, td = 0;
+	char st = 0;
 
 	snprintf(p, sizeof p, "/proc/%ld/stat", pid);
 	if (!(f = fopen(p, "r")))
 		return -1;
 	/* the comm field may hold spaces and parens: parse after the last ')' */
 	if (fgets(buf, sizeof buf, f) && (rp = strrchr(buf, ')')))
-		sscanf(rp + 1, " %*c %ld %*d %*d %ld %ld", &pp, &td, &tp);
+		sscanf(rp + 1, " %c %ld %*d %*d %ld %ld", &st, &pp, &td, &tp);
 	fclose(f);
 	if (tpgid)
 		*tpgid = tp;
 	if (tdev)
 		*tdev = td;
+	if (stop)
+		*stop = st == 'T';
 	return pp;
 #endif
 }
@@ -7900,7 +8006,7 @@ proc_stat(long pid, long *tpgid, long *tdev)
 static long
 proc_ppid(long pid)
 {
-	return proc_stat(pid, NULL, NULL);
+	return proc_stat(pid, NULL, NULL, NULL);
 }
 
 /* 1 when pid's controlling terminal (dev, from proc_stat) is raw with no
@@ -7962,7 +8068,7 @@ proc_fg(long root, long pid)
 
 	for (d = 0; d < 64 && pid > 1; d++)
 	{
-		if ((up = proc_stat(pid, &fg, &dev)) < 0 ||
+		if ((up = proc_stat(pid, &fg, &dev, NULL)) < 0 ||
 		    (g = getpgid((pid_t)pid)) < 0)
 			return -1;
 		/* a terminal's foreground group is the same for all its
@@ -8571,19 +8677,38 @@ claude_any_fg(long root, long rec)
 	return r;
 }
 
+/* #922: --model and --effort of --revive and --restart --include-agents,
+** NULL not given: launch flags for a relaunched Claude. */
+static char *cl_model, *cl_effort;
+
+/* ... and what a session that is up to date says of them */
+#define CL_CURRENT "; --model and --effort were not used (-f restarts it)"
+
+/* What a restarted or revived Codex's result says of them. */
+static const char *
+cl_unused(void)
+{
+	return cl_model || cl_effort ? "; --model and --effort were not used "
+	                               "(they are Claude Code's)" : "";
+}
+
 /* argv for the relaunch: up to the claude token, then --resume <id>, then
 ** the rest minus any earlier session choice (--resume/-r [id], --resume=,
 ** --session-id, --continue/-c, --fork-session) and minus the one-shot
 ** prompt, which was the first message only (#138). Inserted after the
 ** token, not appended: a trailing `-- <prompt>` would swallow it.
 ** --resume/-r take an OPTIONAL value, so only a non-flag next token is
-** theirs. */
+** theirs. tok == argc, no claude token: --resume goes last.
+** #922: after the id --model (cl_model) and --effort (eff, NULL none), in
+** place of the command's own. Without cl_model no model is passed: Claude
+** keeps it when it resumes, and the transcript's model name lacks the [1m]
+** suffix, so passing that one could shrink the context window. */
 static char **
-resume_argv(char **v, int argc, int tok, char *id, int *outc)
+resume_argv(char **v, int argc, int tok, char *id, char *eff, int *outc)
 {
-	char **o = calloc((size_t)argc + 3, sizeof(char *));
+	char **o = calloc((size_t)argc + 7, sizeof(char *));
 	char **s = calloc((size_t)argc + 1, sizeof(char *));
-	int k, n = 0, opts = 1;
+	int k, n = 0, opts = 1, last = tok == argc;
 
 	if (!o || !s)
 	{
@@ -8594,10 +8719,36 @@ resume_argv(char **v, int argc, int tok, char *id, int *outc)
 	/* only entries past the claude token go: tok still indexes it */
 	argc = dch_claude_strip(v, argc, s, 1);
 	v = s;
+	if (cl_model)
+		argc = dch_claude_unopt(v, argc, last ? 1 : tok + 1, "--model");
+	if (eff)
+		argc = dch_claude_unopt(v, argc, last ? 1 : tok + 1, "--effort");
+	if (last)
+	{
+		/* the --resume <id> an earlier revive put there; no other word:
+		** a launcher's -r or -c is its own */
+		for (k = tok = 1; k < argc; k++)
+			if (strcmp(v[k], "--resume") == 0 && k + 1 < argc &&
+			    dch_codex_id_ok(v[k + 1]))
+				k++;
+			else
+				v[tok++] = v[k];
+		argc = tok--;
+	}
 	for (k = 0; k <= tok; k++)
 		o[n++] = v[k];
 	o[n++] = "--resume";
 	o[n++] = id;
+	if (cl_model)
+	{
+		o[n++] = "--model";
+		o[n++] = cl_model;
+	}
+	if (eff)
+	{
+		o[n++] = "--effort";
+		o[n++] = eff;
+	}
 	for (k = tok + 1; k < argc; k++)
 	{
 		const char *a = v[k];
@@ -8917,7 +9068,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 	if (det && strcmp(det, "blocked") == 0)
 	{
 		res = det, *src = "screen";
-		if (scr_ask_kind)	/* #920: its question */
+		if (scr_ask[0])	/* #920: its question */
 			*why = scr_ask;
 	}
 	/* #921: an agent with nothing on screen yet, whatever its record says;
@@ -11132,6 +11283,105 @@ json_phase(const char *name, const char *phase, int json)
 	fflush(stdout);
 }
 
+/* #922: the effort the transcript tp last ran at: "effort" of its newest
+** assistant entry that is no sidechain's and no <synthetic> one, in out;
+** *at its time, -1 unknown. 0, or -1 when that entry has none that is
+** [a-z]{1,16}, or there is no such entry in the last 64 MB. */
+static int
+transcript_effort(const char *tp, char out[17], long *at)
+{
+	enum { FIRST = 1 << 20, MOST = 64 << 20 };
+	struct json_parser p;
+	struct stat st;
+	char *b, *ls, *le, m[32];
+	size_t want;
+	ssize_t n;
+	int fd, i, r = 1;	/* 1: no such entry yet */
+
+	if ((fd = open(tp, O_RDONLY | O_CLOEXEC | O_NONBLOCK)) < 0)
+		return -1;
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode))
+		st.st_size = 0;
+	/* a bigger window only when a long last line hides the entry */
+	for (want = FIRST; r == 1 && st.st_size > 0; want *= 4)
+	{
+		off_t lo = st.st_size > (off_t)want ? st.st_size - (off_t)want : 0;
+
+		if (!(b = malloc((size_t)(st.st_size - lo) + 1)))
+			break;
+		n = pread(fd, b, (size_t)(st.st_size - lo), lo);
+		for (le = b + (n > 0 ? n : 0); r == 1 && le > b;
+		     le = ls > b ? ls - 1 : b)
+		{
+			for (ls = le; ls > b && ls[-1] != '\n'; ls--)
+				;
+			if (ls == b && lo > 0)
+				break;	/* cut by the window */
+			if (!mem_find(ls, le, "\"assistant\"", 11))
+				continue;
+			*le = '\0';
+			if (dch_json_parse(&p, ls) == 0 &&
+			    dch_json_decode(&p, jfield(&p, 0, "type"), m,
+			                    sizeof m) == 0 && !strcmp(m, "assistant") &&
+			    !jtrue(&p, jfield(&p, 0, "isSidechain")) &&
+			    (dch_json_decode(&p, jfield(&p, jfield(&p, 0, "message"),
+			                                "model"), m, sizeof m) != 0 ||
+			     strcmp(m, "<synthetic>")))
+			{
+				r = dch_json_decode(&p, jfield(&p, 0, "effort"), out, 17);
+				for (i = 0; !r && out[i]; i++)
+					if (out[i] < 'a' || out[i] > 'z')
+						r = -1;
+				if (!r && !i)
+					r = -1;
+				*at = dch_json_decode(&p, jfield(&p, 0, "timestamp"), m,
+				                      sizeof m) == 0 ? iso_epoch(m) : -1;
+			}
+			dch_json_free(&p);
+		}
+		free(b);
+		if (!lo || want >= MOST)
+			break;
+	}
+	close(fd);
+	return r ? -1 : 0;
+}
+
+/* #922: the --effort to relaunch conversation sid with: the one given, else
+** the one it last ran at, in out; NULL leaves the command v[0..argc) as it
+** is. rec: a session record's path in its config dir (claude_transcript).
+** since: when its Claude started: an --effort the command has is newer than
+** a turn from before that, so it stays (one given to a relaunch that then
+** ran no turn). */
+static char *
+relaunch_effort(const char *rec, const char *sid, char **v, int argc,
+                long since, char out[17])
+{
+	struct crec c;
+	char tp[2000];
+	int tok = dch_claude_tok(v, argc), k;
+	const char *own = NULL;
+	long at;
+
+	if (cl_effort)
+		return cl_effort;
+	if ((k = dch_claude_opt(v, argc, tok < argc ? tok + 1 : 1,
+	                        "--effort")) >= 0)
+		own = v[k][8] ? v[k] + 9 : k + 1 < argc ? v[k + 1] : "";
+	/* a mode at any level, and the transcript has only the level */
+	if (own && strcmp(own, "ultracode") == 0)
+		return NULL;
+	memset(&c, 0, sizeof c);
+	if ((size_t)snprintf(c.rec, sizeof c.rec, "%s", rec) >= sizeof c.rec)
+		return NULL;
+	snprintf(c.sid, sizeof c.sid, "%s", sid);
+	if (claude_transcript(&c, tp, sizeof tp) != 0 ||
+	    transcript_effort(tp, out, &at) != 0 ||
+	    (own && at >= 0 && at < since))
+		return NULL;
+	return out;
+}
+
 /* #696: --revive's and --restart --include-agents' --codex-drop-provider
 ** and --codex-config K=V words, for a Codex's resume argv only. */
 static int cx_drop, cx_ncfg;
@@ -11464,10 +11714,13 @@ struct agent
 	struct cmd_info ci;
 	int tok, argc, saw_busy, exit_ans;	/* exit_ans: exit prompt answered */
 	char work[200];		/* what that prompt listed (exit_prompt) */
-	long cpid;
+	long cpid, since;	/* since: when that Claude started (#922) */
+	char rec[1400];		/* its session record's path (#922) */
 	char ver[64], want[64], sid[64], id[64], note[480], why[120];
 	enum { AG_WAIT, AG_EXIT, AG_START, AG_DONE } step;
-	int slot, queued;	/* #928: its slot's fd, -1 none; told it waits */
+	int slot, queued;	/* #928: its slot's fd, -1 none; told it waits,
+				** 2: and that a holder is suspended (#934) */
+	long long look;		/* no look at the holders before */
 	long long t_sent, ok_since, deadline;
 	/* --stop: no relaunch; the session ends instead */
 	int stop, json;
@@ -12542,14 +12795,55 @@ slot_limit(void)
 	return n > SLOTS_MAX ? SLOTS_MAX : (int)n;
 }
 
-/* Has a its slot? Never waits: 0 when all are taken. No limit, or no usable
-** folder: yes, without one. */
-static int
-slot_get(struct agent *a)
+/* #934: who holds the slots, as their files say, the suspended ones first */
+struct holders
 {
-	char dir[PATH_MAX], p[PATH_MAX + 32];
+	int n, susp;
+	struct { char name[256]; long pid; int susp; } v[SLOTS_MAX];
+};
+
+/* The holder that taken slot file fd names, into h. Left out: what is not
+** whole and as slot_get writes it (an older dch writes nothing), and a pid
+** that is gone (a dead holder's line, the new one's not written yet). */
+static void
+slot_holder(int fd, struct holders *h)
+{
+	char b[300], *nm;
+	ssize_t n = pread(fd, b, sizeof b, 0);
+	long pid;
+	int st = 0;
+
+	if (n <= 0 || b[n - 1] != '\n' || !isdigit((unsigned char)b[0]))
+		return;
+	b[n - 1] = '\0';
+	pid = strtol(b, &nm, 10);
+	if (pid <= 0 || pid > INT_MAX || *nm++ != ' ' ||
+	    nm + strlen(nm) != b + n - 1 || !name_ok(nm) ||
+	    (kill((pid_t)pid, 0) < 0 && errno == ESRCH))
+		return;
+	proc_stat(pid, NULL, NULL, &st);
+	if (st)
+	{
+		h->v[h->n++] = h->v[h->susp];
+		n = h->susp++;
+	}
+	else
+		n = h->n++;
+	snprintf(h->v[n].name, sizeof h->v[n].name, "%s", nm);
+	h->v[n].pid = pid;
+	h->v[n].susp = st;
+}
+
+/* Has a its slot? Never waits: 0 when all are taken, by whom in h (may be
+** NULL). No limit, or no usable folder: yes, without one. */
+static int
+slot_get(struct agent *a, struct holders *h)
+{
+	char dir[PATH_MAX], p[PATH_MAX + 32], b[sizeof a->name + 32];
 	int n, fd, e;
 
+	if (h)
+		h->n = h->susp = 0;
 	if (a->stop || (n = slot_limit()) == 0 ||
 	    state_dir(dir, sizeof dir) < 0)
 		return 1;
@@ -12561,10 +12855,17 @@ slot_get(struct agent *a)
 			return 1;
 		if (flock(fd, LOCK_EX | LOCK_NB) == 0)
 		{
+			/* who has it, for those that wait; it need not land */
+			e = snprintf(b, sizeof b, "%ld %s\n", (long)getpid(),
+			             a->name);
+			if (ftruncate(fd, 0) == 0)
+				(void)!write(fd, b, (size_t)e);
 			a->slot = fd;
 			return 1;
 		}
 		e = errno;
+		if (h && e == EWOULDBLOCK)
+			slot_holder(fd, h);
 		close(fd);
 		if (e != EWOULDBLOCK && e != EINTR)
 			return 1;
@@ -12576,8 +12877,45 @@ static void
 slot_free(struct agent *a)
 {
 	if (a->slot >= 0)
+	{
+		(void)!ftruncate(a->slot, 0);
 		close(a->slot);
+	}
 	a->slot = -1;
+}
+
+/* a waits for a slot: the line, or --json's phase with "holders" (#934). */
+static void
+slot_waits(const struct agent *a, const struct holders *h)
+{
+	int i;
+
+	if (a->json)
+	{
+		fputs("{\"name\":", stdout);
+		put_json_str(a->name);
+		fputs(",\"phase\":\"queued\",\"holders\":[", stdout);
+		for (i = 0; i < h->n; i++)
+		{
+			fputs(i ? ",{\"name\":" : "{\"name\":", stdout);
+			put_json_str(h->v[i].name);
+			printf(",\"pid\":%ld,\"suspended\":%s}", h->v[i].pid,
+			       h->v[i].susp ? "true" : "false");
+		}
+		puts("]}");
+	}
+	else
+	{
+		printf("%s: paused, waiting for other agent restarts to finish",
+		       a->name);
+		for (i = 0; i < h->n && i < 3; i++)
+			printf("%s%s (dch pid %ld%s)", i ? ", " : ": ", h->v[i].name,
+			       h->v[i].pid, h->v[i].susp ? ", suspended" : "");
+		if (h->n > 3)
+			printf(" and %d more", h->n - 3);
+		putchar('\n');
+	}
+	fflush(stdout);
 }
 
 /* One report line per agent; done = it reached a terminal state. */
@@ -12592,7 +12930,12 @@ ag_say(struct agent *a, int failed, const char *fmt, ...)
 	vsnprintf(d, sizeof d, fmt, ap);
 	va_end(ap);
 	if (a->codex)
+	{
 		ag_codex_words(d, sizeof d);
+		if (strcmp(res, "skipped") != 0)
+			snprintf(d + strlen(d), sizeof d - strlen(d), "%s",
+			         cl_unused());
+	}
 	stop_who = stop_ag = AG_WHO(a);
 	json_mwarn = a->mwarn;	/* #823 */
 	if (a->stop && strcmp(res, "ok") == 0 &&
@@ -12722,12 +13065,14 @@ ag_quiet(const char *path, int st)
 static int
 ag_relaunch(struct agent *a)
 {
-	char **nv = NULL, *m = NULL;
+	char **nv = NULL, *m = NULL, eff[17];
 	int nc = 0, st;
 
 	/* Codex: the resume message goes as its PROMPT, nothing typed */
-	if (!a->codex && (nv = resume_argv(a->argv, a->argc, a->tok, a->id,
-	                                   &nc)))
+	if (!a->codex &&
+	    (nv = resume_argv(a->argv, a->argc, a->tok, a->id,
+	                      relaunch_effort(a->rec, a->id, a->argv, a->argc,
+	                                      a->since, eff), &nc)))
 	{
 		/* #823: the folder for this launch, recomputed: the master gives
 		** it to the child only; "" clears an earlier one */
@@ -13154,7 +13499,8 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 	long long now = wall_ms(), at;
 	char step_s[32];
 	struct crec r;
-	int g, ready, idle, busy, settled, slot;
+	int g, ready, idle, busy, settled, slot, look;
+	static struct holders h;
 
 	snprintf(step_s, sizeof step_s, "%lds", step / 1000);
 	ag_mode(a, 0);
@@ -13325,7 +13671,8 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 	/* AG_WAIT: is the pause consumed and the agent idle, for a while? */
 	/* #928: its slot first, so what is checked below holds at the /exit */
 	settled = a->ok_since && now - a->ok_since >= settle;
-	slot = settled && slot_get(a);
+	look = settled && a->queued < 2 && now >= a->look;
+	slot = settled && slot_get(a, look ? &h : NULL);
 	if (a->codex ? kill((pid_t)a->cpid, 0) < 0
 	             : claude_find(a->cpid, 0, &r) == 0 || r.pid != a->cpid)
 	{
@@ -13380,13 +13727,14 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 	{
 		/* not the agent's fault: its time limit starts over */
 		a->deadline = now + tmo;
-		if (a->queued++ == 0)
+		if (look)
+			a->look = now + 5000;
+		/* once, and once more when a holder is suspended (#934): that
+		** one needs a person */
+		if (look && (!a->queued || h.susp))
 		{
-			json_phase(a->name, "queued", a->json);
-			if (!a->json)
-				printf("%s: paused, waiting for other agent restarts to "
-				       "finish\n", a->name);
-			fflush(stdout);
+			a->queued = h.susp ? 2 : 1;
+			slot_waits(a, &h);
 		}
 		return 0;
 	}
@@ -13722,6 +14070,8 @@ restart_agents(int force, const char *only, int json)
 			continue;
 		}
 		a->cpid = r.pid;
+		a->since = (long)proc_started(r.pid);
+		snprintf(a->rec, sizeof a->rec, "%s", r.rec);
 		snprintf(a->ver, sizeof a->ver, "%s", r.ver);
 		if (n > 1 && !json)
 			printf("%s: %d claude processes in the session; "
@@ -13732,8 +14082,9 @@ restart_agents(int force, const char *only, int json)
 			na++;
 			continue;
 		}
-		snprintf(rc, sizeof rc, "%s%salready on claude %s",
-		         json ? "" : a->name, json ? "" : ": ", a->want);
+		snprintf(rc, sizeof rc, "%s%salready on claude %s%s",
+		         json ? "" : a->name, json ? "" : ": ", a->want,
+		         cl_model || cl_effort ? CL_CURRENT : "");
 		if (json)	/* no summary line: cur stays empty */
 			stop_print(a->name, "skipped", "current", rc, "", "", 1);
 		else
@@ -13746,7 +14097,8 @@ restart_agents(int force, const char *only, int json)
 	stop_ag = NULL;
 	slist_free(&sl);
 	if (cur.n && !na && !said && !only)
-		printf("all claude agents already on claude %s\n", want);
+		printf("all claude agents already on claude %s%s\n", want,
+		       cl_model || cl_effort ? CL_CURRENT : "");
 	else
 		for (k = 0; k < cur.n; k++)
 			puts(cur.v[k]);
@@ -15700,7 +16052,7 @@ do_run_verb(const char *name, char **words, int nwords)
 	** not read keeps it for the shell around it, MED-CW1) */
 	if (ci.pid > 0 && agent_front(ci.pid, &r, &cx) > 0 &&
 	    (c = proc_fg(ci.pid, r.pid)) == 0 &&
-	    (proc_stat(r.pid, &fg, NULL) < 0 || fg <= 0 ||
+	    (proc_stat(r.pid, &fg, NULL, NULL) < 0 || fg <= 0 ||
 	     /* a live member: in `grep … | less` the leader is gone (LOW-CW5) */
 	     proc_fg(ci.pid, proc_ppid(fg) < 0 ? each_pid(pgrp_member, &fg)
 	                                       : fg) != 1))
@@ -15943,6 +16295,7 @@ struct hrec
 	char sid[64], aname[256], acwd[PATH_MAX];
 	char ansrc[32];		/* the agent's name_source, "" none (#823) */
 	char mwarn[512];	/* --revive: memory_dir_command's warning */
+	char effb[17], *eff;	/* --revive: Claude's --effort, NULL none (#922) */
 	char acfg[1400];	/* agent's config_dir, "" = the default (#065) */
 	char cx[40], cxhome[1200];	/* a Codex's thread and home (#655) */
 	long started, updated, ended;
@@ -17368,8 +17721,8 @@ pk_cfset(struct pk *p, int k, const char *s)
 
 	if (config_set(k, s) < 0)
 		snprintf(p->status, sizeof p->status, "%s: %s", key,
-		         errno == EINVAL ? "one line, at most 900 bytes"
-		         : strerror(errno));
+		         errno != EINVAL ? strerror(errno) : config_takes(k)
+		         ? config_takes(k) : "one line, at most 900 bytes");
 	else if (s)
 		snprintf(p->status, sizeof p->status, "%s = %s", key, s);
 	else
@@ -18412,9 +18765,22 @@ revive_spawn(char *exe, struct hrec *r, int cols, int rows, int json,
 		return -1;
 	}
 	r->mode = RV_PLAIN;
+	if (r->sid[0])
+	{
+		const char *h = getenv("HOME");
+		char rec[1500];
+		int sh = tok == r->argc;	/* its Claude was typed in */
+
+		snprintf(rec, sizeof rec, "%s%s/sessions/-", r->acfg[0] ? r->acfg
+		         : h ? h : "", r->acfg[0] ? "" : "/.claude");
+		r->eff = sh && !r->launch ? NULL
+		         : relaunch_effort(rec, r->sid, sh ? r->launch : r->argv,
+		                           sh ? r->launchc : r->argc, r->started,
+		                           r->effb);
+	}
 	if (r->sid[0] && tok < r->argc)
 	{
-		if (!(nv = resume_argv(r->argv, r->argc, tok, r->sid, &nc)))
+		if (!(nv = resume_argv(r->argv, r->argc, tok, r->sid, r->eff, &nc)))
 			return -1;
 		v = nv;
 		r->mode = RV_ARGV;
@@ -18490,22 +18856,30 @@ revive_spawn(char *exe, struct hrec *r, int cols, int rows, int json,
 	if (r->sid[0])
 	{
 		struct dch_agent a;
-		char *aj = NULL;
+		char *aj = NULL, **lv = NULL;
 		size_t al;
 		FILE *f;
+		int ln;
 
 		memset(&a, 0, sizeof a);
 		snprintf(a.sid, sizeof a.sid, "%s", r->sid);
 		snprintf(a.name, sizeof a.name, "%s", r->aname);
 		snprintf(a.cwd, sizeof a.cwd, "%s", r->acwd);
 		snprintf(a.cfg, sizeof a.cfg, "%s", r->acfg);
-		a.launch = r->launch;
+		/* #922: a given flag is in the record before the probe sees the
+		** command typed into the shell */
+		if (r->mode == RV_SHELL && (cl_model || cl_effort))
+			lv = resume_argv(r->launch, r->launchc,
+			                 dch_claude_tok(r->launch, r->launchc), r->sid,
+			                 r->eff, &ln);
+		a.launch = lv ? lv : r->launch;
 		if ((f = open_memstream(&aj, &al)))
 		{
 			dch_agent_json(f, &a);
 			if (fclose(f) == 0)
 				setenv("DCH_REVIVE_AGENT", aj, 1);
 		}
+		free(lv);
 		free(aj);
 	}
 	{
@@ -18571,9 +18945,7 @@ shell_type_launch(const char *name, char **launch, char *id, const char *cd,
 	for (n = 0; launch && launch[n]; n++)
 		;
 	tok = dch_claude_tok(launch, n);
-	if (tok == n)
-		tok = n - 1;	/* no claude token: --resume goes last */
-	if (!(nv = resume_argv(launch, n, tok, id, &nc)))
+	if (!(nv = resume_argv(launch, n, tok, id, r->eff, &nc)))
 		return -1;
 	/* #823: the folder goes into the typed line; the master is told, so
 	** its record's launch argv is cleaned of it and --ls-json shows it */
@@ -19162,8 +19534,9 @@ do_revive_verb(char *exe, const char *name, const char *as, int all,
 		}
 		if (h->mode == RV_CODEX)
 			rv_say(h, json, "ok", "", "revived as %s in %s, codex resumed "
-			       "%s; resume message %s", h->as, h->cwd, h->cx, nomsg
-			       ? "not sent (--no-message)" : "passed as its prompt");
+			       "%s; resume message %s%s", h->as, h->cwd, h->cx, nomsg
+			       ? "not sent (--no-message)" : "passed as its prompt",
+			       cl_unused());
 		else if (h->mode == RV_PLAIN && !h->sid[0] && h->cx[0])
 			rv_say(h, json, "ok", "", "revived as %s in %s; codex NOT "
 			       "resumed (not an interactive codex command): codex resume %s",
@@ -26101,10 +26474,11 @@ read:
 	if (x && (size_t)snprintf(dir, sizeof dir, "%s/shell_snapshots",
 	                          x->home) < sizeof dir)
 		xf_watch_dir2(f, dir);
-	/* lines written between the read and the watch; a record rewritten
-	** or a dir made then is asked about once (LOW-6) */
+	/* lines written between the read and the watch, or the file cut
+	** then (#935); a record rewritten or a dir made then is asked about
+	** once (LOW-6) */
 	f->pending = s.fd >= 0 && fstat(s.fd, &st) == 0 &&
-	             (uint64_t)st.st_size > xr_claude_next(s.d);
+	             (uint64_t)st.st_size != xr_claude_next(s.d);
 	rot = XE_ROT;
 	for (;;)
 	{
@@ -28348,8 +28722,8 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		else
 			fputs(",\"relaunch\":null", stdout);
 	}
-	/* #920: a trust or model-switch prompt; state_reason its question */
-	if (swhy == scr_ask && scr_ask_kind)
+	/* #920: a startup prompt dch knows; state_reason its question, if any */
+	if (scr_ask_kind && !strcmp(ssrc, "screen"))
 		printf(",\"prompt\":\"%s\"", ask_kind[scr_ask_kind]);
 	printf(",\"version\":\"%s\",\"agents\":%d"
 	       ",\"meta\":%s,\"meta_epoch\":%ld",
@@ -29585,6 +29959,22 @@ main_run(int argc, char **argv)
 			}
 			cx_cfg[cx_ncfg++] = argv[i++];
 		}
+		else if (strcmp(a, "--model") == 0 || strcmp(a, "--effort") == 0)
+		{
+			/* Claude's own lists change: only the shape is checked */
+			const char *c = ++i < argc ? argv[i] : "";
+
+			while (*c > ' ' && *c < 0x7f)
+				c++;
+			if (i >= argc || !argv[i][0] || argv[i][0] == '-' || *c ||
+			    c - argv[i] > 128)
+			{
+				fprintf(stderr, "dch: %s wants one word of at most 128 "
+				        "printable characters, not starting with -\n", a);
+				return 2;
+			}
+			*(a[2] == 'm' ? &cl_model : &cl_effort) = argv[i++];
+		}
 		else if (strcmp(a, "--json") == 0)
 		{
 			/* --restart, --revive (#047); --say/--stop take it inline */
@@ -29754,6 +30144,13 @@ main_run(int argc, char **argv)
 	{
 		fprintf(stderr, "dch: --codex-drop-provider and --codex-config only "
 		        "work with --revive and --restart --include-agents\n");
+		return 2;
+	}
+	if ((cl_model || cl_effort) && action != A_REVIVE &&
+	    !(action == A_RESTART && opt_agents))
+	{
+		fprintf(stderr, "dch: --model and --effort only work with --revive "
+		        "and --restart --include-agents\n");
 		return 2;
 	}
 	/* Remote control verbs (#114): --host names the host; else a name that

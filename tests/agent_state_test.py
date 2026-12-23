@@ -27,6 +27,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
 TAG = str(os.getpid())
 fails = 0
+# A loop typed at an interactive bash. In a sh that traps INT: bash running
+# the loop itself now and then loses a ^C that lands as it starts the next
+# sleep, with no dch around too, and the loop goes on (#931).
+LOOP = "sh -c 'trap exit INT; while :; do echo tick; sleep 1; done'\r"
 
 
 def check(msg, cond, extra=""):
@@ -369,7 +373,7 @@ def main():
         expect("q8 Claude in front", q8, "idle", "claude")
         os.killpg(os.getpgid(pid), signal.SIGTSTP)
         until(lambda: row(q8).get("claude_foreground") is False, 10)
-        run("--send", q8, "while :; do echo tick; sleep 1; done\r")
+        run("--send", q8, LOOP)
         time.sleep(3)
         expect("q8 suspended, a loop in front", q8, "working", "output")
         run("--send", q8, "\x03")
@@ -402,7 +406,7 @@ def main():
         expect("title: Claude in front", tl, "idle", "title")
         os.killpg(os.getpgid(tp), signal.SIGTSTP)
         until(lambda: row(tl).get("claude_foreground") is False, 10)
-        run("--send", tl, "while :; do echo tick; sleep 1; done\r")
+        run("--send", tl, LOOP)
         time.sleep(3)
         expect("title: Claude suspended, a loop in front", tl, "working",
                "output")
@@ -451,7 +455,7 @@ def main():
               fresh(mc, {"footer": ["  Opus · ctx 43%"]}))
         expect("2 Claudes, B suspended, A in front", mc, "idle", "screen")
         tstp(a)
-        run("--send", mc, "while :; do echo tick; sleep 1; done\r")
+        run("--send", mc, LOOP)
         time.sleep(3)
         expect("2 Claudes suspended, a loop in front", mc, "working",
                "output")

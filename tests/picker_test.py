@@ -1374,6 +1374,14 @@ def main():
     s = wait_screen("pk1", lambda s: "auto_allow = false" in s)
     check("off needs no confirm", "[y/N]" not in s and
           "auto_allow = false\n" in config(), s, config())
+    dch("--keys", "pk1", "end", "enter")
+    wait_screen("pk1", lambda s: "new restart_agents_max" in s)
+    dch("--send", "pk1", "abc")
+    dch("--keys", "pk1", "enter")
+    s = wait_screen("pk1", lambda s: "restart_agents_max: a number" in s)
+    check("a bad restart_agents_max is refused, with what it takes (#934)",
+          "restart_agents_max: a number, 0 for no limit" in s and
+          "restart_agents_max" not in config(), s, config())
     dch("--keys", "pk1", "esc")
     s = wait_screen("pk1", lambda s: "[Sessions" in s)
     check("esc goes back to the sessions; the new sidekick_pattern "

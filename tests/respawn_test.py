@@ -535,15 +535,21 @@ def main():
         # execve keeps SIG_IGN; a respawned child ignoring SIGHUP outlives
         # `dch -k`. perl reports an ignored-on-entry signal as IGNORE (on
         # Linux and macOS alike); python cannot (it ignores PIPE/XFSZ itself).
-        sigs = "PIPE XFSZ HUP TTIN TTOU"
+        # INT and QUIT (#931): a script's `dch --spawn ... &` starts with
+        # them ignored, and ^C did nothing in the session.
+        sigs = "PIPE XFSZ HUP TTIN TTOU INT QUIT"
         dump = ("print join(q( ), map { qq($_=) . ($SIG{$_} // q(DFL)) } "
                 "qw(%s)), qq(\\n)" % sigs)
         sig_cold = os.path.join(tmp, "sig.cold")
         sig_resp = os.path.join(tmp, "sig.resp")
         sdgo = os.path.join(tmp, "sig.go")
         sd, sdsock = sess("rsd")
+        old = [(s, signal.signal(s, signal.SIG_IGN))
+               for s in (signal.SIGINT, signal.SIGQUIT)]
         spawn(sd, "sh", "-c", "perl -e '%s' > '%s'; while [ ! -e '%s' ]; do sleep 0.05; done; exit 0"
               % (dump, sig_cold, sdgo))
+        for s, h in old:
+            signal.signal(s, h)
         run("--respawn", sd, "--", "sh", "-c",
             "perl -e '%s' > '%s'; exec sleep 3%s" % (dump, sig_resp, TAG))
         open(sdgo, "w").close()
