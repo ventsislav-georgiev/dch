@@ -244,8 +244,8 @@ def main():
              "blocked", "approve Bash: ls"),
             ("state=blocked:kind=question", "blocked", "question"),
             ("state=blocked", "blocked", None),
-            ("state=error" + msg("no network"), "blocked", "no network"),
-            ("state=error", "blocked", "error"),
+            ("state=error" + msg("no network"), "idle", "no network"),
+            ("state=error", "idle", "error"),
             ("state=done", "idle", None),
             ("state=idle:app=claude-code", "idle", None)):
         said("a", osc(body))

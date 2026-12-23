@@ -9147,15 +9147,16 @@ shell_alone(long root, long long at)
 	return hit;
 }
 
-/* What the program in front reported (#939), as a session state: an error
-** needs you, and its done is idle ("done" is --report's word alone). NULL
-** without a record, or with a stale one: its reporter is not in front any
-** more. *why: what a blocked one waits for. */
+/* What the program in front reported (#939), as a session state: its done
+** is idle ("done" is --report's word alone), and so is an error: a turn that
+** failed leaves Claude Code at its prompt. NULL without a record, or with a
+** stale one: its reporter is not in front any more. *why: what a blocked one
+** waits for, or the error. */
 static const char *
 program_state(const char **why)
 {
 	char *f[PS_NF];
-	int err, n;
+	int n;
 
 	if ((n = ps_fields(f)) <= PS_LIVE || strcmp(f[PS_LIVE], "1") != 0 ||
 	    shell_alone(ps_got.root, n > PS_AT ? atoll(f[PS_AT]) : 0))
@@ -9164,11 +9165,14 @@ program_state(const char **why)
 		return "idle";
 	if (!strcmp(f[PS_STATE], "working"))
 		return "working";
-	err = !strcmp(f[PS_STATE], "error");
-	if (!err && strcmp(f[PS_STATE], "blocked") != 0)
+	if (!strcmp(f[PS_STATE], "error"))
+	{
+		*why = *f[PS_MSG] ? f[PS_MSG] : "error";
+		return "idle";
+	}
+	if (strcmp(f[PS_STATE], "blocked") != 0)
 		return NULL;
-	*why = *f[PS_MSG] ? f[PS_MSG] : err ? "error"
-	       : *f[PS_KIND] ? f[PS_KIND] : NULL;
+	*why = *f[PS_MSG] ? f[PS_MSG] : *f[PS_KIND] ? f[PS_KIND] : NULL;
 	return "blocked";
 }
 
@@ -9238,7 +9242,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 	{
 		res = tt, *src = "program";
 		/* the record alone says what an idle Claude still runs */
-		if (rec && !strcmp(res, "idle") &&
+		if (rec && !*why && !strcmp(res, "idle") &&
 		    (!strcmp(rec->status, "shell") ||
 		     !strcmp(rec->status, "agent") ||
 		     !strcmp(rec->status, "monitor")))

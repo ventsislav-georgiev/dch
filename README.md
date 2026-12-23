@@ -4360,7 +4360,8 @@ answer and stays silent until it is started again.
 The report is also the session state (`state_source` `program`), after a
 `--report`, a prompt on the screen and a relaunch: `working` is `working`,
 `blocked` is `blocked` with `msg` (else `kind`) as `state_reason`, `error` is
-`blocked` with `msg` (else `error`), `idle` and `done` are `idle` (the state
+`idle` with `msg` (else `error`), as a failed turn leaves Claude Code at its
+prompt, ready for a message; `idle` and `done` are `idle` (the state
 `done` is only what `--report` says). A record counts only while the process
 group that had the terminal when it came still has it: after the program is
 killed, suspended or replaced the state comes from the other signals, though

@@ -188,7 +188,10 @@ def main():
                      ("idle", "program")),
                     ("report over shell", {"shell": True,
                                            "emit": osc % "idle"},
-                     ("idle", "program", "shell"))):
+                     ("idle", "program", "shell")),
+                    ("report of an error over shell", {
+                        "shell": True, "emit": osc % "error"},
+                     ("idle", "program", "error"))):
                 fresh(rec, c)
                 until(lambda: row(rec).get("state_source") == "program", 5)
                 expect(what, rec, *want)
