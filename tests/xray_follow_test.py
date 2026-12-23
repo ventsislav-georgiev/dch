@@ -7,8 +7,8 @@ Split from xray_cli_test.py; helpers in tests/xray_cli_lib.py.
 Run:  python3 tests/xray_follow_test.py          (uses ./dch; run.sh isolates)
 """
 import isolate  # noqa: F401  first (#930)
-import json, os, random, re, shutil, signal, socket, stat, struct
-import subprocess, sys
+import json, os, random, re, select, shutil, signal, socket, stat
+import struct, subprocess, sys
 import tempfile, threading, time
 
 from xray_cli_lib import *  # noqa: E402,F401,F403
@@ -220,6 +220,32 @@ def test_follow_claude():
               fl.objs(k3)[0] == {"schema": 1, "reset": {"why": "shrunk"}} and
               [c["title"] for c in s[0]["snapshot"]["chapters"]] ==
               ["first ask #11"], fl.objs(k3))
+
+        # #935: cut after its read, before its watch: a follow held there by
+        # its own snapshot, larger than a pipe nobody reads yet
+        k3 = len(fl.got)
+        put([{"type": "user", "message": {"content": "ask #%d %s" % (
+            1000 + i, "x" * 150)}} for i in range(2000)])
+        held = subprocess.Popen([DCH, "--xray", n, "--follow", "--json"],
+                                stdout=subprocess.PIPE, env=ENV)
+        select.select([held.stdout], [], [], 20)
+        time.sleep(0.5)
+        os.truncate(tp, first)
+        out = []
+        th = threading.Thread(target=lambda: out.extend(
+            json.loads(x) for x in held.stdout), daemon=True)
+        th.start()
+        s = wait_for(lambda: len(out) > 2, 5)
+        held.terminate()
+        held.wait(5)
+        th.join(5)
+        size = len(json.dumps(out[0])) if out else 0
+        check("follow: a transcript cut between the read and the watch is "
+              "shrunk too (#935)", s and size > 1 << 16 and
+              out[1].get("reset") == {"why": "shrunk"} and
+              len(out[2]["snapshot"]["chapters"]) == 1,
+              (size, [str(o)[:80] for o in out]))
+        fl.wait(lambda o: "snapshot" in o, frm=k3)
 
         # mutant 37: rotated (a /clear: a new id, a new file)
         time.sleep(0.4)

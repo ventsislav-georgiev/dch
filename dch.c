@@ -26474,10 +26474,11 @@ read:
 	if (x && (size_t)snprintf(dir, sizeof dir, "%s/shell_snapshots",
 	                          x->home) < sizeof dir)
 		xf_watch_dir2(f, dir);
-	/* lines written between the read and the watch; a record rewritten
-	** or a dir made then is asked about once (LOW-6) */
+	/* lines written between the read and the watch, or the file cut
+	** then (#935); a record rewritten or a dir made then is asked about
+	** once (LOW-6) */
 	f->pending = s.fd >= 0 && fstat(s.fd, &st) == 0 &&
-	             (uint64_t)st.st_size > xr_claude_next(s.d);
+	             (uint64_t)st.st_size != xr_claude_next(s.d);
 	rot = XE_ROT;
 	for (;;)
 	{
