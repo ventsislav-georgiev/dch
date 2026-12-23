@@ -205,13 +205,19 @@ def main():
               r.returncode == 1 and "true or false" in r.stderr and
               not os.path.exists(cfg))
         for k, bad in (("picker_sort", "size"), ("detach_key", "Switch"),
-                       ("picker_sort", "")):
+                       ("picker_sort", ""), ("restart_agents_max", "abc"),
+                       ("restart_agents_max", "-1"),
+                       ("restart_agents_max", "3x"),
+                       ("restart_agents_max", ""), ("xray_ring", "lots"),
+                       ("xray_ring", "-1")):
             r = run("--config", k, bad)
-            check("--config %s %r: exit 1, names the choices" % (k, bad),
+            check("--config %s %r: exit 1, says what it takes" % (k, bad),
                   r.returncode == 1 and " takes " in r.stderr and
                   not os.path.exists(cfg))
         os.makedirs(os.path.dirname(cfg))
-        for k, good in (("picker_sort", "name"), ("detach_key", "switch")):
+        for k, good in (("picker_sort", "name"), ("detach_key", "switch"),
+                        ("restart_agents_max", "12"),
+                        ("xray_ring", "512K")):
             r = run("--config", k, good)
             check("--config %s %s: set" % (k, good), r.returncode == 0 and
                   run("--config", k).stdout == good + "\n")

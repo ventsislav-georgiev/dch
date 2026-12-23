@@ -415,6 +415,16 @@ config_show(int k, char *v, size_t cap, int *set)
 	return *set ? v : config_keys[k].def;
 }
 
+/* What a number key takes, for the refusal; NULL: k is none (#934). */
+static const char *
+config_takes(int k)
+{
+	return !strcmp(config_keys[k].key, "restart_agents_max")
+	       ? "a number, 0 for no limit"
+	       : !strcmp(config_keys[k].key, "xray_ring")
+	       ? "a size from 0 (off) to 16M" : NULL;
+}
+
 /* Set key k to s, or remove it (s NULL): `dch --config` and the picker's
 ** settings view both write here. Every other line stays (comments too), the
 ** key's first line is replaced and its later ones dropped, and it lands
@@ -432,7 +442,10 @@ config_set(int k, const char *s)
 	if (s && (strpbrk(s, "\r\n") || strlen(s) > 900 ||
 	          (config_keys[k].is_bool && !config_bool_word(s)) ||
 	          (config_keys[k].choices &&
-	           !config_choice(config_keys[k].choices, s))))
+	           !config_choice(config_keys[k].choices, s)) ||
+	          (!strcmp(key, "restart_agents_max") &&
+	           (!*s || s[strspn(s, "0123456789")])) ||
+	          (!strcmp(key, "xray_ring") && ring_parse_size(s) < 0)))
 	{
 		errno = EINVAL;
 		return -1;
@@ -630,6 +643,8 @@ config_main(int argc, char **argv)
 	else if (errno == EINVAL && config_keys[k].choices)
 		fprintf(stderr, "dch: %s takes %s\n", key,
 		        config_keys[k].choices);
+	else if (errno == EINVAL && config_takes(k))
+		fprintf(stderr, "dch: %s takes %s\n", key, config_takes(k));
 	else if (errno == EINVAL)
 		fprintf(stderr, "dch: %s: one line, at most 900 bytes\n", key);
 	else
@@ -7857,7 +7872,7 @@ psnap_cmp(const void *a, const void *b)
 #endif
 
 static long
-proc_stat(long pid, long *tpgid, long *tdev)
+proc_stat(long pid, long *tpgid, long *tdev, int *stop)
 {
 #ifdef __APPLE__
 	struct kinfo_proc kp;
@@ -7881,23 +7896,28 @@ proc_stat(long pid, long *tpgid, long *tdev)
 		*tpgid = kp.kp_eproc.e_tpgid;
 	if (tdev)
 		*tdev = kp.kp_eproc.e_tdev;
+	if (stop)
+		*stop = kp.kp_proc.p_stat == SSTOP;
 	return kp.kp_eproc.e_ppid;
 #else
 	char p[64], buf[512], *rp;
 	FILE *f;
 	long pp = -1, tp = -1, td = 0;
+	char st = 0;
 
 	snprintf(p, sizeof p, "/proc/%ld/stat", pid);
 	if (!(f = fopen(p, "r")))
 		return -1;
 	/* the comm field may hold spaces and parens: parse after the last ')' */
 	if (fgets(buf, sizeof buf, f) && (rp = strrchr(buf, ')')))
-		sscanf(rp + 1, " %*c %ld %*d %*d %ld %ld", &pp, &td, &tp);
+		sscanf(rp + 1, " %c %ld %*d %*d %ld %ld", &st, &pp, &td, &tp);
 	fclose(f);
 	if (tpgid)
 		*tpgid = tp;
 	if (tdev)
 		*tdev = td;
+	if (stop)
+		*stop = st == 'T';
 	return pp;
 #endif
 }
@@ -7905,7 +7925,7 @@ proc_stat(long pid, long *tpgid, long *tdev)
 static long
 proc_ppid(long pid)
 {
-	return proc_stat(pid, NULL, NULL);
+	return proc_stat(pid, NULL, NULL, NULL);
 }
 
 /* 1 when pid's controlling terminal (dev, from proc_stat) is raw with no
@@ -7967,7 +7987,7 @@ proc_fg(long root, long pid)
 
 	for (d = 0; d < 64 && pid > 1; d++)
 	{
-		if ((up = proc_stat(pid, &fg, &dev)) < 0 ||
+		if ((up = proc_stat(pid, &fg, &dev, NULL)) < 0 ||
 		    (g = getpgid((pid_t)pid)) < 0)
 			return -1;
 		/* a terminal's foreground group is the same for all its
@@ -11617,7 +11637,9 @@ struct agent
 	char rec[1400];		/* its session record's path (#922) */
 	char ver[64], want[64], sid[64], id[64], note[480], why[120];
 	enum { AG_WAIT, AG_EXIT, AG_START, AG_DONE } step;
-	int slot, queued;	/* #928: its slot's fd, -1 none; told it waits */
+	int slot, queued;	/* #928: its slot's fd, -1 none; told it waits,
+				** 2: and that a holder is suspended (#934) */
+	long long look;		/* no look at the holders before */
 	long long t_sent, ok_since, deadline;
 	/* --stop: no relaunch; the session ends instead */
 	int stop, json;
@@ -12692,14 +12714,55 @@ slot_limit(void)
 	return n > SLOTS_MAX ? SLOTS_MAX : (int)n;
 }
 
-/* Has a its slot? Never waits: 0 when all are taken. No limit, or no usable
-** folder: yes, without one. */
-static int
-slot_get(struct agent *a)
+/* #934: who holds the slots, as their files say, the suspended ones first */
+struct holders
 {
-	char dir[PATH_MAX], p[PATH_MAX + 32];
+	int n, susp;
+	struct { char name[256]; long pid; int susp; } v[SLOTS_MAX];
+};
+
+/* The holder that taken slot file fd names, into h. Left out: what is not
+** whole and as slot_get writes it (an older dch writes nothing), and a pid
+** that is gone (a dead holder's line, the new one's not written yet). */
+static void
+slot_holder(int fd, struct holders *h)
+{
+	char b[300], *nm;
+	ssize_t n = pread(fd, b, sizeof b, 0);
+	long pid;
+	int st = 0;
+
+	if (n <= 0 || b[n - 1] != '\n' || !isdigit((unsigned char)b[0]))
+		return;
+	b[n - 1] = '\0';
+	pid = strtol(b, &nm, 10);
+	if (pid <= 0 || pid > INT_MAX || *nm++ != ' ' ||
+	    nm + strlen(nm) != b + n - 1 || !name_ok(nm) ||
+	    (kill((pid_t)pid, 0) < 0 && errno == ESRCH))
+		return;
+	proc_stat(pid, NULL, NULL, &st);
+	if (st)
+	{
+		h->v[h->n++] = h->v[h->susp];
+		n = h->susp++;
+	}
+	else
+		n = h->n++;
+	snprintf(h->v[n].name, sizeof h->v[n].name, "%s", nm);
+	h->v[n].pid = pid;
+	h->v[n].susp = st;
+}
+
+/* Has a its slot? Never waits: 0 when all are taken, by whom in h (may be
+** NULL). No limit, or no usable folder: yes, without one. */
+static int
+slot_get(struct agent *a, struct holders *h)
+{
+	char dir[PATH_MAX], p[PATH_MAX + 32], b[sizeof a->name + 32];
 	int n, fd, e;
 
+	if (h)
+		h->n = h->susp = 0;
 	if (a->stop || (n = slot_limit()) == 0 ||
 	    state_dir(dir, sizeof dir) < 0)
 		return 1;
@@ -12711,10 +12774,17 @@ slot_get(struct agent *a)
 			return 1;
 		if (flock(fd, LOCK_EX | LOCK_NB) == 0)
 		{
+			/* who has it, for those that wait; it need not land */
+			e = snprintf(b, sizeof b, "%ld %s\n", (long)getpid(),
+			             a->name);
+			if (ftruncate(fd, 0) == 0)
+				(void)!write(fd, b, (size_t)e);
 			a->slot = fd;
 			return 1;
 		}
 		e = errno;
+		if (h && e == EWOULDBLOCK)
+			slot_holder(fd, h);
 		close(fd);
 		if (e != EWOULDBLOCK && e != EINTR)
 			return 1;
@@ -12726,8 +12796,45 @@ static void
 slot_free(struct agent *a)
 {
 	if (a->slot >= 0)
+	{
+		(void)!ftruncate(a->slot, 0);
 		close(a->slot);
+	}
 	a->slot = -1;
+}
+
+/* a waits for a slot: the line, or --json's phase with "holders" (#934). */
+static void
+slot_waits(const struct agent *a, const struct holders *h)
+{
+	int i;
+
+	if (a->json)
+	{
+		fputs("{\"name\":", stdout);
+		put_json_str(a->name);
+		fputs(",\"phase\":\"queued\",\"holders\":[", stdout);
+		for (i = 0; i < h->n; i++)
+		{
+			fputs(i ? ",{\"name\":" : "{\"name\":", stdout);
+			put_json_str(h->v[i].name);
+			printf(",\"pid\":%ld,\"suspended\":%s}", h->v[i].pid,
+			       h->v[i].susp ? "true" : "false");
+		}
+		puts("]}");
+	}
+	else
+	{
+		printf("%s: paused, waiting for other agent restarts to finish",
+		       a->name);
+		for (i = 0; i < h->n && i < 3; i++)
+			printf("%s%s (dch pid %ld%s)", i ? ", " : ": ", h->v[i].name,
+			       h->v[i].pid, h->v[i].susp ? ", suspended" : "");
+		if (h->n > 3)
+			printf(" and %d more", h->n - 3);
+		putchar('\n');
+	}
+	fflush(stdout);
 }
 
 /* One report line per agent; done = it reached a terminal state. */
@@ -13311,7 +13418,8 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 	long long now = wall_ms(), at;
 	char step_s[32];
 	struct crec r;
-	int g, ready, idle, busy, settled, slot;
+	int g, ready, idle, busy, settled, slot, look;
+	static struct holders h;
 
 	snprintf(step_s, sizeof step_s, "%lds", step / 1000);
 	ag_mode(a, 0);
@@ -13482,7 +13590,8 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 	/* AG_WAIT: is the pause consumed and the agent idle, for a while? */
 	/* #928: its slot first, so what is checked below holds at the /exit */
 	settled = a->ok_since && now - a->ok_since >= settle;
-	slot = settled && slot_get(a);
+	look = settled && a->queued < 2 && now >= a->look;
+	slot = settled && slot_get(a, look ? &h : NULL);
 	if (a->codex ? kill((pid_t)a->cpid, 0) < 0
 	             : claude_find(a->cpid, 0, &r) == 0 || r.pid != a->cpid)
 	{
@@ -13537,13 +13646,14 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 	{
 		/* not the agent's fault: its time limit starts over */
 		a->deadline = now + tmo;
-		if (a->queued++ == 0)
+		if (look)
+			a->look = now + 5000;
+		/* once, and once more when a holder is suspended (#934): that
+		** one needs a person */
+		if (look && (!a->queued || h.susp))
 		{
-			json_phase(a->name, "queued", a->json);
-			if (!a->json)
-				printf("%s: paused, waiting for other agent restarts to "
-				       "finish\n", a->name);
-			fflush(stdout);
+			a->queued = h.susp ? 2 : 1;
+			slot_waits(a, &h);
 		}
 		return 0;
 	}
@@ -15861,7 +15971,7 @@ do_run_verb(const char *name, char **words, int nwords)
 	** not read keeps it for the shell around it, MED-CW1) */
 	if (ci.pid > 0 && agent_front(ci.pid, &r, &cx) > 0 &&
 	    (c = proc_fg(ci.pid, r.pid)) == 0 &&
-	    (proc_stat(r.pid, &fg, NULL) < 0 || fg <= 0 ||
+	    (proc_stat(r.pid, &fg, NULL, NULL) < 0 || fg <= 0 ||
 	     /* a live member: in `grep … | less` the leader is gone (LOW-CW5) */
 	     proc_fg(ci.pid, proc_ppid(fg) < 0 ? each_pid(pgrp_member, &fg)
 	                                       : fg) != 1))
@@ -17530,8 +17640,8 @@ pk_cfset(struct pk *p, int k, const char *s)
 
 	if (config_set(k, s) < 0)
 		snprintf(p->status, sizeof p->status, "%s: %s", key,
-		         errno == EINVAL ? "one line, at most 900 bytes"
-		         : strerror(errno));
+		         errno != EINVAL ? strerror(errno) : config_takes(k)
+		         ? config_takes(k) : "one line, at most 900 bytes");
 	else if (s)
 		snprintf(p->status, sizeof p->status, "%s = %s", key, s);
 	else

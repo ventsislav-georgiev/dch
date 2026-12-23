@@ -3056,7 +3056,10 @@ settle window. A record that has read
 after the pause counts as idle. At most
 .B restart_agents_max
 agents (3) are relaunched at the same time, over all dch processes; a ready
-one stays paused until it is its turn. dch then holds the session, types
+one stays paused until it is its turn, and dch says which sessions, by which dch
+pid, it waits for. A suspended dch keeps its turns; it is marked
+.BR suspended :
+continue it or end it. dch then holds the session, types
 .BR /exit ,
 answers
 .B 1
@@ -3167,7 +3170,12 @@ lines
 the first launch of a new claude binary when it takes over 2 s;
 .BR pausing ;
 .BR queued ,
-the paused agent waits for other agent restarts to finish;
+the paused agent waits for other agent restarts to finish, with
+.BR holders ,
+an array of
+.RI { name ", " pid ", " suspended }
+(the session, the dch process restarting it), said again once when a holder is
+suspended later;
 .BR exiting ", " relaunching ", " resuming )
 and one
 .RI { name ", " result ", " reason ", " detail ", " session_id }
@@ -4504,8 +4512,9 @@ Print the key's value; exit 1 when it is unset.
 .BI "dch \-\-config " "key value"
 Set it: the file is rewritten whole (a temp file renamed over it), every other
 line and comment kept, the parent directory created. An unknown key, a
-boolean key given anything but true/false/1/0/yes/no/on/off, or a choice key
-given a value not its own, exits 1. The picker's settings view writes the same
+boolean key given anything but true/false/1/0/yes/no/on/off, a choice key
+given a value not its own, a restart_agents_max that is not all digits, or an
+xray_ring that is no size, exits 1. The picker's settings view writes the same
 way.
 .TP
 .BI "dch \-\-config " key " \-\-unset"

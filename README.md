@@ -588,11 +588,14 @@ error (`--history` and `--agent-list` take their own).
   `--stop` `pausing`, `exiting` (Claude as the command only), `ending`;
   `--restart --include-agents`
   `preparing` (only when the first launch of a new claude binary takes over
-  2 s: nothing is typed yet), `pausing`, `queued` (once, only when the paused
-  agent waits for other agent restarts to finish), `exiting`, `relaunching`,
-  `resuming`; `--revive` `starting`,
+  2 s: nothing is typed yet), `pausing`, `queued` (only when the paused
+  agent waits for other agent restarts to finish: once, and once more when one
+  of those is suspended later), `exiting`, `relaunching`, `resuming`; `--revive` `starting`,
   `resuming` (only with the mirror and without `--no-message`: otherwise no
-  resume message is typed).
+  resume message is typed). `queued` also has `holders` (#934), the restarts it
+  waits for, suspended ones first: `[{"name","pid","suspended"}]`, the session,
+  the dch process that restarts it, and whether that process is suspended; `[]`
+  when none is known.
 - **Result** — one per session, after its phases:
   `{"name","result","reason","detail","session_id"}`. `result` is `ok`,
   `skipped`, `failed` or `interrupted`; `reason` a code below, `""` on `ok`;
@@ -1040,8 +1043,9 @@ dch --config auto_allow --unset      # remove it
 
 Setting rewrites the file whole (a temp file renamed over it, the target of a
 symlinked one), keeps every other line and comment, and creates the parent
-directory. An unknown key, a bool key given anything else, or a choice key
-given a value not its own, is refused with exit 1. The session picker's
+directory. An unknown key, a bool key given anything else, a choice key given a
+value not its own, a `restart_agents_max` that is not all digits, or an
+`xray_ring` that is no size, is refused with exit 1. The session picker's
 settings view (`,`) sets the same keys the same way.
 
 **Prompt marks for X-ray.** A shell inside dch that marks its prompts, commands
@@ -3726,12 +3730,18 @@ session only. The step is opt-in: without `--include-agents`, `--restart`
    one machine, counted over every `dch --restart` you run there
    ([`restart_agents_max`](#config-file) changes that). An agent takes its turn
    when it is ready, right before `/exit`. With no turn free it stays paused
-   and dch says `paused, waiting for other agent restarts to finish`; if it goes
+   and dch says `paused, waiting for other agent restarts to finish: <session>
+   (dch pid <pid>), ...`, at most three of them. A dch that was suspended
+   (ctrl+z) keeps its turns: it is marked `(dch pid <pid>, suspended)`, and dch
+   says the line once more when that happens during the wait. Continue it (`fg`)
+   or end it; dch never does either. If the agent goes
    busy again it is waited on again. This wait has no time limit and does not
    count against `DCH_AGENT_TIMEOUT_MS`. The turn ends when the relaunched
    Claude has drawn its first screen, or when the restart ended (a Codex: when
    its restart ended). A turn is a lock on
    `~/.local/state/dch/restart-slot.<n>`, so a dch that is killed gives it back.
+   The file holds the pid and session of who has the turn; one an older dch took
+   is empty, and is not named.
    Without a usable folder there is no limit. `--stop` and `--revive` are not
    limited.
 4. **Restart.** dch arms a hold on the session, types `/exit`, and reads the
