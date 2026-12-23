@@ -41,9 +41,33 @@ void dch_vt_feed(const unsigned char *buf, size_t len);
 
 /* The mirror's answers to the program's DECRQM 2026 and XTVERSION queries in
 ** the last dch_vt_feed, for the master to write back when no terminal saw
-** those bytes (#273). Returns their length, 0 for none; *out stays valid
-** until the next feed. */
-size_t dch_vt_replies(const unsigned char **out);
+** those bytes (#273), and to its OSC 7501 query, which is always the
+** mirror's to answer: with seen set only that one (#938). Returns their
+** length, 0 for none; *out stays valid until the next feed. */
+size_t dch_vt_replies(int seen, const unsigned char **out);
+
+/* Program status (OSC 7501, #938). Every report that passes the protocol's
+** checks goes to fn during dch_vt_feed; a full reset is a CLEAR with no id,
+** a shell's new prompt (OSC 133 A) a PROMPT. The strings are borrowed and
+** not NUL-terminated. The numbers go into the --restart blob: never renumber. */
+enum { DCH_PS_IDLE, DCH_PS_WORKING, DCH_PS_DONE, DCH_PS_BLOCKED, DCH_PS_ERROR,
+       DCH_PS_CLEAR, DCH_PS_PROMPT };
+enum { DCH_PS_K_NONE, DCH_PS_K_PERMISSION, DCH_PS_K_QUESTION, DCH_PS_K_AUTH };
+
+struct dch_ps_str
+{
+	const char *p;
+	size_t n;
+};
+
+struct dch_ps_report
+{
+	int state, kind;
+	int progress;			/* 0..100, -1 none */
+	struct dch_ps_str id, app, msg;
+};
+
+void dch_vt_on_status(void (*fn)(const struct dch_ps_report *));
 
 /* Resize the mirror grid (call adjacent to TIOCSWINSZ). */
 void dch_vt_resize(int cols, int rows);

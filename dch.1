@@ -426,7 +426,7 @@ keeps it running. A name or another verb with it is exit 2. See
 .TP
 .B \-\-ls\-json
 List sessions as a JSON array of
-.BR {name,alias,harness,activity_epoch,state,version,agents,meta,meta_epoch,auto_allowed,claude_session_id,transcript_path,claude_foreground,cols,rows,clients,block,cwd} .
+.BR {name,alias,harness,activity_epoch,state,version,agents,meta,meta_epoch,auto_allowed,claude_session_id,transcript_path,claude_foreground,cols,rows,clients,block,program_status,cwd} .
 .I block
 is
 .B null
@@ -449,6 +449,17 @@ is its question), or
 null).
 More words can come: an unknown one means a startup prompt that waits for a
 person.
+.I program_status
+is what the program itself reports over OSC 7501,
+.B {state,kind,app,msg,progress,since,children}
+.RI ( since
+in epoch seconds,
+.I children
+the child records that work), or
+.BR null ;
+it does not change
+.IR state .
+Only local rows have it.
 .I cwd
 is last: the directory the session started in, from its live history
 record, or

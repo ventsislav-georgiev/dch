@@ -527,6 +527,7 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
 	pyrun "mode sequences split across pty reads are re-armed" mode_split_test.py
 	pyrun "spawn over leftover socket + hot-path attach" spawn_test.py
 	pyrun "a session nothing sees answers DECRQM 2026 and XTVERSION (#273, #311)" query_answer_test.py
+	pyrun "program status (OSC 7501): the answer, the record, --ls-json program_status (#938)" program_status_test.py
 fi
 
 # --- hot-path performance budget (spawn-vs-attach decision) ----------------

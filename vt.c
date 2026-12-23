@@ -443,6 +443,49 @@ typed_in(void)
 	}
 }
 
+static void (*on_status)(const struct dch_ps_report *);	/* the master's */
+
+void
+dch_vt_on_status(void (*fn)(const struct dch_ps_report *))
+{
+	on_status = fn;
+}
+
+static struct dch_ps_str
+ps_str(GhosttyString s)
+{
+	struct dch_ps_str r = { (const char *)s.ptr, s.len };
+
+	return r;
+}
+
+/* GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS (#938): a checked OSC 7501 report. */
+static void
+on_program_status(GhosttyTerminal t, void *ud,
+    const GhosttyTerminalProgramStatus *g)
+{
+	struct dch_ps_report r;
+
+	(void)t;
+	(void)ud;
+	r.state = g->state == GHOSTTY_PROGRAM_STATUS_STATE_IDLE ? DCH_PS_IDLE :
+	    g->state == GHOSTTY_PROGRAM_STATUS_STATE_WORKING ? DCH_PS_WORKING :
+	    g->state == GHOSTTY_PROGRAM_STATUS_STATE_DONE ? DCH_PS_DONE :
+	    g->state == GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED ? DCH_PS_BLOCKED :
+	    g->state == GHOSTTY_PROGRAM_STATUS_STATE_ERROR ? DCH_PS_ERROR :
+	    g->state == GHOSTTY_PROGRAM_STATUS_STATE_CLEAR ? DCH_PS_CLEAR : -1;
+	r.kind = g->kind == GHOSTTY_PROGRAM_STATUS_KIND_PERMISSION ?
+	    DCH_PS_K_PERMISSION : g->kind == GHOSTTY_PROGRAM_STATUS_KIND_QUESTION ?
+	    DCH_PS_K_QUESTION : g->kind == GHOSTTY_PROGRAM_STATUS_KIND_AUTH ?
+	    DCH_PS_K_AUTH : DCH_PS_K_NONE;
+	r.progress = g->progress;
+	r.id = ps_str(g->id);
+	r.app = ps_str(g->app);
+	r.msg = ps_str(g->message);
+	if (on_status && r.state >= 0)
+		on_status(&r);
+}
+
 /* GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT: the mirror's own (fragment-safe)
 ** OSC 133 parse reports a step; record it as a mark (§11.7). */
 static void
@@ -455,6 +498,13 @@ on_prompt(GhosttyTerminal t, void *ud, const GhosttyTerminalSemanticPrompt *ev)
 
 	(void)t;
 	(void)ud;
+	if (on_status && ev->kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_START &&
+	    ev->prompt_kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_PRIMARY)
+	{
+		struct dch_ps_report r = { .state = DCH_PS_PROMPT };
+
+		on_status(&r);
+	}
 	if (!xon())
 		return;
 	switch (ev->kind)
@@ -568,24 +618,34 @@ on_reset(GhosttyTerminal t, void *ud)
 }
 
 /* The mirror's answers to the program's DECRQM 2026 and XTVERSION queries in
-** the current feed (#273). Only those two: every other reply (CPR, colours,
-** the keyboard protocol) is the attached terminal's to give, not the
-** mirror's defaults. shortcut: a feed's answers past 256 bytes are dropped,
-** a program asks once at start-up. */
+** the current feed (#273), and to OSC 7501 ? (#938), that one also alone in
+** srep. Only those three: every other reply (CPR, colours, the keyboard
+** protocol) is the attached terminal's to give, not the mirror's defaults.
+** shortcut: a feed's answers past 256 bytes are dropped, a program asks once
+** at start-up. */
 static unsigned char qrep[256];
 static size_t qrep_len;
+static unsigned char srep[sizeof qrep];
+static size_t srep_len;
 
 static void
 on_write_pty(GhosttyTerminal t, void *ud, const uint8_t *data, size_t len)
 {
+	int st = len > 8 && memcmp(data, "\033]7501;?", 8) == 0;
+
 	(void)t;
 	(void)ud;
-	if (((len > 8 && memcmp(data, "\033[?2026;", 8) == 0) ||
+	if ((st || (len > 8 && memcmp(data, "\033[?2026;", 8) == 0) ||
 	     (len > 4 && memcmp(data, "\033P>|", 4) == 0)) &&
 	    len <= sizeof qrep - qrep_len)
 	{
 		memcpy(qrep + qrep_len, data, len);
 		qrep_len += len;
+		if (st)
+		{
+			memcpy(srep + srep_len, data, len);
+			srep_len += len;
+		}
 	}
 }
 
@@ -603,10 +663,10 @@ on_xtversion(GhosttyTerminal t, void *ud)
 }
 
 size_t
-dch_vt_replies(const unsigned char **out)
+dch_vt_replies(int seen, const unsigned char **out)
 {
-	*out = qrep;
-	return qrep_len;
+	*out = seen ? srep : qrep;
+	return seen ? srep_len : qrep_len;
 }
 
 /* Emit marks queued at a row before y, or at row y up to column x. */
@@ -1112,11 +1172,14 @@ dch_vt_init(int cols, int rows, int scrollback)
 	    (const void *)on_write_pty) != GHOSTTY_SUCCESS ||
 	    ghostty_terminal_set(the_term, GHOSTTY_TERMINAL_OPT_XTVERSION,
 	    (const void *)on_xtversion) != GHOSTTY_SUCCESS ||
-	    (xr && xr->cap && (ghostty_terminal_set(the_term,
+	    ghostty_terminal_set(the_term, GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,
+	    (const void *)on_program_status) != GHOSTTY_SUCCESS ||
+	    ghostty_terminal_set(the_term,
 	    GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
 	    (const void *)on_prompt) != GHOSTTY_SUCCESS ||
-	    ghostty_terminal_set(the_term, GHOSTTY_TERMINAL_OPT_RESET,
-	    (const void *)on_reset) != GHOSTTY_SUCCESS))) {
+	    (xr && xr->cap && ghostty_terminal_set(the_term,
+	    GHOSTTY_TERMINAL_OPT_RESET,
+	    (const void *)on_reset) != GHOSTTY_SUCCESS)) {
 		ghostty_terminal_free(the_term);
 		the_term = NULL;
 		return -1;
@@ -1156,7 +1219,7 @@ dch_vt_free(void)
 void
 dch_vt_feed(const unsigned char *buf, size_t len)
 {
-	qrep_len = 0;
+	qrep_len = srep_len = 0;
 	if (!the_term)
 		return;
 	if (!xon())

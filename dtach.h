@@ -237,6 +237,13 @@ enum
 				** closes. MSG_ACK reply: DCH_ST_OK, or
 				** DCH_ST_ERR when no client took it; a
 				** master before it answers DCH_ST_UNSUP. */
+	MSG_CMD_STATUS	= 26,	/* payload: "<state>\0<kind>\0<progress>\0
+				** <since>\0<children>\0<app>\0<msg>\0", the
+				** program's own OSC 7501 root record (#938):
+				** progress -1, kind, app and msg "" when not
+				** given; children: child records working. ONLY
+				** sent, ahead of the MSG_CMD reply, with
+				** DCH_CMD_F_STATUS and a record to send. */
 };
 #define DCH_SWKEY_LEN 32
 #define DCH_SWITCH_OSC "\033]5911;"
@@ -319,6 +326,12 @@ enum
 				** before #566 sends the short stat */
 #define DCH_CMD_STAT_LEN  6	/* MSG_CMD_STAT payload size */
 #define DCH_CMD_STAT_LEN2 8	/* ... with DCH_CMD_F_PASSIVE */
+#define DCH_CMD_F_STATUS  0x04	/* also send MSG_CMD_STATUS before the reply,
+				** when there is a record; an older master
+				** sends none */
+#define DCH_PS_MSG_MAX 200	/* a program status message, bytes kept */
+#define DCH_PS_APP_MAX 32	/* its app (the protocol's own limit) */
+#define DCH_CMD_STATUS_MAX 512	/* MSG_CMD_STATUS payload cap */
 
 #define DCH_WAIT_MAX 512	/* MSG_WAIT pattern cap */
 
