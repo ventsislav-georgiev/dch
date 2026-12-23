@@ -3595,6 +3595,11 @@ usage(void)
 	    "                                             drop its recorded\n"
 	    "                                             model_provider(s) -c\n"
 	    "                                             words, add -c K=V (16)\n"
+	    "  dch --revive|--restart --include-agents ... [--model <m>]\n"
+	    "      [--effort <e>]                         Claude's launch flags for\n"
+	    "                                             the resumed Claude; no\n"
+	    "                                             --effort: the one it last\n"
+	    "                                             ran at\n"
 	    "  dch --say <name>...|--all [--json] -- <text...>\n"
 	    "                                             type a message into\n"
 	    "                                             each session's Claude\n"
@@ -8571,19 +8576,35 @@ claude_any_fg(long root, long rec)
 	return r;
 }
 
+/* #922: --model and --effort of --revive and --restart --include-agents,
+** NULL not given: launch flags for a relaunched Claude. */
+static char *cl_model, *cl_effort;
+
+/* What a restarted or revived Codex's result says of them. */
+static const char *
+cl_unused(void)
+{
+	return cl_model || cl_effort ? "; --model and --effort were not used "
+	                               "(they are Claude Code's)" : "";
+}
+
 /* argv for the relaunch: up to the claude token, then --resume <id>, then
 ** the rest minus any earlier session choice (--resume/-r [id], --resume=,
 ** --session-id, --continue/-c, --fork-session) and minus the one-shot
 ** prompt, which was the first message only (#138). Inserted after the
 ** token, not appended: a trailing `-- <prompt>` would swallow it.
 ** --resume/-r take an OPTIONAL value, so only a non-flag next token is
-** theirs. */
+** theirs. tok == argc, no claude token: --resume goes last.
+** #922: after the id --model (cl_model) and --effort (eff, NULL none), in
+** place of the command's own. Without cl_model no model is passed: Claude
+** keeps it when it resumes, and the transcript's model name lacks the [1m]
+** suffix, so passing that one could shrink the context window. */
 static char **
-resume_argv(char **v, int argc, int tok, char *id, int *outc)
+resume_argv(char **v, int argc, int tok, char *id, char *eff, int *outc)
 {
-	char **o = calloc((size_t)argc + 3, sizeof(char *));
+	char **o = calloc((size_t)argc + 7, sizeof(char *));
 	char **s = calloc((size_t)argc + 1, sizeof(char *));
-	int k, n = 0, opts = 1;
+	int k, n = 0, opts = 1, last = tok == argc;
 
 	if (!o || !s)
 	{
@@ -8594,10 +8615,26 @@ resume_argv(char **v, int argc, int tok, char *id, int *outc)
 	/* only entries past the claude token go: tok still indexes it */
 	argc = dch_claude_strip(v, argc, s, 1);
 	v = s;
+	if (cl_model)
+		argc = dch_claude_unopt(v, argc, last ? 1 : tok + 1, "--model");
+	if (eff)
+		argc = dch_claude_unopt(v, argc, last ? 1 : tok + 1, "--effort");
+	if (last)
+		tok = argc - 1;
 	for (k = 0; k <= tok; k++)
 		o[n++] = v[k];
 	o[n++] = "--resume";
 	o[n++] = id;
+	if (cl_model)
+	{
+		o[n++] = "--model";
+		o[n++] = cl_model;
+	}
+	if (eff)
+	{
+		o[n++] = "--effort";
+		o[n++] = eff;
+	}
 	for (k = tok + 1; k < argc; k++)
 	{
 		const char *a = v[k];
@@ -11132,6 +11169,100 @@ json_phase(const char *name, const char *phase, int json)
 	fflush(stdout);
 }
 
+/* #922: the effort the transcript tp last ran at: "effort" of its newest
+** assistant entry that is no sidechain's and no <synthetic> one, in out;
+** *at its time, -1 unknown. 0, or -1 when that entry has none that is
+** [a-z]{1,16}, or there is no such entry in the last 64 MB. */
+static int
+transcript_effort(const char *tp, char out[17], long *at)
+{
+	enum { FIRST = 1 << 20, MOST = 64 << 20 };
+	struct json_parser p;
+	struct stat st;
+	char *b, *ls, *le, m[32];
+	size_t want;
+	ssize_t n;
+	int fd, i, r = 1;	/* 1: no such entry yet */
+
+	if ((fd = open(tp, O_RDONLY | O_CLOEXEC | O_NONBLOCK)) < 0)
+		return -1;
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode))
+		st.st_size = 0;
+	/* a bigger window only when a long last line hides the entry */
+	for (want = FIRST; r == 1 && st.st_size > 0; want *= 4)
+	{
+		off_t lo = st.st_size > (off_t)want ? st.st_size - (off_t)want : 0;
+
+		if (!(b = malloc((size_t)(st.st_size - lo) + 1)))
+			break;
+		n = pread(fd, b, (size_t)(st.st_size - lo), lo);
+		for (le = b + (n > 0 ? n : 0); r == 1 && le > b;
+		     le = ls > b ? ls - 1 : b)
+		{
+			for (ls = le; ls > b && ls[-1] != '\n'; ls--)
+				;
+			if (ls == b && lo > 0)
+				break;	/* cut by the window */
+			if (!mem_find(ls, le, "\"assistant\"", 11))
+				continue;
+			*le = '\0';
+			if (dch_json_parse(&p, ls) == 0 &&
+			    dch_json_decode(&p, jfield(&p, 0, "type"), m,
+			                    sizeof m) == 0 && !strcmp(m, "assistant") &&
+			    !jtrue(&p, jfield(&p, 0, "isSidechain")) &&
+			    (dch_json_decode(&p, jfield(&p, jfield(&p, 0, "message"),
+			                                "model"), m, sizeof m) != 0 ||
+			     strcmp(m, "<synthetic>")))
+			{
+				r = dch_json_decode(&p, jfield(&p, 0, "effort"), out, 17);
+				for (i = 0; !r && out[i]; i++)
+					if (out[i] < 'a' || out[i] > 'z')
+						r = -1;
+				if (!r && !i)
+					r = -1;
+				*at = dch_json_decode(&p, jfield(&p, 0, "timestamp"), m,
+				                      sizeof m) == 0 ? iso_epoch(m) : -1;
+			}
+			dch_json_free(&p);
+		}
+		free(b);
+		if (!lo || want >= MOST)
+			break;
+	}
+	close(fd);
+	return r ? -1 : 0;
+}
+
+/* #922: the --effort to relaunch conversation sid with: the one given, else
+** the one it last ran at, in out; NULL leaves the command v[0..argc) as it
+** is. rec: a session record's path in its config dir (claude_transcript).
+** since: when its Claude started: an --effort the command has is newer than
+** a turn from before that, so it stays (one given to a relaunch that then
+** ran no turn). */
+static char *
+relaunch_effort(const char *rec, const char *sid, char **v, int argc,
+                long since, char out[17])
+{
+	struct crec c;
+	char tp[2000];
+	int tok = dch_claude_tok(v, argc);
+	long at;
+
+	if (cl_effort)
+		return cl_effort;
+	memset(&c, 0, sizeof c);
+	if ((size_t)snprintf(c.rec, sizeof c.rec, "%s", rec) >= sizeof c.rec)
+		return NULL;
+	snprintf(c.sid, sizeof c.sid, "%s", sid);
+	if (claude_transcript(&c, tp, sizeof tp) != 0 ||
+	    transcript_effort(tp, out, &at) != 0 ||
+	    (at >= 0 && at < since && dch_claude_opt(v, argc, tok < argc
+	                                             ? tok + 1 : 1,
+	                                             "--effort") >= 0))
+		return NULL;
+	return out;
+}
+
 /* #696: --revive's and --restart --include-agents' --codex-drop-provider
 ** and --codex-config K=V words, for a Codex's resume argv only. */
 static int cx_drop, cx_ncfg;
@@ -11464,7 +11595,8 @@ struct agent
 	struct cmd_info ci;
 	int tok, argc, saw_busy, exit_ans;	/* exit_ans: exit prompt answered */
 	char work[200];		/* what that prompt listed (exit_prompt) */
-	long cpid;
+	long cpid, since;	/* since: when that Claude started (#922) */
+	char rec[1400];		/* its session record's path (#922) */
 	char ver[64], want[64], sid[64], id[64], note[480], why[120];
 	enum { AG_WAIT, AG_EXIT, AG_START, AG_DONE } step;
 	int slot, queued;	/* #928: its slot's fd, -1 none; told it waits */
@@ -12592,7 +12724,12 @@ ag_say(struct agent *a, int failed, const char *fmt, ...)
 	vsnprintf(d, sizeof d, fmt, ap);
 	va_end(ap);
 	if (a->codex)
+	{
 		ag_codex_words(d, sizeof d);
+		if (strcmp(res, "skipped") != 0)
+			snprintf(d + strlen(d), sizeof d - strlen(d), "%s",
+			         cl_unused());
+	}
 	stop_who = stop_ag = AG_WHO(a);
 	json_mwarn = a->mwarn;	/* #823 */
 	if (a->stop && strcmp(res, "ok") == 0 &&
@@ -12722,12 +12859,14 @@ ag_quiet(const char *path, int st)
 static int
 ag_relaunch(struct agent *a)
 {
-	char **nv = NULL, *m = NULL;
+	char **nv = NULL, *m = NULL, eff[17];
 	int nc = 0, st;
 
 	/* Codex: the resume message goes as its PROMPT, nothing typed */
-	if (!a->codex && (nv = resume_argv(a->argv, a->argc, a->tok, a->id,
-	                                   &nc)))
+	if (!a->codex &&
+	    (nv = resume_argv(a->argv, a->argc, a->tok, a->id,
+	                      relaunch_effort(a->rec, a->id, a->argv, a->argc,
+	                                      a->since, eff), &nc)))
 	{
 		/* #823: the folder for this launch, recomputed: the master gives
 		** it to the child only; "" clears an earlier one */
@@ -13722,6 +13861,8 @@ restart_agents(int force, const char *only, int json)
 			continue;
 		}
 		a->cpid = r.pid;
+		a->since = (long)proc_started(r.pid);
+		snprintf(a->rec, sizeof a->rec, "%s", r.rec);
 		snprintf(a->ver, sizeof a->ver, "%s", r.ver);
 		if (n > 1 && !json)
 			printf("%s: %d claude processes in the session; "
@@ -15943,6 +16084,7 @@ struct hrec
 	char sid[64], aname[256], acwd[PATH_MAX];
 	char ansrc[32];		/* the agent's name_source, "" none (#823) */
 	char mwarn[512];	/* --revive: memory_dir_command's warning */
+	char effb[17], *eff;	/* --revive: Claude's --effort, NULL none (#922) */
 	char acfg[1400];	/* agent's config_dir, "" = the default (#065) */
 	char cx[40], cxhome[1200];	/* a Codex's thread and home (#655) */
 	long started, updated, ended;
@@ -18412,9 +18554,22 @@ revive_spawn(char *exe, struct hrec *r, int cols, int rows, int json,
 		return -1;
 	}
 	r->mode = RV_PLAIN;
+	if (r->sid[0])
+	{
+		const char *h = getenv("HOME");
+		char rec[1500];
+		int sh = tok == r->argc;	/* its Claude was typed in */
+
+		snprintf(rec, sizeof rec, "%s%s/sessions/-", r->acfg[0] ? r->acfg
+		         : h ? h : "", r->acfg[0] ? "" : "/.claude");
+		r->eff = sh && !r->launch ? NULL
+		         : relaunch_effort(rec, r->sid, sh ? r->launch : r->argv,
+		                           sh ? r->launchc : r->argc, r->started,
+		                           r->effb);
+	}
 	if (r->sid[0] && tok < r->argc)
 	{
-		if (!(nv = resume_argv(r->argv, r->argc, tok, r->sid, &nc)))
+		if (!(nv = resume_argv(r->argv, r->argc, tok, r->sid, r->eff, &nc)))
 			return -1;
 		v = nv;
 		r->mode = RV_ARGV;
@@ -18490,22 +18645,30 @@ revive_spawn(char *exe, struct hrec *r, int cols, int rows, int json,
 	if (r->sid[0])
 	{
 		struct dch_agent a;
-		char *aj = NULL;
+		char *aj = NULL, **lv = NULL;
 		size_t al;
 		FILE *f;
+		int ln;
 
 		memset(&a, 0, sizeof a);
 		snprintf(a.sid, sizeof a.sid, "%s", r->sid);
 		snprintf(a.name, sizeof a.name, "%s", r->aname);
 		snprintf(a.cwd, sizeof a.cwd, "%s", r->acwd);
 		snprintf(a.cfg, sizeof a.cfg, "%s", r->acfg);
-		a.launch = r->launch;
+		/* #922: a given flag is in the record before the probe sees the
+		** command typed into the shell */
+		if (r->mode == RV_SHELL && (cl_model || cl_effort))
+			lv = resume_argv(r->launch, r->launchc,
+			                 dch_claude_tok(r->launch, r->launchc), r->sid,
+			                 r->eff, &ln);
+		a.launch = lv ? lv : r->launch;
 		if ((f = open_memstream(&aj, &al)))
 		{
 			dch_agent_json(f, &a);
 			if (fclose(f) == 0)
 				setenv("DCH_REVIVE_AGENT", aj, 1);
 		}
+		free(lv);
 		free(aj);
 	}
 	{
@@ -18571,9 +18734,7 @@ shell_type_launch(const char *name, char **launch, char *id, const char *cd,
 	for (n = 0; launch && launch[n]; n++)
 		;
 	tok = dch_claude_tok(launch, n);
-	if (tok == n)
-		tok = n - 1;	/* no claude token: --resume goes last */
-	if (!(nv = resume_argv(launch, n, tok, id, &nc)))
+	if (!(nv = resume_argv(launch, n, tok, id, r->eff, &nc)))
 		return -1;
 	/* #823: the folder goes into the typed line; the master is told, so
 	** its record's launch argv is cleaned of it and --ls-json shows it */
@@ -19162,8 +19323,9 @@ do_revive_verb(char *exe, const char *name, const char *as, int all,
 		}
 		if (h->mode == RV_CODEX)
 			rv_say(h, json, "ok", "", "revived as %s in %s, codex resumed "
-			       "%s; resume message %s", h->as, h->cwd, h->cx, nomsg
-			       ? "not sent (--no-message)" : "passed as its prompt");
+			       "%s; resume message %s%s", h->as, h->cwd, h->cx, nomsg
+			       ? "not sent (--no-message)" : "passed as its prompt",
+			       cl_unused());
 		else if (h->mode == RV_PLAIN && !h->sid[0] && h->cx[0])
 			rv_say(h, json, "ok", "", "revived as %s in %s; codex NOT "
 			       "resumed (not an interactive codex command): codex resume %s",
@@ -29585,6 +29747,22 @@ main_run(int argc, char **argv)
 			}
 			cx_cfg[cx_ncfg++] = argv[i++];
 		}
+		else if (strcmp(a, "--model") == 0 || strcmp(a, "--effort") == 0)
+		{
+			/* Claude's own lists change: only the shape is checked */
+			const char *c = ++i < argc ? argv[i] : "";
+
+			while (*c > ' ' && *c < 0x7f)
+				c++;
+			if (i >= argc || !argv[i][0] || argv[i][0] == '-' || *c ||
+			    c - argv[i] > 128)
+			{
+				fprintf(stderr, "dch: %s wants one word of at most 128 "
+				        "printable characters, not starting with -\n", a);
+				return 2;
+			}
+			*(a[2] == 'm' ? &cl_model : &cl_effort) = argv[i++];
+		}
 		else if (strcmp(a, "--json") == 0)
 		{
 			/* --restart, --revive (#047); --say/--stop take it inline */
@@ -29754,6 +29932,13 @@ main_run(int argc, char **argv)
 	{
 		fprintf(stderr, "dch: --codex-drop-provider and --codex-config only "
 		        "work with --revive and --restart --include-agents\n");
+		return 2;
+	}
+	if ((cl_model || cl_effort) && action != A_REVIVE &&
+	    !(action == A_RESTART && opt_agents))
+	{
+		fprintf(stderr, "dch: --model and --effort only work with --revive "
+		        "and --restart --include-agents\n");
 		return 2;
 	}
 	/* Remote control verbs (#114): --host names the host; else a name that

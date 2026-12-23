@@ -284,6 +284,40 @@ whole:
 	return n;
 }
 
+int
+dch_claude_opt(char *const *v, int argc, int from, const char *opt)
+{
+	size_t l = strlen(opt);
+	const struct copt *o;
+	int k;
+
+	for (k = from; k < argc && strcmp(v[k], "--") != 0; k++)
+	{
+		if (strncmp(v[k], opt, l) == 0 && (!v[k][l] || v[k][l] == '='))
+			return k;
+		/* its value may read like an option */
+		if ((o = copt_find(v[k], strlen(v[k]))) &&
+		    (o->kind == 'r' || o->kind == 'v'))
+			k++;
+	}
+	return -1;
+}
+
+int
+dch_claude_unopt(char **v, int argc, int from, const char *opt)
+{
+	int k, w;
+
+	while ((k = dch_claude_opt(v, argc, from, opt)) >= 0)
+	{
+		w = strchr(v[k], '=') || k + 1 == argc ? 1 : 2;
+		memmove(v + k, v + k + w, (size_t)(argc - k - w) * sizeof *v);
+		argc -= w;
+	}
+	v[argc] = NULL;
+	return argc;
+}
+
 /* A Codex thread id as dch records and passes it (#655): a UUID, 36
 ** characters with dashes at 8, 13, 18 and 23, hex elsewhere. 1 or 0. */
 int

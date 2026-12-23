@@ -53,9 +53,43 @@ check(const char *name, const char *words, const char *want)
 	}
 }
 
+/* words less every --effort past the first word (#922) */
+static void
+unopt(const char *name, const char *words, const char *want)
+{
+	char buf[256], got[256] = "", *v[32], *w;
+	int n = 0, k, keep;
+
+	snprintf(buf, sizeof buf, "%s", words);
+	for (w = strtok(buf, " "); w && n < 31; w = strtok(NULL, " "))
+		v[n++] = w;
+	v[n] = NULL;
+	keep = dch_claude_unopt(v, n, 1, "--effort");
+	for (k = 0; k < keep; k++)
+		snprintf(got + strlen(got), sizeof got - strlen(got), "%s%s",
+		         k ? " " : "", v[k]);
+	if (v[keep] == NULL && strcmp(got, want) == 0)
+		printf("  ok   unopt %s\n", name);
+	else
+	{
+		printf("  FAIL unopt %s: want [%s] got [%s]\n", name, want, got);
+		fails++;
+	}
+}
+
 int
 main(void)
 {
+	unopt("both forms, twice", "claude --effort a -c --effort=b --chrome",
+	      "claude -c --chrome");
+	unopt("no value", "claude -c --effort", "claude -c");
+	unopt("another option's value", "claude --name --effort --effort a",
+	      "claude --name --effort");
+	unopt("a longer name", "claude --effortx a", "claude --effortx a");
+	unopt("after --", "claude --effort a -- --effort b",
+	      "claude -- --effort b");
+	unopt("none", "claude -c", "claude -c");
+
 	/* `--` forms */
 	check("-- then a prompt", "claude --name x -- fix_the_bug",
 	      "claude --name x");

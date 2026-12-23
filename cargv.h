@@ -20,6 +20,13 @@ int dch_claude_strip(char **in, int argc, char **out, int agent);
 ** walk kept everything, or claude does not run (#398). */
 int dch_claude_strip_nm(char **in, int argc, char **out, int agent, int *nm,
                         size_t *off);
+/* #922: the index in v[from..argc) of claude's option opt (`--effort x` or
+** `--effort=x`; one with a value), never another option's value or a word
+** after a bare `--`; -1 none. */
+int dch_claude_opt(char *const *v, int argc, int from, const char *opt);
+/* v without every such opt and its value, in place, NULL-terminated (v holds
+** argc + 1 entries). The new count. */
+int dch_claude_unopt(char **v, int argc, int from, const char *opt);
 /* #655: s is a Codex thread id (a UUID). 1 or 0. */
 int dch_codex_id_ok(const char *s);
 /* The relaunch of a Codex argv on thread id in cwd: in[0..at] (at: the

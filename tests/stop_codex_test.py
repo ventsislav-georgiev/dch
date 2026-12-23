@@ -299,7 +299,7 @@ def main():
             extra={"FAKE_CODEX_TID": T1, "FAKE_CODEX_SNAP_TID": T3})
         r = run("--restart", n, "--include-agents", "-f", "--json",
                 "--codex-drop-provider", "--codex-config", "model_provider=p",
-                "--codex-config", "a.b=2")
+                "--codex-config", "a.b=2", "--model", "m1", "--effort", "high")
         j = final(r)
         got = until(lambda: len(argvs(d)) > 1 and argvs(d)[1])
         check("#696 restart: provider words dropped, foo kept, the "
@@ -309,6 +309,10 @@ def main():
                   "resume", T1, "-C", tmp, "--no-daemon", "-c", "foo=1",
                   "-c", "model_provider=p", "-c", "a.b=2", RESUME],
               (r.stdout, r.stderr, got))
+        check("#922 restart: --model/--effort not passed, the detail says so",
+              got and not {"--model", "--effort", "m1", "high"} & set(got) and
+              "; --model and --effort were not used (they are Claude Code's)"
+              in j.get("detail", ""), (j, got))
         r = run("--restart", n, "--codex-config", "a=1")
         check("#696 without --include-agents: exit 2", r.returncode == 2,
               (r.returncode, r.stderr))

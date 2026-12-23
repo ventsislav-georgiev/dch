@@ -65,7 +65,11 @@ dch \- detachable terminal sessions with a headless agent API
 .RB [ \-\-include\-agents
 .RB [ \-\-codex\-drop\-provider ]
 .RB [ \-\-codex\-config
-.IR K = V ]...]
+.IR K = V ]...
+.RB [ \-\-model
+.IR m ]
+.RB [ \-\-effort
+.IR e ]]
 .RB [ \-f ]
 .RB [ \-\-json ]
 .br
@@ -81,6 +85,10 @@ dch \- detachable terminal sessions with a headless agent API
 .RB [ \-\-codex\-drop\-provider ]
 .RB [ \-\-codex\-config
 .IR K = V ]...
+.RB [ \-\-model
+.IR m ]
+.RB [ \-\-effort
+.IR e ]
 .RB [ \-\-json ]
 .br
 .BR "dch \-\-pin" | \-\-unpin
@@ -3064,7 +3072,13 @@ line Claude prints, and relaunches the original command with
 .I id
 inserted after the
 .B claude
-token. Any
+token, then
+.B \-\-model
+and
+.B \-\-effort
+(see
+.BR \-\-revive ).
+Any
 .BR \-\-resume ,
 .BR \-r ,
 .BR \-\-continue ,
@@ -3428,6 +3442,35 @@ with their count. The new session's record keeps the argv it ran, so a later
 revive without the flags keeps the drop and the appended words. Allowed over
 .BR "dch serve" ,
 checked there too.
+.B \-\-model
+.I m
+and
+.B \-\-effort
+.I e
+(here and with
+.BR "\-\-restart \-\-include\-agents" )
+are passed to the relaunched Claude as its own launch flags after
+.B \-\-resume
+.IR id ,
+in place of any the command had. Nothing is typed and no settings file is
+written. Without
+.B \-\-effort
+dch passes the effort the conversation last ran at, read from its transcript;
+the command stays as it is when there is none, or when it has an
+.B \-\-effort
+and no turn ran since that Claude started. Without
+.B \-\-model
+none is passed: Claude keeps it when it resumes. Each value is one word of at
+most 128 printable ASCII characters, not starting with
+.BR \- ,
+else exit 2 and nothing is touched. They become part of the session's command,
+so a later restart or revive keeps the model, and the effort until the
+conversation runs at another one. They do not change which agents
+.B \-\-restart
+takes: an up to date one needs
+.BR \-f .
+A Codex runs without them and its result says so. Not allowed with a remote
+name.
 A revive under another name
 .RB ( \-\-as ,
 or
