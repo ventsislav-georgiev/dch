@@ -557,9 +557,12 @@ def main():
         env = [until(lambda: slurp(out)) or ""]
         swap("fenv", dump, out + "2")
         env.append(until(lambda: slurp(out + "2")) or "")
-        check("F neither the first nor a respawned program sees the marker",
-              all("HOME=" in e and "BLOCK" not in e and "304" not in e
-                  for e in env))
+        # the title as JSON or as text; a bare 304 can be in any
+        # pid or id
+        why = [("no environment" if "HOME=" not in e else "") or
+               [w for w in ("BLOCK", '"304', "caf\u00e9") if w in e] for e in env]
+        check("F neither the first nor a respawned program sees the marker%s"
+              % (" %r" % why if any(why) else ""), not any(why))
         spawn("fown", dump, out + "3", DCH_SPAWN_BLOCK=json.dumps(MARK))
         e = until(lambda: slurp(out + "3")) or ""
         r = row("fown")

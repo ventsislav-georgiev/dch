@@ -8986,7 +8986,8 @@ title_state(const char *name, int claude, long cx)
 /* Resolve a session's state. An explicit "done" report always wins; a
 ** detected on-screen blocker beats any other report (herdr's blocker-
 ** override — a stale "working" from a crashed harness hook must not
-** stick until session death); then the reported state; then, for a
+** stick until session death); then the reported state; then what the
+** program in front says itself (#939, program_state); then, for a
 ** Claude Code holding the terminal's foreground, its own session record's
 ** status (#806: busy working, waiting blocked, idle/shell/... idle); then
 ** the agent's window title signs (#808, title_state); then
@@ -8997,7 +8998,7 @@ title_state(const char *name, int claude, long cx)
 ** re-validated on read so a hand-mangled file never leaks into
 ** --status/--ls-json. `claude`: the session's agent is a Claude Code; rec
 ** its foreground record, or NULL; cx the session's Codex when it is the
-** agent, else 0. *src: "report", "restart" (the relaunch draw watch), "claude", "codex", "title", "screen" or "output"; *why: the record's waitingFor, its idle-with-background status
+** agent, else 0. *src: "report", "restart" (the relaunch draw watch), "program", "claude", "codex", "title", "screen" or "output"; *why: the record's waitingFor, its idle-with-background status
 ** (shell, agent, monitor), "compacting", or NULL. */
 static const struct crec *state_agent(const char *name, int *claude,
                                       long *cx);
@@ -9037,12 +9038,106 @@ block_state(const char *name)
 	return rep ? rep : "idle";
 }
 
+/* The session's program status (#938) and program, from the MSG_CMD that
+** state_agent or ls_prep makes anyway; len 0 none. */
+static struct
+{
+	char b[DCH_CMD_STATUS_MAX];
+	size_t len;
+	long root;		/* 0 none, or held */
+} ps_got;
+enum { PS_STATE, PS_KIND, PS_PROGRESS, PS_SINCE, PS_CHILDREN, PS_APP, PS_MSG,
+       PS_LIVE, PS_NF };
+
+static void
+ps_take(const struct cmd_info *ci)
+{
+	memcpy(ps_got.b, ci->ps, ci->ps_len);
+	ps_got.len = ci->ps_len;
+	ps_got.root = ci->pid > 0 && strcmp(ci->state, "held") != 0 ? ci->pid
+	                                                            : 0;
+}
+
+/* ps_got's fields; how many there are (PS_LIVE is not in 1.298.0's). */
+static int
+ps_fields(char *f[PS_NF])
+{
+	unsigned char *q = (unsigned char *)ps_got.b;
+	int i;
+
+	for (i = 0; i < PS_NF; i++)
+		if (!(f[i] = cmd_field(&q, (unsigned char *)ps_got.b +
+		                           ps_got.len)))
+			break;
+	return i;
+}
+
+/* The session's program is a shell in front with nothing else in its group:
+** what it ran there (sh -c 'agent; ...', one group for both) is gone.
+** shortcut: by its argv's name, so a "#!" script counts as a program;
+** upgrade: the reporter's pid, if the protocol ever gives it. */
+static int
+shell_alone(long root)
+{
+	static const char *const sh[] = { "sh", "bash", "zsh", "fish", "dash",
+	                                  "ksh" };
+	long tree[PROC_TREE_MAX];
+	char **v;
+	const char *b;
+	size_t i;
+	int n, k, hit = 0;
+
+	if (root <= 0 || proc_fg(root, root) != 1 || !(v = proc_argv(root)))
+		return 0;
+	if (v[0])
+	{
+		b = strrchr(v[0], '/') ? strrchr(v[0], '/') + 1 : v[0];
+		b += *b == '-';
+		for (i = 0; i < sizeof sh / sizeof *sh; i++)
+			hit |= !strcmp(b, sh[i]);
+	}
+	free(v);
+	n = hit ? proc_tree(root, tree, PROC_TREE_MAX) : 0;
+	for (k = 0; k < n; k++)
+		if (tree[k] != root &&
+		    getpgid((pid_t)tree[k]) == getpgid((pid_t)root))
+			return 0;
+	return hit;
+}
+
+/* What the program in front reported (#939), as a session state: an error
+** needs you, and its done is idle ("done" is --report's word alone). NULL
+** without a record, or with a stale one: its reporter is not in front any
+** more. *why: what a blocked one waits for. */
+static const char *
+program_state(const char **why)
+{
+	char *f[PS_NF];
+	int err;
+
+	if (ps_fields(f) < PS_NF || strcmp(f[PS_LIVE], "1") != 0)
+		return NULL;
+	if (!strcmp(f[PS_STATE], "idle") || !strcmp(f[PS_STATE], "done"))
+		return "idle";
+	if (shell_alone(ps_got.root))
+		return NULL;
+	if (!strcmp(f[PS_STATE], "working"))
+		return "working";
+	err = !strcmp(f[PS_STATE], "error");
+	if (!err && strcmp(f[PS_STATE], "blocked") != 0)
+		return NULL;
+	*why = *f[PS_MSG] ? f[PS_MSG] : err ? "error"
+	       : *f[PS_KIND] ? f[PS_KIND] : NULL;
+	return "blocked";
+}
+
 static const char *
 session_state_at(const char *name, int claude, const struct crec *rec,
                  long cx, const char **src, const char **why)
 {
 	const char *rep = reported_state(name), *det, *cdet, *res, *ct = NULL;
-	const char *tt;
+	const char *tt, *pw;
+	char *f[PS_NF];
 	int cmp, rl;
 	long long at;
 
@@ -9072,6 +9167,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 	if (claude < 0)
 	{
 		claude = 0;
+		ps_got.len = 0;
 		rec = scr_dead ? NULL : state_agent(name, &claude, &cx);
 	}
 	if (claude)
@@ -9083,6 +9179,9 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 		res = det, *src = "screen";
 		if (scr_ask[0])	/* #920: its question */
 			*why = scr_ask;
+		else if (program_state(&pw) && ps_fields(f) == PS_NF &&
+		         !strcmp(f[PS_STATE], "blocked") && *f[PS_MSG])
+			*why = f[PS_MSG];	/* #939: the program's words */
 	}
 	/* #921: an agent with nothing on screen yet, whatever its record says;
 	** any other program (no start time) may stay silent for good */
@@ -9090,6 +9189,20 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 		res = "working", *src = "restart";
 	else if (rep)
 		res = rep;
+	/* a Claude with a dialog open (/model) reports idle or working while
+	** its record waits: the record, unless the report says blocked too */
+	else if ((tt = program_state(why)) &&
+	         (!strcmp(tt, "blocked") || !rec ||
+	          strcmp(rec->status, "waiting") != 0))
+	{
+		res = tt, *src = "program";
+		/* the record alone says what an idle Claude still runs */
+		if (rec && !strcmp(res, "idle") &&
+		    (!strcmp(rec->status, "shell") ||
+		     !strcmp(rec->status, "agent") ||
+		     !strcmp(rec->status, "monitor")))
+			*why = rec->status;
+	}
 	else if (cx > 0 && (ct = codex_turn(cx)))
 		res = ct, *src = "codex";
 	else if (rec && (!strcmp(rec->status, "busy") ||
@@ -9144,10 +9257,10 @@ state_agent(const char *name, int *claude, long *cx)
 	*claude = 0;
 	*cx = 0;
 	session_sock_path(name, sp, sizeof sp);
-	if (cmd_query(sp, &ci) == 0)
+	if (cmd_query_f(sp, &ci, DCH_CMD_F_STATUS) == 0)
 	{
-		if (ci.pid > 0 && strcmp(ci.state, "held") != 0)
-			root = ci.pid;
+		ps_take(&ci);
+		root = ps_got.root;
 		cmd_info_free(&ci);
 	}
 	if (root <= 0)
@@ -28564,51 +28677,43 @@ xray_main(int argc, char **argv)
 
 /* ---- main ----------------------------------------------------------- */
 
-/* The row's program status (#938), from ls_prep's MSG_CMD: ls_row runs right
-** after it, in the same process. */
-static char ls_ps[DCH_CMD_STATUS_MAX];
-static size_t ls_ps_len;
-
-/* "program_status": null, or what the program reported over OSC 7501. */
+/* "program_status": null, or what the program reported over OSC 7501 (#938),
+** from ls_prep's MSG_CMD: ls_row runs right after it, in the same process. */
 static void
 ls_put_status(void)
 {
-	enum { STATE, KIND, PROGRESS, SINCE, CHILDREN, APP, MSG, NF };
-	unsigned char *q = (unsigned char *)ls_ps;
-	char *f[NF];
-	int i;
+	char *f[PS_NF];
 
 	fputs(",\"program_status\":", stdout);
-	for (i = 0; i < NF; i++)
-		if (!(f[i] = cmd_field(&q, (unsigned char *)ls_ps + ls_ps_len)))
-		{
-			fputs("null", stdout);
-			return;
-		}
+	if (ps_fields(f) < PS_LIVE)
+	{
+		fputs("null", stdout);
+		return;
+	}
 	fputs("{\"state\":", stdout);
-	put_json_str(f[STATE]);
+	put_json_str(f[PS_STATE]);
 	fputs(",\"kind\":", stdout);
-	if (*f[KIND])
-		put_json_str(f[KIND]);
+	if (*f[PS_KIND])
+		put_json_str(f[PS_KIND]);
 	else
 		fputs("null", stdout);
 	fputs(",\"app\":", stdout);
-	if (*f[APP])
-		put_json_str(f[APP]);
+	if (*f[PS_APP])
+		put_json_str(f[PS_APP]);
 	else
 		fputs("null", stdout);
 	fputs(",\"msg\":", stdout);
-	if (*f[MSG])
-		put_json_str(f[MSG]);
+	if (*f[PS_MSG])
+		put_json_str(f[PS_MSG]);
 	else
 		fputs("null", stdout);
 	fputs(",\"progress\":", stdout);
-	if (atoi(f[PROGRESS]) >= 0)
-		printf("%d", atoi(f[PROGRESS]));
+	if (atoi(f[PS_PROGRESS]) >= 0)
+		printf("%d", atoi(f[PS_PROGRESS]));
 	else
 		fputs("null", stdout);
-	printf(",\"since\":%lld,\"children\":%d}", atoll(f[SINCE]),
-	       atoi(f[CHILDREN]));
+	printf(",\"since\":%lld,\"children\":%d}", atoll(f[PS_SINCE]),
+	       atoi(f[PS_CHILDREN]));
 }
 
 /* Row k's inputs (#892), read in the child that builds it: its master's
@@ -28626,7 +28731,7 @@ ls_prep(const struct slist *sl, int k, const struct crec_rows *cr,
 	char d[16][1100], sp[1100];
 	int nd, i, j;
 
-	ls_ps_len = 0;
+	ps_got.len = 0;
 	if (!cr->v)
 		return;
 	cr->v[k].verify = 1;
@@ -28636,8 +28741,7 @@ ls_prep(const struct slist *sl, int k, const struct crec_rows *cr,
 	if (cmd_query_f(sp, &ci, DCH_CMD_F_STAT | DCH_CMD_F_PASSIVE |
 	                DCH_CMD_F_STATUS) != 0)
 		return;
-	memcpy(ls_ps, ci.ps, ci.ps_len);
-	ls_ps_len = ci.ps_len;
+	ps_take(&ci);
 	if (sz && ci.stat)
 	{
 		sz[k][0] = ci.rows;

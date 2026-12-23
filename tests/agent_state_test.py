@@ -179,6 +179,33 @@ def main():
                              "waitingFor": "dialog open"}})
         until(lambda: row(rec).get("state") == "blocked", 5)
         expect("record waiting", rec, "blocked", "claude", "dialog open")
+        # its own report over OSC 7501 goes first (#939), the record still
+        # says what an idle one runs
+        if not lite:
+            osc = "\033]7501;state=%s\033\\"
+            for what, c, want in (
+                    ("report over busy", {"busy": True, "emit": osc % "done"},
+                     ("idle", "program")),
+                    ("report over shell", {"shell": True,
+                                           "emit": osc % "idle"},
+                     ("idle", "program", "shell"))):
+                fresh(rec, c)
+                until(lambda: row(rec).get("state_source") == "program", 5)
+                expect(what, rec, *want)
+            # a dialog the report does not know (/model): the record's wait
+            for st in "idle", "working":
+                fresh(rec, {"emit": osc % st, "peer": {
+                    "status": "waiting", "waitingFor": "dialog open"}})
+                until(lambda: (row(rec).get("program_status") or {}).get(
+                    "state") == st, 5)
+                expect("record waiting under a report of " + st, rec,
+                       "blocked", "claude", "dialog open")
+            fresh(rec, {"emit": osc % "blocked:kind=permission"})
+            until(lambda: row(rec).get("state_source") == "program", 5)
+            expect("record waiting, report blocked", rec, "blocked",
+                   "program", "permission")
+            fresh(rec, {"emit": osc % "clear"})
+            until(lambda: row(rec).get("state_source") == "claude", 5)
         ctl(rec, {"busy": True})
         until(lambda: row(rec).get("state") == "working", 5)
         expect("record busy", rec, "working", "claude")

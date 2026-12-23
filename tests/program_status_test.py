@@ -5,7 +5,7 @@ shows it in --ls-json as program_status.
   A  The program gets exactly one answer: detached, with a client that does
      not answer (the query split across two writes) and with one that would.
      The client never sees the query, but every byte around it, reports too;
-     an attach replays neither.
+     an attach replays no query, and the last report once (#939).
   B  The lines captured from Claude Code each give their fields.
   C  A bad, oversized or masked line changes nothing; msg is cut and cleaned;
      clear, RIS, a shell's prompt and the cap of 64 child records.
@@ -176,8 +176,11 @@ def main():
             if not part:
                 pid, fd = attach("a")
                 got = screen(fd, answers, b"\033[?2026", 3.0)
-                check("A %s: the attach replays no 7501" % who,
-                      b"7501" not in got, got)
+                # the record of the first client's turn: once (#939)
+                last = osc("7501;state=done") if answers else b""
+                check("A %s: the attach replays no query" % who,
+                      got.count(b"7501") == (1 if answers else 0) and
+                      last in got, got)
                 continue
             had = log("a").count(ANSWER)
             send("a", b"<one>" + q + b"<two>" + osc("7501;state=done") +
@@ -239,7 +242,10 @@ def main():
     check("B the same report again keeps since", isinstance(st, dict) and
           again == st, again, st)
     again = said("a", osc("7501;state=working:progress=41"))
-    check("B a changed one moves it", isinstance(st, dict) and
+    check("B so does progress alone (#939)", isinstance(st, dict) and
+          again["since"] == st["since"] and again["progress"] == 41, again, st)
+    again = said("a", osc("7501;state=done"))
+    check("B a changed state moves it", isinstance(st, dict) and
           again["since"] > st["since"], again, st)
 
     # C
