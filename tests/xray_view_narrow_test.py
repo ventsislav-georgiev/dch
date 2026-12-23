@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The `dch --xray <n>` view, narrow Reply rows (#483, #488, #494, #496, #504):
-the cut of a mention row at a narrow width over CJK, combining marks and
+"""The `dch --xray <n>` view, narrow Reply rows (#483, #488, #494, #496, #504,
+#936): the cut of a mention row at a narrow width over CJK, combining marks and
 emoji runs.
 
 The harness, the fixtures and the list of what the parts cover
@@ -13,7 +13,8 @@ from xray_view_lib import *  # noqa: F401,F403 (harness, fixtures, T)
 
 
 NSIDS = ["11111111-2222-4333-8444-5555555555d%s" % k
-         for k in ("6", "7", "4", "3", "5", "a", "b", "c")]
+         for k in ("6", "7", "4", "3", "5", "a", "b", "c", "e", "f",
+                   "0")]
 
 
 def fixture_narrow():
@@ -78,6 +79,17 @@ def fixture_narrow():
                                 at(say(tx + " so #412 holds."),
                                    "2026-11-10T13:01:00Z"))],
                "-home-demo-" + n, solo)
+    # a ref longer than its row, then a mark; wide characters to the edge,
+    # then a narrow one; a ref that ends at the edge of 40 columns (#936)
+    for n, i, tx in (("xv-nwrm", 8, "See src/" + "a" * 60 + ".py\u1dc0 ok."),
+                     ("xv-nwrw", 9, "(src/" + "\u6f22" * 30 + ".py) ok."),
+                     ("xv-nwrf", 10, "See src/" + "a" * 23 + ".py\u1dc0 ok.")):
+        solo = "/home/demo/" + n
+        os.makedirs(os.path.dirname(tl("x", "-home-demo-" + n)), exist_ok=True)
+        record(n, NSIDS[i], [dict(o, cwd=solo) if "cwd" in o else o
+                             for o in turn("go", "2026-11-10T13:00:00Z",
+                                at(say(tx), "2026-11-10T13:01:00Z"))],
+               "-home-demo-" + n, solo)
 
 
 def test_narrow_2space():
@@ -105,6 +117,31 @@ def test_narrow_chain():
     check("#504 UN2: a chain of mark-led words before the ref keeps its last "
           "words at 40, 50 and 60 columns, no space or mark leading", not bad,
           bad)
+
+
+def test_narrow_cutref():
+    """#936: nothing past a ref is drawn when the row cuts the ref."""
+    for name, what, lead in (
+            ("xv-nwrm", "a mark", ELL + "src/a+"),
+            ("xv-nwrw", "a narrow character", ELL + "src/\u6f22+")):
+        bad = []
+        for cols, (_, text) in zip((40, 41),
+                                   narrow_rows(name, (40, 41), b"a")):
+            row = next((l for l in text.split("\n") if "Reply" in l), "")
+            if not re.search(r"Reply\s+" + lead + r"\s*$", row):
+                bad.append((cols, row, text))
+        check("#936: %s after a ref the row cuts is not drawn on the cut, at "
+              "40 and 41 columns" % what, not bad, bad)
+    bad = []
+    cut = ELL + "src/a{23}\\.p"
+    for cols, want, (_, text) in zip(
+            (39, 40, 41), (cut + r"\s*$", cut + "y\u1dc0", cut + "y\u1dc0"),
+            narrow_rows("xv-nwrf", (39, 40, 41), b"a")):
+        row = next((l for l in text.split("\n") if "Reply" in l), "")
+        if not re.search(want, row):
+            bad.append((cols, row, text))
+    check("#936: a ref that ends at the row's edge keeps the mark on its last "
+          "letter; one column less has neither", not bad, bad)
 
 
 def test_narrow_cjk():
@@ -170,7 +207,7 @@ def test_narrow():
 def main():
     run_steps(fixture_narrow, test_narrow, test_narrow_cjk, test_narrow_mark,
               test_narrow_emoji, test_narrow_spmark, test_narrow_2space,
-              test_narrow_chain)
+              test_narrow_chain, test_narrow_cutref)
 
 
 if __name__ == "__main__":
