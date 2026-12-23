@@ -418,7 +418,15 @@ keeps it running. A name or another verb with it is exit 2. See
 .TP
 .B \-\-ls\-json
 List sessions as a JSON array of
-.BR {name,alias,harness,activity_epoch,state,version,agents,meta,meta_epoch,auto_allowed,claude_session_id,transcript_path,claude_foreground,cols,rows,clients,cwd} .
+.BR {name,alias,harness,activity_epoch,state,version,agents,meta,meta_epoch,auto_allowed,claude_session_id,transcript_path,claude_foreground,cols,rows,clients,block,cwd} .
+.I block
+is
+.B null
+for an ordinary session and
+.B {type,title,beside}
+for a block (see
+.BR \-\-spawn ),
+with \(dq\(dq for what was not given; only local rows have it.
 .I cwd
 is last: the directory the session started in, from its live history
 record, or
@@ -976,7 +984,7 @@ All verbs take the session
 .I name
 first, never attach, and are safe to run while a human is attached.
 .TP
-.BI \-\-spawn " name" " " [ \-\-size " CxR" ] " " [ \-\-group " g" ] " " [ cmd... ]
+.BI \-\-spawn " name" " " [ \-\-size " CxR" ] " " [ \-\-group " g" ] " " [ \-\-block " type" ] " " [ \-\-block\-title " text" ] " " [ \-\-block\-beside " session" ] " " [ cmd... ]
 Start a headless session running
 .I cmd
 (default:
@@ -1013,6 +1021,27 @@ sets the new session's manual group as
 .B \-\-group\-set
 does; a group the config does not name exits 1 (no_group) before
 anything is spawned.
+.B \-\-block
+marks the new session as a block. The type is 1 to 32 of a\-z, 0\-9 and \-.
+.B \-\-block\-title
+is at most 120 characters of UTF\-8 with no control characters.
+.B \-\-block\-beside
+is a session name; that session need not exist. The last two need
+.BR \-\-block ,
+and all three go after
+.BR \-\-spawn " \fIname\fR."
+They are local only. A bad or empty value, or a
+.IR host : name ,
+exits 2 and spawns nothing.
+.IP
+A block\(aqs state is only what
+.B \-\-report
+says, else idle. Its screen and output are not read. A report goes when the
+program that was running ends. The history record keeps the mark as
+.BR block ,
+and
+.B \-\-revive
+makes it a block again.
 .TP
 .BI \-\-xray " name"
 The X\-ray view: a full\-screen view of session
