@@ -98,12 +98,10 @@ def private(env, top):
     return env
 
 
-def remove(top, pid):
+def remove(top, pid, dch):
     """End the sessions left in top, by name, then remove it."""
     if os.getpid() != pid:      # a forked child of the test
         return
-    dch = os.path.abspath(os.environ.get("DCH") or
-                          os.path.join(HERE, "..", "dch"))
     for d, _, files in os.walk(top):
         for f in files:
             try:
@@ -131,7 +129,9 @@ def apply():
         # /tmp, not TMPDIR: a socket path has 104 bytes on macOS
         top = tempfile.mkdtemp(prefix="dchi.",
                                dir=None if os.name == "nt" else "/tmp")
-        atexit.register(remove, top, os.getpid())
+        # now: the test may change its folder, and DCH may be relative
+        atexit.register(remove, top, os.getpid(), os.path.abspath(
+            os.environ.get("DCH") or os.path.join(HERE, "..", "dch")))
         for d in ("home", "state", "t"):
             os.mkdir(os.path.join(top, d))
     new = private(dict(os.environ), top)

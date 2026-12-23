@@ -100,10 +100,12 @@ def main():
             "                   stdout=subprocess.DEVNULL)\n"
             "t = os.environ['XDG_RUNTIME_DIR']\n"
             "print(t, r.returncode, os.path.exists("
-            "t + '/dch-%%d/left.sock' %% os.getuid()))\n" % DCH)
-    env = dict(live, PYTHONPATH=HERE)
+            "t + '/dch-%%d/left.sock' %% os.getuid()))\n"
+            "os.chdir('/')\n" % DCH)      # DCH is relative (XI132)
+    env = dict(live, PYTHONPATH=HERE, DCH="./" + os.path.basename(DCH))
     r = subprocess.run([sys.executable, "-c", code], env=env, text=True,
-                       capture_output=True, timeout=60)
+                       cwd=os.path.dirname(DCH), capture_output=True,
+                       timeout=60)
     top, rc, there = (r.stdout.split() + ["", "", ""])[:3]
     check("a session starts in the folder, which a forked child leaves alone",
           top.startswith("/tmp/dchi.") and (rc, there) == ("0", "True"),
