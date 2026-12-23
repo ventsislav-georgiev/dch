@@ -138,6 +138,8 @@ long long xray_since(const char *s, long long now);
 #define XRAY_SINCE_BAD "bad since: epoch seconds, 2026-11-19T10:00:00Z " \
                        "(UTC) or <N>m, <N>h, <N>d"
 int name_ok(const char *s);
+/* s is UTF-8, at most max characters, none a control as name_ok has them. */
+int text_ok(const char *s, int max);
 
 extern char g_ts[];	/* the tailscale CLI, after ts_find; "" none */
 void ts_find(void);

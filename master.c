@@ -353,7 +353,7 @@ unlink_socket(void)
 	                                ".allowed", ".questions", ".questions.json",
 	                                ".questions.refresh", ".schedules",
 	                                ".schedules.state", ".title", ".memdir",
-	                                ".perf", ".relaunch" };
+	                                ".perf", ".relaunch", ".block" };
 	struct stat st;
 	char side[1100];
 	size_t i;
@@ -634,6 +634,66 @@ relaunch_check(void)
 			return;
 	}
 	relaunch_mark(NULL);
+}
+
+/* ---- a block's marker (#927) ------------------------------------------
+** <sockname>.block marks the session as a block: its state is the reported
+** one only (dch.c, block_state). Given at the spawn in DCH_SPAWN_BLOCK and
+** kept as long as the session; the history record takes it to a revive. */
+static struct dch_block block;
+
+static void
+block_write(void)
+{
+	const char *js = dch_block_json(&block);
+	char path[1100];
+	int fd;
+
+	if (sidecar_path(".block", path, sizeof path) < 0)
+		return;
+	unlink(path);
+	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+	          0600);
+	if (fd < 0)
+		return;		/* best-effort as .ver: the heal tick retries */
+	{
+		ssize_t w = write(fd, js, strlen(js));
+		(void)w;
+	}
+	close(fd);
+}
+
+/* A block's report is about the program that made it, and goes with it. */
+static void
+block_unreport(void)
+{
+	char path[1100];
+
+	if (block.type[0] && sidecar_path(".state", path, sizeof path) == 0)
+		unlink(path);
+}
+
+/* Before the program starts: the marker the spawn gave, and nothing left
+** from a killed master of this name; after a live restart, the sidecar's. */
+static void
+block_init(int resumed)
+{
+	const char *e = getenv("DCH_SPAWN_BLOCK");
+	char path[1100];
+
+	if (sidecar_path(".block", path, sizeof path) == 0)
+	{
+		if (resumed)
+			(void)dch_block_file(path, &block);
+		else if (e && dch_block_parse(e, NULL, &block) == 0)
+		{
+			block_write();
+			block_unreport();
+		}
+		else
+			unlink(path);
+	}
+	unsetenv("DCH_SPAWN_BLOCK");
 }
 
 /* Scan pty output for OSC sequences (ESC ] ... BEL or ESC \). */
@@ -1334,6 +1394,8 @@ rec_refresh(void)
 	rec_strv(f, cur_argv, exe[0] ? exe : NULL,
 	         rec_claude || stopped || rec_seed);
 	fprintf(f, ",\"started\":%ld,", rec_started);
+	if (block.type[0])
+		fprintf(f, "\"block\":%s,", dch_block_json(&block));
 	if (fclose(f) != 0 || !(f = open_memstream(&ab, &al)))
 	{
 		free(hb);
@@ -1681,7 +1743,8 @@ rec_aside(void)
 static void
 rec_init(int resumed)
 {
-	char root[1024], body[256];
+	static char body[65536];
+	char root[1024];
 	const char *base = strrchr(sockname, '/'), *e = getenv("DCH_SESSION");
 	size_t bl;
 	long v;
@@ -1739,7 +1802,7 @@ rec_init(int resumed)
 	rec_started = (long)time(NULL);
 	if (resumed && (fd = open(rec_path, O_RDONLY | O_NOFOLLOW)) >= 0)
 	{
-		/* "started" sits in the head, well inside the first bytes */
+		/* "started" and "block" come after the cwd and the argv */
 		ssize_t r = read(fd, body, sizeof body - 1);
 		char *p;
 
@@ -1747,6 +1810,9 @@ rec_init(int resumed)
 		body[r > 0 ? r : 0] = '\0';
 		if ((p = strstr(body, "\"started\":")) && (v = atol(p + 10)) > 0)
 			rec_started = v;
+		/* #927: the sidecar is gone, the record still has the marker */
+		if (!block.type[0] && dch_block_parse(body, "block", &block) == 0)
+			block_write();
 	}
 	else if (!resumed)
 	{
@@ -2272,7 +2338,7 @@ touch_sidecars(void)
 	                                ".allowed", ".questions", ".questions.json",
 	                                ".questions.refresh", ".schedules",
 	                                ".schedules.state", ".title", ".memdir",
-	                                ".perf", ".relaunch" };
+	                                ".perf", ".relaunch", ".block" };
 	struct timespec times[2];
 	char path[1100];
 	size_t i;
@@ -2358,6 +2424,9 @@ heal_tick(int s, int has_attached_client)
 	** the survivors young. */
 	if (sidecar_path(".ver", ver, sizeof ver) == 0 && access(ver, F_OK) != 0)
 		write_version_sidecar();
+	if (block.type[0] && sidecar_path(".block", ver, sizeof ver) == 0 &&
+	    access(ver, F_OK) != 0)
+		block_write();
 	touch_sidecars();
 
 	return ns;
@@ -4617,6 +4686,7 @@ respawn_start(char **v)
 {
 	int n;
 
+	block_unreport();	/* one made while the session was held */
 	respawn_child = 1;
 	if (init_pty(v, -1) < 0)
 	{
@@ -4682,6 +4752,7 @@ respawn_consume(int status)
 	if (sidecar_path(".title", meta, sizeof meta) == 0)
 		unlink(meta);
 	relaunch_mark(NULL);
+	block_unreport();
 	free(aa_ident);
 	aa_ident = NULL;
 	exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
@@ -5702,6 +5773,7 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 		** It is still the one the previous image bound (a restart
 		** never rebinds), so a plain stat() here is exactly right. */
 		record_sock_identity();
+		block_init(1);
 	}
 	else
 	{
@@ -5763,6 +5835,7 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 				snprintf(mem_dir, sizeof mem_dir, "%s", md);
 			unsetenv("DCH_MEMDIR");
 		}
+		block_init(0);
 
 		/* Create a pty in which the process is running. */
 		if (init_pty(argv, statusfd) < 0)

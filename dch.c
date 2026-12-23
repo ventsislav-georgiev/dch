@@ -1453,6 +1453,90 @@ session_allowed(const char *name, long *epoch)
 	return buf;
 }
 
+/* ---- a block's marker (#927), dtach.h ---- */
+const char *
+dch_block_bad(const struct dch_block *b)
+{
+	size_t n = strlen(b->type);
+
+	if (!n || n >= sizeof b->type ||
+	    strspn(b->type, "abcdefghijklmnopqrstuvwxyz0123456789-") != n)
+		return "--block needs a type: 1 to 32 of a-z, 0-9 and -";
+	if (!text_ok(b->title, DCH_BLOCK_TITLE))
+		return "--block-title takes at most 120 characters, no control "
+		       "characters";
+	if (b->beside[0] && !name_ok(b->beside))
+		return "--block-beside needs a session name";
+	return NULL;
+}
+
+int
+dch_block_parse(const char *json, const char *object, struct dch_block *b)
+{
+	static const char *const key[] = { "type", "title", "beside" };
+	char *out[] = { b->type, b->title, b->beside };
+	size_t cap[] = { sizeof b->type, sizeof b->title, sizeof b->beside };
+	int k, bad = 0;
+
+	memset(b, 0, sizeof *b);
+	for (k = 0; k < 3 && !bad; k++)
+		bad = (object ? dch_json_nested_string(json, object, key[k], out[k],
+		                                       cap[k])
+		       : dch_json_string(json, key[k], out[k], cap[k])) < 0;
+	if (!bad && !dch_block_bad(b))
+		return 0;
+	b->type[0] = '\0';
+	return -1;
+}
+
+/* The sidecar at path into b, opened as session_meta opens .meta. */
+int
+dch_block_file(const char *path, struct dch_block *b)
+{
+	char buf[DCH_BLOCK_JSON + 1];
+	struct stat st;
+	ssize_t r = -1;
+	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+
+	b->type[0] = '\0';
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+	    st.st_uid == getuid() && st.st_size <= DCH_BLOCK_JSON)
+		r = read(fd, buf, DCH_BLOCK_JSON);
+	close(fd);
+	if (r <= 0)
+		return -1;
+	buf[r] = '\0';
+	return dch_block_parse(buf, NULL, b);
+}
+
+const char *
+dch_block_json(const struct dch_block *b)
+{
+	static char buf[DCH_BLOCK_JSON];
+	char t[2 * sizeof b->title + 3], s[2 * sizeof b->beside + 3];
+
+	/* no control in either, so a character doubles at most */
+	(void)dch_json_quote(t, sizeof t, b->title);
+	(void)dch_json_quote(s, sizeof s, b->beside);
+	snprintf(buf, sizeof buf, "{\"type\":\"%s\",\"title\":%s,\"beside\":%s}",
+	         b->type, t, s);
+	return buf;
+}
+
+/* Is the session a block? Its marker into b. */
+static int
+session_block(const char *name, struct dch_block *b)
+{
+	char p[1300], cb[256];
+
+	b->type[0] = '\0';
+	return snprintf(p, sizeof p, "%s/%s.sock.block", sock_dirf(),
+	                canon_name(name, cb, sizeof cb)) < (int)sizeof p &&
+	       dch_block_file(p, b) == 0;
+}
+
 /* Dotted versions compared numerically: -1, 0, 1 as a is older than, equal
 ** to, newer than b; 2 when either has no leading number (unknown). A
 ** component's non-numeric tail ("1.267.0-rc1") is ignored, missing ones are
@@ -3312,7 +3396,7 @@ end_session(const char *name, const char *mark)
 	static const char *const more[] = { ".title", ".ver", ".allowed",
 	                                    ".memdir", ".questions.refresh",
 	                                    ".schedules.state", ".xray.state",
-	                                    ".xray.mem", ".perf" };
+	                                    ".xray.mem", ".perf", ".block" };
 	for (size_t mi = 0; mi < sizeof more / sizeof more[0]; mi++)
 		if (snprintf(side, sizeof side, "%s/%s.sock%s", sock_dir, name,
 		             more[mi]) > 0)
@@ -3407,7 +3491,8 @@ usage(void)
 	    "  dch --build      print the build: full, or lite (no terminal mirror)\n"
 	    "Agent/control verbs (no attach; safe to script):\n"
 	    "  dch --spawn <name> [--size CxR] [--env K=V]... [--group <g>]\n"
-	    "              [cmd...]\n"
+	    "              [--block <type> [--block-title <text>]\n"
+	    "              [--block-beside <session>]] [cmd...]\n"
 	    "                                             start headless session\n"
 	    "  dch --send <name> <text...>                type text into session\n"
 	    "  dch --run <name> <text...>                 type text, press enter\n"
@@ -3919,6 +4004,7 @@ memdir_hint(const char *name, const char *nsrc, int rec)
 /* spawn_master's memdir_get hint (--revive's recorded name), and where its
 ** warning goes ("" none) */
 static const char *spawn_mhint;
+static struct dch_block spawn_block;	/* #927: the new session's marker */
 
 static void strip_caller_agent(void);
 
@@ -3986,6 +4072,10 @@ spawn_master(char *exe, const char *name, char *sockp,
 			setenv("DCH_MEMDIR", md, 1);
 		else
 			unsetenv("DCH_MEMDIR");
+		if (spawn_block.type[0])
+			setenv("DCH_SPAWN_BLOCK", dch_block_json(&spawn_block), 1);
+		else
+			unsetenv("DCH_SPAWN_BLOCK");
 		/* Build argv: exe --master-of <sock> -- inner_argv... */
 		char **av = malloc(sizeof(char *) * (ic + 5));
 		int j = 0;
@@ -8714,17 +8804,13 @@ static const struct crec *state_agent(const char *name, int *claude,
                                       long *cx);
 static const char *codex_turn(long pid);
 
+/* The state --report left, or NULL. Static buffer. */
 static const char *
-session_state_at(const char *name, int claude, const struct crec *rec,
-                 long cx, const char **src, const char **why)
+reported_state(const char *name)
 {
 	static char st[40];
 	char p[1300];
-	const char *rep = NULL, *det, *cdet, *res, *ct = NULL, *tt;
-	int cmp, rl;
-	long long at;
 
-	*why = NULL;
 	if (state_file_path(name, p, sizeof(p)) == 0)
 	{
 		int fd = open(p, O_RDONLY);
@@ -8736,9 +8822,32 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 				r--;
 			st[r > 0 ? r : 0] = '\0';
 			if (r > 0 && valid_state_token(st))
-				rep = st;
+				return st;
 		}
 	}
+	return NULL;
+}
+
+/* A block's state (#927): the reported one, else idle. What its screen
+** shows and how much it prints say nothing about it. */
+static const char *
+block_state(const char *name)
+{
+	const char *rep = reported_state(name);
+
+	return rep ? rep : "idle";
+}
+
+static const char *
+session_state_at(const char *name, int claude, const struct crec *rec,
+                 long cx, const char **src, const char **why)
+{
+	const char *rep = reported_state(name), *det, *cdet, *res, *ct = NULL;
+	const char *tt;
+	int cmp, rl;
+	long long at;
+
+	*why = NULL;
 	*src = "report";
 	if (rep && strcmp(rep, "done") == 0)
 		return rep;
@@ -8853,12 +8962,15 @@ state_agent(const char *name, int *claude, long *cx)
 }
 
 /* session_state_at with the session's agent looked up there (--status,
-** --wait, the picker). */
+** --wait, the picker), or a block's state. */
 static const char *
 session_state(const char *name)
 {
 	const char *src, *why;
+	struct dch_block b;
 
+	if (session_block(name, &b))
+		return block_state(name);
 	return session_state_at(name, -1, NULL, 0, &src, &why);
 }
 
@@ -16753,6 +16865,7 @@ pk_load(struct pk *p)
 		const char *meta;
 		long mep;
 		char man[64];
+		struct dch_block b;
 
 		g = pk_group_of(&gs, sl.v[k], sl.alias[k], sl.harness[k], man,
 		                sizeof man);
@@ -16763,7 +16876,8 @@ pk_load(struct pk *p)
 		scr_dead = 0;
 		snprintf(w->state, sizeof w->state, "%s", session_state(sl.v[k]));
 		w->when = activity_epoch(sl.v[k]);
-		w->agents = detect_agents(sl.v[k]);
+		w->agents = session_block(sl.v[k], &b) ? 0
+		            : detect_agents(sl.v[k]);
 		/* a master that left the screen query unanswered would hold
 		** the STAT query for its full timeout too (#556) */
 		w->shells = scr_dead ? 0 : pk_shells(sl.v[k]);
@@ -18278,6 +18392,8 @@ revive_spawn(char *exe, struct hrec *r, int cols, int rows, int json,
 			memdir_warn[0] = '\0';
 			if (r->mode == RV_ARGV)
 				spawn_mhint = memdir_hint(r->aname, r->ansrc, 1);
+			/* #927: a block stays one; --all revives others after it */
+			(void)dch_block_parse(r->body, "block", &spawn_block);
 			rc = do_spawn_verb(exe, r->as, cols, rows, av, nc, 1);
 			spawn_mhint = NULL;
 			snprintf(r->mwarn, sizeof r->mwarn, "%s", memdir_warn);
@@ -28013,8 +28129,11 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 	                       ? &cr->v[k].best : NULL;
 	char tp[2000];
 	int tp_ok = c && claude_transcript(c, tp, sizeof tp) == 0;
+	/* #927: a block's screen is not read */
+	struct dch_block bl;
+	int isbl = session_block(sl->v[k], &bl);
 	/* the screen pass first: subagents' "row" reads it */
-	int nagt = detect_agents(sl->v[k]), live;
+	int nagt = isbl ? 0 : detect_agents(sl->v[k]), live;
 	/* "agents" (#768): the live subagents below it, so
 	** "shells" and "subagents" go to a buffer first; the
 	** screen count without a transcript */
@@ -28035,7 +28154,7 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		stdout = so;
 		if (fclose(mf) != 0)
 			free(sj), sj = NULL;	/* printed below */
-		else if (tp_ok)
+		else if (tp_ok && !isbl)
 			nagt = live;
 	}
 	/* "state" from the session's Claude, if it is the
@@ -28059,12 +28178,15 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		      claude_any_fg(cr->v[k].root, scl > 0 ?
 		                    cr->v[k].best.pid : 0) != 0;
 	}
-	sst = session_state_at(sl->v[k], sfg,
-	                       sfg && scl == 1 &&
-	                       proc_fg(cr->v[k].root,
-	                               cr->v[k].best.pid)
-	                       == 1 ? &cr->v[k].best : NULL,
-	                       scx, &ssrc, &swhy);
+	if (isbl)
+		sst = block_state(sl->v[k]), ssrc = "report", swhy = NULL;
+	else
+		sst = session_state_at(sl->v[k], sfg,
+		                       sfg && scl == 1 &&
+		                       proc_fg(cr->v[k].root,
+		                               cr->v[k].best.pid)
+		                       == 1 ? &cr->v[k].best : NULL,
+		                       scx, &ssrc, &swhy);
 	scr_keep = 0;
 	free(scr_kraw);
 	scr_kraw = NULL;
@@ -28083,7 +28205,7 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		int rl;
 
 		session_sock_path(sl->v[k], rsp, sizeof rsp);
-		rl = relaunch_read(rsp, NULL, 0, &at);
+		rl = isbl ? RL_NONE : relaunch_read(rsp, NULL, 0, &at);
 		if (rl != RL_NONE)
 			printf(",\"relaunch\":\"%s\"", rl_word[rl]);
 		else
@@ -28171,6 +28293,7 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		put_json_str(man);
 	else
 		fputs("null", stdout);
+	printf(",\"block\":%s", isbl ? dch_block_json(&bl) : "null");
 	printf(",\"agent\":%s%s%s", ag ? "\"" : "", ag ? ag : "null",
 	       ag ? "\"" : "");
 	/* after the others, so every key before keeps its place;
@@ -28658,6 +28781,7 @@ main_run(int argc, char **argv)
 
 	oargv = calloc((size_t)argc + 1, sizeof *oargv);
 	cskip = calloc((size_t)argc + 1, 1);
+	int opt_block = 0;	/* --spawn --block... (#927) */
 	const char *opt_cwd = NULL;
 	const char *opt_group = NULL;	/* --spawn --group, --group-set's (#714) */
 	int opt_gauto = 0;
@@ -28754,6 +28878,38 @@ main_run(int argc, char **argv)
 				return 2;
 			}
 			opt_group = argv[i++];
+		}
+		else if (strcmp(a, "--block") == 0 ||
+		         strcmp(a, "--block-title") == 0 ||
+		         strcmp(a, "--block-beside") == 0)
+		{
+			/* #927: --spawn's, after its name; dch --block ... alone
+			** stays free */
+			char *to = !a[7] ? spawn_block.type : a[8] == 't'
+			           ? spawn_block.title : spawn_block.beside;
+			size_t cap = !a[7] ? sizeof spawn_block.type : a[8] == 't'
+			             ? sizeof spawn_block.title
+			             : sizeof spawn_block.beside;
+
+			if (action != A_SPAWN)
+			{
+				fprintf(stderr, "dch: %s only works after --spawn "
+				        "<name>\n", a);
+				return 2;
+			}
+			if (++i >= argc || !argv[i][0])
+			{
+				fprintf(stderr, "dch: %s needs a value\n", a);
+				return 2;
+			}
+			/* too long for its buffer is too long for its rule */
+			if (strlen(argv[i]) >= cap)
+			{
+				fprintf(stderr, "dch: %s: too long\n", a);
+				return 2;
+			}
+			snprintf(to, cap, "%s", argv[i++]);
+			opt_block = 1;
 		}
 		else if (strcmp(a, "--group-set") == 0)
 		{
@@ -29446,6 +29602,11 @@ main_run(int argc, char **argv)
 		fprintf(stderr, "dch: --group only works with --spawn or -n\n");
 		return 2;
 	}
+	if (opt_block && dch_block_bad(&spawn_block))
+	{
+		fprintf(stderr, "dch: %s\n", dch_block_bad(&spawn_block));
+		return 2;
+	}
 	if (opt_cwd && action != A_SPAWN)
 	{
 		fprintf(stderr, "dch: --cwd only works with --spawn\n");
@@ -29487,6 +29648,11 @@ main_run(int argc, char **argv)
 		if (remote && opt_group && action != A_SPAWN)
 		{
 			fprintf(stderr, "dch: --group is local only\n");
+			return 2;
+		}
+		if (remote && opt_block)
+		{
+			fprintf(stderr, "dch: --block is local only\n");
 			return 2;
 		}
 		if (remote)

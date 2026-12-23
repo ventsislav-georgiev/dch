@@ -450,6 +450,19 @@ name_ok(const char *s)
 	return 1;
 }
 
+int
+text_ok(const char *s, int max)
+{
+	const unsigned char *p = (const unsigned char *)s;
+	unsigned cp;
+	int k;
+
+	for (; *p; p += k)
+		if (max-- <= 0 || !(k = utf8_at(p, &cp)) || cp_ctl(cp))
+			return 0;
+	return 1;
+}
+
 enum { CN_NONE, CN_ONE, CN_MANY };	/* the session names a verb takes */
 enum { CT_NONE, CT_TEXT, CT_ALIAS, CT_SAY };	/* free text after them */
 #define CTL_JSON 8	/* --json, required */
