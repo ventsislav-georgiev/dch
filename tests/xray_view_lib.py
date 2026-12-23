@@ -1342,11 +1342,12 @@ def chord_rx():
 REPEAT = [(0.3, b"o")] + [(0.05, b"o")] * 19 + [(0.3, b"z")]
 
 
-def narrow_rows(name, widths):
+def narrow_rows(name, widths, key=b""):
     """The card's Reply row for #412 of session `name` at each of `widths`
     columns, as [(row, text)]: one Pty, opened at the first width and resized
     to the rest (the kernel's SIGWINCH makes the view draw its whole frame
-    again; each width's text is what was drawn since its resize)."""
+    again; each width's text is what was drawn since its resize). `key` is
+    typed on the Refs tab first."""
     got = []
     v = Pty([DCH, "--xray", name], rows=30, cols=widths[0],
             env={"TMPDIR": TPD + "/", "NO_COLOR": ""})
@@ -1359,6 +1360,8 @@ def narrow_rows(name, widths):
             if "[Refs" in rows(v.out).get(2, ""):
                 break
             v.key(b"\t", 0.5)
+        if key:
+            v.key(key, 0.5)
         mark = len(v.out)
         v.key(b"\r", 1.5)
         v.wait(b"Mentions: this session ", start=mark)

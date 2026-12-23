@@ -26677,12 +26677,13 @@ read:
 				xf_dec_save(f, &s);	/* #896 */
 				xf_cl_answer(t, &s, &a);
 				f->why = "full";
+				/* a line the pass did not reach stays pending: it
+				** waits for its batch, not for another write (#937) */
 				if (xf_snapshot(f, &a, f->why))
 				{
 					rc = f->rc;
 					break;
 				}
-				f->pending = 0;
 			}
 		}
 		if ((xf_side_ms(f) == 0 || (ev & XE_JOB)) && xf_side(f))

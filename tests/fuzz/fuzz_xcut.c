@@ -18,7 +18,7 @@
 ** skin tones; and not the second RI of a pair), nor when the ref itself starts on a mark. For the
 ** selected span xv_csent draws the sentence at EVERY width 8-130: valid UTF-8, within the width, the ref whole when
 ** xv_fitlen says it fits, no continuation scalar after its ellipsis and
-** spaces. */
+** spaces, nothing past a ref the row cuts. */
 #include "../../xray.c"
 #include "../../picker.c"
 #include "../../xview.c"
@@ -89,13 +89,13 @@ clean(const unsigned char *u, size_t n)
 }
 
 static void
-draw(const char *o, size_t ss, size_t se, size_t k0, int own)
+draw(char *o, size_t ss, size_t se, size_t k0, int own)
 {
 	struct xv_men m = { 0 };
 	const char *ref = o + ss;
 	size_t rl = se - ss;
 
-	m.sent = (char *)o;
+	m.sent = o;
 	m.ss = (int)ss;
 	m.se = (int)se;
 	pk_utf = 1;
@@ -116,6 +116,25 @@ draw(const char *o, size_t ss, size_t se, size_t k0, int own)
 		    memcmp(o, "\xe2\x80\xa6", 3) &&
 		    (i = sp(pk_fb, 3, pk_fn), cont(pk_fb + i, pk_fn - i)))
 			FAIL();
+		/* a ref cut even with the whole row ends it (#936): the row is
+		** the one drawn with nothing after the ref */
+		if (xv_fitlen(ref, rl, room + 2) < rl)
+		{
+			size_t fn = pk_fn;
+			char *row = malloc(fn + 1), c = o[se];
+
+			if (!row)
+				abort();
+			memcpy(row, pk_fb, fn);
+			o[se] = '\0';
+			pk_col = (int)k0;
+			pk_fn = 0;
+			xv_csent(&m);
+			o[se] = c;
+			if (pk_fn != fn || memcmp(row, pk_fb, fn))
+				FAIL();
+			free(row);
+		}
 		i = 0;
 		if (room >= 1 && clean((const unsigned char *)ref, rl) &&
 		    xv_fitlen(ref, rl, room) == rl)

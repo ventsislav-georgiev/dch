@@ -3417,7 +3417,7 @@ xv_csent(const struct xv_men *m)
 {
 	const char *s = m->sent;
 	size_t a = 0, p, ss = (size_t)m->ss, se = (size_t)m->se;
-	int room = pk_w - pk_col - 2, snap = 1;
+	int room = pk_w - pk_col - 2, snap = 1, whole;
 
 	if (!s[0] || m->ss < 0)
 	{
@@ -3456,10 +3456,14 @@ xv_csent(const struct xv_men *m)
 	if (a)
 		pk_txt(xv_ell());
 	xv_txtn(s + a, ss - a);
+	/* a ref the row cuts ends it: a mark or a narrow character past the ref
+	** would still fit, on the ellipsis or on the cut (#936) */
+	whole = xv_fitlen(s + ss, se - ss, pk_w - pk_col) == se - ss;
 	pk_set(pk_p(PK_ACCB));
 	xv_txtn(s + ss, se - ss);
 	pk_set("");
-	pk_txt(s + se);
+	if (whole)
+		pk_txt(s + se);
 }
 
 static void
