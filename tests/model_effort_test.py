@@ -274,6 +274,11 @@ def main():
             got = argv_of(name)
             check("V: %s: claude gets %s" % (name, " ".join(want)[:90]),
                   got == want, str(got)[:300])
+        # the record holds the revived command from the next tick on, and a
+        # turn since that revive makes the transcript's effort the newer one
+        until(lambda: sids["launcher"] in json.dumps(
+            (record("launcher").get("agent") or {}).get("launch")))
+        transcript(sids["launcher"], [entry("high", ago=-60)])
         die("launcher")
         r = run("--revive", "launcher", "--no-message", "--json")
         got = argv_of("launcher", 2)
