@@ -3915,12 +3915,14 @@ settings file is written, so other sessions keep their model.
   not a subagent's and not a synthetic one. With no transcript, no such entry
   in its last 64 MB, or no usable value, the command stays as it is. An
   `--effort` in the command also stays when no turn ran since that Claude
-  started.
+  started, and `--effort ultracode` always does: the transcript has only the
+  level it ran at.
 - **Without `--model`** dch passes none. Claude keeps the model when it
   resumes, and the transcript's model name lacks the `[1m]` suffix, so passing
   it could shrink the context window. A `--model` in the command stays.
 - **Which agents.** The flags do not change that: `--restart` takes the stale
-  ones, so add `-f` for a session that is already up to date.
+  ones, so add `-f` for a session that is already up to date. Without it, its
+  line says that they were not used.
 - **The value** is one word of at most 128 printable ASCII characters that does
   not start with `-`; otherwise exit 2 and nothing is touched. dch does not
   check it against a list, as Claude's lists change.

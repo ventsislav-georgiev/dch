@@ -8580,6 +8580,9 @@ claude_any_fg(long root, long rec)
 ** NULL not given: launch flags for a relaunched Claude. */
 static char *cl_model, *cl_effort;
 
+/* ... and what a session that is up to date says of them */
+#define CL_CURRENT "; --model and --effort were not used (-f restarts it)"
+
 /* What a restarted or revived Codex's result says of them. */
 static const char *
 cl_unused(void)
@@ -8620,7 +8623,17 @@ resume_argv(char **v, int argc, int tok, char *id, char *eff, int *outc)
 	if (eff)
 		argc = dch_claude_unopt(v, argc, last ? 1 : tok + 1, "--effort");
 	if (last)
-		tok = argc - 1;
+	{
+		/* the --resume <id> an earlier revive put there; no other word:
+		** a launcher's -r or -c is its own */
+		for (k = tok = 1; k < argc; k++)
+			if (strcmp(v[k], "--resume") == 0 && k + 1 < argc &&
+			    dch_codex_id_ok(v[k + 1]))
+				k++;
+			else
+				v[tok++] = v[k];
+		argc = tok--;
+	}
 	for (k = 0; k <= tok; k++)
 		o[n++] = v[k];
 	o[n++] = "--resume";
@@ -11245,20 +11258,25 @@ relaunch_effort(const char *rec, const char *sid, char **v, int argc,
 {
 	struct crec c;
 	char tp[2000];
-	int tok = dch_claude_tok(v, argc);
+	int tok = dch_claude_tok(v, argc), k;
+	const char *own = NULL;
 	long at;
 
 	if (cl_effort)
 		return cl_effort;
+	if ((k = dch_claude_opt(v, argc, tok < argc ? tok + 1 : 1,
+	                        "--effort")) >= 0)
+		own = v[k][8] ? v[k] + 9 : k + 1 < argc ? v[k + 1] : "";
+	/* a mode at any level, and the transcript has only the level */
+	if (own && strcmp(own, "ultracode") == 0)
+		return NULL;
 	memset(&c, 0, sizeof c);
 	if ((size_t)snprintf(c.rec, sizeof c.rec, "%s", rec) >= sizeof c.rec)
 		return NULL;
 	snprintf(c.sid, sizeof c.sid, "%s", sid);
 	if (claude_transcript(&c, tp, sizeof tp) != 0 ||
 	    transcript_effort(tp, out, &at) != 0 ||
-	    (at >= 0 && at < since && dch_claude_opt(v, argc, tok < argc
-	                                             ? tok + 1 : 1,
-	                                             "--effort") >= 0))
+	    (own && at >= 0 && at < since))
 		return NULL;
 	return out;
 }
@@ -13873,8 +13891,9 @@ restart_agents(int force, const char *only, int json)
 			na++;
 			continue;
 		}
-		snprintf(rc, sizeof rc, "%s%salready on claude %s",
-		         json ? "" : a->name, json ? "" : ": ", a->want);
+		snprintf(rc, sizeof rc, "%s%salready on claude %s%s",
+		         json ? "" : a->name, json ? "" : ": ", a->want,
+		         cl_model || cl_effort ? CL_CURRENT : "");
 		if (json)	/* no summary line: cur stays empty */
 			stop_print(a->name, "skipped", "current", rc, "", "", 1);
 		else
@@ -13887,7 +13906,8 @@ restart_agents(int force, const char *only, int json)
 	stop_ag = NULL;
 	slist_free(&sl);
 	if (cur.n && !na && !said && !only)
-		printf("all claude agents already on claude %s\n", want);
+		printf("all claude agents already on claude %s%s\n", want,
+		       cl_model || cl_effort ? CL_CURRENT : "");
 	else
 		for (k = 0; k < cur.n; k++)
 			puts(cur.v[k]);

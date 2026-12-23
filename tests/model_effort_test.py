@@ -256,6 +256,11 @@ def main():
             # its --effort is newer than the last turn: it stays
             ("newer", ["claude", "--effort", "max"], None, [old],
              ["--effort", "max"]),
+            # a mode, not a level: the transcript has the level only (XI134)
+            ("ultra", ["claude", "--effort", "ultracode"], None,
+             [entry("xhigh")], ["--effort", "ultracode"]),
+            ("ultraeq", ["claude", "--effort=ultracode"], None,
+             [entry("xhigh")], ["--effort=ultracode"]),
             ("older", ["claude", "--chrome"], None, [old],
              ["--effort", "high", "--chrome"]),
         ]
@@ -269,6 +274,12 @@ def main():
             got = argv_of(name)
             check("V: %s: claude gets %s" % (name, " ".join(want)[:90]),
                   got == want, str(got)[:300])
+        die("launcher")
+        r = run("--revive", "launcher", "--no-message", "--json")
+        got = argv_of("launcher", 2)
+        check("V: launcher, revived again: --resume is not doubled (XI135)",
+              got == ["--chrome", "--resume", sids["launcher"], "--effort",
+                      "high"], (got, r.stdout, r.stderr))
         for name in sids:
             run("-k", name)
 
@@ -383,6 +394,15 @@ def main():
                   "model still the command's", got == [
                       "--resume", ids["rw"], "--effort", "low", "--model",
                       "opus[1m]"], (got, r.stdout, r.stderr))
+            with open(os.path.join(fc, "version")) as f:
+                ver = f.read().strip()
+            for js in ([], ["--json"]):
+                r = run("--restart", "rw", "--include-agents", *js, *F)
+                check("R: up to date, no -f%s: left alone, and says the flags "
+                      "were not used" % (js and " --json" or ""),
+                      r.returncode == 0 and len(starts("rw")) == 4 and
+                      "already on claude %s; %s" % (ver, NOTE) in r.stdout,
+                      (r.returncode, r.stdout, r.stderr))
             typed = []
             for n in names:
                 with open(os.path.join(fc, n + ".log")) as f:
