@@ -7,7 +7,8 @@
      --ls-json and --wait --state.
   3  A blocker on the screen without a question of its own takes the msg.
   4  A stale record is not used: its reporter was killed, suspended or
-     replaced. Child records alone say nothing.
+     replaced. Child records alone say nothing. Killed in a shell that goes on
+     to its next program, too (#940), but not when it starts a child itself.
   5  since moves with state, kind and msg, not with progress or app.
   6  A block has only its --report.
   7  An attach hands the terminal the record; leaving the terminal (detach,
@@ -19,8 +20,8 @@ dch-lite: it has no mirror, so no record.
 Run:  python3 tests/program_state_test.py        (uses ./dch)
 """
 import isolate  # noqa: F401  first (#930)
-import base64, json, os, pty, select, shutil, signal, subprocess, sys
-import tempfile, time
+import base64, json, os, pty, select, shutil, signal, socket, subprocess, sys
+import tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
@@ -34,8 +35,9 @@ for k in ("DCH_SESSION", "DCH_NO_VT", "MallocStackLogging",
           "MallocStackLoggingNoCompact"):
     ENV.pop(k, None)
 # argv: a folder. Writes its pid, then its files 0, 1, ... to the tty as they
-# appear, and logs what the tty sends it.
-PROG = '''import os, select, sys, tty
+# appear (one that starts "child" starts a sleep first), and logs what the tty
+# sends it.
+PROG = '''import os, select, subprocess, sys, tty
 d, n = sys.argv[1], 0
 fd = os.open("/dev/tty", os.O_RDWR)
 tty.setraw(fd)
@@ -47,8 +49,14 @@ while True:
     p = "%s/%d" % (d, n)
     if os.path.exists(p):
         n += 1
-        os.write(fd, open(p, "rb").read())
+        b = open(p, "rb").read()
+        if b.startswith(b"child"):
+            b = b[5:]
+            c = subprocess.Popen(["sleep", "600"], stdin=subprocess.DEVNULL)
+            open(d + "/child", "w").write(str(c.pid))
+        os.write(fd, b)
 '''
+PAYLOAD = (8, 10, 12, 16, 17, 19, 26)	# the frames whose length is a payload's, not a status
 SHOWN, CLEAR = b"\033]7501;state=", b"\033]7501;state=clear\033\\"
 MENU = b"\033[H\033[2JDo you want to proceed?\r\n"
 fails = []
@@ -136,6 +144,51 @@ def expect(what, n, *want):
           got, st)
 
 
+def older(new, old, fields):
+    """A socket old in front of new's master that cuts its MSG_CMD_STATUS
+    frames to the fields an older master sent."""
+    at = os.path.join(ENV["DCH_SOCKET_DIR"], "%s.sock")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(at % old)
+    srv.listen(8)
+
+    def serve(c):
+        m, b = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM), b""
+        with c, m:
+            m.connect(at % new)
+            while True:
+                for s in select.select([c, m], [], [])[0]:
+                    got = s.recv(65536)
+                    if not got:
+                        return
+                    if s is c:
+                        m.sendall(got)
+                        continue
+                    b += got
+                    while len(b) >= 3:
+                        n = 3 + (b[1] | b[2] << 8 if b[0] in PAYLOAD else 0)
+                        if len(b) < n:
+                            break
+                        f, b = b[:n], b[n:]
+                        if f[0] == 26:
+                            p = b"".join(x + b"\0" for x in
+                                         f[3:].split(b"\0")[:fields])
+                            f = bytes((26, len(p) & 255, len(p) >> 8)) + p
+                        c.sendall(f)
+
+    def quiet(c):
+        try:
+            serve(c)
+        except OSError:
+            pass
+
+    def loop():
+        while True:
+            threading.Thread(target=quiet, args=(srv.accept()[0],),
+                             daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+
+
 def attach(n, *a):
     pid, fd = pty.fork()
     if pid == 0:
@@ -214,6 +267,9 @@ def main():
     run("--report", "a", "done")
     expect("1 --report done before all", "a", "done", "report", None)
     run("--report", "a", "clear")
+    older("a", "a8", 8)
+    check("3 a 1.299.0 master's msg too", told("a8") ==
+          ("blocked", "screen", "approve Bash: ls"), told("a8"))
     said("a", osc("state=working"))
     expect("1 a blocker on the screen before a stale working", "a",
            "blocked", "screen", None)
@@ -298,6 +354,40 @@ def main():
     said("j3", b"compiling\r\n")
     check("4 the next program does not get the last one's idle",
           told("j")[:2] == ("working", "output"), told("j"))
+
+    # 4: sh -c 'agent; next' (#940). The agent starts a child after its
+    # report: still there. Killed: next is not the one that reported
+    for n, body, want, nxt in (
+            ("k0", "state=working", ("working", "program", None), b""),
+            ("k1", "state=blocked" + msg("why"),
+             ("blocked", "program", "why"), b""),
+            ("k2", "state=idle", ("idle", "program", None), b"building\r\n"),
+            ("k3", "state=done", ("idle", "program", None), b"building\r\n")):
+        a = argv(n)
+        spawn(n, "--", "/bin/sh", "-c", '"$1" "$2" "$3"; "$1" "$2" "$4"',
+              "sh", *a, argv(n + "n")[2])
+        until(lambda: read(n, "pid"))
+        said(n, osc(body))
+        said(n, b"child")
+        expect("4 %s: it started a child after its report" % n, n, *want)
+        if n == "k0":
+            r = run("--restart", n)
+            check("4 k0: --restart", r.returncode == 0, r.stderr)
+            expect("4 k0: a new master", n, *want)
+            older(n, "o8", 8)
+            older(n, "o7", 7)
+            expect("4 a 1.299.0 master, no time of the report", "o8", *want)
+            check("4 a 1.298.0 master: not used", told("o7")[1] == "output" and
+                  row("o7")["program_status"], row("o7"))
+        os.kill(int(read(n, "pid")), signal.SIGKILL)
+        until(lambda: read(n + "n", "pid"))
+        said(n + "n", nxt)
+        got = told(n)
+        check("4 %s: killed, the next program does not get it" % n,
+              got[1] == "output" and (not nxt or got[0] == "working"), got)
+        if not nxt:
+            check("4 ... --status neither", until(
+                lambda: run("--status", n).stdout.strip() == "idle", 9))
 
     # 6
     spawn("b", "--block", "note", "--", *argv("b"))
@@ -390,10 +480,11 @@ try:
 finally:
     for name in names:
         run("-k", name)
-    for p in ("j1",):
-        if read(p, "pid"):
+    for p in (("j1", "pid"), ("k0", "child"), ("k1", "child"),
+              ("k2", "child"), ("k3", "child")):
+        if read(*p):
             try:
-                os.kill(int(read(p, "pid")), signal.SIGKILL)
+                os.kill(int(read(*p)), signal.SIGKILL)
             except OSError:
                 pass
     shutil.rmtree(ROOT, ignore_errors=True)

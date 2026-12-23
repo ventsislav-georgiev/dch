@@ -238,10 +238,13 @@ enum
 				** DCH_ST_ERR when no client took it; a
 				** master before it answers DCH_ST_UNSUP. */
 	MSG_CMD_STATUS	= 26,	/* payload: "<state>\0<kind>\0<progress>\0
-				** <since>\0<children>\0<app>\0<msg>\0<live>\0",
+				** <since>\0<children>\0<app>\0<msg>\0<live>\0
+				** <at>\0",
 				** the program's own OSC 7501 root record (#938);
 				** live (#939) 1: its reporter's process group
 				** still has the terminal, not sent before #939;
+				** at (#940): when the last report came, on
+				** proc_clock, not sent before #940;
 				** progress -1, kind, app and msg "" when not
 				** given; children: child records working. ONLY
 				** sent, ahead of the MSG_CMD reply, with
@@ -472,6 +475,8 @@ void dch_memdir_undo(char **v, const char *dir);
 /* 1: the Claude at pid is in front of its terminal, through any wrapper
 ** pty up to the session child root (#282, #312); 0 not; -1 unreadable. */
 int proc_fg(long root, long pid);
+/* Now (pid 0), or pid's start, on the kernel's process start clock (#940). */
+long long proc_clock(long pid);
 void dch_agent_json(FILE *f, const struct dch_agent *a);
 int dch_claude_gone(const char *rec);
 int path_lookup(const char *name, const char *path, const char *cwd,

@@ -2908,6 +2908,7 @@ static struct ps_root
 	int on, state, kind, progress;
 	long long since;	/* epoch s its state, kind or msg last changed */
 	long pg;		/* the terminal's foreground group when it came */
+	long long at;		/* proc_clock then (#940), 0 unknown */
 	char app[DCH_PS_APP_MAX + 1], msg[DCH_PS_MSG_MAX + 1];
 } ps_root;
 
@@ -3043,6 +3044,7 @@ ps_report(const struct dch_ps_report *g)
 		ps_text(r.app, DCH_PS_APP_MAX, g->app);
 		ps_text(r.msg, DCH_PS_MSG_MAX, g->msg);
 		r.pg = (long)tcgetpgrp(the_pty.fd);
+		r.at = proc_clock(0);
 		r.since = ps_root.since;
 		if (!ps_root.on || r.state != ps_root.state ||
 		    r.kind != ps_root.kind || strcmp(r.msg, ps_root.msg))
@@ -4425,7 +4427,8 @@ restart_save(const char *path, int lfd, int ackfd, int ringfd, int core)
 		hex_encode((unsigned char *)ps_root.app, strlen(ps_root.app), hex);
 		fprintf(f, " x%s", hex);
 		hex_encode((unsigned char *)ps_root.msg, strlen(ps_root.msg), hex);
-		fprintf(f, " x%s\nppg %ld\n", hex, ps_root.pg);
+		fprintf(f, " x%s\nppg %ld\npat %lld\n", hex, ps_root.pg,
+		        ps_root.at);
 	}
 	for (i = 0; i < ps_nkid; i++)
 		fprintf(f, "pkid %d %s\n", ps_kid[i].state, ps_kid[i].id);
@@ -4670,7 +4673,8 @@ restart_load(void)
 				    s->kind >= 0 && s->kind <= DCH_PS_K_AUTH;
 				continue;
 			}
-			if (sscanf(line, "ppg %ld", &s->pg) == 1)
+			if (sscanf(line, "ppg %ld", &s->pg) == 1 ||
+			    sscanf(line, "pat %lld", &s->at) == 1)
 				continue;
 			if (sscanf(line, "pkid %d %128s", &kd.state, kd.id) == 2)
 			{
@@ -5138,10 +5142,10 @@ ps_send(struct client *p)
 		return 0;
 	for (i = 0; i < ps_nkid; i++)
 		n += ps_kid[i].state == DCH_PS_WORKING;
-	k = snprintf(b, sizeof b, "%s%c%s%c%d%c%lld%c%d%c%s%c%s%c%d%c",
+	k = snprintf(b, sizeof b, "%s%c%s%c%d%c%lld%c%d%c%s%c%s%c%d%c%lld%c",
 	             ps_state[ps_root.state], 0, ps_kind[ps_root.kind], 0,
 	             ps_root.progress, 0, ps_root.since, 0, n, 0, ps_root.app,
-	             0, ps_root.msg, 0, ps_live(), 0);
+	             0, ps_root.msg, 0, ps_live(), 0, ps_root.at, 0);
 	if (k < 0 || (size_t)k >= sizeof b)
 		return 0;
 	return queue_frame(p, MSG_CMD_STATUS, (unsigned int)k,
