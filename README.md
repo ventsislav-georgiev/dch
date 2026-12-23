@@ -4360,13 +4360,33 @@ answer and stays silent until it is started again.
 The report is also the session state (`state_source` `program`), after a
 `--report`, a prompt on the screen and a relaunch: `working` is `working`,
 `blocked` is `blocked` with `msg` (else `kind`) as `state_reason`, `error` is
-`blocked` with `msg` (else `error`), `idle` and `done` are `idle` (the state
+`idle` with `msg` (else `error`), as a failed turn leaves Claude Code at its
+prompt, ready for a message; `idle` and `done` are `idle` (the state
 `done` is only what `--report` says). A record counts only while the process
 group that had the terminal when it came still has it: after the program is
 killed, suspended or replaced the state comes from the other signals, though
-`program_status` still shows the record. While a Claude Code's own session
+`program_status` still shows the record. In a session that runs `sh -c 'agent;
+build'` the shell and all it runs are one group; there a record counts only
+while a program from before the report still runs, so `build` does not get what
+a killed `agent` said. While a Claude Code's own session
 record says it waits (`dialog open`, for `/model` and the like), only a
 `blocked` report goes before it. Child records never set the state.
+
+A program that exits normally clears its report. After a crash or a kill, dch
+cannot always tell that the one that reported is gone, and the report stays the
+state until the next report, a shell's prompt (`working` and `blocked` only) or
+the end of the program that lives on:
+
+- a launcher (a `#!` script, a python wrapper, a second shell inside the first)
+  that was there before the report and outlives the agent;
+- a program with a terminal of its own, like `ssh`: what runs in there is not
+  visible from here;
+- a session whose master is older than this: it does not send the time of the
+  report.
+
+The other way round, a script started as `bash agent.sh` that reports by itself
+is taken for a shell, and its report is not used as the state. Start it as
+`./agent.sh`.
 
 An attach hands the terminal the current record, and the client sends it
 `state=clear` when it leaves (detach, switch, suspend, X-ray view, the end), if

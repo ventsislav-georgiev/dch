@@ -30,6 +30,7 @@
 #include <sys/un.h>
 #ifdef __APPLE__
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <sys/sysctl.h>
 #endif
 #include "vendor/zstd/zstd.h"	/* Codex's compressed rollouts (#656) */
@@ -8022,6 +8023,43 @@ proc_ppid(long pid)
 	return proc_stat(pid, NULL, NULL, NULL);
 }
 
+/* Now (pid 0), or when pid was forked (an exec keeps it), on one clock that
+** no change of the date moves (#940): mach ticks on macOS; us since boot on
+** Linux, a start cut to its clock tick (10 ms). 0 unknown. */
+long long
+proc_clock(long pid)
+{
+#ifdef __APPLE__
+	struct rusage_info_v0 ri;
+
+	if (pid == 0)
+		return (long long)mach_absolute_time();
+	return proc_pid_rusage((int)pid, RUSAGE_INFO_V0,
+	                       (rusage_info_t *)&ri) == 0
+	           ? (long long)ri.ri_proc_start_abstime : 0;
+#else
+	struct timespec ts;
+	char p[64], buf[512], *rp;
+	unsigned long long st = 0;
+	long hz = sysconf(_SC_CLK_TCK);
+	FILE *f;
+
+	if (pid == 0)
+		return clock_gettime(CLOCK_BOOTTIME, &ts) != 0 ? 0 :
+		       (long long)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+	snprintf(p, sizeof p, "/proc/%ld/stat", pid);
+	if (hz <= 0 || !(f = fopen(p, "r")))
+		return 0;
+	/* field 22; the comm (2) can hold spaces and parens */
+	if (fgets(buf, sizeof buf, f) && (rp = strrchr(buf, ')')) &&
+	    sscanf(rp + 1, " %*c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s"
+	           " %*s %*s %*s %*s %*s %*s %*s %llu", &st) != 1)
+		st = 0;
+	fclose(f);
+	return (long long)(st * 1000000 / (unsigned long long)hz);
+#endif
+}
+
 /* 1 when pid's controlling terminal (dev, from proc_stat) is raw with no
 ** echo and no signal keys (ICANON, ISIG and ECHO off), as every wrapper
 ** that forwards the keyboard sets it (script, unbuffer -p, ssh); 0 when it
@@ -9047,7 +9085,7 @@ static struct
 	long root;		/* 0 none, or held */
 } ps_got;
 enum { PS_STATE, PS_KIND, PS_PROGRESS, PS_SINCE, PS_CHILDREN, PS_APP, PS_MSG,
-       PS_LIVE, PS_NF };
+       PS_LIVE, PS_AT, PS_NF };
 
 static void
 ps_take(const struct cmd_info *ci)
@@ -9058,7 +9096,8 @@ ps_take(const struct cmd_info *ci)
 	                                                            : 0;
 }
 
-/* ps_got's fields; how many there are (PS_LIVE is not in 1.298.0's). */
+/* ps_got's fields; how many there are (no PS_LIVE from 1.298.0,
+** no PS_AT before #940). */
 static int
 ps_fields(char *f[PS_NF])
 {
@@ -9072,12 +9111,14 @@ ps_fields(char *f[PS_NF])
 	return i;
 }
 
-/* The session's program is a shell in front with nothing else in its group:
-** what it ran there (sh -c 'agent; ...', one group for both) is gone.
+/* The session's program is a shell in front, and nothing else in its group is
+** from before the report (at, 0 unknown): what reported there (sh -c 'agent;
+** ...', one group for all) is gone. In doubt (the same clock tick, a start
+** that cannot be read) a process counts as from before.
 ** shortcut: by its argv's name, so a "#!" script counts as a program;
 ** upgrade: the reporter's pid, if the protocol ever gives it. */
 static int
-shell_alone(long root)
+shell_alone(long root, long long at)
 {
 	static const char *const sh[] = { "sh", "bash", "zsh", "fish", "dash",
 	                                  "ksh" };
@@ -9100,34 +9141,38 @@ shell_alone(long root)
 	n = hit ? proc_tree(root, tree, PROC_TREE_MAX) : 0;
 	for (k = 0; k < n; k++)
 		if (tree[k] != root &&
-		    getpgid((pid_t)tree[k]) == getpgid((pid_t)root))
+		    getpgid((pid_t)tree[k]) == getpgid((pid_t)root) &&
+		    (at <= 0 || proc_clock(tree[k]) <= at))
 			return 0;
 	return hit;
 }
 
-/* What the program in front reported (#939), as a session state: an error
-** needs you, and its done is idle ("done" is --report's word alone). NULL
-** without a record, or with a stale one: its reporter is not in front any
-** more. *why: what a blocked one waits for. */
+/* What the program in front reported (#939), as a session state: its done
+** is idle ("done" is --report's word alone), and so is an error: a turn that
+** failed leaves Claude Code at its prompt. NULL without a record, or with a
+** stale one: its reporter is not in front any more. *why: what a blocked one
+** waits for, or the error. */
 static const char *
 program_state(const char **why)
 {
 	char *f[PS_NF];
-	int err;
+	int n;
 
-	if (ps_fields(f) < PS_NF || strcmp(f[PS_LIVE], "1") != 0)
+	if ((n = ps_fields(f)) <= PS_LIVE || strcmp(f[PS_LIVE], "1") != 0 ||
+	    shell_alone(ps_got.root, n > PS_AT ? atoll(f[PS_AT]) : 0))
 		return NULL;
 	if (!strcmp(f[PS_STATE], "idle") || !strcmp(f[PS_STATE], "done"))
 		return "idle";
-	if (shell_alone(ps_got.root))
-		return NULL;
 	if (!strcmp(f[PS_STATE], "working"))
 		return "working";
-	err = !strcmp(f[PS_STATE], "error");
-	if (!err && strcmp(f[PS_STATE], "blocked") != 0)
+	if (!strcmp(f[PS_STATE], "error"))
+	{
+		*why = *f[PS_MSG] ? f[PS_MSG] : "error";
+		return "idle";
+	}
+	if (strcmp(f[PS_STATE], "blocked") != 0)
 		return NULL;
-	*why = *f[PS_MSG] ? f[PS_MSG] : err ? "error"
-	       : *f[PS_KIND] ? f[PS_KIND] : NULL;
+	*why = *f[PS_MSG] ? f[PS_MSG] : *f[PS_KIND] ? f[PS_KIND] : NULL;
 	return "blocked";
 }
 
@@ -9179,7 +9224,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 		res = det, *src = "screen";
 		if (scr_ask[0])	/* #920: its question */
 			*why = scr_ask;
-		else if (program_state(&pw) && ps_fields(f) == PS_NF &&
+		else if (program_state(&pw) && ps_fields(f) > PS_LIVE &&
 		         !strcmp(f[PS_STATE], "blocked") && *f[PS_MSG])
 			*why = f[PS_MSG];	/* #939: the program's words */
 	}
@@ -9197,7 +9242,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 	{
 		res = tt, *src = "program";
 		/* the record alone says what an idle Claude still runs */
-		if (rec && !strcmp(res, "idle") &&
+		if (rec && !*why && !strcmp(res, "idle") &&
 		    (!strcmp(rec->status, "shell") ||
 		     !strcmp(rec->status, "agent") ||
 		     !strcmp(rec->status, "monitor")))
