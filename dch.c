@@ -9189,7 +9189,11 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 		res = "working", *src = "restart";
 	else if (rep)
 		res = rep;
-	else if ((tt = program_state(why)))
+	/* a Claude with a dialog open (/model) reports idle or working while
+	** its record waits: the record, unless the report says blocked too */
+	else if ((tt = program_state(why)) &&
+	         (!strcmp(tt, "blocked") || !rec ||
+	          strcmp(rec->status, "waiting") != 0))
 	{
 		res = tt, *src = "program";
 		/* the record alone says what an idle Claude still runs */

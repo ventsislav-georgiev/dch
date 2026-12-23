@@ -192,6 +192,18 @@ def main():
                 fresh(rec, c)
                 until(lambda: row(rec).get("state_source") == "program", 5)
                 expect(what, rec, *want)
+            # a dialog the report does not know (/model): the record's wait
+            for st in "idle", "working":
+                fresh(rec, {"emit": osc % st, "peer": {
+                    "status": "waiting", "waitingFor": "dialog open"}})
+                until(lambda: (row(rec).get("program_status") or {}).get(
+                    "state") == st, 5)
+                expect("record waiting under a report of " + st, rec,
+                       "blocked", "claude", "dialog open")
+            fresh(rec, {"emit": osc % "blocked:kind=permission"})
+            until(lambda: row(rec).get("state_source") == "program", 5)
+            expect("record waiting, report blocked", rec, "blocked",
+                   "program", "permission")
             fresh(rec, {"emit": osc % "clear"})
             until(lambda: row(rec).get("state_source") == "claude", 5)
         ctl(rec, {"busy": True})
