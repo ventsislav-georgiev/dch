@@ -5231,9 +5231,13 @@ det_from(char *fold)
 ** below it. Enter or Esc answers
 ** either (the trust prompt's default, "No, exit", ends the session), so it
 ** waits for a human. Case-blind (folded or raw text): ask_kind's index,
-** *qs and *ql (when qs) the question row, trimmed; 0 none. */
+** qs (when set) the question row, trimmed; 0 none. #933: a trust question
+** may wrap over two rows, qs[0] and qs[1], only with foot, the caret row of
+** the hints line below (det_foot), in its options: so it blocks nothing
+** det_foot does not. */
 #define ASK_ROWS 12
-static const char *const ask_kind[] = { "", "trust", "model_switch" };
+static const char *const ask_kind[] = { "", "trust", "model_switch",
+                                        "resume_summary" };
 
 /* p past blanks and a frame's "│"; caret too: a "❯"/"›"/">" */
 static const char *
@@ -5252,24 +5256,28 @@ ask_skip(const char *p, const char *e, int caret)
 			return p;
 }
 
-/* [p, e) an option row: 1 "Yes...", 2 "No...", else 0. A selection caret
-** ("❯"/"›"/">") and an "N." number before the word are both optional: in
-** 2.1.355 the trust prompt's rows are bare ("❯ No, exit"), the model
-** switch's numbered ("❯ 1. Yes, switch to ...") (#920). */
-static int
-ask_opt(const char *p, const char *e)
+/* An option row's text: p past a selection caret ("❯"/"›"/">") and an "N."
+** number, both optional: in 2.1.355 the trust prompt's rows are bare ("❯
+** No, exit"), the model switch's numbered ("❯ 1. Yes, switch to ...")
+** (#920). e when a number has no ".". */
+static const char *
+ask_text(const char *p, const char *e)
 {
 	const char *d;
 
 	p = ask_skip(p, e, 1);
 	for (d = p; p < e && *p >= '0' && *p <= '9'; p++)
 		;
-	if (p > d)
-	{
-		if (p >= e || *p != '.')
-			return 0;
-		p = ask_skip(p + 1, e, 0);
-	}
+	if (p == d)
+		return p;
+	return p < e && *p == '.' ? ask_skip(p + 1, e, 0) : e;
+}
+
+/* [p, e) an option row: 1 "Yes...", 2 "No...", else 0 */
+static int
+ask_opt(const char *p, const char *e)
+{
+	p = ask_text(p, e);
 	if (e - p >= 3 && !strncasecmp(p, "yes", 3) &&
 	    (e - p == 3 || !isalpha((unsigned char)p[3])))
 		return 1;
@@ -5279,12 +5287,19 @@ ask_opt(const char *p, const char *e)
 	return 0;
 }
 
-static int
-det_ask(const char *txt, const char **qs, size_t *ql)
+struct ask_part
 {
-	const char *p = txt, *e, *nl, *q = NULL, *hq = NULL;
-	size_t n = 0, hn = 0;
-	int k = 0, hit = 0, seen = 0, rows = 0, o;
+	const char *p;
+	size_t n;
+};
+
+static int
+det_ask(const char *txt, const char *foot, struct ask_part qs[2])
+{
+	const char *p = txt, *e, *nl;
+	/* the question, the hit's, and a row that may be a first half */
+	struct ask_part q[2] = {{0}}, hq[2] = {{0}}, w = {0};
+	int k = 0, hit = 0, seen = 0, rows = 0, o, trust, end;
 
 	for (; *p; p = nl + 1)
 	{
@@ -5296,22 +5311,38 @@ det_ask(const char *txt, const char **qs, size_t *ql)
 		if (e - p >= 3 && !memcmp(e - 3, "\xe2\x94\x82", 3))	/* "│" */
 			for (e -= 3; e > p && e[-1] == ' '; e--)
 				;
-		if (p < e && e[-1] == '?' && e - p <= 200 &&
-		    (!strncasecmp(p, "trust ", 6) ||
-		     !strncasecmp(p, "add and trust ", 14) ||
+		trust = !strncasecmp(p, "trust ", 6) ||
+		        !strncasecmp(p, "add and trust ", 14);
+		end = p < e && e[-1] == '?';
+		if (end && e - p <= 200 &&
+		    (trust ||
 		     (e - p == 13 && !strncasecmp(p, "switch model?", 13))))
 		{
 			k = p[0] == 's' || p[0] == 'S' ? 2 : 1;
-			q = p, n = (size_t)(e - p), seen = rows = 0;
+			q[0].p = p, q[0].n = (size_t)(e - p);
+			q[1].n = 0, seen = rows = 0;
+		}
+		else if (end && foot && w.p && w.n + 1 + (size_t)(e - p) <= 200)
+		{
+			k = 1;
+			q[0] = w;
+			q[1].p = p, q[1].n = (size_t)(e - p), seen = rows = 0;
 		}
 		else if (k && p < e && ++rows <= ASK_ROWS &&
 		         (o = ask_opt(p, e)) && (seen |= o) == 3)
-			hit = k, hq = q, hn = n, k = 0;
+		{
+			if (!q[1].n || (foot && foot > q[1].p && foot <= p))
+				hit = k, memcpy(hq, q, sizeof hq);
+			k = 0;
+		}
+		w.p = trust && p < e && !memchr(p, '?', (size_t)(e - p))
+		      ? p : NULL;
+		w.n = (size_t)(e - p);
 		if (!nl)
 			break;
 	}
 	if (hit && qs)
-		*qs = hq, *ql = hn;
+		memcpy(qs, hq, sizeof hq);
 	return hit;
 }
 
@@ -5331,15 +5362,15 @@ foot_hint(const char *b, const char *hint)
 	return 0;
 }
 
-/* #923: any other Claude Code prompt ("Resume from summary ...", a trust
-** question wrapped over two rows), by what they share: the last non-empty
+/* #923: any other Claude Code prompt, by what they share: the last non-empty
 ** row is the hints line "enter to confirm · esc to cancel" (other hints
 ** may stand beside them; word-wrapped over up to FOOT_ROWS rows on a
 ** narrow screen), and at most ASK_ROWS rows above it an option row holds
 ** the caret, indented: a shell prompt's "❯" is at column 0. Prose or a
-** command's output that quotes the hints has no such row. txt is folded. */
+** command's output that quotes the hints has no such row. txt is folded.
+** That caret row, NULL none. */
 #define FOOT_ROWS 4
-static int
+static const char *
 det_foot(const char *txt)
 {
 	const char *e = txt + strlen(txt), *ls, *p, *q;
@@ -5358,26 +5389,65 @@ det_foot(const char *txt)
 		if (hit)
 		{
 			if (p > ls && q - p > 4 && !memcmp(p, "\xe2\x9d\xaf ", 4))
-				return 1;
+				return ls;
 			if (p < q && ++up >= ASK_ROWS)
-				return 0;
+				return NULL;
 			continue;
 		}
 		if (p == q)
 		{
 			if (rows)
-				return 0;	/* the last block is no hints line */
+				return NULL;	/* the last block is no hints line */
 			continue;
 		}
 		if (++rows > FOOT_ROWS ||
 		    snprintf(t, sizeof t, "%.*s%s%s", (int)(q - p), p,
 		             *b ? " " : "", b) >= (int)sizeof t)
-			return 0;
+			return NULL;
 		memcpy(b, t, sizeof b);
 		hit = foot_hint(b, "enter to confirm") &&
 		      foot_hint(b, "esc to cancel");
 	}
-	return 0;
+	return NULL;
+}
+
+/* #933: the menu on resuming a long conversation: "Resume from summary" and
+** "Resume full session" rows among the options round foot, det_foot's caret
+** row in txt (rows with no empty one between; 2.1.280 has a third, "Don't
+** ask me again") */
+static int
+det_resume(const char *txt, const char *foot)
+{
+	static const char *const opt[] = { "resume from summary",
+	                                   "resume full session" };
+	const char *p = foot, *e, *t;
+	size_t k, n;
+	int seen = 0;
+
+	if (!foot)
+		return 0;
+	for (; p > txt; p = e)
+	{
+		for (e = p - 1; e > txt && e[-1] != '\n'; e--)
+			;
+		if (e + strspn(e, " \t\r") >= p - 1)
+			break;
+	}
+	for (; *p; p = *e ? e + 1 : e)
+	{
+		e = p + strcspn(p, "\n");
+		if (p + strspn(p, " \t\r") >= e)
+			break;
+		t = ask_text(p, e);
+		for (k = 0; k < 2; k++)
+		{
+			n = strlen(opt[k]);
+			if ((size_t)(e - t) >= n && !strncmp(t, opt[k], n) &&
+			    !isalnum((unsigned char)t[n]))
+				seen |= 1 << k;
+		}
+	}
+	return seen == 3;
 }
 
 static int
@@ -5390,24 +5460,35 @@ det_blocker(char *fold)
 	       det_ask(from, NULL, NULL) || det_foot(from);
 }
 
-/* #920: the question of the prompt det_ask found on the screen the last
-** screen_tail read (below its composer), in the screen's own case; its
-** ask_kind index in scr_ask_kind, 0 none */
+/* #920: the prompt on the screen the last screen_tail read (below its
+** composer): its ask_kind index in scr_ask_kind, 0 none, and det_ask's
+** question in the screen's own case, two rows joined with a blank, in
+** scr_ask; "" for the resume menu, which asks none (#933) */
 static void
 scr_ask_note(char *fold, const char *rtail)
 {
-	const char *qs = NULL;
-	size_t ql = 0;
+	struct ask_part q[2];
+	const char *from = det_from(fold), *foot = det_foot(from);
+	size_t n = 0;
+	int k;
 
 	scr_ask[0] = '\0';
-	scr_ask_kind = det_ask(det_from(fold), &qs, &ql);
-	scr_foot = det_foot(det_from(fold));
-	if (!scr_ask_kind)
+	scr_foot = foot != NULL;
+	if (det_resume(from, foot))
+	{
+		scr_ask_kind = 3;
 		return;
-	if (ql >= sizeof scr_ask)
-		ql = sizeof scr_ask - 1;
-	memcpy(scr_ask, rtail + (qs - fold), ql);
-	scr_ask[dch_utf8_trim(scr_ask, ql)] = '\0';
+	}
+	if (!(scr_ask_kind = det_ask(from, foot, q)))
+		return;
+	for (k = 0; k < 2 && q[k].n; k++)	/* at most 200 bytes */
+	{
+		if (k)
+			scr_ask[n++] = ' ';
+		memcpy(scr_ask + n, rtail + (q[k].p - fold), q[k].n);
+		n += q[k].n;
+	}
+	scr_ask[dch_utf8_trim(scr_ask, n)] = '\0';
 }
 
 #ifdef HAVE_LIBGHOSTTY_VT	/* only the agent restart and revive call it */
@@ -5422,7 +5503,7 @@ ask_on_screen(const char *path)
 	int novt;
 
 	free(screen_tail(path, &novt));
-	if (scr_ask_kind)
+	if (scr_ask[0])
 		snprintf(b, sizeof b, "claude asks \"%s\" (%s prompt), which "
 		         "waits for you", scr_ask, ask_kind[scr_ask_kind]);
 	else if (scr_foot)
@@ -8987,7 +9068,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 	if (det && strcmp(det, "blocked") == 0)
 	{
 		res = det, *src = "screen";
-		if (scr_ask_kind)	/* #920: its question */
+		if (scr_ask[0])	/* #920: its question */
 			*why = scr_ask;
 	}
 	/* #921: an agent with nothing on screen yet, whatever its record says;
@@ -28640,8 +28721,8 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		else
 			fputs(",\"relaunch\":null", stdout);
 	}
-	/* #920: a trust or model-switch prompt; state_reason its question */
-	if (swhy == scr_ask && scr_ask_kind)
+	/* #920: a startup prompt dch knows; state_reason its question, if any */
+	if (scr_ask_kind && !strcmp(ssrc, "screen"))
 		printf(",\"prompt\":\"%s\"", ask_kind[scr_ask_kind]);
 	printf(",\"version\":\"%s\",\"agents\":%d"
 	       ",\"meta\":%s,\"meta_epoch\":%ld",

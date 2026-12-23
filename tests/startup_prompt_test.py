@@ -1,9 +1,10 @@
-"""#923: startup prompts of Claude Code dch does not know by name, --revive
+"""#923: startup prompts of Claude Code that share a hints line, --revive
 on a prompt, and a revived agent that never draws.
 
   A  A menu that ends in "enter to confirm · esc to cancel" (the resume menu;
      the trust question wrapped over two rows; the hints wrapped too, at 30
-     columns) reads blocked, with no question and no `prompt` kind; --wait
+     columns) reads blocked, with its `prompt` word (#933: "resume_summary",
+     no question; "trust", the question on one line); --wait
      --state blocked returns; --say skips it with reason "prompt".
   B  Text that quotes those hints is no prompt: an answer above the composer,
      a shown file, a command's output under a "❯" shell prompt, prose.
@@ -20,6 +21,8 @@ on a prompt, and a revived agent that never draws.
      of its own after: that one is reported.
   G  --restart of several: the one at a prompt fails, the others have their
      message. Several at a prompt are reported together.
+  H  #933: menus and wrapped questions that are not those two, or not quite:
+     blocked by their hints line as before, with the word or without.
 
 Nothing is typed onto any prompt, with `auto_allow = true` in the config.
 Drives tests/fake_claude.py as `claude`; HOME, the runtime and the state dir
@@ -34,9 +37,12 @@ import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
+WRAP = [" Trust this repository and", " your home folder?"]
 HINTS = "enter to confirm \u00b7 esc to cancel"
 MENU = ["  \u276f 1. Resume from summary (instant, recommended)",
         "    2. Resume full session as-is", "", "  " + HINTS]
+OPTS = ["", " \u276f No, exit", "   Yes, I trust it", "", " " + HINTS]
+OTHER = ["", "  \u276f 1. Go on", "    2. Go back", "", "  " + HINTS]
 
 
 def run(*args, timeout=90, **env):
@@ -162,9 +168,17 @@ def main():
         names.remove(n)
 
     BLOCKED = ("blocked", "screen", None, None, None)
+    HOME = "Trust this repository and your home folder?"
+    WORD = {"resume": BLOCKED[:3] + ("resume_summary", None),
+            "home": BLOCKED[:2] + (HOME, "trust", None)}
+    # how --restart and --revive name it
+    SAYS = {"resume": "claude shows a prompt (enter to confirm, esc to "
+                      "cancel), which waits for you",
+            "home": 'claude asks "%s" (trust prompt)' % HOME}
     # (prompt, columns, what its screen shows)
     SHAPES = [("resume", 100, HINTS), ("resume", 45, HINTS),
-              ("resume", 30, "esc to\n"), ("home", 40, "home\n")]
+              ("resume", 30, "esc to\n"), ("home", 40, "home\n"),
+              ("home", 30, "and\n"), ("home", 100, HOME)]
     try:
         if run("--build").stdout.strip() == "lite":
             print("  skip: dch-lite has no terminal mirror")
@@ -180,8 +194,8 @@ def main():
                   up and text in "\n".join(
                       l.rstrip() for l in screen(n).splitlines()) + "\n")
             r = row(n)
-            check("A %s at %d columns: blocked, no question, no kind (%r)" % (
-                kind, cols, st(r)), st(r) == BLOCKED and "prompt" not in r)
+            check("A %s at %d columns: blocked, its word (%r)" % (
+                kind, cols, st(r)), st(r) == WORD[kind])
             w = run("--wait", n, "--state", "blocked", "--timeout", "3000")
             check("A %s at %d columns: --wait --state blocked returns (rc %d)"
                   % (kind, cols, w.returncode), w.returncode == 0)
@@ -190,6 +204,11 @@ def main():
                   "typed (%r)" % (kind, cols, f.get("reason")),
                   (f.get("result"), f.get("reason")) == ("skipped", "prompt")
                   and untouched(n))
+            if cols == 45:
+                run("--report", n, "done")
+                r = row(n)
+                check("A %s reported done: no word (%r)" % (kind, st(r)),
+                      r.get("state") == "done" and "prompt" not in r)
             drop(n)
 
         # --- B: guards, they pass on the base too ------------------------
@@ -200,17 +219,27 @@ def main():
             r = row(n)
             check("B an answer quoting the menu above the composer, %d "
                   "columns: idle (%r)" % (cols, st(r)),
-                  HINTS in screen(n) and r.get("state") == "idle")
+                  HINTS in screen(n) and r.get("state") == "idle" and
+                  "prompt" not in r)
             f = final(run("--say", n, "--json", "--", "hello"))
             check("B ... and --say types into it (%r)" % f.get("result"),
                   f.get("result") not in (None, "skipped", "failed"))
             drop(n)
+        n = "bqwrap"
+        spawn(n, above=["\u23fa It shows:"] + WRAP + OPTS)
+        until(lambda: "auto mode on" in screen(n), 15)
+        r = row(n)
+        check("B an answer quoting the wrapped trust question: idle, no word "
+              "(%r)" % (st(r),), "home folder?" in screen(n) and
+              r.get("state") == "idle" and "prompt" not in r)
+        drop(n)
         for n, lines in (
                 ("bfile", MENU + ["$ "]),
                 ("bshell", ["\u276f grep hints notes", HINTS]),
                 ("bprose", ["  \u276f a list", "It says " + HINTS]),
                 ("bquote", ["  \u276f a list", '"%s"' % HINTS]),
                 ("bword", ["  \u276f a list", HINTS + " it all"]),
+                ("bnofoot", WRAP + OPTS[:-1] + ["done"]),
                 ("bbare", ["Notes", "  " + HINTS]),
                 ("bblock", ["  \u276f a list", "  enter to confirm \u00b7",
                             "", "  esc to cancel"]),
@@ -222,7 +251,8 @@ def main():
             up = until(lambda: lines[-1].strip() in screen(n))
             r = row(n)
             check("B %s: not blocked (%r)" % (n, st(r)),
-                  up and r.get("state") in ("idle", "working"))
+                  up and r.get("state") in ("idle", "working") and
+                  "prompt" not in r)
             drop(n)
 
         # --- C -----------------------------------------------------------
@@ -240,18 +270,18 @@ def main():
                   "reason prompt, nothing typed on it (%r)" % (
                       kind, cols, took, f.get("detail")),
                   f.get("reason") == "prompt" and took < 15 and
-                  "claude shows a prompt" in f.get("detail", "") and
+                  SAYS[kind] in f.get("detail", "") and
                   len(events(n, "start")) == 2 and
                   not events(n, "ask_key") and
                   not [e for e in events(n, "line") if e["pid"] == pid] and
-                  st(row(n)) == BLOCKED)
+                  st(row(n)) == WORD[kind])
             drop(n)
 
         # --- D -----------------------------------------------------------
         for kind, cols, want in (
-                ("resume", 100, "claude shows a prompt"),
-                ("resume", 45, "claude shows a prompt"),
-                ("home", 40, "claude shows a prompt"),
+                ("resume", 100, SAYS["resume"]),
+                ("resume", 45, SAYS["resume"]),
+                ("home", 40, SAYS["home"]),
                 ("folder", 100, '"Trust this folder?" (trust prompt)'),
                 ("folder", 45, '"Trust this folder?" (trust prompt)'),
                 ("switch", 100, '"Switch model?" (model_switch prompt)')):
@@ -481,6 +511,75 @@ def main():
             round(t - at[0], 1) for t in at], len(at) == 4 and
             at[-1] - at[0] < 2.5)
         for n in ns:
+            drop(n)
+
+        # --- H -----------------------------------------------------------
+        long = [" Trust this " + "x" * 98]
+        for n, lines, why, word in (
+                # 2.1.280's menu; the caret on its third row
+                ("hthird", ["    1. Resume from summary (recommended)",
+                            "    2. Resume full session as-is",
+                            "  \u276f 3. Don't ask me again", "",
+                            "  " + HINTS], None, "resume_summary"),
+                ("hbare", ["  \u276f Resume from summary",
+                           "    Resume full session", "", "  " + HINTS],
+                 None, "resume_summary"),
+                ("hsecond", ["    1. Resume from summary",
+                             "  \u276f 2. Resume full session", "",
+                             "  " + HINTS], None, "resume_summary"),
+                ("hone", ["  \u276f 1. Resume from summary",
+                          "    2. Go back", "", "  " + HINTS], None, None),
+                ("htwo", ["  \u276f 1. Go back",
+                          "    2. Resume full session", "", "  " + HINTS],
+                 None, None),
+                ("hmid", ["  \u276f 1. Never Resume from summary",
+                          "    2. Resume full session", "", "  " + HINTS],
+                 None, None),
+                ("hsplit", ["  \u276f 1. Resume from summary",
+                            "    2. Go back", "", "  Resume full session",
+                            "", "  " + HINTS], None, None),
+                ("hword", ["  \u276f 1. Resume from summary",
+                           "    2. Resume full sessions", "", "  " + HINTS],
+                 None, None),
+                ("habove", MENU[:2] + OTHER, None, None),
+                ("htrustabove", WRAP + OPTS[:3] + MENU, None,
+                 "resume_summary"),
+                ("honeabove", [" Trust this folder?"] + OPTS[:3] + MENU,
+                 None, "resume_summary"),
+                ("hwrap", WRAP + OPTS, HOME, "trust"),
+                ("hadd", [" Add and trust this", " folder?"] + OPTS,
+                 "Add and trust this folder?", "trust"),
+                ("hyes", WRAP + ["", " \u276f Yes, I trust it", "",
+                                 " " + HINTS], None, None),
+                ("hthree", [" Trust this repository", " and your home",
+                            " folder?"] + OPTS, None, None),
+                ("hgap", [WRAP[0], "", WRAP[1]] + OPTS, None, None),
+                ("hasked", [" Trust this? If so,", " which one?"] + OPTS,
+                 None, None),
+                ("hplain", [" About this repository and",
+                            " your home folder?"] + OPTS, None, None),
+                ("hquoted", WRAP + OPTS[:3] + OTHER, None, None),
+                ("hcaret", ["  \u276f a list"] + WRAP + [
+                    "", "   No, exit", "   Yes, I trust it", "",
+                    " " + HINTS], None, None),
+                # no hints line: the one-row question alone counts
+                ("hkeep", [" Trust this folder?", " Trust me on",
+                           " that one?"] + OPTS[:-1] + [" done"],
+                 "Trust this folder?", "trust"),
+                ("h200", [long[0], " " + "y" * 89 + "?"] + OPTS,
+                 long[0].strip() + " " + "y" * 89 + "?", "trust"),
+                ("h201", [long[0], " " + "y" * 90 + "?"] + OPTS, None,
+                 None)):
+            p = os.path.join(tmp, n + ".txt")
+            with open(p, "w") as f:
+                f.write("\n".join(lines))
+            spawn(n, "sh", "-c", 'cat "$1"; exec sleep 300', "sh", p,
+                  size="130x30")
+            up = until(lambda: lines[-1].strip() in screen(n))
+            r = row(n)
+            check("H %s: blocked, %r, %r (%r)" % (n, why, word, st(r)),
+                  up and st(r) == ("blocked", "screen", why, word, None) and
+                  (word or "prompt" not in r))
             drop(n)
     except Exception:
         traceback.print_exc()

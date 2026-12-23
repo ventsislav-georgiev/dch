@@ -435,6 +435,20 @@ for an ordinary session and
 for a block (see
 .BR \-\-spawn ),
 with \(dq\(dq for what was not given; only local rows have it.
+.I prompt
+is there only while a session is blocked at a startup prompt of Claude Code
+that dch knows:
+.B trust
+or
+.B model_switch
+.RI ( state_reason
+is its question), or
+.B resume_summary
+(the menu on resuming a long conversation,
+.I state_reason
+null).
+More words can come: an unknown one means a startup prompt that waits for a
+person.
 .I cwd
 is last: the directory the session started in, from its live history
 record, or
