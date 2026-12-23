@@ -462,6 +462,26 @@ int dch_claude_gone(const char *rec);
 int path_lookup(const char *name, const char *path, const char *cwd,
                 char *out, size_t outsz);
 
+/* #927: the marker of a session that is a block, an app rather than an agent
+** or a shell. As one JSON object, {"type","title","beside"}, it is the
+** sidecar <sock>.block, the history record's "block" and --ls-json's. */
+#define DCH_BLOCK_TITLE 120	/* characters */
+#define DCH_BLOCK_JSON 4096	/* bytes: more than any marker has */
+struct dch_block
+{
+	char type[33];		/* "": an ordinary session */
+	char title[4 * DCH_BLOCK_TITLE + 1], beside[256];	/* "": none */
+};
+/* NULL when --spawn takes b, else what it refuses. */
+const char *dch_block_bad(const struct dch_block *b);
+/* json, or its member `object`, into b: 0, or -1 and an ordinary session
+** for anything --spawn would refuse. */
+int dch_block_parse(const char *json, const char *object,
+                    struct dch_block *b);
+int dch_block_file(const char *path, struct dch_block *b);
+/* b as JSON, in a static buffer. */
+const char *dch_block_json(const struct dch_block *b);
+
 /* The session socket dir, once main() has computed it. */
 const char *dch_sock_dir(void);
 /* `dch serve` (#073): Prosper's remote frames 1.0, serve.c. */
