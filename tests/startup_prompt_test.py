@@ -27,7 +27,8 @@ are temporary. The codex row of E is in stop_codex_test.py.
 
 Run:  python3 tests/startup_prompt_test.py        (uses ./dch)
 """
-import json, os, shutil, stat, subprocess, sys, tempfile, time, traceback
+import json, os, shutil, signal, stat, subprocess, sys, tempfile, time
+import traceback
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -408,6 +409,32 @@ def main():
                   "limit (%.1fs), nothing typed (%r)" % (verb, took, f),
                   2.5 < took < 8 and f.get("reason") == "prompt" and
                   not typed_new(n))
+            drop(n)
+
+        # a claude that ends before its composer: said at once, not after
+        # the step limit
+        for what, ctl in (("silent", dict(draw_ms=60000)),
+                          ("at a prompt", dict(first=[[60000, trust]]))):
+            n = "fend%s" % what[:2]
+            plant(n)
+            setctl(n, **ctl)
+            p = subprocess.Popen([DCH, "--revive", n, "--json"],
+                                 stdout=subprocess.PIPE, text=True)
+            pid = (until(lambda: events(n, "start"), 20) or [{}])[-1].get(
+                "pid")
+            if what != "silent":
+                until(lambda: events(n, "first"), 10)
+            t0 = time.time()
+            if pid:
+                os.kill(pid, signal.SIGKILL)
+            out = p.communicate(timeout=90)[0]
+            took = time.time() - t0
+            f = final(subprocess.CompletedProcess([], 0, out, ""))
+            check("F --revive, a claude that ends %s: claude_exited at once "
+                  "(%.1fs, %r)" % (what, took, f), pid and took < 10 and
+                  f.get("result") == "failed" and
+                  f.get("reason") == "claude_exited" and
+                  "the session ended" in f.get("detail", ""))
             drop(n)
 
         # --- G -----------------------------------------------------------

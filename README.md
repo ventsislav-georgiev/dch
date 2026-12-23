@@ -630,7 +630,7 @@ error (`--history` and `--agent-list` take their own).
 | `newer` | restart | The session's master runs a newer dch than this one; `--restart` does not move it down (`--all`: `skipped`, `<n>`: `failed`) unless `-f`. |
 | `respawn_pending` | stop, restart | A `--respawn` is armed or held. |
 | `not_idle` | stop, restart, revive | Claude did not go idle in time. |
-| `claude_exited` | stop, restart | Claude exited while pausing, or its session ended before the pause message was typed. |
+| `claude_exited` | stop, restart, revive | Claude exited while pausing, or its session ended before the pause message (`--revive`: the resume message) was typed. |
 | `agent_changed` | stop, restart | The Claude or Codex that dch had checked was replaced by another one, or exited, before the pause message was typed. Nothing is typed into the new one. `--stop`: `failed`, as the session still runs; `--restart`: `skipped`. |
 | `exit_failed` | stop, restart | `/exit` could not be typed or did not end Claude, or Claude crashed on it. |
 | `codex_exited` | stop, restart | Codex exited while pausing, or its session ended before the pause message was typed. |

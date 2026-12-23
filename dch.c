@@ -12636,12 +12636,12 @@ tail_lines(const unsigned char *t, size_t n, int want, char *out,
 ** quiet, -4 with the socket still there is a refused connect (a full
 ** listen backlog). Only a missing socket means the session ended. */
 static int
-ag_quiet(const struct agent *a, int st)
+ag_quiet(const char *path, int st)
 {
 	struct stat sb;
 
 	return st == -1 || st == -2 ||
-	       (st == -4 && (stat(a->path, &sb) == 0 || errno != ENOENT));
+	       (st == -4 && (stat(path, &sb) == 0 || errno != ENOENT));
 }
 
 /* Respawn the held session as claude --resume <id>. A master that did not
@@ -12681,7 +12681,7 @@ ag_relaunch(struct agent *a)
 	st = nv ? respawn_req(a->path, 'a', nv, nc) : -3;
 	free(nv);
 	free(m);
-	if (st == DCH_ST_OK || ag_quiet(a, st))
+	if (st == DCH_ST_OK || ag_quiet(a->path, st))
 	{
 		a->step = AG_START;
 		a->draw_by = wall_ms() + env_ms("DCH_AGENT_DRAW_MS", AG_DRAW_MS);
@@ -12746,7 +12746,7 @@ ag_exited(struct agent *a, const char *step_s)
 	int st;
 
 	st = cmd_query(a->path, &ci);
-	if (ag_quiet(a, st))
+	if (ag_quiet(a->path, st))
 	{
 		if (wall_ms() < a->deadline)
 			return 0;
@@ -12848,7 +12848,7 @@ stop_exited(struct agent *a, const char *step_s, const char *resume)
 		       "message %s", step_s, a->note, why, ag_resume(a, resume));
 		return 1;
 	}
-	if (!gone && ag_quiet(a, st))
+	if (!gone && ag_quiet(a->path, st))
 	{
 		if (wall_ms() < a->deadline)
 			return 0;
@@ -13110,7 +13110,7 @@ ag_tick(struct agent *a, long tmo, long settle, const char *resume)
 		struct cmd_info ci;
 		int st = cmd_query(a->path, &ci);
 
-		if (ag_quiet(a, st))
+		if (ag_quiet(a->path, st))
 		{
 			if (now < a->deadline)
 				return 0;
@@ -13677,7 +13677,7 @@ ag_changed(struct agent *a)
 	const char *pre = a->stop || a->json ? "" : "skipped — ";
 	int st = cmd_query(a->path, &ci), ran, same;
 
-	if (ag_quiet(a, st))
+	if (ag_quiet(a->path, st))
 		return 0;
 	if (st != 0)
 	{
@@ -18575,14 +18575,21 @@ revive_message(struct hrec *r, const char *msg, const char **code)
 	session_sock_path(r->as, path, sizeof path);
 	for (;;)
 	{
-		int ok, up;
+		int st, ok, up;
 
 		if (ty_sig)
 		{
 			*code = say_code[SAY_INTERRUPTED];
 			return say_why[SAY_INTERRUPTED];
 		}
-		ok = cmd_query(path, &ci) == 0;
+		st = cmd_query(path, &ci);
+		ok = st == 0;
+		/* XI131: gone, so do not hold up the others of --all */
+		if (!ok && !ag_quiet(path, st))
+		{
+			*code = "claude_exited";
+			return "it exited and the session ended";
+		}
 
 		/* #923: a startup prompt is the human's, as for a restart */
 		up = ok ? ask_stands(&ask, path, r->deadline) : 0;
