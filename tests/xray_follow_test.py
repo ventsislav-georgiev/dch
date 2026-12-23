@@ -247,6 +247,40 @@ def test_follow_claude():
               (size, [str(o)[:80] for o in out]))
         fl.wait(lambda o: "snapshot" in o, frm=k3)
 
+        # #937: past 2 MB and the range, a line written while the first
+        # snapshot is held: the whole-file pass ends inside the batch gap
+        # that line waits for, and must not forget it
+        k3 = len(fl.got)
+        put([{"type": "user", "message": {"content": "ask #%d %s" % (
+            1000 + i, "x" * 900)}} for i in range(4000)])
+        no_dec(n)
+        held = subprocess.Popen(
+            [DCH, "--xray", n, "--follow", "--json"], stdout=subprocess.PIPE,
+            env=dict(ENV, DCH_XRAY_CAPS="0:0:0:262144:2621440:0"))
+        select.select([held.stdout], [], [], 20)
+        time.sleep(0.4)
+        put([{"type": "user", "message": {"content": "late ask #9000"}}])
+        out2 = []
+        th = threading.Thread(target=lambda: out2.extend(
+            json.loads(x) for x in held.stdout), daemon=True)
+        th.start()
+        late = lambda o: is_ref("issue:#9000")(o) or any(
+            r["key"] == "issue:#9000"
+            for r in o.get("snapshot", {}).get("refs", []))
+        whole = lambda: next((i for i, o in enumerate(list(out2)) if
+                              o.get("snapshot", {}).get("complete")), None)
+        s = wait_for(lambda: whole() is not None and
+                     any(late(o) for o in out2[whole():]), 8)
+        held.terminate()
+        held.wait(5)
+        th.join(5)
+        size = len(json.dumps(out2[0])) if out2 else 0
+        check("follow: a line written as the whole-file pass ends comes "
+              "without another write (#937)", s and size > 1 << 16,
+              (size, whole(), [str(o)[:60] for o in out2]))
+        os.truncate(tp, first)
+        fl.wait(lambda o: "snapshot" in o, frm=k3)
+
         # mutant 37: rotated (a /clear: a new id, a new file)
         time.sleep(0.4)
         k4 = len(fl.got)
