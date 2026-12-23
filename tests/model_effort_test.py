@@ -84,8 +84,10 @@ def main():
         "fakewrap": '#!/bin/sh\n[ "$1" = wrap ] && shift\n"$@"\nexit $?\n',
         # a launcher whose own command line has no claude word
         "cc-start": '#!/bin/sh\n%s "$@"\nexit $?\n' % claude,
-        "codex": '#!/bin/sh\nprintf "%%s\\n" "$@" > %s/codex.args\n'
-                 'exec sleep 60\n' % fc}
+        # renamed: the test must not read half of it
+        "codex": '#!/bin/sh\nprintf "%%s\\n" "$@" > %s/codex.new\n'
+                 'mv %s/codex.new %s/codex.args\nexec sleep 60\n'
+                 % (fc, fc, fc)}
     for n, body in scripts.items():
         with open(os.path.join(bindir, n), "w") as f:
             f.write(body)
