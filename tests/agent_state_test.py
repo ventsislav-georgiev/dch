@@ -179,6 +179,21 @@ def main():
                              "waitingFor": "dialog open"}})
         until(lambda: row(rec).get("state") == "blocked", 5)
         expect("record waiting", rec, "blocked", "claude", "dialog open")
+        # its own report over OSC 7501 goes first (#939), the record still
+        # says what an idle one runs
+        if not lite:
+            osc = "\033]7501;state=%s\033\\"
+            for what, c, want in (
+                    ("report over busy", {"busy": True, "emit": osc % "done"},
+                     ("idle", "program")),
+                    ("report over shell", {"shell": True,
+                                           "emit": osc % "idle"},
+                     ("idle", "program", "shell"))):
+                fresh(rec, c)
+                until(lambda: row(rec).get("state_source") == "program", 5)
+                expect(what, rec, *want)
+            fresh(rec, {"emit": osc % "clear"})
+            until(lambda: row(rec).get("state_source") == "claude", 5)
         ctl(rec, {"busy": True})
         until(lambda: row(rec).get("state") == "working", 5)
         expect("record busy", rec, "working", "claude")

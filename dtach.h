@@ -238,8 +238,10 @@ enum
 				** DCH_ST_ERR when no client took it; a
 				** master before it answers DCH_ST_UNSUP. */
 	MSG_CMD_STATUS	= 26,	/* payload: "<state>\0<kind>\0<progress>\0
-				** <since>\0<children>\0<app>\0<msg>\0", the
-				** program's own OSC 7501 root record (#938):
+				** <since>\0<children>\0<app>\0<msg>\0<live>\0",
+				** the program's own OSC 7501 root record (#938);
+				** live (#939) 1: its reporter's process group
+				** still has the terminal, not sent before #939;
 				** progress -1, kind, app and msg "" when not
 				** given; children: child records working. ONLY
 				** sent, ahead of the MSG_CMD reply, with

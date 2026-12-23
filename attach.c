@@ -91,6 +91,44 @@ tty_stop_arm(int fd, const struct termios *t)
 
 static pid_t term_pid;	/* the client: attach_main's process */
 
+/* The terminal was handed a program status report (OSC 7501, #939): whoever
+** resets it takes the status off too, or it says "blocked" after a detach. */
+#define PS_CLEAR "\033]7501;state=clear\033\\"
+static volatile sig_atomic_t ps_shown;
+static size_t ps_at;	/* bytes of a report's start matched, over reads */
+
+/* Notes a report in the master's stream. '!' and '?' start no report: the
+** program's query, masked or not. */
+static void
+ps_scan(const unsigned char *b, size_t n)
+{
+	static const char q[] = "\033]7501;";
+	const unsigned char *e = b + n;
+
+	for (; b < e && !ps_shown; b++)
+	{
+		if (!ps_at && !(b = memchr(b, '\033', (size_t)(e - b))))
+			return;
+		if (ps_at == sizeof q - 1)
+		{
+			ps_shown = *b != '!' && *b != '?';
+			ps_at = 0;
+		}
+		else
+			ps_at = *b == (unsigned char)q[ps_at] ? ps_at + 1
+			                                      : *b == '\033';
+	}
+}
+
+static void
+ps_unshow(void)
+{
+	if (ps_shown)
+		fputs(PS_CLEAR, stdout);
+	ps_shown = 0;
+	ps_at = 0;
+}
+
 /* #591: output held back because it may be the start of the master's
 ** handover (switch_hold); restore_term puts it out if none came. */
 static unsigned char swhold[sizeof DCH_SWITCH_OSC + DCH_SWKEY_LEN + 512];
@@ -143,6 +181,7 @@ restore_term(void)
 	** is 8 deep and a pop of >= 8 empties it outright, so nested pushes
 	** (a TUI launched from inside the session) can't leave a level behind. */
 	fputs(TERM_RESET, stdout);
+	ps_unshow();
 	fflush(stdout);
 }
 
@@ -338,6 +377,8 @@ die(int sig)
 			;
 	if (sig != SIGHUP)
 		(void)!write(1, TERM_RESET, sizeof TERM_RESET - 1);
+	if (sig != SIGHUP && ps_shown)
+		(void)!write(1, PS_CLEAR, sizeof PS_CLEAR - 1);
 	tcsetattr(0, TCSANOW, &orig_term);
 	client_pidfile_unlink();
 	_exit(0);
@@ -970,6 +1011,7 @@ xray_overlay(int s)
 
 	dch_trace("client x-ray overlay");
 	fputs(TERM_RESET, stdout);
+	ps_unshow();
 	fflush(stdout);
 	/* a remote attach (#231): the relay drops the host's output from here
 	** to the MSG_ATTACH below, as for a suspend (the host never sees it),
@@ -1491,6 +1533,7 @@ attach_main(int noerror)
 				dch_trace("client exit: read(s) errno=%d", errno);
 				exit(1);
 			}
+			ps_scan(buf, (size_t)len);
 			/* The master's handover is its last output (#591):
 			** what came before it goes out, then attach_to. */
 			out = buf;

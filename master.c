@@ -2906,7 +2906,8 @@ static const char *const ps_kind[] = { "", "permission", "question", "auth" };
 static struct ps_root
 {
 	int on, state, kind, progress;
-	long long since;	/* epoch s its last change was reported */
+	long long since;	/* epoch s its state, kind or msg last changed */
+	long pg;		/* the terminal's foreground group when it came */
 	char app[DCH_PS_APP_MAX + 1], msg[DCH_PS_MSG_MAX + 1];
 } ps_root;
 
@@ -3041,13 +3042,58 @@ ps_report(const struct dch_ps_report *g)
 		r.progress = g->progress;
 		ps_text(r.app, DCH_PS_APP_MAX, g->app);
 		ps_text(r.msg, DCH_PS_MSG_MAX, g->msg);
+		r.pg = (long)tcgetpgrp(the_pty.fd);
 		r.since = ps_root.since;
 		if (!ps_root.on || r.state != ps_root.state ||
-		    r.kind != ps_root.kind || r.progress != ps_root.progress ||
-		    strcmp(r.app, ps_root.app) || strcmp(r.msg, ps_root.msg))
+		    r.kind != ps_root.kind || strcmp(r.msg, ps_root.msg))
 			r.since = (long long)time(NULL);
 		ps_root = r;
 	}
+}
+
+/* The root record is of the program in front now (#939): its reporter was
+** killed, suspended or replaced when another group has the terminal. */
+static int
+ps_live(void)
+{
+	return ps_root.on && ps_root.pg > 0 && the_pty.fd >= 0 &&
+	       (long)tcgetpgrp(the_pty.fd) == ps_root.pg;
+}
+
+/* The root record as the report that gives it, for a terminal that attaches
+** (#939); 0 without a live one. */
+static size_t
+ps_osc(char *o, size_t max)
+{
+	static const char e[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	                        "0123456789+/";
+	const unsigned char *m = (const unsigned char *)ps_root.msg;
+	size_t l = strlen(ps_root.msg), i, w = 0;
+	char b[(DCH_PS_MSG_MAX + 2) / 3 * 4 + 1], pr[24] = "";
+	int n;
+
+	if (!ps_live())
+		return 0;
+	for (i = 0; i < l; i += 3)
+	{
+		/* the text's NUL ends it: never past m[l] */
+		unsigned int v = (unsigned int)m[i] << 16 |
+		    (i + 1 < l ? (unsigned int)m[i + 1] << 8 : 0) |
+		    (i + 2 < l ? m[i + 2] : 0);
+
+		b[w++] = e[v >> 18];
+		b[w++] = e[v >> 12 & 63];
+		b[w++] = i + 1 < l ? e[v >> 6 & 63] : '=';
+		b[w++] = i + 2 < l ? e[v & 63] : '=';
+	}
+	b[w] = '\0';
+	if (ps_root.progress >= 0)
+		snprintf(pr, sizeof pr, ":progress=%d", ps_root.progress);
+	n = snprintf(o, max, "\033]7501;state=%s%s%s%s%s%s%s%s\033\\",
+	             ps_state[ps_root.state], *ps_root.app ? ":app=" : "",
+	             ps_root.app, ps_root.kind ? ":kind=" : "",
+	             ps_kind[ps_root.kind], pr, w ? ":msg=" : "", b);
+	return n > 0 && (size_t)n < max ? (size_t)n : 0;
 }
 
 /* b as the clients get it: the program's OSC 7501 query is the mirror's to
@@ -4379,7 +4425,7 @@ restart_save(const char *path, int lfd, int ackfd, int ringfd, int core)
 		hex_encode((unsigned char *)ps_root.app, strlen(ps_root.app), hex);
 		fprintf(f, " x%s", hex);
 		hex_encode((unsigned char *)ps_root.msg, strlen(ps_root.msg), hex);
-		fprintf(f, " x%s\n", hex);
+		fprintf(f, " x%s\nppg %ld\n", hex, ps_root.pg);
 	}
 	for (i = 0; i < ps_nkid; i++)
 		fprintf(f, "pkid %d %s\n", ps_kid[i].state, ps_kid[i].id);
@@ -4624,6 +4670,8 @@ restart_load(void)
 				    s->kind >= 0 && s->kind <= DCH_PS_K_AUTH;
 				continue;
 			}
+			if (sscanf(line, "ppg %ld", &s->pg) == 1)
+				continue;
 			if (sscanf(line, "pkid %d %128s", &kd.state, kd.id) == 2)
 			{
 				if (resume.npk < PS_KIDS)
@@ -5090,10 +5138,10 @@ ps_send(struct client *p)
 		return 0;
 	for (i = 0; i < ps_nkid; i++)
 		n += ps_kid[i].state == DCH_PS_WORKING;
-	k = snprintf(b, sizeof b, "%s%c%s%c%d%c%lld%c%d%c%s%c%s%c",
+	k = snprintf(b, sizeof b, "%s%c%s%c%d%c%lld%c%d%c%s%c%s%c%d%c",
 	             ps_state[ps_root.state], 0, ps_kind[ps_root.kind], 0,
 	             ps_root.progress, 0, ps_root.since, 0, n, 0, ps_root.app,
-	             0, ps_root.msg, 0);
+	             0, ps_root.msg, 0, ps_live(), 0);
 	if (k < 0 || (size_t)k >= sizeof b)
 		return 0;
 	return queue_frame(p, MSG_CMD_STATUS, (unsigned int)k,
@@ -5494,6 +5542,16 @@ handle_packet(struct client *p, unsigned int type, unsigned int len,
 			bad = queue_to_client(p, kbd_u, kbd_u_len) < 0;
 		if (rearm && !bad && kbd_m_len)
 			bad = queue_to_client(p, kbd_m, kbd_m_len) < 0;
+		/* the program's status too (#939); the client clears it when
+		** it leaves the terminal */
+		if (rearm && !bad)
+		{
+			char s[DCH_CMD_STATUS_MAX];
+			size_t sl = ps_osc(s, sizeof s);
+
+			if (sl)
+				bad = queue_to_client(p, (unsigned char *)s, sl) < 0;
+		}
 
 		/* The screen repaint does NOT happen here: MSG_ATTACH carries no
 		** winsize, so the mirror is still at the previous client's
