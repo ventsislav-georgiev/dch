@@ -317,6 +317,18 @@ def main():
         check("C a live --restart: marked, the report stands, same program "
               "(rc %d, %r)" % (rs.returncode, told(r)), rs.returncode == 0 and
               pid and cmd(n).get("pid") == pid and is_block(r, "blocked"))
+        # "started" comes after a long argv in the record
+        k = "clong"
+        spawn(k, "exec sleep 300", "x" * 3000)
+        was = until(lambda: record(k).get("started"))
+        time.sleep(1.1)
+        rs = run("--restart", k)
+        upd = record(k).get("updated")
+        until(lambda: record(k).get("updated") != upd, 3)
+        now = record(k).get("started")
+        check("C a live --restart keeps the start time of a session with a "
+              "long command line (rc %d, %r, %r)" % (rs.returncode, was, now),
+              rs.returncode == 0 and was and now == was)
         # the new image knows the marker itself, not only the file
         ok = swap(n, "exec sleep 301")
         r = row(n)
@@ -326,6 +338,17 @@ def main():
                     record(n)) or record(n)
         check("C ... and the history record has the marker (%r)" %
               rec.get("block"), rec.get("block") == MARK)
+
+        gone = os.path.exists(path(n, ".block"))
+        if gone:
+            os.unlink(path(n, ".block"))
+        rs = run("--restart", n)
+        r = row(n)
+        check("C a live --restart whose .block is gone: marked from the "
+              "record, .block back (rc %d, %r)" % (rs.returncode, told(r)),
+              gone and rs.returncode == 0 and is_block(r) and
+              until(lambda: record(n).get("block") == MARK) and
+              os.path.exists(path(n, ".block")))
 
         run("--report", n, "working")
         ok = end(n)

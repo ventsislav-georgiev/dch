@@ -1394,7 +1394,6 @@ rec_refresh(void)
 	rec_strv(f, cur_argv, exe[0] ? exe : NULL,
 	         rec_claude || stopped || rec_seed);
 	fprintf(f, ",\"started\":%ld,", rec_started);
-	/* after "started": a live restart looks for that near the start */
 	if (block.type[0])
 		fprintf(f, "\"block\":%s,", dch_block_json(&block));
 	if (fclose(f) != 0 || !(f = open_memstream(&ab, &al)))
@@ -1744,7 +1743,8 @@ rec_aside(void)
 static void
 rec_init(int resumed)
 {
-	char root[1024], body[256];
+	static char body[65536];
+	char root[1024];
 	const char *base = strrchr(sockname, '/'), *e = getenv("DCH_SESSION");
 	size_t bl;
 	long v;
@@ -1802,7 +1802,7 @@ rec_init(int resumed)
 	rec_started = (long)time(NULL);
 	if (resumed && (fd = open(rec_path, O_RDONLY | O_NOFOLLOW)) >= 0)
 	{
-		/* "started" sits in the head, well inside the first bytes */
+		/* "started" and "block" come after the cwd and the argv */
 		ssize_t r = read(fd, body, sizeof body - 1);
 		char *p;
 
@@ -1810,6 +1810,9 @@ rec_init(int resumed)
 		body[r > 0 ? r : 0] = '\0';
 		if ((p = strstr(body, "\"started\":")) && (v = atol(p + 10)) > 0)
 			rec_started = v;
+		/* #927: the sidecar is gone, the record still has the marker */
+		if (!block.type[0] && dch_block_parse(body, "block", &block) == 0)
+			block_write();
 	}
 	else if (!resumed)
 	{

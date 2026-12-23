@@ -28154,7 +28154,7 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		stdout = so;
 		if (fclose(mf) != 0)
 			free(sj), sj = NULL;	/* printed below */
-		else if (tp_ok)
+		else if (tp_ok && !isbl)
 			nagt = live;
 	}
 	/* "state" from the session's Claude, if it is the
