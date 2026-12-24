@@ -2885,9 +2885,78 @@ rm_count(void *ctx, const struct xr_span *sp)
 	return 0;
 }
 
+/* #942: spans held until the scan's end, the newest max of them (a ring) */
+struct hold
+{
+	struct held { size_t at; struct xr_span sp; } *v;
+	size_t n, cap, max;	/* n: every one added */
+};
+
+struct keep
+{
+	struct hold ref, name;
+	size_t at;		/* the scan's next span's number */
+	int oom;
+};
+
+static int
+hold_add(struct hold *h, const struct xr_span *sp, size_t at)
+{
+	size_t k = h->n % h->max;
+
+	if (k == h->cap)
+	{
+		size_t nc = h->cap ? h->cap * 2 : 8;
+		struct held *v = realloc(h->v, (nc < h->max ? nc : h->max) * sizeof *v);
+
+		if (!v)
+			return -1;
+		h->v = v;
+		h->cap = nc < h->max ? nc : h->max;
+	}
+	h->v[k].at = at;
+	h->v[k].sp = *sp;
+	h->n++;
+	return 0;
+}
+
+/* What rm_span will take: the newest refs, the first names and bolds */
+static int
+rm_keep(void *ctx, const struct xr_span *sp)
+{
+	struct keep *k = ctx;
+	int name = sp->rule == 'N' || sp->rule == 'B';
+
+	if (rel_file(sp) || (name && k->name.n == k->name.max))
+		return 0;
+	k->oom = hold_add(name ? &k->name : &k->ref, sp, k->at++) < 0;
+	return k->oom;
+}
+
+/* The spans held, in the scan's order, to rm_span */
+static void
+rm_replay(struct remit *r, const struct keep *k)
+{
+	const struct hold *a = &k->ref, *b = &k->name;
+	size_t i = a->n > a->max ? a->n - a->max : 0, j = 0;
+
+	while (i < a->n || j < b->n)
+	{
+		const struct held *h;
+
+		if (j == b->n || (i < a->n && a->v[i % a->max].at < b->v[j].at))
+			h = &a->v[i++ % a->max];
+		else
+			h = &b->v[j++];
+		if (rm_span(r, &h->sp))
+			break;
+	}
+}
+
 /* Every span of text[0..n) in mode to the sink; text NUL-terminated. Past
-** left spans the newest are kept (recency first): a counting pass finds how
-** many oldest to skip. The pass costs one more scan of a bounded block. */
+** left spans the newest are kept (recency first): the scan's spans are held,
+** then replayed (#942). Without memory for that, a counting pass finds how
+** many oldest to skip. */
 static struct xr_index *ix_of(const struct xr_sink *k);
 static void ix_hit(void *ctx, const struct xr_hit *h);
 static void ix_word(void *ctx, const char *w, size_t l, int code);
@@ -2895,6 +2964,8 @@ static void ix_word(void *ctx, const char *w, size_t l, int code);
 static void
 rm_scan(struct remit *r, const char *text, size_t n, int mode)
 {
+	struct keep k = { .ref.max = r->left > 0 ? (size_t)r->left : 0,
+	                  .name.max = XR_SPANS };
 	long all = 0;
 
 	r->text = text;
@@ -2903,12 +2974,21 @@ rm_scan(struct remit *r, const char *text, size_t n, int mode)
 	r->skip = 0;
 	r->nb = 0;
 	if (r->left > 0)
+		(void)xr_grammar(text, n, mode, r->cwd, rm_keep, &k);
+	if (r->left > 0 && !k.oom)
+		rm_replay(r, &k);
+	else
 	{
-		(void)xr_grammar(text, n, mode, r->cwd, rm_count, &all);
-		if (all > r->left)
-			r->skip = all - r->left;
+		if (r->left > 0)
+		{
+			(void)xr_grammar(text, n, mode, r->cwd, rm_count, &all);
+			if (all > r->left)
+				r->skip = all - r->left;
+		}
+		(void)xr_grammar(text, n, mode, r->cwd, rm_span, r);
 	}
-	(void)xr_grammar(text, n, mode, r->cwd, rm_span, r);
+	free(k.ref.v);
+	free(k.name.v);
 	/* #460: an index learns the prose's lowercase words: a capitalised
 	** word also said lowercase is a common word, no name */
 	if ((mode & XR_TERMS) && ix_of(r->k))

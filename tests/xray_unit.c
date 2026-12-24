@@ -1634,6 +1634,73 @@ headings(size_t n, int keys, long long *ms)
 	return c;
 }
 
+/* #942: a mention's key after the ones before it */
+static void
+held_hit(void *ctx, const struct xr_hit *h)
+{
+	char *b = ctx;
+
+	if (!h->title)
+		sprintf(b + strlen(b), "%s ", h->sp->key);
+}
+
+/* A prompt of nr shas, a name after each of the first nn (last: one more
+** name at the end), gives the shas from r0 on and the first n1 names (last
+** 2: that one too), in the text's order */
+static int
+held(size_t nr, size_t nn, int last, size_t r0, size_t n1)
+{
+	struct xr_chapters ch;
+	char *row = malloc(20000), *got = calloc(1, 20000), *want = calloc(1, 20000);
+	struct xr_sink k = { held_hit, got };
+	size_t i, o, w = 0;
+	int ok = 0;
+
+	if (row && got && want)
+	{
+		o = (size_t)sprintf(row, "{\"type\":\"user\",\"message\":"
+		                    "{\"content\":\"");
+		for (i = 0; i < nr; i++)
+		{
+			int a = (int)('a' + i / 26), b = (int)('a' + i % 26);
+
+			o += (size_t)sprintf(row + o, "at a%06zx ", i);
+			if (i >= r0)
+				w += (size_t)sprintf(want + w, "commit:a%06zx ", i);
+			if (i < nn)
+				o += (size_t)sprintf(row + o, "by Zq%c%c ", a, b);
+			if (i < n1)
+				w += (size_t)sprintf(want + w, "term:Zq%c%c ", a, b);
+		}
+		if (last)
+			o += (size_t)sprintf(row + o, "by Quux ");
+		if (last > 1)
+			sprintf(want + w, "term:Quux ");
+		strcpy(row + o, "ok\"}}");
+		begin();
+		xr_claude_refs(D, &k, 1, NULL, NULL);
+		line(row);
+		end(&ch);
+		xr_chapters_free(&ch);
+		ok = !strcmp(got, want);
+	}
+	free(row);
+	free(got);
+	free(want);
+	return ok;
+}
+
+static void
+t_held(void)
+{
+	CHECK("held: 200 shas and 200 names give the newest 128 and the first "
+	      "128, in order", held(200, 200, 0, 72, 128));
+	CHECK("held: 300 shas, past twice the cap", held(300, 3, 0, 172, 3));
+	CHECK("held: 128 shas end the scan, a name after them is not taken",
+	      held(128, 5, 1, 0, 5));
+	CHECK("held: after 127 shas it is", held(127, 5, 2, 0, 5));
+}
+
 static void
 t_caps(void)
 {
@@ -8767,6 +8834,7 @@ main(int argc, char **argv)
 	t_ref();
 	t_index();
 	t_caps();
+	t_held();
 	t_rooms();
 	t_follow_cut();
 	t_out_cap_order();
