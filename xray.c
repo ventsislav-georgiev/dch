@@ -1164,6 +1164,33 @@ g_emit(struct gscan *g, const struct xr_span *sp)
 		g->stop = 1;
 }
 
+/* #942: past the ASCII bytes of s[i, b) no rule can start on, most of a
+** text: the rest of a word, a plain lowercase word, a blank or mark no rule
+** knows. i when try_rules must look. A new rule or a new first byte of one
+** belongs here too. */
+static size_t
+no_rule(const char *s, size_t i, size_t b, uint32_t prev)
+{
+	unsigned char c = (unsigned char)s[i];
+	size_t j = i;
+
+	if (u_word(prev))
+	{
+		while (j < b && (A_ALNUM((unsigned char)s[j]) || s[j] == '_'))
+			j++;
+		return j;
+	}
+	if (!A_LO(c))
+		return c >= 0x80 || path_c(c) || c == '#' || c == '*' ? i : i + 1;
+	while (j < b && A_LO((unsigned char)s[j]))
+		j++;
+	/* more of a path or an identifier, repo#n, https: */
+	if (j < b && ((unsigned char)s[j] >= 0x80 || path_c((unsigned char)s[j]) ||
+	              s[j] == '#' || s[j] == ':'))
+		return i;
+	return j;
+}
+
 /* Greedy by start, then rule order (v2.1 2.3): a span accepted at i hides
 ** every candidate starting inside it. whole: a code span, where only U may
 ** match short of the whole trimmed run. */
@@ -1203,6 +1230,14 @@ scan_run(struct gscan *g, size_t a, size_t b, int rules, int code, int whole)
 		return;
 	while (i < b && !g->stop)
 	{
+		size_t j = no_rule(s, i, b, prev);
+
+		if (j > i)
+		{
+			prev = (unsigned char)s[j - 1];
+			i = j;
+			continue;
+		}
 		c = u8_next((const unsigned char *)s + i, b - i, &adv);
 		if (!u_word(prev) && try_rules(s, b, i, prev, rules, code, g->cwd,
 		                               &sp))

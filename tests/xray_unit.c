@@ -1027,6 +1027,10 @@ t_grammar(void)
 		{ "o/r#7 https://x.org/y", XR_CODE, "pull:o/r#7 url:https://x.org/y" },
 		{ "src/a.c:3 and src/b.c", XR_CODE, "file:/home/demo/proj/src/a.c" },
 		{ "x #831_", XR_PROSE, "" },
+		/* #942: a lowercase word a rule may start on is not passed over */
+		{ "in src\xc3\xa9/a.c, src/b.c, https://x.org/y, a widgets#12",
+		  XR_PROSE, "file:/home/demo/proj/src\xc3\xa9/a.c "
+		  "file:/home/demo/proj/src/b.c url:https://x.org/y issue:widgets#12" },
 		/* L2: r has R's left guard, no repo#n tail of a path or host */
 		{ "x/acme/widgets#12", XR_PROSE, "" },
 		{ "example.com/page#12", XR_PROSE, "" },
