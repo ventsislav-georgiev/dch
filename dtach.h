@@ -85,6 +85,9 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+/* Its structs are shared by layout: the Makefile rule of every source that
+** includes this header names bridge.h too, or a stale object misreads a
+** JSON token (#942). */
 #include "bridge.h"
 
 #ifndef S_ISREG
