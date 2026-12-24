@@ -412,10 +412,16 @@ def js(typ, t=None, **kw):
 
 
 def result(text, t=None, **kw):
-    """A user line with a tool's output"""
+    """A user line with a tool's output: a shell command's, unless told"""
+    kw.setdefault("toolUseResult", {"stdout": "", "stderr": ""})
+    if kw["toolUseResult"] is None:
+        del kw["toolUseResult"]
     return js("user", t, message={"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": "toolu_1", "content": text}]},
         **kw)
+
+
+ERR = {"toolUseResult": "Error: x"}
 
 
 def said_by(role, t=None, **block):
@@ -468,7 +474,27 @@ def named():
         ("... its copy", L, lambda f, t: result(
             "x", t, toolUseResult={"stdout": f, "stderr": ""})),
         ("... its copy as one string", L, lambda f, t: result(
-            "x", t, toolUseResult="Error: in " + f)),
+            "x", t, toolUseResult="Error: Exit code 1\nin " + f)),
+        ("... a file's text", L, lambda f, t: result(
+            f, t, toolUseResult={"type": "text", "file": {"content": f}})),
+        ("... a search's", L, lambda f, t: result(
+            f, t, toolUseResult={"numFiles": 1, "filenames": [f + "/a"]})),
+        ("another error", N, lambda f, t: result(
+            f, t, toolUseResult="Error: " + f)),
+        ("a result with no copy", N, lambda f, t: result(
+            f, t, toolUseResult=None)),
+        ("... of an unknown tool", N, lambda f, t: result(
+            f, t, toolUseResult={"message": f})),
+        ("... of an MCP server", N, lambda f, t: result(
+            f, t, toolUseResult=[{"type": "text", "text": f}])),
+        ("two results in a line", N, lambda f, t: js(
+            "user", t, toolUseResult={"stdout": ""}, message={"content": [
+                {"type": "tool_result", "content": "x"},
+                {"type": "tool_result", "content": f}]})),
+        ("the person's words in output", N, lambda f, t: result(
+            "Exit code 1\nThe user said: use " + f, t)),
+        ("a command the person edited", N, lambda f, t: result(
+            "The user edited the command of the tool call: cd " + f, t)),
         ("the cwd of a line with output", N, lambda f, t: result(
             "x", t, cwd=f)),
         ("output and cwd", N, lambda f, t: result(f, t, cwd=f + "/in")),
@@ -491,56 +517,62 @@ def named():
                 {"type": "tool_result", "content": f},
                 {"type": "text", "text": "in " + f}]})),
         ("output, after a text block", L, lambda f, t: js(
-            "user", t, message={"role": "user", "content": [
+            "user", t, toolUseResult={"stdout": f}, message={"role": "user", "content": [
                 {"type": "text", "text": "x"},
                 {"type": "tool_result", "content": f}]})),
         ("a toolUseResult without a result", N, lambda f, t: js(
             "user", t, message={"role": "user", "content": [
-                {"type": "text", "text": "x"}]}, toolUseResult=f)),
+                {"type": "text", "text": "x"}]},
+            toolUseResult={"stdout": f})),
         ("an answer in the copy", N, lambda f, t: result(
             "x", t, toolUseResult={"questions": [], "answers": {"q?": f}})),
         ("a note to an answer", N, lambda f, t: result(
             "x", t, toolUseResult={"annotations": {"q?": {"notes": f}}})),
         ("an approved plan", N, lambda f, t: result(
             "x", t, toolUseResult={"plan": "in " + f})),
+        ("... in their own words", N, lambda f, t: result(
+            "The user responded: use " + f, t, toolUseResult={
+                "questions": [], "answers": {}, "response": "use " + f})),
         ("an answer in the output", N, lambda f, t: result(
-            'Your questions have been answered: "q?"="%s"' % f, t)),
+            'Your questions have been answered: "q?"="%s"' % f, t, **ERR)),
         ("... in older words", N, lambda f, t: result(
-            'User has answered your questions: "q?"="%s"' % f, t)),
+            'User has answered your questions: "q?"="%s"' % f, t, **ERR)),
         ("... in a block", N, lambda f, t: result([
             {"type": "text", "text": "Your questions have been answered: " +
-             f}], t)),
+             f}], t, **ERR)),
         ("why a call was refused", N, lambda f, t: result(
             "The user doesn't want to proceed with this tool use. the user "
-            "said:\nuse " + f, t)),
+            "said:\nuse " + f, t, **ERR)),
         ("... its copy", N, lambda f, t: result(
             "x", t, toolUseResult="Error: The user doesn't want to proceed. "
             "the user said:\nuse " + f)),
         ("why a subagent's was", N, lambda f, t: result(
             "Permission for this tool use was denied. The tool use was "
             "rejected (eg. if it was a file edit, the new_string was NOT "
-            "written to the file). The user said:\nuse " + f, t)),
+            "written to the file). The user said:\nuse " + f, t, **ERR)),
         ("... in a block", N, lambda f, t: result([
             {"type": "text", "text": "Permission for this tool use was "
-             "denied. The user said:\nuse " + f}], t, is_error=True)),
+             "denied. The user said:\nuse " + f}], t, **ERR, is_error=True)),
         ("... its copy", N, lambda f, t: result(
             "x", t, toolUseResult="Error: Permission for this tool use was "
             "denied. The user said:\nuse " + f)),
         ("a subagent's plan", N, lambda f, t: result(
             "User has approved the plan. Your caller has not seen it: " + f,
-            t)),
+            t, **ERR)),
         ("a plan the person edited", N, lambda f, t: result(
-            "Go. The plan as the user edited it:\n" + f, t)),
+            "Go. The plan as the user edited it:\n" + f, t, **ERR)),
         ("... marked so", N, lambda f, t: result(
-            "## Approved Plan (edited by user):\n" + f, t)),
+            "## Approved Plan (edited by user):\n" + f, t, **ERR)),
         ("an answer and a note", N, lambda f, t: result(
-            'The user answered: "a". They also wrote: "%s"' % f, t)),
+            'The user answered: "a". They also wrote: "%s"' % f, t, **ERR)),
         ("an edit the person changed", N, lambda f, t: result(
-            "x", t, toolUseResult={"userModified": True, "newString": f})),
+            "x", t, toolUseResult={
+                "userModified": True, "structuredPatch": [], "newString": f})),
         ("... did not change", L, lambda f, t: result(
-            "x", t, toolUseResult={"userModified": False, "newString": f})),
+            "x", t, toolUseResult={
+                "userModified": False, "structuredPatch": [], "newString": f})),
         ("a plan as approved", N, lambda f, t: result(
-            "User has approved your plan. ## Approved Plan:\n" + f, t)),
+            "User has approved your plan. ## Approved Plan:\n" + f, t, **ERR)),
         ("a prompt in the queue", N, lambda f, t: js(
             "queue-operation", t, operation="enqueue", content="in " + f)),
         ("a queued prompt taken", N, lambda f, t: att(

@@ -792,7 +792,7 @@ enum { LINEMAX = 16 << 20 };
 /* What stands as "listed": this closed list and nothing else. A place in no
 ** span of the line's is "named": a kind not known here, a line that is no
 ** JSON. A kind is on it only when the words and the actions it holds, if any,
-** also stand in a line of their own. (A Claude's tool results: claude().) */
+** also stand in a line of their own. (A Claude's tool results: prints().) */
 static const struct { const char *line, *kind, *field; } listed[] = {
 	/* the request as sent, a message a line, no time: calls (also as the
 	** model wrote them, then in deferred_tools_record's toolInputCopies),
@@ -823,14 +823,10 @@ static const struct { const char *line, *kind, *field; } listed[] = {
 	{ "event_msg", "McpToolCall", "error" },
 };
 
-/* A tool result with one of these anywhere in it holds the person's own words:
-** an answer, why a call was refused, a plan as they changed it. (As written,
-** escapes too.) One that has it by chance is named as well. */
+/* Output with one of these anywhere in it holds the person's own words, too.
+** (As written, escapes too.) The last one is a Codex's answers. */
 static const char *const said[] = {
-	"questions have been answered", "has answered your questions",
-	"he user answered", "They also wrote", "he user doesn't want to",
-	"he user said:", "User has approved", "as the user edited it",
-	"edited by user", "\\\"answers\\\":", "user_note: " };
+	"he user said:", "he user edited", "\\\"answers\\\":" };
 
 /* SNAP: named, but by a list that is written again and again; ts is when */
 enum { NAMED, LISTED, SNAP };
@@ -924,31 +920,50 @@ output(struct pu *p, const struct json_parser *j, int t)
 	}
 }
 
-/* A Claude's "user" line: the results of tools, whatever blocks are in them,
-** and toolUseResult, the same once more in parts, the call's input among
-** them. Text, prompts and everything else in the line is named. */
+/* Is the copy of a Claude's tool result that of a tool that only prints? Known
+** by its parts: a shell command (stdout; one that failed is a string), a file
+** read (file), a search (filenames), an edit or a write (structuredPatch) the
+** person did not change before they allowed it. */
+static int
+prints(const struct json_parser *j, int r)
+{
+	static const char *const part[] = { "stdout", "file", "filenames",
+	                                    "structuredPatch" };
+	static const char failed[] = "Error: Exit code ";
+	size_t k;
+	int i;
+
+	if (r >= 0 && j->tok[r].kind == JSON_STRING)
+		return (size_t)(j->tok[r].end - j->tok[r].start) >= sizeof failed &&
+		       !memcmp(j->text + j->tok[r].start, failed, sizeof failed - 1);
+	i = field(j, r, "userModified");
+	if (i >= 0 && j->text[j->tok[i].start] != 'f')
+		return 0;
+	for (k = 0; k < sizeof part / sizeof *part; k++)
+		if (field(j, r, part[k]) >= 0)
+			return 1;
+	return 0;
+}
+
+/* A Claude's "user" line with one tool result, and toolUseResult, the same
+** once more in parts. The other tools' are named: an answer, a refusal, a
+** plan, another agent's message, what no tool of today returns. So are text,
+** prompts and everything else in the line. */
 static void
 claude(struct pu *p, const struct json_parser *j)
 {
-	static const char *const own[] = { "answers", "annotations", "plan" };
-	int c = field(j, field(j, 0, "message"), "content"), i, any = 0, r;
-	size_t k;
+	int c = field(j, field(j, 0, "message"), "content"), i, n = 0, t = -1,
+	    r = field(j, 0, "toolUseResult");
 
-	if (c < 0 || j->tok[c].kind != JSON_ARRAY)
+	if (c < 0 || j->tok[c].kind != JSON_ARRAY || !prints(j, r))
 		return;
 	for (i = c + 1; i < j->tok[c].next; i = j->tok[i].next)
 		if (is(j, field(j, i, "type"), "tool_result"))
-			output(p, j, field(j, i, "content")), any = 1;
-	if (!any || (r = field(j, 0, "toolUseResult")) < 0)
+			t = i, n++;
+	if (n != 1)
 		return;
-	/* the person changed the edit before they allowed it: theirs is here */
-	i = field(j, r, "userModified");
-	if (i >= 0 && j->text[j->tok[i].start] == 't')
-		return;
+	output(p, j, field(j, t, "content"));
 	output(p, j, r);
-	/* the person's answers and notes, the plan they approved */
-	for (k = 0; k < sizeof own / sizeof *own; k++)
-		span(p, j, field(j, r, own[k]), field(j, r, own[k]), NAMED);
 }
 
 /* A "file-history-snapshot" line lists again, with no time of its own, every
