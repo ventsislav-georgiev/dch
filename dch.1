@@ -391,6 +391,47 @@ or
 .BR \-\-history :
 the remote rows or records too (the picker always shows them).
 .TP
+.BR "\-\-path\-use \-\-json " [ \-\-timeout
+.IR ms ]
+.IR folder ...
+Which sessions still use each of 1 to 64 folders. Read only: it writes no
+file and starts no process. Prints one JSON array in the order given, each
+{path, use, by, complete}:
+.I use
+is live, revivable (only an ended session that
+.B \-\-revive
+could still start again uses it), none_seen, or unknown (no trace found, but
+something could not be read).
+.I complete
+is false when something could not be read or the time ran out
+.RB ( \-\-timeout ,
+60000 ms by default); what was found by then is still printed, with exit
+status 0.
+Each entry of
+.I by
+is one session and one way: its
+.IR name ,
+the conversation's
+.IR id ,
+.I session
+(live or revivable),
+.I how
+(cwd, shell, process, or mentioned: a transcript of its Claude or Codex or of
+one of their subagents names the folder or a path in it), the subagent's id as
+.IR agent ,
+and for mentioned the time of the newest such line as
+.I last
+(epoch seconds; left out when the line has none).
+For an ended session, a transcript last written more than 60 s before the
+folder was made is not read; a live session's always are.
+Not seen: text held only in memory, a path built from parts, with .. in it,
+percent-encoded, or in other letter case or Unicode form than the folder's,
+the conversation from before a /clear, tool results saved to their own files,
+and processes that left the session's tree.
+Exit status 2: no
+.BR \-\-json ,
+no folder, more than 64, a relative one or /.
+.TP
 .BR "\-\-perf\-log " [ \-\-json ]
 The slow-operation log: every operation of a few hot paths (a master's
 attach, screen replay and control round trip; a client's

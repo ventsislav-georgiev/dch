@@ -1144,12 +1144,13 @@ def main():
         # --- "subagents" (#712): from <sid>/subagents/ and the main ------
         # transcript; "row" off a fake agent panel in Claude Code's format,
         # "<glyph> <agentType>  <activity>", reprinted per case from a file
+        # (taken by mv first: an rm after the cat could take the next one)
         sa = "tt-sa"
         sapf = os.path.join(tmp, "sa-panel")
         # <sapf>.sh names a .output: a background shell on it (#758)
         sap = spawn(sa, "--size", "300x40", "/bin/sh", "-c",
-                    "while :; do if [ -f %s ]; then printf '\\033[2J\\033[H'; "
-                    "cat %s; rm -f %s; fi; if [ -f %s.sh ]; then "
+                    "while :; do if mv -f %s %s.now 2>/dev/null; then "
+                    "printf '\\033[2J\\033[H'; cat %s.now; fi; if [ -f %s.sh ]; then "
                     "o=$(cat %s.sh); rm -f %s.sh; sleep 120 > \"$o\" & fi; "
                     "sleep 0.2; done" % ((sapf,) * 6))
         sa_sid = "71271271-2712-7127-1271-271271271271"
@@ -1217,9 +1218,9 @@ def main():
 
         lite = run("--read", sa).returncode == 3
 
-        def onscreen(types):
+        def onscreen(types, act):
             o = run("--read", sa).stdout
-            return "⏺ main" in o and [
+            return "⏺ main" in o and act[:9] in o and [
                 ln.split("◯ ", 1)[1].split("  ")[0] for ln in o.splitlines()
                 if ln.lstrip().startswith("◯ ")] == list(types)
 
@@ -1232,7 +1233,7 @@ def main():
             os.rename(sapf + ".tmp", sapf)
             # "agents" counts the transcript's live subagents (#768), so
             # the screen is waited on by its text
-            until(lambda: lite or onscreen(types))
+            until(lambda: lite or onscreen(types, act))
             r = rows().get(sa, {})
             got = r.get("subagents", MISSING)
             lastag[0] = r.get("agents", MISSING)
@@ -1610,7 +1611,8 @@ def main():
         # Claude's leftover, left out; the live one gets its row
         agent("aGHOST", "Explore", "g", now - 700, now - 600)
         agent("aLIVE", "Explore", "l", now - 5, now)
-        g, _ = panel("Explore")
+        # another text than the panel before: else that one is taken for it
+        g, _ = panel("Explore", act="Reading …")
         check("an agent with no end written before its Claude started: "
               "left out; the live one's exact row (%s)" % sorted(g),
               "aGHOST" not in g and g.get("aLIVE") ==
