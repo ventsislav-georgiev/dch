@@ -804,10 +804,6 @@ static const struct { const char *line, *kind, *field; } listed[] = {
 	{ "attachment", "hook_cancelled", NULL },
 	{ "attachment", "hook_non_blocking_error", NULL },
 	{ "attachment", "async_hook_response", NULL },
-	/* CLAUDE.md, rule and memory files, whole */
-	{ "attachment", "instructions", NULL },
-	{ "attachment", "nested_memory", NULL },
-	{ "attachment", "auto_mode_rules", NULL },
 	/* the skills', agents', tools' and MCP servers' own descriptions */
 	{ "attachment", "invoked_skills", NULL },
 	{ "attachment", "skill_listing", NULL },
@@ -827,12 +823,14 @@ static const struct { const char *line, *kind, *field; } listed[] = {
 	{ "event_msg", "McpToolCall", "error" },
 };
 
-/* A tool result that starts so holds the person's own words: an answer, why a
-** call was refused, a plan as they changed it. (As written, escapes too.) */
+/* A tool result with one of these anywhere in it holds the person's own words:
+** an answer, why a call was refused, a plan as they changed it. (As written,
+** escapes too.) One that has it by chance is named as well. */
 static const char *const said[] = {
-	"Your questions have been answered", "User has answered your questions",
-	"The user doesn't want to", "Error: The user doesn't want to",
-	"User has approved your plan", "{\\\"answers\\\":" };
+	"questions have been answered", "has answered your questions",
+	"he user answered", "They also wrote", "he user doesn't want to",
+	"he user said:", "User has approved", "as the user edited it",
+	"edited by user", "\\\"answers\\\":", "user_note: " };
 
 /* SNAP: named, but by a list that is written again and again; ts is when */
 enum { NAMED, LISTED, SNAP };
@@ -853,14 +851,32 @@ field(const struct json_parser *j, int o, const char *key)
 }
 
 static int
-begins(const struct json_parser *j, int t, const char *s, int full)
+is(const struct json_parser *j, int t, const char *s)
 {
-	size_t n = strlen(s), l;
+	size_t n = strlen(s);
+
+	return t >= 0 && j->tok[t].kind == JSON_STRING &&
+	       (size_t)(j->tok[t].end - j->tok[t].start) == n &&
+	       !memcmp(j->text + j->tok[t].start, s, n);
+}
+
+/* Is one of said[] in string t? */
+static int
+words(const struct json_parser *j, int t)
+{
+	const char *b, *e, *c;
+	size_t k, n;
 
 	if (t < 0 || j->tok[t].kind != JSON_STRING)
 		return 0;
-	l = (size_t)(j->tok[t].end - j->tok[t].start);
-	return (full ? l == n : l >= n) && !memcmp(j->text + j->tok[t].start, s, n);
+	e = j->text + j->tok[t].end;
+	for (k = 0; k < sizeof said / sizeof *said; k++)
+		for (n = strlen(said[k]), b = j->text + j->tok[t].start;
+		     (size_t)(e - b) >= n &&
+		     (c = memchr(b, said[k][0], (size_t)(e - b) - n + 1)); b = c + 1)
+			if (!memcmp(c, said[k], n))
+				return 1;
+	return 0;
 }
 
 /* From token a's start to token b's end: way. A later span wins. No memory:
@@ -895,7 +911,6 @@ span(struct pu *p, const struct json_parser *j, int a, int b, int way)
 static void
 output(struct pu *p, const struct json_parser *j, int t)
 {
-	size_t k;
 	int i, x;
 
 	span(p, j, t, t, LISTED);
@@ -904,9 +919,8 @@ output(struct pu *p, const struct json_parser *j, int t)
 	for (i = t; i < j->tok[t].next; i = i == t ? t + 1 : j->tok[i].next)
 	{
 		x = j->tok[i].kind == JSON_OBJECT ? field(j, i, "text") : i;
-		for (k = 0; k < sizeof said / sizeof *said; k++)
-			if (begins(j, x, said[k], 0))
-				span(p, j, x, x, NAMED);
+		if (words(j, x))
+			span(p, j, x, x, NAMED);
 	}
 }
 
@@ -923,9 +937,13 @@ claude(struct pu *p, const struct json_parser *j)
 	if (c < 0 || j->tok[c].kind != JSON_ARRAY)
 		return;
 	for (i = c + 1; i < j->tok[c].next; i = j->tok[i].next)
-		if (begins(j, field(j, i, "type"), "tool_result", 1))
+		if (is(j, field(j, i, "type"), "tool_result"))
 			output(p, j, field(j, i, "content")), any = 1;
 	if (!any || (r = field(j, 0, "toolUseResult")) < 0)
+		return;
+	/* the person changed the edit before they allowed it: theirs is here */
+	i = field(j, r, "userModified");
+	if (i >= 0 && j->text[j->tok[i].start] == 't')
 		return;
 	output(p, j, r);
 	/* the person's answers and notes, the plan they approved */
@@ -970,19 +988,19 @@ spans(struct pu *p, char *s, size_t n)
 	if (dch_json_parse(&j, s) == 0 && j.len == n)
 	{
 		ty = field(&j, 0, "type");
-		if (begins(&j, ty, "user", 1))
+		if (is(&j, ty, "user"))
 			claude(p, &j);
-		else if (begins(&j, ty, "file-history-snapshot", 1))
+		else if (is(&j, ty, "file-history-snapshot"))
 			snapshot(p, &j);
-		o = field(&j, 0, begins(&j, ty, "attachment", 1) ? "attachment"
+		o = field(&j, 0, is(&j, ty, "attachment") ? "attachment"
 		          : "payload");
-		if (begins(&j, field(&j, o, "type"), "item_completed", 1))
+		if (is(&j, field(&j, o, "type"), "item_completed"))
 			o = field(&j, o, "item");
 		kind = field(&j, o, "type");
 		for (k = 0; k < sizeof listed / sizeof *listed; k++)
 		{
-			if (!begins(&j, ty, listed[k].line, 1) ||
-			    (listed[k].kind && !begins(&j, kind, listed[k].kind, 1)))
+			if (!is(&j, ty, listed[k].line) ||
+			    (listed[k].kind && !is(&j, kind, listed[k].kind)))
 				continue;
 			if (listed[k].field)
 				output(p, &j, field(&j, o, listed[k].field));

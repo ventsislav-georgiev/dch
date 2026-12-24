@@ -441,7 +441,8 @@ def ways(what, cases, put):
     now = int(time.time())
     rec = put("".join(c[2](f, now - 1000 + k)
                       for k, (f, c) in enumerate(zip(fs, cases))))
-    for k, (f, c, a) in enumerate(zip(fs, cases, use(*fs))):
+    got = use(*fs[:64]) + (use(*fs[64:]) if fs[64:] else [])
+    for k, (f, c, a) in enumerate(zip(fs, cases, got)):
         how, last = c[1], c[3] if len(c) > 3 else now - 1000 + k
         check("%s, %s: %s" % (what, c[0], how),
               [(b["how"], b.get("last")) for b in a["by"]] == [(how, last)] and
@@ -515,6 +516,29 @@ def named():
         ("... its copy", N, lambda f, t: result(
             "x", t, toolUseResult="Error: The user doesn't want to proceed. "
             "the user said:\nuse " + f)),
+        ("why a subagent's was", N, lambda f, t: result(
+            "Permission for this tool use was denied. The tool use was "
+            "rejected (eg. if it was a file edit, the new_string was NOT "
+            "written to the file). The user said:\nuse " + f, t)),
+        ("... in a block", N, lambda f, t: result([
+            {"type": "text", "text": "Permission for this tool use was "
+             "denied. The user said:\nuse " + f}], t, is_error=True)),
+        ("... its copy", N, lambda f, t: result(
+            "x", t, toolUseResult="Error: Permission for this tool use was "
+            "denied. The user said:\nuse " + f)),
+        ("a subagent's plan", N, lambda f, t: result(
+            "User has approved the plan. Your caller has not seen it: " + f,
+            t)),
+        ("a plan the person edited", N, lambda f, t: result(
+            "Go. The plan as the user edited it:\n" + f, t)),
+        ("... marked so", N, lambda f, t: result(
+            "## Approved Plan (edited by user):\n" + f, t)),
+        ("an answer and a note", N, lambda f, t: result(
+            'The user answered: "a". They also wrote: "%s"' % f, t)),
+        ("an edit the person changed", N, lambda f, t: result(
+            "x", t, toolUseResult={"userModified": True, "newString": f})),
+        ("... did not change", L, lambda f, t: result(
+            "x", t, toolUseResult={"userModified": False, "newString": f})),
         ("a plan as approved", N, lambda f, t: result(
             "User has approved your plan. ## Approved Plan:\n" + f, t)),
         ("a prompt in the queue", N, lambda f, t: js(
@@ -541,9 +565,11 @@ def named():
         ("attachment " + k, L, lambda f, t, k=k: att(t, type=k, x=[{"y": f}]))
         for k in ("hook_success", "hook_additional_context", "hook_cancelled",
                   "hook_non_blocking_error", "async_hook_response",
-                  "instructions", "nested_memory", "auto_mode_rules",
                   "invoked_skills", "skill_listing", "agent_listing_delta",
                   "deferred_tools_delta", "mcp_instructions_delta")] + [
+        # what the person wrote down for good: CLAUDE.md, their rules
+        ("attachment " + k, N, lambda f, t, k=k: att(t, type=k, x=[{"y": f}]))
+        for k in ("instructions", "nested_memory", "auto_mode_rules")] + [
         ("an unknown attachment", N, lambda f, t: att(t, type="new", x=f)),
         ("a request's copy", L, lambda f, t: js(
             "api-request-blob", message={"role": "assistant", "content": [
