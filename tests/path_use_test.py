@@ -235,6 +235,9 @@ def matching():
         (p + "run9", "in \\/\\/." + p + "run9 now"),
         (h + "run10", "cd ~//run10"),
         (p + "r1", "in " + p[:-1] + "//r1/a"),
+        # ... after the part that is looked for, too: the last is too short
+        (p + "fwd1/x", "in " + p + "fwd1//./x now"),
+        (p + "fwd2/'x", "in " + p + "fwd2/'x now"),
         # a quote inside the path
         (h + "qh1", "cd \\\"$HOME\\\"/qh1 && ls"),
         (h + "qh2", "cd \"${HOME}\"/qh2 && ls".replace('"', '\\"')),
