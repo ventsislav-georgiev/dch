@@ -463,6 +463,10 @@ sys.exit(0 if min(m) - min(c) < 0.08 else 1)
 xsrc=$(cd "$(dirname "$0")/.." && pwd)
 xcc=$(sed -n 's/^CC = //p' Makefile 2>/dev/null)
 xcc=${xcc:-cc}
+if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
+	# by far the longest: started late, the whole pool waits on it (#941)
+	pyrun "--view-agent switches the view via /tasks, gated, Esc only where safe (#713)" view_agent_test.py
+fi
 pyrun "the --xray view: twin names in one project, ended twins, a renamed live session (#493)" xray_view_dup_test.py
 pyrun "the --xray view: narrow Reply rows over CJK, marks and emoji (#483, #488, #494, #496)" xray_view_narrow_test.py
 pyrun "the --xray view: narrow Reply rows over keycaps and flags (#495)" xray_view_narrow_keys_test.py
@@ -627,7 +631,6 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
     pyrun "new sessions: statusline links, no OSC 8 into pipes (#122)" hyperlink_env_test.py
     pyrun "--say messages Claude sessions (busy too), gated" say_test.py
     pyrun "--say types into Codex: Enter idle, Tab busy, never a dialog (#658)" say_codex_test.py
-    pyrun "--view-agent switches the view via /tasks, gated, Esc only where safe (#713)" view_agent_test.py
     pyrun "--stop / --include-agents pause, /quit and resume a Codex (#659)" stop_codex_test.py
     pyrun "--say/--stop/--include-agents: the agent nearest the program (#680)" agent_front_test.py
     pyrun "--run into a Claude session goes through the gate (#112)" run_agent_test.py
