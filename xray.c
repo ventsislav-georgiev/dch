@@ -2297,8 +2297,7 @@ j_field(const struct json_parser *p, int obj, const char *key)
 		if ((size_t)(t->end - t->start) == kl &&
 		    !memcmp(p->text + t->start, key, kl))
 			found = i + 1;
-		else if (memchr(p->text + t->start, '\\',
-		                (size_t)(t->end - t->start)))
+		else if (t->esc)
 		{
 			char *d = j_str(p, i, &n);
 

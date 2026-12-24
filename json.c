@@ -65,8 +65,11 @@ static void json_free(struct json_parser *p) {
 }
 
 static void json_space(struct json_parser *p) {
-  while (p->pos < p->len && strchr(" \t\r\n", p->text[p->pos]))
-    p->pos++;
+  for (; p->pos < p->len; p->pos++) {
+    char c = p->text[p->pos];
+    if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+      break;
+  }
 }
 
 static int json_new(struct json_parser *p, enum json_kind kind, int start,
@@ -81,7 +84,8 @@ static int json_new(struct json_parser *p, enum json_kind kind, int start,
     p->cap = p->cap ? p->cap * 2 : 64;
   }
   n = p->ntok++;
-  p->tok[n].kind = kind;
+  p->tok[n].kind = (unsigned char)kind;
+  p->tok[n].esc = 0;
   p->tok[n].start = start;
   p->tok[n].end = -1;
   p->tok[n].parent = parent;
@@ -121,6 +125,7 @@ static int json_parse_string(struct json_parser *p, int parent) {
     if (c < 0x20)
       return -1;
     if (c == '\\') {
+      p->tok[token].esc = 1;
       if (p->pos >= p->len)
         return -1;
       c = (unsigned char)p->text[p->pos++];
