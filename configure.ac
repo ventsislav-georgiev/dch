@@ -89,11 +89,9 @@ fi
 AC_CHECK_LIB(util, openpty)
 AC_CHECK_LIB(socket, socket)
 # glibc before 2.34 keeps shm_open in librt and pthread_kill (libghostty-vt
-# calls it) in libpthread; the Linux release binaries build on glibc 2.28.
+# calls it, dch.c makes a thread) in libpthread; the Linux release binaries build on glibc 2.28.
 AC_SEARCH_LIBS(shm_open, rt)
-if test "x$with_libghostty" != xno; then
-	AC_SEARCH_LIBS(pthread_kill, pthread)
-fi
+AC_SEARCH_LIBS(pthread_kill, pthread)
 
 # Checks for header files.
 AC_CHECK_HEADERS(fcntl.h sys/select.h sys/socket.h sys/time.h)

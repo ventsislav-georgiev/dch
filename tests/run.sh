@@ -542,6 +542,7 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
     pyrun "--ls-json agent: claude, codex or null, typed or the program (#677)" ls_json_agent_test.py
     pyrun "state of a Claude: idle through redraws, record and screen, state_source (#806)" agent_state_test.py
     pyrun "state of a Codex: its rollout's last turn event, state_source codex (#807)" codex_state_test.py
+    pyrun "--path-use: which sessions still use a folder, read only (#944)" path_use_test.py
     pyrun "state from the program's own report (OSC 7501): order, stale records, attach and detach (#939)" program_state_test.py
     pyrun "a stopped master with a full backlog hangs no verb (#265)" stuck_master_test.py
     pyrun "a block: its state is the last --report, its marker outlives restart, respawn, revive (#927)" block_state_test.py
