@@ -29277,13 +29277,13 @@ ls_rows(const struct slist *sl, const struct crec_rows *cr, long (*sz)[4],
 #define PATH_USE_MS 60000
 #define PATH_USE_GRACE 150	/* ms past the limit, of the 500 allowed */
 
-enum { PU_CWD, PU_SHELL, PU_PROCESS, PU_MENTIONED };
+enum { PU_CWD, PU_SHELL, PU_PROCESS, PU_NAMED, PU_LISTED };
 
 struct pu_ent
 {
 	int f, s, how, live;	/* folder; session: pu_s's index */
 	char agent[64];
-	long last;		/* PU_MENTIONED: -1 its line has no timestamp */
+	long last;		/* PU_NAMED, PU_LISTED: -1 its line has no time */
 };
 
 /* A conversation: a Claude's (home its config dir) or a Codex's */
@@ -29340,7 +29340,8 @@ pu_inc(uint64_t f)
 	pthread_mutex_unlock(&pu.mu);
 }
 
-/* A trace, once per folder, session and how; a mention's is kept up to date */
+/* A trace, once per folder, session and how; a transcript's is kept up to
+** date, and a "named" one takes the place of the "listed" one, for good */
 static void
 pu_put(int f, int s, int how, const char *agent, long last)
 {
@@ -29349,9 +29350,10 @@ pu_put(int f, int s, int how, const char *agent, long last)
 
 	pthread_mutex_lock(&pu.mu);
 	for (i = 0; i < pu.ne && (pu.e[i].f != f || pu.e[i].s != s ||
-	     pu.e[i].how != how); i++)
+	     (pu.e[i].how != how && (pu.e[i].how < PU_NAMED ||
+	     how < PU_NAMED))); i++)
 		;
-	if (i < pu.ne && how != PU_MENTIONED)
+	if (i < pu.ne && (how < PU_NAMED || how > pu.e[i].how))
 		goto out;
 	if (i == pu.ne)
 	{
@@ -29902,9 +29904,9 @@ pu_tr_cmp(const void *a, const void *b)
 }
 
 /* The folders transcript v is to be read for: at[f] the time of the newest
-** line known to name f. old: skip those made after it was last written (an
-** ended session's; a live one may be about to use what it named before it was
-** made). */
+** line known to name f (not one that only lists it: older text may name it).
+** old: skip those made after it was last written (an ended session's; a live
+** one may be about to use what it named before it was made). */
 static uint64_t
 pu_want(const struct pu_tr *v, const long *at, int old)
 {
@@ -29918,22 +29920,22 @@ pu_want(const struct pu_tr *v, const long *at, int old)
 	return w;
 }
 
-/* Session s's transcripts, newest first: which folders they name. The
-** newest line wins; one with no timestamp counts as old as its file's last
-** write. s pu.ns: the rollouts no session is known for; one that names a
-** folder leaves its answer incomplete. */
+/* Session s's transcripts, newest first: which folders they name or list. The
+** newest line of each way wins; one with no timestamp counts as old as its
+** file's last write. s pu.ns: the rollouts no session is known for; one that
+** holds a folder leaves its answer incomplete. */
 static void
 pu_read(int s)
 {
 	struct pu_trs t = {0};
-	struct pu_hit hit[PU_MAX];
-	uint64_t want, late = 0, got;
-	long at[PU_MAX];
-	int k, f, fd, rc, n, na = 1, old = s < pu.ns && !pu.s[s].live;
+	struct pu_found hit;
+	uint64_t want, late = 0;
+	long at[2][PU_MAX];	/* of the newest line naming, listing it */
+	int k, f, w, fd, rc, n, na = 1, old = s < pu.ns && !pu.s[s].live;
 	struct stat st;
 
 	for (f = 0; f < PU_MAX; f++)
-		at[f] = -1;
+		at[0][f] = at[1][f] = -1;
 	/* a session that ended before a folder was made cannot name it */
 	for (f = 0; s < pu.ns && f < pu.nd; f++)
 		if (pu.s[s].ended && pu.d[f].born >= 0 &&
@@ -29960,7 +29962,7 @@ pu_read(int s)
 
 		/* the disk brings the next files while this one is searched */
 		for (na = na > k ? na : k + 1; na < t.n && na <= k + 8; na++)
-			if (pu_want(&t.v[na], at, old) &&
+			if (pu_want(&t.v[na], at[0], old) &&
 			    (fd = open(t.v[na].path, O_RDONLY | O_CLOEXEC |
 			               O_NONBLOCK)) >= 0)
 			{
@@ -29968,14 +29970,13 @@ pu_read(int s)
 					pu_ahead(fd, (uint64_t)st.st_size, t.v[na].zst);
 				close(fd);
 			}
-		want = pu_want(v, at, old);
-		got = 0;
+		want = pu_want(v, at[0], old);
+		hit.named = hit.listed = 0;
 		rc = 0;
 		fd = want ? open(v->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
 		if (fd >= 0 && fstat(fd, &st) == 0)
-			rc = v->zst ? pu_zst(pu.m, fd, want, &got, hit)
-			     : pu_file(pu.m, fd, (uint64_t)st.st_size, want, &got,
-			               hit);
+			rc = v->zst ? pu_zst(pu.m, fd, want, &hit)
+			     : pu_file(pu.m, fd, (uint64_t)st.st_size, want, &hit);
 		else if (want)
 			rc = -1;
 		if (fd >= 0)
@@ -29983,18 +29984,22 @@ pu_read(int s)
 		/* a compressed one is read forward: a cut one's newest line, too,
 		** is not known */
 		if (rc < 0)
-			pu_inc(v->zst ? want : want & ~got);
-		for (f = 0; f < pu.nd; f++)
-			if (got >> f & 1)
+			pu_inc(v->zst ? want : want & ~hit.named);
+		for (w = 0; w < 2; w++)		/* named, listed */
+			for (f = 0; f < pu.nd; f++)
 			{
-				long ts = hit[f].ts[0] ? iso_epoch(hit[f].ts) : -1,
-				     by = ts < 0 ? (long)v->mt : ts;
+				const char *when = (w ? hit.l : hit.n)[f].ts;
+				long ts, by;
 
-				if (by <= at[f])
+				if (!((w ? hit.listed : hit.named) >> f & 1))
 					continue;
-				at[f] = by;
+				ts = when[0] ? iso_epoch(when) : -1;
+				by = ts < 0 ? (long)v->mt : ts;
+				if (by <= at[w][f])
+					continue;
+				at[w][f] = by;
 				if (s < pu.ns)
-					pu_put(f, s, PU_MENTIONED, v->agent, ts);
+					pu_put(f, s, w ? PU_LISTED : PU_NAMED, v->agent, ts);
 				else
 					pu_inc(1ull << f);
 			}
@@ -30259,21 +30264,24 @@ static void
 pu_print(int cut)
 {
 	static const char *const how[] = { "cwd", "shell", "process",
-	                                   "mentioned" };
-	int f, k, n, live;
+	                                   "named", "listed" };
+	int f, k, n, live, seen;
 
 	putchar('[');
 	for (f = 0; f < pu.nd; f++)
 	{
 		int part = cut || (pu.inc >> f & 1);
 
-		for (k = n = live = 0; k < pu.ne; k++)
-			if (pu.e[k].f == f)
+		/* one that only lists it does not use it */
+		for (k = n = live = seen = 0; k < pu.ne; k++)
+			if (pu.e[k].f == f && pu.e[k].how == PU_LISTED)
+				seen = 1;
+			else if (pu.e[k].f == f)
 				n++, live |= pu.e[k].live;
 		printf("%s{\"path\":", f ? "," : "");
 		put_json_str(pu.d[f].arg);
 		printf(",\"use\":\"%s\",\"by\":[", live ? "live" : n ? "revivable"
-		       : part ? "unknown" : "none_seen");
+		       : part ? "unknown" : seen ? "listed" : "none_seen");
 		for (k = n = 0; k < pu.ne; k++)
 		{
 			const struct pu_ent *e = &pu.e[k];
@@ -30288,7 +30296,7 @@ pu_print(int cut)
 			       : "revivable", how[e->how]);
 			if (e->agent[0])
 				fputs(",\"agent\":", stdout), put_json_str(e->agent);
-			if (e->how == PU_MENTIONED && e->last >= 0)
+			if (e->how >= PU_NAMED && e->last >= 0)
 				printf(",\"last\":%ld", e->last);
 			putchar('}');
 		}

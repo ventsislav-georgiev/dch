@@ -3,11 +3,14 @@
 ** found must stand in s with every "//" and "/./" made one "/" and the quotes
 ** beside a '/' dropped; one alone between spaces in s, or in s with only the
 ** slashes made one, must be found; and cutting the text in two at any place
-** must change nothing. */
+** must change nothing. Then the text goes into a line of a file (#945):
+** pu_file must say of each folder pu_match finds there that it is named or
+** listed, of no other, and "named" when the line is no tool's output. */
 #include "pathuse.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n);
 
@@ -68,7 +71,10 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 	size_t off[PU_MAX], k, el = 0, sl = 0, cut;
 	char alone[32];
 	uint64_t got;
-	int longrun;
+	int longrun, out;
+	static struct pu_found r;
+	static FILE *t;
+	static char w[5400];
 
 	if (!p && (!(p = pu_new()) || pu_add(p, 0, dir[0]) ||
 	           pu_add(p, 1, dir[1]) || pu_add(p, 2, dir[2])))
@@ -85,7 +91,7 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 	/* a run is read for 256 bytes, no more */
 	longrun = one(s, tight, 0) > 20;
 	(void)one(s, loose, 1);
-	got = pu_match(p, e, el, 0, el, 7, off);
+	got = pu_match(p, e, el, 0, el, 7, off, NULL, NULL);
 	for (k = 0; k < 3; k++)
 	{
 		snprintf(alone, sizeof alone, " %s ", dir[k]);
@@ -94,8 +100,20 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 			abort();
 	}
 	cut = n && el ? d[0] * el / 256 : 0;
-	if ((pu_match(p, e, el, 0, cut, 7, off) |
-	     pu_match(p, e, el, cut, el, 7, off)) != got)
+	if ((pu_match(p, e, el, 0, cut, 7, off, NULL, NULL) |
+	     pu_match(p, e, el, cut, el, 7, off, NULL, NULL)) != got)
+		abort();
+	out = n && (d[0] & 1);
+	el = (size_t)snprintf(w, sizeof w - PU_PAD, "{\"type\":\"%s\",\"message\":{"
+	                      "\"content\":[{\"type\":\"tool_result\",\"content\":"
+	                      "\"%s\"}]}}\n", out ? "user" : "users", e);
+	memset(w + el, 0, PU_PAD);
+	if ((!t && !(t = tmpfile())) || ftruncate(fileno(t), 0) ||
+	    pwrite(fileno(t), w, el, 0) != (ssize_t)el)
+		abort();
+	got = pu_match(p, w, el, 0, el, 7, off, NULL, NULL);
+	if (pu_file(p, fileno(t), el, 7, &r) || (r.named | r.listed) != got ||
+	    (!out && r.listed))
 		abort();
 	return 0;
 }

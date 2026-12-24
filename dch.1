@@ -400,8 +400,9 @@ file and starts no process. Prints one JSON array in the order given, each
 .I use
 is live, revivable (only an ended session that
 .B \-\-revive
-could still start again uses it), none_seen, or unknown (no trace found, but
-something could not be read).
+could still start again uses it), unknown (no such trace, but something could
+not be read), listed (sessions were only shown it, by a tool's output or the
+like), or none_seen.
 .I complete
 is false when something could not be read or the time ran out
 .RB ( \-\-timeout ,
@@ -416,12 +417,18 @@ the conversation's
 .I session
 (live or revivable),
 .I how
-(cwd, shell, process, or mentioned: a transcript of its Claude or Codex or of
-one of their subagents names the folder or a path in it), the subagent's id as
+(cwd, shell, process, named or listed), the subagent's id as
 .IR agent ,
-and for mentioned the time of the newest such line as
+and for named and listed the time of the newest such line as
 .I last
 (epoch seconds; left out when the line has none).
+Named: a transcript of its Claude or Codex or of one of their subagents holds
+the folder or a path in it in what somebody did or said: a tool call's input,
+a prompt, the person's or the agent's text, a line's own folder; also in
+anything dch does not know. Listed: it holds it only in other text, such as a
+tool's output; such a session does not make the folder live or revivable. A
+folder an agent saw only in output and then used through a variable, a
+relative path or a pipe is listed.
 For an ended session, a transcript last written more than 60 s before the
 folder was made is not read; a live session's always are.
 Not seen: text held only in memory, a path built from parts, with .. in it,

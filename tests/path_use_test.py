@@ -9,7 +9,8 @@ with no timestamp; subagents with no meta file or ended long ago; each how
 (cwd, process, shell with its subagent, mentioned) of a live session, two of
 one session; ended sessions --revive would start or refuse; a Codex's
 rollouts, plain, compressed, and those of the threads it started; what
-cannot be read is unknown, never none_seen; the time limit, signals, a closed
+cannot be read is unknown, never none_seen; what an agent or a person named
+apart from what only a tool's output listed (#945); the time limit, signals, a closed
 stdout, the one-at-a-time lock; nothing written; the usage errors; a folder
 newer than a transcript.
 
@@ -146,13 +147,16 @@ def hows(x):
 
 
 def zst(data):
-    """A zstd frame of raw blocks (RFC 8878), window 8 MB"""
+    """A zstd frame of raw blocks (RFC 8878), window 8 MB; one of the same byte
+    all over is written as that byte"""
     out, k = b"\x28\xb5\x2f\xfd\x00\x68", 0
     while True:
         b = data[k:k + 65536]
         k += 65536
         last = k >= len(data)
-        out += (len(b) << 3 | last).to_bytes(3, "little") + b
+        rle = len(b) > 1 and b == b[:1] * len(b)
+        out += (len(b) << 3 | rle << 1 | last).to_bytes(3, "little") + (
+            b[:1] if rle else b)
         if last:
             return out
 
@@ -292,7 +296,7 @@ def matching():
     res = use(*fs[:64]) + use(*fs[64:])
     for (f, x), a in zip(yes, res):
         check("names %s: %s" % (f, x), hows(a) == [
-            ("match", "revivable", "mentioned")] and a["complete"] and
+            ("match", "revivable", "named")] and a["complete"] and
             a["use"] == "revivable" and a["by"][0].get("last") == now - 50 and
             a["by"][0].get("id") == sid, a)
     for (f, x), a in zip(no, res[len(yes):]):
@@ -371,7 +375,7 @@ def newest():
     r = use(a, b, c, d, e, W + "/lf")
     check("last: the newest line over all files, its subagent",
           [(x["how"], x.get("agent"), x.get("last")) for x in r[0]["by"]] ==
-          [("mentioned", "aNOMETA", now - 500)], r[0])
+          [("named", "aNOMETA", now - 500)], r[0])
     check("last: the main transcript's is newer than an old subagent's",
           [(x.get("agent"), x.get("last")) for x in r[1]["by"]] ==
           [(None, now - 700)], r[1])
@@ -399,6 +403,325 @@ def newest():
     gone(rec, os.path.join(PROJ, sid + ".jsonl"), os.path.join(PROJ, sid))
 
 
+def js(typ, t=None, **kw):
+    """A line as Claude and Codex write it"""
+    d = dict({"type": typ}, **kw)
+    if t:
+        d["timestamp"] = iso(t)
+    return json.dumps(d, separators=(",", ":"), ensure_ascii=False) + "\n"
+
+
+def result(text, t=None, **kw):
+    """A user line with a tool's output"""
+    return js("user", t, message={"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": text}]},
+        **kw)
+
+
+def said_by(role, t=None, **block):
+    return js(role, t, message={"role": role, "content": [block]})
+
+
+def att(t=None, **a):
+    return js("attachment", t, attachment=a, cwd=OK)
+
+
+def cx(typ, t=None, **payload):
+    return js(typ, t, payload=payload)
+
+
+def item(t=None, **i):
+    return cx("event_msg", t, type="item_completed", item=i)
+
+
+def ways(what, cases, put):
+    """cases: (what holds it, "named" or "listed", its text by the folder);
+    each a folder of its own, all in one session, put(text) its transcript"""
+    fs = [W + "/way%s%d" % (what, k) for k in range(len(cases))]
+    now = int(time.time())
+    rec = put("".join(c[2](f, now - 1000 + k)
+                      for k, (f, c) in enumerate(zip(fs, cases))))
+    for k, (f, c, a) in enumerate(zip(fs, cases, use(*fs))):
+        how, last = c[1], c[3] if len(c) > 3 else now - 1000 + k
+        check("%s, %s: %s" % (what, c[0], how),
+              [(b["how"], b.get("last")) for b in a["by"]] == [(how, last)] and
+              a["use"] == ("revivable" if how == "named" else "listed") and
+              a["complete"], (last, a))
+    gone(*rec)
+
+
+def named():
+    """What an agent did or somebody said, apart from what a tool printed
+    (#945)"""
+    N, L, now = "named", "listed", int(time.time())
+    sid = new()
+
+    def claude(text):
+        return [plant("way", sid=sid), main_file(sid, text)]
+    sub = {"type": "tool_use", "id": "toolu_1", "name": "Agent"}
+    bak = {"backupFileName": None, "version": 1, "realParentDir": "/x"}
+    ways("Claude", [
+        ("a tool's output", L, lambda f, t: result("a\n" + f + "\n", t)),
+        ("... in blocks", L, lambda f, t: result(
+            [{"type": "text", "text": "x"}, {"type": "text", "text": f}], t)),
+        ("... its copy", L, lambda f, t: result(
+            "x", t, toolUseResult={"stdout": f, "stderr": ""})),
+        ("... its copy as one string", L, lambda f, t: result(
+            "x", t, toolUseResult="Error: in " + f)),
+        ("the cwd of a line with output", N, lambda f, t: result(
+            "x", t, cwd=f)),
+        ("output and cwd", N, lambda f, t: result(f, t, cwd=f + "/in")),
+        ("a call's input", N, lambda f, t: said_by(
+            "assistant", t, type="tool_use", id="t", name="Bash",
+            input={"command": "ls " + f})),
+        ("... deep in it, a key", N, lambda f, t: said_by(
+            "assistant", t, type="tool_use", id="t", name="New",
+            input={"a": [{f: 1}]})),
+        ("a prompt to a subagent", N, lambda f, t: said_by(
+            "assistant", t, input={"prompt": "work in " + f}, **sub)),
+        ("the agent's text", N, lambda f, t: said_by(
+            "assistant", t, type="text", text="in " + f)),
+        ("its thinking", N, lambda f, t: said_by(
+            "assistant", t, type="thinking", thinking="in " + f)),
+        ("the person's text", N, lambda f, t: js(
+            "user", t, message={"role": "user", "content": "in " + f})),
+        ("... in a block beside output", N, lambda f, t: js(
+            "user", t, message={"role": "user", "content": [
+                {"type": "tool_result", "content": f},
+                {"type": "text", "text": "in " + f}]})),
+        ("output, after a text block", L, lambda f, t: js(
+            "user", t, message={"role": "user", "content": [
+                {"type": "text", "text": "x"},
+                {"type": "tool_result", "content": f}]})),
+        ("a toolUseResult without a result", N, lambda f, t: js(
+            "user", t, message={"role": "user", "content": [
+                {"type": "text", "text": "x"}]}, toolUseResult=f)),
+        ("an answer in the copy", N, lambda f, t: result(
+            "x", t, toolUseResult={"questions": [], "answers": {"q?": f}})),
+        ("a note to an answer", N, lambda f, t: result(
+            "x", t, toolUseResult={"annotations": {"q?": {"notes": f}}})),
+        ("an approved plan", N, lambda f, t: result(
+            "x", t, toolUseResult={"plan": "in " + f})),
+        ("an answer in the output", N, lambda f, t: result(
+            'Your questions have been answered: "q?"="%s"' % f, t)),
+        ("... in older words", N, lambda f, t: result(
+            'User has answered your questions: "q?"="%s"' % f, t)),
+        ("... in a block", N, lambda f, t: result([
+            {"type": "text", "text": "Your questions have been answered: " +
+             f}], t)),
+        ("why a call was refused", N, lambda f, t: result(
+            "The user doesn't want to proceed with this tool use. the user "
+            "said:\nuse " + f, t)),
+        ("... its copy", N, lambda f, t: result(
+            "x", t, toolUseResult="Error: The user doesn't want to proceed. "
+            "the user said:\nuse " + f)),
+        ("a plan as approved", N, lambda f, t: result(
+            "User has approved your plan. ## Approved Plan:\n" + f, t)),
+        ("a prompt in the queue", N, lambda f, t: js(
+            "queue-operation", t, operation="enqueue", content="in " + f)),
+        ("a queued prompt taken", N, lambda f, t: att(
+            t, type="queued_command", prompt="in " + f)),
+        ("a file the person gave", N, lambda f, t: att(
+            t, type="file", filename=f + "/a", content={"file": {}})),
+        ("... its text", L, lambda f, t: att(
+            t, type="file", filename="/a", content={"file": {"content": f}})),
+        ("a file that changed", N, lambda f, t: att(
+            t, type="edited_text_file", filename=f + "/a", snippet="x")),
+        ("... its text", L, lambda f, t: att(
+            t, type="edited_text_file", filename="/a", snippet=f)),
+        ("the cwd of an attachment's line", N, lambda f, t: js(
+            "attachment", t, cwd=f, attachment={"type": "hook_success",
+                                                "stdout": f})),
+        ("a call as the model wrote it", N, lambda f, t: att(
+            t, type="deferred_tools_record", entries=[],
+            toolInputCopies=[{"id": "t", "copy": "cd " + f}])),
+        ("the session's folders", N, lambda f, t: att(
+            t, type="environment",
+            snapshot={"additionalWorkingDirectories": [f]}))] + [
+        ("attachment " + k, L, lambda f, t, k=k: att(t, type=k, x=[{"y": f}]))
+        for k in ("hook_success", "hook_additional_context", "hook_cancelled",
+                  "hook_non_blocking_error", "async_hook_response",
+                  "instructions", "nested_memory", "auto_mode_rules",
+                  "invoked_skills", "skill_listing", "agent_listing_delta",
+                  "deferred_tools_delta", "mcp_instructions_delta")] + [
+        ("an unknown attachment", N, lambda f, t: att(t, type="new", x=f)),
+        ("a request's copy", L, lambda f, t: js(
+            "api-request-blob", message={"role": "assistant", "content": [
+                {"type": "tool_use", "input": {"command": f}}]}), None),
+        ("a call that started", N, lambda f, t: js(
+            "call-started", t, name="Bash", input={"command": f})),
+        ("a file tracked", N, lambda f, t: js(
+            "file-history-delta", t, trackingPath=f + "/a", backup=bak)),
+        ("a file in a snapshot, its backup's time", N, lambda f, t: js(
+            "file-history-snapshot", snapshot={
+                "timestamp": iso(now), "trackedFileBackups": {
+                    "/x/y": dict(bak, backupTime=iso(now)),
+                    f + "/a": dict(bak, backupTime=iso(t))}})),
+        ("... by its real folder", N, lambda f, t: js(
+            "file-history-snapshot", snapshot={"trackedFileBackups": {
+                "a": dict(bak, realParentDir=f, backupTime=iso(t))}})),
+        ("... with no time", N, lambda f, t: js(
+            "file-history-snapshot", snapshot={"trackedFileBackups": {
+                f + "/a": bak}}), None),
+        ("... two files, the newer one's", N, lambda f, t: js(
+            "file-history-snapshot", snapshot={"trackedFileBackups": {
+                f + "/b": dict(bak, backupTime=iso(t - 500)),
+                f + "/a": dict(bak, backupTime=iso(t)),
+                f + "/c": dict(bak, backupTime=iso(t - 600))}})),
+        ("a line of an unknown type", N, lambda f, t: js(
+            "news", t, message={"content": [{"type": "tool_result",
+                                             "content": f}]})),
+        ("an unknown block", N, lambda f, t: said_by(
+            "user", t, type="new_result", content=f)),
+    ], claude)
+    deep = '{"type":"user","message":{"content":[{"type":"tool_result",' \
+           '"content":"%s"}]},%s"timestamp":"%s"}\n'
+    ways("odd", [
+        ("a line with two types", N, lambda f, t: deep % (
+            f, '"type":"user",', iso(t))),
+        ("output of 3 MB", L, lambda f, t: result("y" * (3 << 20) + " " + f, t,
+                                                  z="z" * BLOCK)),
+        ("a line over the tokenizer's limits", N, lambda f, t: result(
+            f + " " + "y" * (17 << 20), t)),
+        ("one nested too deep", N, lambda f, t: deep % (
+            f, '"z":' + "[" * 1100 + "]" * 1100 + ",", iso(t))),
+        ("one that is no JSON", N, lambda f, t: deep % (f, "z,", iso(t))),
+        ("one with a NUL after it", N, lambda f, t: result(
+            f, t)[:-1] + "\0x\n"),
+        ("output, a line on", L, lambda f, t: result(f, t)),
+        ("a cut line", N, lambda f, t: result(f, t)[:-40], None),
+    ], claude)
+
+    # one session, several lines and files
+    a, b, c, d, e = (W + "/nm" + x for x in "abcde")
+    ago = said_by("assistant", now - 700, type="text", text=" ".join((a, b, e)))
+    main_file(sid, ago + result(a, now - 600) + result(d, now - 500) +
+              js("file-history-snapshot", snapshot={"trackedFileBackups": {
+                  b: dict(bak, backupTime=iso(now - 900)),
+                  e: dict(bak, backupTime=iso(now - 650))}}) +
+              result(d + " " + c, now - 400) + result(c, now - 300), now - 300)
+    sub_file(sid, "agent-aP.jsonl", js(
+        "user", now - 5000, isSidechain=True, agentId="aP",
+        message={"role": "user", "content": "work in " + c}), now - 4000)
+    sub_file(sid, "agent-aQ.jsonl", result(d, now - 200), now - 100)
+    rec = plant("way", sid=sid)
+    r = use(a, b, c, d, e)
+    got = [[(x["how"], x.get("agent"), x.get("last")) for x in y["by"]]
+           for y in r]
+    check("listed after it was named: named, at that time", got[0] ==
+          [(N, None, now - 700)] and r[0]["use"] == "revivable", r[0])
+    check("a snapshot older than the name: the name's time", got[1] ==
+          [(N, None, now - 700)], r[1])
+    check("a snapshot newer than the name: its time", got[4] ==
+          [(N, None, now - 650)], r[4])
+    check("listed in the main one, named in an older subagent's prompt",
+          got[2] == [(N, "aP", now - 5000)], r[2])
+    check("only listed: the newest line's file and time", got[3] ==
+          [(L, "aQ", now - 200)] and r[3]["use"] == L and r[3]["complete"],
+          r[3])
+    s2 = new()
+    main_file(s2, said_by("user", now - 9000, type="text", text=d))
+    rec2 = plant("way2", sid=s2)
+    r = use(d)[0]
+    check("listed by one session, named by another: both, each its time",
+          sorted((x["name"], x["how"], x.get("last")) for x in r["by"]) ==
+          [("way", L, now - 200), ("way2", N, now - 9000)] and
+          r["use"] == "revivable", r)
+    gone(rec, rec2, os.path.join(PROJ, sid), os.path.join(PROJ, sid + ".jsonl"),
+         os.path.join(PROJ, s2 + ".jsonl"))
+
+    tid = new()
+    call = {"type": "CommandExecution", "command": ["sh", "-c", "x"],
+            "cwd": "/x", "aggregated_output": "x"}
+    cases = [
+        ("a call", N, lambda f, t: cx(
+            "response_item", t, type="function_call", name="exec_command",
+            arguments=json.dumps({"cmd": "ls", "workdir": f}))),
+        ("its output", L, lambda f, t: cx(
+            "response_item", t, type="function_call_output",
+            output="Output:\n" + f)),
+        ("... in blocks", L, lambda f, t: cx(
+            "response_item", t, type="function_call_output",
+            output=[{"type": "input_text", "text": f}])),
+        ("an answer to a question", N, lambda f, t: cx(
+            "response_item", t, type="function_call_output",
+            output=json.dumps({"answers": {"q": {"answers": [f]}}},
+                              separators=(",", ":")))),
+        ("a patch", N, lambda f, t: cx(
+            "response_item", t, type="custom_tool_call", name="apply_patch",
+            input="*** Add File: " + f + "/a")),
+        ("a custom call's output", L, lambda f, t: cx(
+            "response_item", t, type="custom_tool_call_output", output=f)),
+        ("a message", N, lambda f, t: cx(
+            "response_item", t, type="message", role="user",
+            content=[{"type": "input_text", "text": "in " + f}])),
+        ("a turn's context", N, lambda f, t: cx("turn_context", t, cwd=f)),
+        ("the session's folder", N, lambda f, t: cx(
+            "session_meta", t, id=tid, cwd=f)),
+        ("a finished command", N, lambda f, t: item(t, **dict(
+            call, command=["ls", f]))),
+        ("... its folder, printed too", N, lambda f, t: item(t, **dict(
+            call, cwd=f, aggregated_output=f))),
+        ("... what it printed", L, lambda f, t: item(t, **dict(
+            call, aggregated_output=f))),
+        ("a changed file", N, lambda f, t: item(
+            t, type="FileChange", changes={f + "/a": {}}, stdout=f)),
+        ("... its stdout", L, lambda f, t: item(
+            t, type="FileChange", changes={}, stdout=f)),
+        ("... its stderr", L, lambda f, t: item(
+            t, type="FileChange", changes={}, stderr=f)),
+        ("an MCP call", N, lambda f, t: item(
+            t, type="McpToolCall", arguments={"a": f}, result=None)),
+        ("... its result", L, lambda f, t: item(
+            t, type="McpToolCall", result={"content": [{"text": f}]})),
+        ("... its error", L, lambda f, t: item(
+            t, type="McpToolCall", error={"message": f})),
+        ("an unknown item", N, lambda f, t: item(t, type="New", output=f)),
+        ("an unknown payload", N, lambda f, t: cx(
+            "response_item", t, type="new_output", output=f)),
+        ("output on a line of 3 MB", L, lambda f, t: cx(
+            "response_item", t, type="function_call_output",
+            output="y" * (3 << 20) + f.join("  "))),
+        ("output on one over the limits", N, lambda f, t: cx(
+            "response_item", None, type="function_call_output",
+            output="y" * (20 << 20) + f.join("  ") + "y" * (18 << 20)).replace(
+                "{", '{"timestamp":"%s",' % iso(t), 1)),
+        ("output on one just over them", N, lambda f, t: cx(
+            "response_item", t, type="function_call_output",
+            output=f + " " + "y" * (16 << 20))),
+        ("output, a line on", L, lambda f, t: cx(
+            "response_item", t, type="function_call_output", output=f)),
+    ]
+
+    def codex_file(z):
+        def put(text):
+            text = cx("session_meta", now - 9999, id=tid) + text
+            return [plant("wayx", codex=tid, argv=["codex"]), write(
+                os.path.join(DAY, "rollout-2026-11-10T10-00-00-%s.jsonl%s" %
+                             (tid, z)), zst(text.encode()) if z else text)]
+        return put
+    ways("Codex", cases, codex_file(""))
+    ways("Codex.zst", cases, codex_file(".zst"))
+    # read forward: the last line of each way, over several windows
+    pad = cx("event_msg", now, type="x", m="w" * 2000) * 1300
+
+    def out(f, t):
+        return cx("response_item", t, type="function_call_output", output=f)
+    gone_ = codex_file(".zst")(
+        out(a, now - 90) + cx("turn_context", now - 80, cwd=b) + pad +
+        out(a, now - 70) + out(a + " " + b, now - 60) + pad +
+        out(b, now - 50) + pad + out(c, now - 40)[:-1])
+    r = use(a, b, c)
+    check("a compressed one: the newest line that lists it",
+          [(x["how"], x.get("last")) for x in r[0]["by"]] ==
+          [(L, now - 60)] and r[0]["use"] == L, r[0])
+    check("... named before it was listed", [(x["how"], x.get("last"))
+          for x in r[1]["by"]] == [(N, now - 80)], r[1])
+    check("... on its last line, one with no newline", [(x["how"],
+          x.get("last")) for x in r[2]["by"]] == [(L, now - 40)], r[2])
+    gone(*gone_)
+
+
 def ended():
     here, lost = W + "/here", W + "/lost"
     os.mkdir(here)
@@ -420,9 +743,9 @@ def ended():
     check("one whose folder is gone is not revivable", r[2]["use"] ==
           "none_seen" and r[2]["complete"], r[2])
     check("two ended ones name it, one can come back", hows(r[3]) ==
-          [("rev1", "revivable", "mentioned")], r[3])
+          [("rev1", "revivable", "named")], r[3])
     check("named by the one that can", hows(r[4]) ==
-          [("rev1", "revivable", "mentioned")], r[4])
+          [("rev1", "revivable", "named")], r[4])
     check("named by the one that cannot", r[5]["use"] == "none_seen", r[5])
     check("nor one whose name only starts its folder's", r[8]["use"] ==
           "none_seen", r[8])
@@ -430,7 +753,7 @@ def ended():
           "none_seen", r[6])
     check("the folder above is: two entries of one session",
           [x for x in hows(r[7]) if x[0] == "rev1"] ==
-          [("rev1", "revivable", "cwd"), ("rev1", "revivable", "mentioned")],
+          [("rev1", "revivable", "cwd"), ("rev1", "revivable", "named")],
           r[7])
 
     # what cannot be read
@@ -486,12 +809,12 @@ def ended():
         os.utime(p, (now - 30, now - 30))
         r = use(young)[0]
         check("one written within the slack is read", hows(r) ==
-              [("rev1", "revivable", "mentioned")], r)
+              [("rev1", "revivable", "named")], r)
         os.utime(p, (now - 4000, now - 4000))
         os.rmdir(young)
         r = use(young)[0]
         check("a folder that is not there: no such skip", hows(r) ==
-              [("rev1", "revivable", "mentioned")], r)
+              [("rev1", "revivable", "named")], r)
     gone(p, os.path.join(PROJ, s2 + ".jsonl"), *recs)
 
     # one conversation id in two config homes: two texts
@@ -507,11 +830,11 @@ def ended():
             config_dir=h)))
     r = use(W + "/hb")[0]
     check("one id in two homes: both are read", hows(r) ==
-          [("hb", "revivable", "mentioned")] and r["complete"], r)
+          [("hb", "revivable", "named")] and r["complete"], r)
     main_file(s1, line(W + "/hx", now - 50))
     r = use(W + "/hx")[0]
     check("... one home by two names: read once", hows(r) ==
-          [("ha", "revivable", "mentioned")], r)
+          [("ha", "revivable", "named")], r)
     os.unlink(p2)
     r = use(W + "/hb")[0]
     check("... no transcript in the second: unknown", r["use"] == "unknown", r)
@@ -615,7 +938,7 @@ def live():
     only("now", "cwd", "process")   # its program's
     only("claude", "cwd")           # its Claude's own record
     only("proc", "process")
-    only("said", "mentioned")
+    only("said", "named")
     only("sh", "shell", "process")
     only("kid", "process")
     check("the shell's subagent", [b.get("agent") for b in r["sh"]["by"]
@@ -631,7 +954,7 @@ def live():
     os.mkdir(W + "/later2")
     r = use(W + "/later1", W + "/later2")
     check("a live session's text is older than the folder: still live",
-          [hows(x) for x in r] == [[("liv", "live", "mentioned")]] * 2, r)
+          [hows(x) for x in r] == [[("liv", "live", "named")]] * 2, r)
     gone(kid)
     os.utime(old)
 
@@ -639,8 +962,24 @@ def live():
     rec = plant("liv-old", sid=sid)
     r = use(f["said"])[0]
     check("an ended record of the live conversation adds no second",
-          hows(r) == [("liv", "live", "mentioned")], r)
+          hows(r) == [("liv", "live", "named")], r)
     gone(rec)
+
+    # a live session that only lists it, an ended one that names it (#945)
+    s2 = new()
+    p = main_file(sid, result(W + "/lst1 " + W + "/lst2", now - 9))
+    q = main_file(s2, line(W + "/lst1", now - 5000))
+    rec = plant("lst", sid=s2)
+    r = use(W + "/lst1", W + "/lst2")
+    check("listed by a live one, named by an ended one: revivable",
+          hows(r[0]) == [("liv", "live", "listed"),
+                         ("lst", "revivable", "named")] and
+          r[0]["use"] == "revivable" and r[0]["complete"], r[0])
+    check("only listed by a live one: listed", hows(r[1]) ==
+          [("liv", "live", "listed")] and r[1]["use"] == "listed" and
+          r[1]["complete"], r[1])
+    gone(q, rec)
+    main_file(sid, line(f["said"], now - 3))
 
     # the agent its record names, one that quit back to the shell: read when
     # it is there
@@ -656,7 +995,7 @@ def live():
     q = main_file(old, line(W + "/old", now - 9))
     r = use(W + "/old")[0]
     check("... with one: read, the session is live", hows(r) ==
-          [("liv", "live", "mentioned")], r)
+          [("liv", "live", "named")], r)
     gone(q)
     write(p, was)
 
@@ -748,6 +1087,21 @@ def codex():
                  not x["complete"])]
         check("names across the end of what is %s of a compressed one" % what,
               not lost, (len(lost), lost[:2]))
+    # a line longer than the widest window: the same at that one's ends
+    fs = [W + "/zwide%02d" % k for k in range(20)]
+    ov = 12 * len(os.path.realpath(fs[0])) + 1024
+    ends = [16 * (BLOCK + 2 * ov) - x for x in (0, ov)]
+    for k, f in enumerate(fs):
+        long = '{"timestamp":"%s","m":"' % iso(now - 100 - k)
+        long = long.ljust(ends[k // 10] - 2 * (k % 10) + 1 - len(f)
+                          + len("/zwide00") + 1) + f + " "
+        write(os.path.join(DAY, "rollout-2026-11-10T10-00-00-%s_%s.jsonl.zst" %
+                           (tid, new())),
+              zst((long.ljust(18 * BLOCK) + '"}\n').encode()))
+    lost = [x for k, x in enumerate(use(*fs)) if not x["complete"] or
+            [b.get("last") for b in x["by"]] != [now - 100 - k]]
+    check("names across the ends of the widest window", not lost,
+          (len(lost), lost[:2]))
     check("a thread it started, and one that one started",
           [(x.get("agent"), x.get("last")) for y in r[2:4] for x in y["by"]] ==
           [(kid, now - 40), (kid2, now - 30)], r[2:4])
@@ -858,7 +1212,7 @@ def codex():
     until(lambda: os.path.isdir(CODEX + "/shell_snapshots") and
           os.listdir(CODEX + "/shell_snapshots"))
     r = use(a)[0]
-    check("a live Codex", hows(r) == [("cxl", "live", "mentioned")] and
+    check("a live Codex", hows(r) == [("cxl", "live", "named")] and
           r["by"][0].get("id") == tid and r["complete"], r)
     shutil.rmtree(CODEX + "/shell_snapshots")
     r = use(b)[0]
@@ -876,17 +1230,21 @@ def stops():
     with open(p, "rb+") as f:
         f.truncate(3 << 40)
         f.seek(0, 2)
-        f.write(("\n" + line(W + "/s1", now)).encode())
+        f.write(("\n" + line(W + "/s1", now) +
+                 result(W + "/s3", now)).encode())
     rec = plant("huge", sid=sid)
     t = time.time()
-    r = use(W + "/s1", W + "/s2", ms=700)
+    r = use(W + "/s1", W + "/s2", W + "/s3", ms=700)
     t = time.time() - t
     check("the limit inside a file: held (%.2f s)" % t,
           0.65 < t < 0.7 + SLACK)
     check("... what is known said, the rest unknown",
-          hows(r[0]) == [("huge", "revivable", "mentioned")] and
+          hows(r[0]) == [("huge", "revivable", "named")] and
           r[1]["use"] == "unknown" and
           not r[0]["complete"] and not r[1]["complete"], r)
+    check("... only listed so far: unknown, too",
+          hows(r[2]) == [("huge", "revivable", "listed")] and
+          r[2]["use"] == "unknown" and not r[2]["complete"], r)
 
     def begin(**kw):
         q = subprocess.Popen([DCH, "--path-use", "--json", W + "/s2"], env=ENV,
@@ -949,7 +1307,7 @@ def usage():
 
 
 try:
-    for part in (usage, matching, newest, ended, live, codex, stops):
+    for part in (usage, matching, newest, named, ended, live, codex, stops):
         print("-- " + part.__name__)
         part()
 finally:

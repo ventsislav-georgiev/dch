@@ -21,6 +21,9 @@ dch --read  <name> --cursor                     # + "cursor row col visible wrap
 dch --wait  <name> --match <str> [--timeout ms] # block until screen shows <str>
 dch --ls-json                                   # sessions as JSON (incl. version)
 dch --path-use --json [--timeout ms] <folder>... # which sessions still use a folder (read only)
+                                                # "use": live, revivable, unknown, listed (only
+                                                # in tool output), none_seen; by[].how "named":
+                                                # an agent or a person named it, else "listed"
 dch --perf-log [--json]                         # slow operations (> 20 ms), newest first
 dch --restart <name>|--all [-f]                 # re-exec the master onto this
                                                 # dch binary; session keeps running
