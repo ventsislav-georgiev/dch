@@ -2967,6 +2967,9 @@ rm_keep(void *ctx, const struct xr_span *sp)
 	struct keep *k = ctx;
 	int name = sp->rule == 'N' || sp->rule == 'B';
 
+	/* the scan can bring one more after it was told to stop */
+	if (k->oom)
+		return 1;
 	if (rel_file(sp) || (name && k->name.n == k->name.max))
 		return 0;
 	k->oom = hold_add(name ? &k->name : &k->ref, sp, k->at++) < 0;
