@@ -45,10 +45,51 @@ static size_t utf8_len(const unsigned char *s, size_t n) {
   return more + 1;
 }
 
+/* #942: 8 bytes at a time, in either byte order and never past the end */
+#define EACH(b) (UINT64_C(0x0101010101010101) * (b))
+
+static uint64_t word8(const void *s) {
+  uint64_t w;
+  memcpy(&w, s, sizeof w);
+  return w;
+}
+
+/* The high bit of a byte set (somewhere) when w holds a zero byte. */
+static uint64_t zero8(uint64_t w) { return (w - EACH(1)) & ~w & EACH(0x80); }
+
+/* The first '"', '\\' or byte below 0x20 of s[i, n), n for none. */
+static size_t json_plain(const char *s, size_t i, size_t n) {
+  while (n - i >= 8) {
+    uint64_t w = word8(s + i);
+    if (zero8(w ^ EACH('"')) | zero8(w ^ EACH('\\')) | zero8(w & EACH(0xe0)))
+      break;
+    i += 8;
+  }
+  while (i < n && s[i] != '"' && s[i] != '\\' && (unsigned char)s[i] >= 0x20)
+    i++;
+  return i;
+}
+
+/* Past the 32-byte blocks of s[i, n) that are ASCII without a NUL. */
+static size_t ascii_run(const unsigned char *s, size_t i, size_t n) {
+  while (n - i >= 32) {
+    uint64_t a = word8(s + i), b = word8(s + i + 8), c = word8(s + i + 16),
+             d = word8(s + i + 24);
+    if (((a | (a - EACH(1))) | (b | (b - EACH(1))) | (c | (c - EACH(1))) |
+         (d | (d - EACH(1)))) &
+        EACH(0x80))
+      break;
+    i += 32;
+  }
+  return i;
+}
+
 static int utf8_ok(const unsigned char *s, size_t n) {
-  for (size_t i = 0, l; i < n; i += l)
-    if (!s[i] || !(l = utf8_len(s + i, n - i)))
-      return 0;
+  size_t i = 0;
+  while ((i = ascii_run(s, i, n)) < n)
+    for (size_t e = n - i > 32 ? i + 32 : n, l; i < e; i += l)
+      if (!s[i] || !(l = utf8_len(s + i, n - i)))
+        return 0;
   return 1;
 }
 
@@ -115,7 +156,7 @@ static int json_parse_string(struct json_parser *p, int parent) {
   int token = json_new(p, JSON_STRING, (int)++p->pos, parent);
   if (token < 0)
     return -1;
-  while (p->pos < p->len) {
+  while ((p->pos = json_plain(p->text, p->pos, p->len)) < p->len) {
     unsigned char c = (unsigned char)p->text[p->pos++];
     if (c == '"') {
       p->tok[token].end = (int)p->pos - 1;
@@ -476,6 +517,10 @@ int dch_utf8_ok(const unsigned char *s, size_t n) { return utf8_ok(s, n); }
 
 size_t dch_json_quote(char *out, size_t cap, const char *s) {
   return json_quote(out, cap, s);
+}
+
+size_t dch_json_plain(const char *s, size_t i, size_t n) {
+  return json_plain(s, i, n);
 }
 
 /* The tokenizer itself, for callers that walk a document (serve.c). */

@@ -2241,8 +2241,14 @@ j_str(const struct json_parser *p, int t, size_t *n)
 
 		if (c != '\\')
 		{
-			o[k++] = (char)c;
-			i++;
+			/* the piece up to the next escape, whole (#942) */
+			const char *b = p->tok[t].esc
+			                ? memchr(s + i, '\\', (size_t)(e - i)) : NULL;
+			size_t l = b ? (size_t)(b - (s + i)) : (size_t)(e - i);
+
+			memcpy(o + k, s + i, l);
+			k += l;
+			i += (int)l;
 			continue;
 		}
 		c = (unsigned char)s[i + 1];
@@ -8980,7 +8986,8 @@ tokens_max(const char *s, size_t n)
 	for (k = 0; k < n; k++)
 		if (s[k] == '"')
 		{
-			for (k++; k < n && s[k] != '"'; k++)
+			for (k++; k < n && (k = dch_json_plain(s, k, n)) < n &&
+			          s[k] != '"'; k++)
 				if (s[k] == '\\')
 					k++;
 		}
@@ -9669,7 +9676,8 @@ xr_claude_line(struct xr_claude *d, const char *line, size_t len,
 	/* shortcut: a line past XR_LINE_TOKENS is one failed step, as an
 	** oversized one; upgrade to a streaming tokenizer if real lines do */
 	if (oversized || memchr(line, '\0', len) ||
-	    tokens_max(line, len) > XR_LINE_TOKENS ||
+	    /* a line has a token a byte at most (#942) */
+	    (len >= XR_LINE_TOKENS && tokens_max(line, len) > XR_LINE_TOKENS) ||
 	    dch_json_parse(&p, line) < 0 || p.tok[0].kind != JSON_OBJECT)
 	{
 		dch_json_free(&p);

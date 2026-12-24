@@ -294,9 +294,51 @@ tok_bad(const char *s)
 	return ok;
 }
 
+/* #942: json.c's scans of 8 and 32 bytes at a time find what a byte at a
+** time does, for every length to 80 and one odd byte at every place of an
+** exact block (ASan) */
+static int
+scan8(void)
+{
+	static const unsigned char odd[] = { 0, 1, 0x1f, ' ', '!', '"', '#', '[',
+	                                     '\\', ']', 0x7f, 0x80, 0xa2, 0xff };
+	size_t n, at, k;
+	int bad = 0;
+
+	for (n = 1; n <= 80; n++)
+		for (at = 0; at < n; at++)
+		{
+			char *s = malloc(n);
+
+			if (!s)
+				return 0;
+			for (k = 0; k < sizeof odd; k++)
+			{
+				unsigned char c = odd[k];
+				int stop = c < 0x20 || c == '"' || c == '\\';
+
+				memset(s, 'a', n);
+				s[at] = (char)c;
+				bad += dch_json_plain(s, 0, n) != (stop ? at : n);
+				bad += dch_json_plain(s, at, n) != (stop ? at : n);
+				bad += dch_json_plain(s, at + 1, n) != n;
+				bad += dch_utf8_ok((unsigned char *)s, n) !=
+				       (c && c < 0x80);
+			}
+			/* a character over a block's end, and one cut off */
+			s[at] = '\xc3';
+			if (at + 1 < n)
+				s[at + 1] = '\xa9';
+			bad += dch_utf8_ok((unsigned char *)s, n) != (at + 1 < n);
+			free(s);
+		}
+	return !bad;
+}
+
 static void
 t_tokens(void)
 {
+	CHECK("tokens: 8 bytes at a time as one at a time", scan8());
 	CHECK("tokens: a line at XR_LINE_TOKENS is read",
 	      tok_line(XR_LINE_TOKENS - 24) == 1);
 	CHECK("tokens: one over is a failed step",

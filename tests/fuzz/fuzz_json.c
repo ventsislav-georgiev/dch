@@ -5,6 +5,47 @@
 
 int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n);
 
+/* #942: the 8-bytes-at-a-time scans and the token's escape mark against a
+** byte at a time, on an exact block: no read past it */
+static void
+scans(const uint8_t *d, size_t n)
+{
+	unsigned char *b = malloc(n ? n : 1);
+	struct json_parser p;
+	size_t i, k, l;
+	char *s;
+	int t;
+
+	if (!b)
+		return;
+	memcpy(b, d, n);
+	for (i = 0; i < n && b[i] && (l = dch_utf8_len(b + i, n - i)); i += l)
+		;
+	if (dch_utf8_ok(b, n) != (i == n))
+		abort();
+	for (i = 0; i <= n; i = k + 1)
+	{
+		for (k = i; k < n && b[k] != '"' && b[k] != '\\' && b[k] >= 0x20; k++)
+			;
+		if (dch_json_plain((char *)b, i, n) != k)
+			abort();
+	}
+	free(b);
+	if (!(s = malloc(n + 1)))
+		return;
+	memcpy(s, d, n);
+	s[n] = '\0';
+	if (dch_json_parse(&p, s) == 0)
+		for (t = 0; t < p.ntok; t++)
+			if (p.tok[t].esc != (p.tok[t].kind == JSON_STRING &&
+			                     memchr(s + p.tok[t].start, '\\',
+			                            (size_t)(p.tok[t].end -
+			                                     p.tok[t].start))))
+				abort();
+	dch_json_free(&p);
+	free(s);
+}
+
 int
 LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 {
@@ -16,6 +57,7 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 
 	if (!s)
 		return 0;
+	scans(d, n);
 	memcpy(s, d, n);
 	s[n] = '\0';
 

@@ -18,7 +18,9 @@
 ** skin tones; and not the second RI of a pair), nor when the ref itself starts on a mark. For the
 ** selected span xv_csent draws the sentence at EVERY width 8-130: valid UTF-8, within the width, the ref whole when
 ** xv_fitlen says it fits, no continuation scalar after its ellipsis and
-** spaces, nothing past a ref the row cuts. */
+** spaces, nothing past a ref the row cuts.
+** The line also goes through the grammar's scan and rm_scan and their plain
+** forms (#942): the same spans, or abort. */
 #include "../../xray.c"
 #include "../../picker.c"
 #include "../../xview.c"
@@ -147,6 +149,89 @@ draw(char *o, size_t ss, size_t se, size_t k0, int own)
 	}
 }
 
+/* #942: the grammar's shortcuts against the plain way, over the line */
+static int
+sum_span(void *ctx, const struct xr_span *sp)
+{
+	uint64_t *h = ctx;
+
+	*h = (*h ^ fnv(sp->key, strlen(sp->key))) * 0x100000001b3ULL;
+	*h = (*h ^ fnv(sp->full, strlen(sp->full))) * 0x100000001b3ULL;
+	*h = (*h ^ sp->s << 20 ^ sp->e << 4 ^ (uint64_t)sp->rule) * 0x100000001b3ULL;
+	return 0;
+}
+
+static void
+sum_hit(void *ctx, const struct xr_hit *h)
+{
+	(void)sum_span(ctx, h->sp);
+	*(uint64_t *)ctx ^= fnv(h->line, h->ll);
+}
+
+static void
+scans(const char *l, size_t ll)
+{
+	static const struct { int rules, code; } v[] = {
+		{ R_PROSE | RW, 0 }, { R_PROSE, 0 }, { R_CODE, 1 } };
+	char *s = malloc(ll + 1);
+	size_t k;
+
+	if (!s)
+		return;
+	memcpy(s, l, ll);
+	s[ll] = '\0';
+	/* scan_run passes over what no rule starts on: every rule at every
+	** boundary finds the same spans */
+	for (k = 0; k < sizeof v / sizeof *v; k++)
+	{
+		uint64_t a = 0, b = 0;
+		struct gscan g = { .s = s, .n = ll, .cwd = "/w", .fn = sum_span,
+		                   .ctx = &a }, w = g;
+		uint32_t prev = 0, c;
+		size_t i = 0, adv;
+		struct xr_span x;
+
+		scan_run(&g, 0, ll, v[k].rules, v[k].code, 0);
+		w.ctx = &b;
+		while (i < ll)
+		{
+			c = u8_next((const unsigned char *)s + i, ll - i, &adv);
+			if (!u_word(prev) && try_rules(s, ll, i, prev, v[k].rules,
+			                               v[k].code, w.cwd, &x))
+			{
+				g_emit(&w, &x);
+				prev = prev_scalar(s, x.e);
+				i = x.e;
+				continue;
+			}
+			prev = c;
+			i += adv;
+		}
+		if (a != b || g.count != w.count)
+			FAIL();
+	}
+	/* rm_scan holds one scan's spans: the counting pass keeps the same */
+	for (k = 1; k < 5; k++)
+	{
+		uint64_t a = 0, b = 0;
+		struct xr_sink ka = { sum_hit, &a }, kb = { sum_hit, &b };
+		struct remit r = { .k = &ka, .cwd = "/w", .left = (int)k }, w = r;
+		long all = 0;
+
+		rm_scan(&r, s, ll, XR_MD | XR_TERMS);
+		w.k = &kb;
+		w.text = s;
+		(void)xr_grammar(s, ll, XR_MD | XR_TERMS, w.cwd, rm_count, &all);
+		w.skip = all > w.left ? all - w.left : 0;
+		(void)xr_grammar(s, ll, XR_MD | XR_TERMS, w.cwd, rm_span, &w);
+		if (a != b || r.left != w.left || r.ncov != w.ncov)
+			FAIL();
+		free(r.cov);
+		free(w.cov);
+	}
+	free(s);
+}
+
 int
 LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 {
@@ -160,6 +245,7 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 	ll = n - 3 > 1200 ? 1200 : n - 3;
 	l = malloc(ll);
 	memcpy(l, d + 3, ll);
+	scans(l, ll);
 	sel = d[2] % ll;
 	own = memmem(l, ll, "\xe2\x80\xa6", 3) != NULL;
 	for (size_t s = 0; s < ll; s++)

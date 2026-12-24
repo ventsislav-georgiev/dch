@@ -62,6 +62,8 @@ struct json_parser {
   struct json_token *tok;
   int ntok, cap, depth;
 };
+/* The first '"', '\\' or byte below 0x20 of s[i, n), n for none (#942). */
+size_t dch_json_plain(const char *s, size_t i, size_t n);
 int dch_json_parse(struct json_parser *p, const char *text);
 void dch_json_free(struct json_parser *p);
 int dch_json_field(const struct json_parser *p, int object, const char *key);
