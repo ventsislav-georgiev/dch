@@ -335,10 +335,32 @@ scan8(void)
 	return !bad;
 }
 
+/* Every byte around every token of {"a":[1,2]}: a parse for JSON's four
+** blanks only */
+static int
+blanks(void)
+{
+	struct json_parser p;
+	char s[64];
+	int c, bad = 0;
+
+	for (c = 1; c < 256; c++)
+	{
+		sprintf(s, "%c{%c\"a\"%c:%c[%c1%c,%c2%c]%c}%c", c, c, c, c, c, c, c,
+		        c, c, c);
+		bad += (dch_json_parse(&p, s) == 0) !=
+		       (c == ' ' || c == '\t' || c == '\r' || c == '\n');
+		dch_json_free(&p);
+	}
+	return !bad;
+}
+
 static void
 t_tokens(void)
 {
 	CHECK("tokens: 8 bytes at a time as one at a time", scan8());
+	CHECK("tokens: each JSON blank, and no other byte, between tokens",
+	      blanks());
 	CHECK("tokens: a line at XR_LINE_TOKENS is read",
 	      tok_line(XR_LINE_TOKENS - 24) == 1);
 	CHECK("tokens: one over is a failed step",
@@ -1736,6 +1758,36 @@ held(size_t nr, size_t nn, int last, size_t r0, size_t n1)
 	return ok;
 }
 
+/* A sha, then 200 files with no cwd to join (dropped, LOW-7): the sha keeps
+** its room */
+static int
+held_rel(void)
+{
+	struct xr_chapters ch;
+	char *row = malloc(8000), *got = calloc(1, 20000);
+	struct xr_sink k = { held_hit, got };
+	size_t i, o;
+	int ok = 0;
+
+	if (row && got)
+	{
+		o = (size_t)sprintf(row, "{\"type\":\"user\",\"message\":"
+		                    "{\"content\":\"at a000001 ");
+		for (i = 0; i < 200; i++)
+			o += (size_t)sprintf(row + o, "in src/a%zu.c ", i);
+		strcpy(row + o, "ok\"}}");
+		begin();
+		xr_claude_refs(D, &k, 1, NULL, NULL);
+		line(row);
+		end(&ch);
+		xr_chapters_free(&ch);
+		ok = !strcmp(got, "commit:a000001 ");
+	}
+	free(row);
+	free(got);
+	return ok;
+}
+
 static void
 t_held(void)
 {
@@ -1745,6 +1797,7 @@ t_held(void)
 	CHECK("held: 128 shas end the scan, a name after them is not taken",
 	      held(128, 5, 1, 0, 5));
 	CHECK("held: after 127 shas it is", held(127, 5, 2, 0, 5));
+	CHECK("held: files with no cwd take no room", held_rel());
 }
 
 static void

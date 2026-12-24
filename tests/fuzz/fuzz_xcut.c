@@ -20,8 +20,24 @@
 ** xv_fitlen says it fits, no continuation scalar after its ellipsis and
 ** spaces, nothing past a ref the row cuts.
 ** The line also goes through the grammar's scan and rm_scan and their plain
-** forms (#942): the same spans, or abort. */
+** forms (#942): the same spans, or abort; rm_scan also with no memory for
+** its first held span. */
+#include <stdlib.h>
+
+/* xray.c's reallocs, one of which can fail */
+static int deny;
+
+static void *
+re_alloc(void *p, size_t n)
+{
+	if (deny && !--deny)
+		return NULL;
+	return realloc(p, n);
+}
+
+#define realloc(p, n) re_alloc((p), (n))
 #include "../../xray.c"
+#undef realloc
 #include "../../picker.c"
 #include "../../xview.c"
 
@@ -210,15 +226,18 @@ scans(const char *l, size_t ll)
 		if (a != b || g.count != w.count)
 			FAIL();
 	}
-	/* rm_scan holds one scan's spans: the counting pass keeps the same */
-	for (k = 1; k < 5; k++)
+	/* rm_scan holds one scan's spans: the counting pass keeps the same,
+	** and is its way out without memory */
+	for (k = 1; k < 9; k++)
 	{
 		uint64_t a = 0, b = 0;
 		struct xr_sink ka = { sum_hit, &a }, kb = { sum_hit, &b };
-		struct remit r = { .k = &ka, .cwd = "/w", .left = (int)k }, w = r;
+		struct remit r = { .k = &ka, .cwd = "/w", .left = (int)(k + 1) / 2 }, w = r;
 		long all = 0;
 
+		deny = !(k & 1);	/* the first: hold_add's */
 		rm_scan(&r, s, ll, XR_MD | XR_TERMS);
+		deny = 0;
 		w.k = &kb;
 		w.text = s;
 		(void)xr_grammar(s, ll, XR_MD | XR_TERMS, w.cwd, rm_count, &all);
