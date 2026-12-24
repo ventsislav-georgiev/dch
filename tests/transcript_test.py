@@ -1218,9 +1218,9 @@ def main():
 
         lite = run("--read", sa).returncode == 3
 
-        def onscreen(types):
+        def onscreen(types, act):
             o = run("--read", sa).stdout
-            return "⏺ main" in o and [
+            return "⏺ main" in o and act[:9] in o and [
                 ln.split("◯ ", 1)[1].split("  ")[0] for ln in o.splitlines()
                 if ln.lstrip().startswith("◯ ")] == list(types)
 
@@ -1233,7 +1233,7 @@ def main():
             os.rename(sapf + ".tmp", sapf)
             # "agents" counts the transcript's live subagents (#768), so
             # the screen is waited on by its text
-            until(lambda: lite or onscreen(types))
+            until(lambda: lite or onscreen(types, act))
             r = rows().get(sa, {})
             got = r.get("subagents", MISSING)
             lastag[0] = r.get("agents", MISSING)
@@ -1611,7 +1611,8 @@ def main():
         # Claude's leftover, left out; the live one gets its row
         agent("aGHOST", "Explore", "g", now - 700, now - 600)
         agent("aLIVE", "Explore", "l", now - 5, now)
-        g, _ = panel("Explore")
+        # another text than the panel before: else that one is taken for it
+        g, _ = panel("Explore", act="Reading …")
         check("an agent with no end written before its Claude started: "
               "left out; the live one's exact row (%s)" % sorted(g),
               "aGHOST" not in g and g.get("aLIVE") ==

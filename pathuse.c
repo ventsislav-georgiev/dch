@@ -15,6 +15,7 @@
 */
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -23,7 +24,8 @@
 
 #define NONE ((size_t)-1)
 
-enum { HBITS = 15, ANCHOR = 16, CTX = 256, BLOCK = 1 << 20 };
+enum { HBITS = 15, ANCHOR = 16, CTX = 256, BLOCK = 1 << 20,
+       AHEAD = 8 * BLOCK };
 
 struct pat
 {
@@ -91,25 +93,22 @@ plain(int c)
 	return isalnum((unsigned char)c) || c == '_' || c == '.' || c == '-';
 }
 
-/* The anchor: the last component's run when it has 5 bytes with its '/',
-** else the nearest one before it that has, else the longest. al < 3: none,
-** and a is the last '/'. */
+/* The anchor: the last run of 3 bytes, its '/' counted ("/w1", not the
+** "/tmp" that stands everywhere). al 0: none, and a is the last '/'. */
 static void
 anchor(struct pat *t)
 {
-	size_t i, j, best = 0, at = 0;
+	size_t i, j;
 
+	t->a = (size_t)(strrchr(t->s, '/') - t->s);
+	t->al = 0;
 	for (i = 0; i < t->n; i = j > i ? j : i + 1)
 	{
 		for (j = i + (t->s[i] == '/'); j < t->n && plain(t->s[j]); j++)
 			;
-		if (j - i >= 5 || (j - i > best && best < 5))
-			best = j - i, at = i;
+		if (j - i >= 3)
+			t->al = j - i, t->a = i;
 	}
-	t->al = best;
-	t->a = at;
-	if (best < 3)
-		t->a = (size_t)(strrchr(t->s, '/') - t->s), t->al = 0;
 }
 
 int
@@ -156,7 +155,7 @@ static int
 build(struct pu *p, uint64_t want)
 {
 	size_t k;
-	int i, ng = 0;
+	int i, ng = 0, sl;
 
 	p->m = ANCHOR;
 	p->slow = 0;
@@ -173,24 +172,34 @@ build(struct pu *p, uint64_t want)
 	free(p->g);
 	p->built = 0;
 	p->ng = 0;
-	if (!(p->g = malloc(((size_t)p->n * p->step + 1) * sizeof *p->g)))
+	if (!(p->g = malloc(((size_t)p->n * (p->step + 4) + 1) * sizeof *p->g)))
 		return -1;
 	for (i = 0; i < p->n; i++)
 		for (k = 0; (want >> p->v[i].f & 1) && p->v[i].al && k < p->step; k++)
 		{
-			struct gram *g = &p->g[ng];
 			char b[4] = "";
+			/* its "/", a quote after it, or the "\u002f" it is */
+			const char *c = "/\"'fF";
 			unsigned h;
 
 			/* the anchor's last m bytes: names differ at their ends */
 			memcpy(b, p->v[i].s + p->v[i].a + p->v[i].al - p->m + k, p->q);
-			g->g = load(b, p->q);
-			g->pat = i;
-			g->off = (int)k;
-			h = hash(g->g);
-			g->next = p->tab[h] ? p->head[h] : -1;
-			p->tab[h] = 1;
-			p->head[h] = ng++;
+			for (sl = b[0] == '/'; *c; c++)
+			{
+				struct gram *g = &p->g[ng];
+
+				if (sl)
+					b[0] = *c;
+				g->g = load(b, p->q);
+				g->pat = i;
+				g->off = (int)k;
+				h = hash(g->g);
+				g->next = p->tab[h] ? p->head[h] : -1;
+				p->tab[h] = 1;
+				p->head[h] = ng++;
+				if (!sl)
+					break;
+			}
 		}
 	p->ng = ng;
 	p->built = want;
@@ -256,6 +265,100 @@ wordly(uint32_t c)
 	         (c >= 0xff00 && c < 0xff10) || c == 0xfffd || c >= 0x10000);
 }
 
+static int
+quote(int c)
+{
+	return c == '"' || c == '\'';
+}
+
+/* The '/' at b[at], maybe escaped: its end, or NONE */
+static size_t
+slash(const char *b, size_t n, size_t at)
+{
+	size_t q = at;
+
+	while (q < n && b[q] == '\\')
+		q++;
+	if (q < n && b[q] == '/')
+		return q + 1;
+	return q > at && n - q >= 5 && b[q] == 'u' && hex4(b + q + 1) == '/'
+	       ? q + 5 : NONE;
+}
+
+/* The '/' that ends at b[at]: its start, the escapes before it left, or
+** NONE */
+static size_t
+slashback(const char *b, size_t at)
+{
+	if (at && b[at - 1] == '/')
+		return at - 1;
+	return at >= 6 && b[at - 6] == '\\' && b[at - 5] == 'u' &&
+	       hex4(b + at - 4) == '/' ? at - 5 : NONE;
+}
+
+/* A shell quote at b[at], maybe escaped: its end, or at */
+static size_t
+skipq(const char *b, size_t n, size_t at)
+{
+	size_t q = at;
+
+	while (q < n && b[q] == '\\')
+		q++;
+	return q < n && quote(b[q]) ? q + 1 : at;
+}
+
+static size_t
+unesc(const char *b, size_t at)
+{
+	while (at && b[at - 1] == '\\')
+		at--;
+	return at;
+}
+
+static size_t
+skipqback(const char *b, size_t at)
+{
+	return at && quote(b[at - 1]) ? unesc(b, at - 1) : at;
+}
+
+/* A form's '/' is any run of "/" and "/./", and a quote may end or begin
+** beside each: "$HOME"/x, /tmp/"a dir". From b[at]: the end of all that, or
+** NONE. q: the name after it starts with no quote of its own. */
+static size_t
+gap(const char *b, size_t n, size_t at, int q)
+{
+	size_t s = slash(b, n, skipq(b, n, at)), top = at + CTX, e;
+
+	if (s == NONE)
+		return NONE;
+	do
+	{
+		at = s;
+		e = q ? skipq(b, n, at) : at;
+		if ((s = slash(b, n, e)) == NONE && e < n && b[e] == '.')
+			s = slash(b, n, e + 1);
+	}
+	while (s != NONE && s < top);
+	return e;
+}
+
+/* The same backward, from b[at], where a '/' starts: q, the name before it
+** ends with no quote of its own */
+static size_t
+gapback(const char *b, size_t at, int q)
+{
+	size_t low = at > CTX ? at - CTX : 0, e, s;
+
+	for (;; at = unesc(b, s))
+	{
+		e = q ? skipqback(b, at) : at;
+		if ((s = slashback(b, e)) == NONE && e && b[e - 1] == '.')
+			s = slashback(b, e - 1);
+		if (s == NONE || s < low)
+			return e;
+	}
+}
+
 /* s[0, sn) read at b[at], where any character may be escaped as in JSON, in
 ** JSON inside JSON, or in a shell word: the end of it, or NONE. A letter
 ** after a '\' is an escape's own ("\n"), never the path's. */
@@ -268,6 +371,14 @@ eat(const char *b, size_t n, size_t at, const char *s, size_t sn)
 
 	while (k < sn)
 	{
+		if (s[k] == '/')
+		{
+			k++;
+			if ((at = gap(b, n, at, k == sn || (!quote(s[k]) &&
+			    s[k] != '\\'))) == NONE)
+				return NONE;
+			continue;
+		}
 		if (s[k] == '\\')
 		{
 			if (at >= n || b[at] != '\\')
@@ -325,6 +436,8 @@ eatback(const char *b, size_t at, const char *s, size_t k)
 	size_t j;
 	uint32_t cp;
 
+	if (k && c == '/' && s[k - 1] != '\\')
+		at = gapback(b, unesc(b, at), !quote(s[k - 1]));
 	for (;;)
 	{
 		/* the escape before the character just read */
@@ -337,12 +450,23 @@ eatback(const char *b, size_t at, const char *s, size_t k)
 		}
 		else if (at && b[at - 1] == '\\' && !esc && isalnum(c))
 			return NONE;
-		while (at && b[at - 1] == '\\')
-			at--;
+		at = unesc(b, at);
 		if (!k)
 			return at;
 		if (!at)
 			return NONE;
+		if (s[k - 1] == '/')
+		{
+			if ((at = slashback(b, skipqback(b, at))) ==
+			    NONE)
+				return NONE;
+			c = '/';
+			esc = 0;
+			/* the one the form starts with: starts() reads on */
+			if (--k && s[k - 1] != '\\')
+				at = gapback(b, unesc(b, at), !quote(s[k - 1]));
+			continue;
+		}
 		c = (unsigned char)s[k - 1];
 		esc = 0;
 		if ((unsigned char)b[at - 1] == c)
@@ -378,16 +502,43 @@ eatback(const char *b, size_t at, const char *s, size_t k)
 	}
 }
 
+/* Is what ends at b[at] a URL's "scheme://host", and a path after it a local
+** one ("file://localhost", "vscode://file")? run: a "//" comes after it */
+static int
+url(const char *b, size_t at, int run)
+{
+	size_t h = at, s;
+
+	while (h && at - h < CTX && plain(b[h - 1]))
+		h--;
+	if ((s = slashback(b, h)) == NONE ||
+	    (s = slashback(b, unesc(b, s))) == NONE)
+		return 0;
+	s = unesc(b, s);
+	return s && b[s - 1] == ':' &&
+	       (run || (s > 4 && !memcmp(b + s - 5, "file", 4)) ||
+	        (at - h == 4 && !memcmp(b + h, "file", 4)) ||
+	        (at - h == 9 && !memcmp(b + h, "localhost", 9)));
+}
+
 /* May a path start at b[at], or is that inside a longer one ("/foo" or "foo"
 ** before it)? */
 static int
 starts(const char *b, size_t at)
 {
-	size_t t, l, i, dots = 0;
+	size_t t, l, i, dots = 0, top = at;
 	const char *w;
 	uint32_t cp;
+	int run = 0, high = 0;
 
-	if (!at || b[at - 1] == '/')	/* "file:///tmp/x" */
+	/* more of its first '/': "file:///tmp/x", "/./tmp/x" */
+	for (; top - at < CTX; at = unesc(b, t))
+		if ((t = slashback(b, at)) != NONE)
+			run = 1;
+		else if (!at || b[at - 1] != '.' ||
+		         (t = slashback(b, at - 1)) == NONE)
+			break;
+	if (!at || url(b, at, run))
 		return 1;
 	if ((unsigned char)b[at - 1] >= 0x80)
 	{
@@ -397,6 +548,7 @@ starts(const char *b, size_t at)
 		(void)u8(b + at - i, i, &cp);
 		if (!wordly(cp))
 			return 1;
+		high = 1;
 	}
 	for (t = at; t && at - t < CTX && (plain(b[t - 1]) || b[t - 1] == '~' ||
 	     b[t - 1] == '/' || (unsigned char)b[t - 1] >= 0x80); t--)
@@ -415,10 +567,14 @@ starts(const char *b, size_t at)
 		return 1;
 	if (l == 1 && (*w == 'a' || *w == 'b'))	/* diff --git a/tmp/x b/tmp/x */
 		return 1;
-	/* a colour's end: ESC [ 1 ; 36 m */
+	/* text of a script that puts no space before a path, or "host//tmp/x" */
+	if ((high || run) && !memchr(w, '/', l))
+		return 1;
+	/* a terminal sequence's end: ESC [ 1 ; 36 m, ESC [ K, ESC [ 200 ~ */
 	for (i = 0; i < l && isdigit((unsigned char)w[i]); i++)
 		;
-	if (i == l - 1 && w[i] == 'm' && t && (b[t - 1] == '[' || b[t - 1] == ';'))
+	if (i == l - 1 && (isalpha((unsigned char)w[i]) || (i && w[i] == '~')) &&
+	    t && (b[t - 1] == '[' || (i && (b[t - 1] == ';' || b[t - 1] == '?'))))
 		return 1;
 	/* a letter or a '/': the end of a longer path */
 	for (i = 0; i < l; i++)
@@ -436,21 +592,27 @@ ends(const char *b, size_t n, size_t at)
 	size_t q = at;
 	uint32_t cp;
 	long u;
+	int dots = 1;
 
 	/* "/tmp/x." ends a sentence, "/tmp/x.old" and "/tmp/x-2" are others */
-	while (q < n && q - at < CTX && (b[q] == '.' || b[q] == '-' || b[q] == '_'))
-		q++;
+	for (; q < n && q - at < CTX && (b[q] == '.' || b[q] == '-' ||
+	     b[q] == '_'); q++)
+		dots &= b[q] == '.';
 	if (q >= n)
 		return 1;
 	if (b[q] == '\\')
 	{
 		while (q < n && b[q] == '\\')
 			q++;
-		return !(n - q >= 5 && b[q] == 'u' && (u = hex4(b + q + 1)) >= 0 &&
-		         wordly((uint32_t)u));
+		if (n - q < 5 || b[q] != 'u' || (u = hex4(b + q + 1)) < 0)
+			return 1;
+		cp = (uint32_t)u;
 	}
-	(void)u8(b + q, n - q, &cp);
-	return !wordly(cp);
+	else
+		(void)u8(b + q, n - q, &cp);
+	/* a letter of another script right after it: the name's or the text's
+	** next word, some put no space there */
+	return !wordly(cp) || (dots && cp >= 0x80);
 }
 
 /* Form t, whose bytes s[a, a + l) stand at b[at]: where it starts, or NONE */
@@ -471,7 +633,7 @@ pu_match(struct pu *p, const char *b, size_t n, size_t lo, size_t hi,
          uint64_t want, size_t *off)
 {
 	uint64_t got = 0;
-	size_t i, s, end;
+	size_t i, s, l, end;
 	int k;
 
 	if (hi > n)
@@ -495,8 +657,16 @@ pu_match(struct pu *p, const char *b, size_t n, size_t lo, size_t hi,
 			if (p->g[k].g != g || i - 1 < o || (got >> t->f & 1))
 				continue;
 			s = i - 1 - o;
-			if (n - s < p->m || memcmp(b + s, t->s + a, p->m) ||
-			    (s = whole(t, b, n, s, a, p->m)) == NONE)
+			l = p->m;
+			/* its first byte is any of these: eatback reads them */
+			if (t->s[a] == '/' && n - s >= l)
+			{
+				if (!b[s] || !strchr("/\"'fF", b[s]))
+					continue;
+				s++, a++, l--;
+			}
+			if (n - s < l || memcmp(b + s, t->s + a, l) ||
+			    (s = whole(t, b, n, s, a, l)) == NONE)
 				continue;
 			got |= 1ull << t->f;
 			off[t->f] = s;
@@ -510,7 +680,7 @@ pu_match(struct pu *p, const char *b, size_t n, size_t lo, size_t hi,
 			const struct pat *t = &p->v[k];
 
 			if (t->al || !(want >> t->f & 1) ||
-			    (s = whole(t, b, n, i - 1, t->a, 1)) == NONE ||
+			    (s = whole(t, b, n, i - 1, t->a, 0)) == NONE ||
 			    ((got >> t->f & 1) && off[t->f] >= s))
 				continue;
 			got |= 1ull << t->f;
@@ -627,6 +797,29 @@ around(const struct pu *p)
 	return p->longest * 12 + 4 * CTX;
 }
 
+/* fd's bytes [at, at + n), n at most AHEAD, will be read soon */
+static void
+advise(int fd, uint64_t at, uint64_t n)
+{
+#ifdef __APPLE__
+	struct radvisory a = { (off_t)at, (int)n };
+
+	(void)fcntl(fd, F_RDADVISE, &a);
+#elif defined(POSIX_FADV_WILLNEED)
+	(void)posix_fadvise(fd, (off_t)at, (off_t)n, POSIX_FADV_WILLNEED);
+#else
+	(void)fd, (void)at, (void)n;
+#endif
+}
+
+void
+pu_ahead(int fd, uint64_t size, int head)
+{
+	uint64_t n = size < AHEAD ? size : AHEAD;
+
+	advise(fd, head ? 0 : size - n, n);
+}
+
 int
 pu_file(struct pu *p, int fd, uint64_t size, uint64_t want, uint64_t *found,
         struct pu_hit *hit)
@@ -637,9 +830,13 @@ pu_file(struct pu *p, int fd, uint64_t size, uint64_t want, uint64_t *found,
 	int f, rc = b ? 0 : -1;
 
 	*found = 0;
+	/* read backward, the system does not read ahead by itself */
+	pu_ahead(fd, size, 0);
 	for (; !rc && hi && want; hi = lo)
 	{
 		lo = hi > BLOCK ? hi - BLOCK : 0;
+		if (lo > AHEAD - BLOCK)
+			advise(fd, lo > AHEAD ? lo - AHEAD : 0, BLOCK);
 		a = lo > ov ? lo - ov : 0;
 		e = size - hi > ov ? hi + ov : size;
 		if (p->stop || get(fd, b, (size_t)(e - a), a) != (ssize_t)(e - a))
@@ -698,7 +895,7 @@ pu_zst(struct pu *p, int fd, uint64_t want, uint64_t *found,
 				else if (rd == 0)
 				{
 					eof = 1;
-					bad = r != 0;	/* cut inside a frame */
+					bad = r || !n;	/* cut in a frame, or empty */
 				}
 				in.size = rd > 0 ? (size_t)rd : 0;
 				in.pos = 0;

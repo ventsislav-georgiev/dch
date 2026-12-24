@@ -422,6 +422,12 @@ one of their subagents names the folder or a path in it), the subagent's id as
 and for mentioned the time of the newest such line as
 .I last
 (epoch seconds; left out when the line has none).
+For an ended session, a transcript last written more than 60 s before the
+folder was made is not read; a live session's always are.
+Not seen: text held only in memory, a path built from parts, with .. in it,
+percent-encoded, or in other letter case or Unicode form than the folder's,
+the conversation from before a /clear, tool results saved to their own files,
+and processes that left the session's tree.
 Exit status 2: no
 .BR \-\-json ,
 no folder, more than 64, a relative one or /.

@@ -29298,12 +29298,13 @@ struct pu_sess
 };
 
 /* A transcript; agent: its subagent. In pu.roll: a Codex rollout, agent its
-** thread, up the one that started it ("" none), loose: whose is not known */
+** thread, up the one that started it, base the one it was forked from (""
+** none), loose: whose is not known, taken: a session's */
 struct pu_tr
 {
-	char *path, agent[64], up[64];
+	char *path, agent[64], up[64], base[64];
 	time_t mt;
-	int zst, loose;
+	int zst, loose, taken;
 };
 struct pu_trs { struct pu_tr *v; int n, cap; };
 
@@ -29401,17 +29402,22 @@ pu_sid(int s, const char *id)
 }
 
 /* Session s has the conversation id under home, unless an earlier session
-** does (a live one, a newer record: its text is read there). need: one that
-** is not found leaves the answer incomplete. */
+** does (a live one, a newer record: its text is read there). The same id in
+** another home is another text. need: one that is not found leaves the answer
+** incomplete. */
 static void
 pu_conv_add(int s, const char *home, const char *id, int codex, int need)
 {
 	struct pu_conv *c;
+	char rp[PATH_MAX];
 	int i, k;
 
+	if (realpath(home, rp) && strlen(rp) < sizeof c->home)
+		home = rp;
 	for (i = 0; i <= s; i++)
 		for (k = 0; k < pu.s[i].nc; k++)
-			if (!strcmp(pu.s[i].c[k].id, id))
+			if (!strcmp(pu.s[i].c[k].id, id) &&
+			    !strcmp(pu.s[i].c[k].home, home))
 			{
 				pu.s[i].c[k].need |= need;
 				return;
@@ -29767,40 +29773,76 @@ pu_head(const struct pu_tr *v, char *b, char *ib, size_t cap)
 	return out.pos;
 }
 
+/* The thread id after key ("\"name\":\"") in b[0, e), "" none */
+static void
+pu_thread(char *b, char *e, const char *key, char out[64])
+{
+	size_t l = strlen(key);
+	const char *x = mem_find(b, e, key, l);
+
+	if (x && e - (x += l) > 36)
+		snprintf(out, 64, "%.36s", x);
+	if (!uuid_shaped(out))
+		out[0] = '\0';
+}
+
 /* Rollout v's thread, from its name rollout-<time>-<thread>[_<id>].jsonl, and
-** the thread that started it, from its session_meta line. loose: they do not
-** say whose it is, a subagent with no parent named or a line not read. */
+** the threads that started it and that it was forked from, from its
+** session_meta line. loose: they do not say whose it is, a subagent with no
+** parent named or a line not read. */
 static void
 pu_rollout(struct pu_tr *v, char *b, char *ib, size_t cap)
 {
-	static const char key[] = "\"parent_thread_id\":\"",
-	    sm[] = "\"session_meta\"", sub[] = "\"subagent\"";
+	static const char sm[] = "\"session_meta\"", sub[] = "\"subagent\"";
 	const char *n = strrchr(v->path, '/') + 1;
 	size_t l = pu_head(v, b, ib, cap);
-	char *e = memchr(b, '\n', l), *x;
+	char *e = memchr(b, '\n', l);
 
 	if (strlen(n) > 28 + 36)
 		snprintf(v->agent, sizeof v->agent, "%.36s", n + 28);
 	if (!uuid_shaped(v->agent))
 		v->agent[0] = 0;
-	else if (e && (x = mem_find(b, e, key, sizeof key - 1)) &&
-	    e - (x += sizeof key - 1) > 36)
-		snprintf(v->up, sizeof v->up, "%.36s", x);
+	else if (e)
+	{
+		pu_thread(b, e, "\"parent_thread_id\":\"", v->up);
+		pu_thread(b, e, "\"forked_from_id\":\"", v->base);
+	}
 	v->loose = !v->agent[0] || !e ||
 	           !mem_find(b, e, sm, sizeof sm - 1) ||
-	           (!uuid_shaped(v->up) && mem_find(b, e, sub, sizeof sub - 1));
+	           (!v->up[0] && mem_find(b, e, sub, sizeof sub - 1));
+}
+
+/* Is it known whose rollout v is, by its chain of parents: up to a thread
+** that nothing started? Not when one of them has no rollout or a loose one. */
+static int
+pu_rooted(const struct pu_tr *v)
+{
+	int k, i;
+
+	for (i = 0; i < 64 && !v->loose; i++)
+	{
+		if (!v->up[0] || !strcmp(v->up, v->agent))
+			return 1;
+		for (k = 0; k < pu.roll.n && strcmp(pu.roll.v[k].agent, v->up); k++)
+			;
+		if (k == pu.roll.n)
+			return 0;
+		v = &pu.roll.v[k];
+	}
+	return 0;
 }
 
 /* Codex thread c's rollouts under its home: its own, a reverted one's too,
-** and those of the threads it started, and so on down. How many of its
-** own. */
+** those of the threads it started or was forked from, and so on. How many of
+** its own. inc: the folders a missing base leaves incomplete. */
 static int
-pu_codex_files(const struct pu_conv *c, struct pu_trs *t)
+pu_codex_files(const struct pu_conv *c, struct pu_trs *t, uint64_t inc)
 {
 	enum { HEAD = 256 << 10 };
 	struct pu_trs *a = &pu.roll;
 	char p[1500], *b, ids[64][64];
-	int k, i, j, nid = 1, hits = 0,
+	uint64_t base = 1, seen = 0;	/* of ids: no subagent; has a rollout */
+	int k, i, j, w, nid = 1, hits = 0,
 	    hl = snprintf(p, sizeof p, "%s/", c->home);
 
 	for (k = 0; k < a->n && strncmp(a->v[k].path, p, (size_t)hl); k++)
@@ -29824,23 +29866,30 @@ pu_codex_files(const struct pu_conv *c, struct pu_trs *t)
 		{
 			struct pu_tr *v = &a->v[k];
 
-			if (!strcmp(v->agent, ids[i]))
+			if ((w = !strcmp(v->agent, ids[i])))
 			{
-				v->loose = 0;
+				v->taken = 1;
+				seen |= 1ull << i;
 				j = pu_tr_add(t, v->path, v->mt, v->zst,
-				              i ? ids[i] : "", 63);
+				              base >> i & 1 ? "" : ids[i], 63);
 				hits += !i && j;
 			}
-			if (strcmp(v->up, ids[i]))
+			/* the thread it was forked from, or one it started */
+			if (w ? !v->base[0] : strcmp(v->up, ids[i]) != 0)
 				continue;
-			/* a thread this one started */
-			for (j = 0; j < nid && strcmp(ids[j], v->agent); j++)
+			for (j = 0; j < nid && strcmp(ids[j], w ? v->base
+			     : v->agent); j++)
 				;
 			if (j == 64)
 				pu_inc(pu.all);
 			else if (j == nid)
-				strcpy(ids[nid++], v->agent);
+			{
+				base |= (uint64_t)w << nid;
+				strcpy(ids[nid++], w ? v->base : v->agent);
+			}
 		}
+	if (base & ~seen & ~1ull)
+		pu_inc(inc);
 	return hits;
 }
 
@@ -29850,6 +29899,23 @@ pu_tr_cmp(const void *a, const void *b)
 	const struct pu_tr *x = a, *y = b;
 
 	return x->mt < y->mt ? 1 : x->mt > y->mt ? -1 : strcmp(x->path, y->path);
+}
+
+/* The folders transcript v is to be read for: at[f] the time of the newest
+** line known to name f. old: skip those made after it was last written (an
+** ended session's; a live one may be about to use what it named before it was
+** made). */
+static uint64_t
+pu_want(const struct pu_tr *v, const long *at, int old)
+{
+	uint64_t w = 0;
+	int f;
+
+	for (f = 0; f < pu.nd; f++)
+		if ((long)v->mt >= at[f] && (!old || pu.d[f].born < 0 ||
+		    (long)v->mt + 60 >= pu.d[f].born))
+			w |= 1ull << f;
+	return w;
 }
 
 /* Session s's transcripts, newest first: which folders they name. The
@@ -29863,7 +29929,7 @@ pu_read(int s)
 	struct pu_hit hit[PU_MAX];
 	uint64_t want, late = 0, got;
 	long at[PU_MAX];
-	int k, f, fd, rc, n;
+	int k, f, fd, rc, n, na = 1, old = s < pu.ns && !pu.s[s].live;
 	struct stat st;
 
 	for (f = 0; f < PU_MAX; f++)
@@ -29874,14 +29940,15 @@ pu_read(int s)
 		    pu.s[s].ended + 60 < pu.d[f].born)
 			late |= 1ull << f;
 	for (k = 0; s == pu.ns && k < pu.roll.n; k++)
-		if (pu.roll.v[k].loose)
+		if (!pu.roll.v[k].taken && !pu_rooted(&pu.roll.v[k]))
 			(void)pu_tr_add(&t, pu.roll.v[k].path, pu.roll.v[k].mt,
 			                pu.roll.v[k].zst, "", 0);
 	for (k = 0; s < pu.ns && k < pu.s[s].nc; k++)
 	{
 		const struct pu_conv *c = &pu.s[s].c[k];
 
-		n = c->codex ? pu_codex_files(c, &t) : pu_claude_files(c, &t);
+		n = c->codex ? pu_codex_files(c, &t, pu.all & ~late)
+		    : pu_claude_files(c, &t);
 		if (!n && c->need)
 			pu_inc(pu.all & ~late);
 	}
@@ -29891,10 +29958,17 @@ pu_read(int s)
 	{
 		struct pu_tr *v = &t.v[k];
 
-		for (want = 0, f = 0; f < pu.nd; f++)
-			if ((long)v->mt >= at[f] && (pu.d[f].born < 0 ||
-			    (long)v->mt + 60 >= pu.d[f].born))
-				want |= 1ull << f;
+		/* the disk brings the next files while this one is searched */
+		for (na = na > k ? na : k + 1; na < t.n && na <= k + 8; na++)
+			if (pu_want(&t.v[na], at, old) &&
+			    (fd = open(t.v[na].path, O_RDONLY | O_CLOEXEC |
+			               O_NONBLOCK)) >= 0)
+			{
+				if (fstat(fd, &st) == 0)
+					pu_ahead(fd, (uint64_t)st.st_size, t.v[na].zst);
+				close(fd);
+			}
+		want = pu_want(v, at, old);
 		got = 0;
 		rc = 0;
 		fd = want ? open(v->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;

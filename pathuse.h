@@ -43,5 +43,8 @@ int pu_file(struct pu *p, int fd, uint64_t size, uint64_t want,
             uint64_t *found, struct pu_hit *hit);
 int pu_zst(struct pu *p, int fd, uint64_t want, uint64_t *found,
            struct pu_hit *hit);
+/* fd, of size bytes, is read soon: asks the system for the part that is read
+** first, its end or, head set (a pu_zst one), its start. Waits for nothing. */
+void pu_ahead(int fd, uint64_t size, int head);
 
 #endif

@@ -16,8 +16,8 @@ newer than a transcript.
 Run:  python3 tests/path_use_test.py        (uses ./dch)
 """
 import isolate  # noqa: F401  first (#930)
-import calendar, fcntl, json, os, shutil, signal, subprocess, sys, tempfile
-import time, uuid
+import calendar, fcntl, json, os, resource, shutil, signal, subprocess, sys
+import tempfile, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
@@ -222,6 +222,47 @@ def matching():
         (p + "\u00e9", "no plain letters " + p + "\\u00e9"),
         (p + "norm/a/../b//", "in " + p + "norm/b"),
         (p + "keys/", '","cwd":"' + p + 'keys","z":"'),
+        # a run of "/" and "/./" is one "/"
+        (p + "run1", "ls: " + p[:-1] + "//run1: x"),
+        (p + "run2", "in /tmp//" + p[5:] + "run2/f"),
+        (p + "run3", "in " + p + "./run3/f"),
+        (p + "run4", "in " + q + "\\/.\\/run4"),
+        (p + "run5/in", "in " + p + "run5//./in"),
+        (p + "run6/in", "in " + p + "run6\\u002f\\/in"),
+        (p + "run7", "in /tmp\\u002F/" + p[5:] + "run7"),
+        (p + "r2", "in " + p[:-1] + "\\u002Fr2"),
+        (p + "run8", "in /." + p + "run8 now"),
+        (p + "run9", "in \\/\\/." + p + "run9 now"),
+        (h + "run10", "cd ~//run10"),
+        (p + "r1", "in " + p[:-1] + "//r1/a"),
+        # a quote inside the path
+        (h + "qh1", "cd \\\"$HOME\\\"/qh1 && ls"),
+        (h + "qh2", "cd \"${HOME}\"/qh2 && ls".replace('"', '\\"')),
+        (h + "qh3", "ls ~/'qh3'"),
+        (p + "qh4 dir", "cd " + p + "\\\"qh4 dir\\\""),
+        (p + "qh5/in", "cd " + p + "'qh5'/in"),
+        (p + "qh6/in", "cd \\\"" + p + "qh6/\\\"in"),
+        (p + "q7", "cd " + p + "'q7'"),
+        (p + "q8", "cd " + p + "\\\"q8\\\""),
+        (p + "'own1", "in " + p + "'own1 now"),
+        (p + "own2'/in", "in " + p + "own2'/in now"),
+        # a terminal sequence's end before it
+        (p + "csi1", "\\u001b[35m\\u001b[K" + p + "csi1\\u001b[m"),
+        (p + "csi2", "\\r\\u001b[2K" + p + "csi2/f"),
+        (p + "csi3", "\\u001b[200~" + p + "csi3"),
+        (p + "csi4", "\\u001b[?25h" + p + "csi4"),
+        # text of a script with no spaces
+        (p + "cjk1", "see " + p + "cjk1\u306b\u3042\u308b"),
+        (p + "cjk2", "\u8bf7\u770b" + p + "cjk2 "),
+        (p + "cjk3", "see " + p + "cjk3\\u306b"),
+        (p + "cjk4", "see " + p + "cjk4.\u8bf7"),
+        (p + "cyr1", "in " + p + "cyr1\u044f"),
+        # a local URL
+        (p + "url1", "file://localhost" + p + "url1/f"),
+        (p + "url2", "vscode://file" + p + "url2:12"),
+        (p + "url3", "file://some-mac.local" + p + "url3"),
+        (p + "url4", "file:\\/\\/localhost" + q + "url4"),
+        (p + "url5", "sftp://some.host/" + p + "url5"),
     ]
     no = [
         (p + "nx", "in " + p + "nxy and " + p + "nx2"),
@@ -232,15 +273,20 @@ def matching():
         (p + "nrel", "in foo" + p + "nrel, ." + p + "nrel, .." + p + "nrel"),
         (p + "nrel2", "a\\nfoo" + p + "nrel2 and ~" + p + "nrel2"),
         (p + "nvar", "in $ROOT" + p + "nvar"),
-        (p + "nacc", "in " + p + "nacc\u00e9 and " + p + "nacc\\u00e9"),
         (p + "nup", "in " + p[:-1]),
         (h + "ntil", "cd ~/ntilx and x~/ntil and $HOME/ntil-2"),
         (p + "ncase", "in " + p + "Ncase"),
         (p + "none", "nothing"),
+        (p + "nrun", "in /foo/" + p + "nrun and /foo/." + p + "nrun"),
+        (p + "nweb", "in https://some.host" + p + "nweb"),
+        (p + "nhigh", "in /foo/\u770b" + p + "nhigh and " + p + "nhigh-\u044f"),
+        (p + "nsemi", "a;c" + p + "nsemi and [~" + p + "nsemi"),
+        (p + "nquo", "in " + p + "'nquoz' and " + p + "a'nquo'"),
     ]
     main_file(sid, "".join(line(x, now - 50) for _, x in yes + no))
     rec = plant("match", sid=sid)
-    res = use(*[f for f, _ in yes + no])
+    fs = [f for f, _ in yes + no]
+    res = use(*fs[:64]) + use(*fs[64:])
     for (f, x), a in zip(yes, res):
         check("names %s: %s" % (f, x), hows(a) == [
             ("match", "revivable", "mentioned")] and a["complete"] and
@@ -260,6 +306,26 @@ def matching():
     main_file(sid, line("cd /q now, /\\u00e9/z; /qq /x/q", now - 50))
     r = use("/q", "/\u00e9", "/\u00e9/z", "/q/z", "/x/z")
     check("short names", [len(x["by"]) for x in r] == [1, 1, 1, 0, 0], r)
+    main_file(sid, line("cd //q now, '/a'/./\\\"b\\\"", now - 50))
+    r = use("/q", "/a/b", "/c")
+    check("short names, a slash run and quotes", [len(x["by"]) for x in r] ==
+          [1, 1, 0], r)
+
+    # names of two letters are looked for by themselves, not by the "/tmp"
+    # before them: 64 cost about what one does
+    main_file(sid, line("/tmp/zz9 " * 11000, now - 50) * 320)     # 32 MB
+
+    def cpu(*fs):
+        a = resource.getrusage(resource.RUSAGE_CHILDREN)
+        r = use(*fs)
+        b = resource.getrusage(resource.RUSAGE_CHILDREN)
+        check("%d short names: none" % len(fs),
+              all(x["use"] == "none_seen" for x in r), r[0])
+        return b.ru_utime - a.ru_utime
+    one, all_ = cpu("/tmp/w0"), cpu(*["/tmp/" + a + b for a in "stuvwxyq"
+                                      for b in "01234567"])
+    check("64 short names cost what one does (%.2f s, %.2f s)" % (one, all_),
+          all_ < 3 * one + 0.1 or SLACK > 1)
 
     # a name on each border of two read blocks, at any place in it
     size, fs, body = 9 * BLOCK + 12345, [], None
@@ -425,6 +491,30 @@ def ended():
               [("rev1", "revivable", "mentioned")], r)
     gone(p, os.path.join(PROJ, s2 + ".jsonl"), *recs)
 
+    # one conversation id in two config homes: two texts
+    main_file(s1, line("x", now - 50))
+    h2, h3 = os.path.join(HOME, ".claude-b"), os.path.join(HOME, ".claude-c")
+    p2 = write(os.path.join(h2, "projects", "-p", s1 + ".jsonl"),
+               line(W + "/hb", now - 40))
+    os.symlink(os.path.join(HOME, ".claude"), h3)
+    recs = [plant("ha", sid=s1)]
+    for k, (n, h) in enumerate((("hb", h2), ("hc", h3))):
+        recs.append(plant(n, ended=now - 60 - k, agent=dict(
+            kind="claude", session_id=s1, name="", cwd=OK, launch=["claude"],
+            config_dir=h)))
+    r = use(W + "/hb")[0]
+    check("one id in two homes: both are read", hows(r) ==
+          [("hb", "revivable", "mentioned")] and r["complete"], r)
+    main_file(s1, line(W + "/hx", now - 50))
+    r = use(W + "/hx")[0]
+    check("... one home by two names: read once", hows(r) ==
+          [("ha", "revivable", "mentioned")], r)
+    os.unlink(p2)
+    r = use(W + "/hb")[0]
+    check("... no transcript in the second: unknown", r["use"] == "unknown", r)
+    os.unlink(h3)
+    gone(h2, p, *recs)
+
 
 # A stand-in agent: leaves its start folder for argv[2] and runs, once each,
 # what is put in argv[1]: {"argv","cwd","out"}
@@ -527,6 +617,20 @@ def live():
     only("kid", "process")
     check("the shell's subagent", [b.get("agent") for b in r["sh"]["by"]
                                    if b["how"] == "shell"] == ["aOWN"], r["sh"])
+
+    # an idle live session named folders that were made only later, by what it
+    # left running: its files are read however old
+    kid = os.path.join(PROJ, sid, "subagents", "agent-aEARLY.jsonl")
+    write(kid, line(W + "/later2", now - 7200), now - 7200)
+    old = main_file(sid, line(f["said"] + " " + W + "/later1", now - 7200),
+                    now - 7200)
+    os.mkdir(W + "/later1")
+    os.mkdir(W + "/later2")
+    r = use(W + "/later1", W + "/later2")
+    check("a live session's text is older than the folder: still live",
+          [hows(x) for x in r] == [[("liv", "live", "mentioned")]] * 2, r)
+    gone(kid)
+    os.utime(old)
 
     # one conversation, read once: under the live session
     rec = plant("liv-old", sid=sid)
@@ -659,7 +763,60 @@ def codex():
     check("rollouts that do not say whose they are: unknown where they name it",
           [(x["use"], x["complete"]) for x in r] == [("unknown", False)] * 4 +
           [("none_seen", True), ("revivable", True)], r)
+    # one of these written long before the folder was made: whose it is, so
+    # whether that one is live, is not known
+    os.mkdir(W + "/cxodd")
+    os.utime(odd, (now - 7200, now - 7200))
+    r = use(W + "/cxodd")[0]
+    check("... also one older than the folder", r["use"] == "unknown", r)
     gone(odd, new1, cut, nid)
+    # a thread between the session and the one that names the folder
+    q = os.path.join(DAY, "rollout-2026-11-10T10-00-00-%s.jsonl" % kid)
+    whole = open(q).read()
+    for what, text in (("missing", None), ("cut", '{"cut'),
+                       ("with no parent named", whole.replace(tid, "?"))):
+        gone(q)
+        if text:
+            write(q, text)
+        r = use(d, W + "/cxno")
+        check("a started thread's parent is %s: unknown" % what,
+              [(x["use"], x["complete"]) for x in r] ==
+              [("unknown", False), ("none_seen", True)], r)
+        write(q, whole)
+    # a fork: the thread it came from holds its older text
+    fork, mid, root = new(), new(), new()
+
+    def forked(t, base):
+        return meta(t).replace('"source"', '"forked_from_id":"%s","source"' %
+                               base)
+    roll(fork, forked(fork, mid) + item("x", now))
+    roll(mid, forked(mid, root) + item(W + "/cxf1", now - 20))
+    roll(root, meta(root) + item(W + "/cxf2", now - 30))
+    fr = plant("cxf", codex=fork)
+    r = use(W + "/cxf1", W + "/cxf2", W + "/cxno")
+    check("a fork: what it was forked from is read, no subagent's",
+          [([(b["name"], b.get("agent"), b.get("last")) for b in x["by"]],
+            x["complete"]) for x in r] == [([("cxf", None, now - 20)], True),
+                                           ([("cxf", None, now - 30)], True),
+                                           ([], True)], r)
+    gone(os.path.join(DAY, "rollout-2026-11-10T10-00-00-%s.jsonl" % root))
+    r = use(W + "/cxno")[0]
+    check("... one that is gone: unknown", r["use"] == "unknown" and
+          not r["complete"], r)
+    fr = plant("cxf", codex=fork, ended=now - 7200)
+    r = use(W + "/cxodd")[0]
+    check("... but not for a folder made after the fork ended", r["use"] ==
+          "none_seen" and r["complete"], r)
+    gone(fr)
+    for what, data in (("an empty", b""), ("a compressed empty", zst(b""))):
+        e = new()
+        ep = write(os.path.join(DAY, "rollout-2026-11-10T10-00-00-%s.jsonl.zst"
+                                % e), data)
+        er = plant("cxe", codex=e)
+        r = use(W + "/cxno")[0]
+        check("%s .zst rollout is a cut one: unknown" % what,
+              r["use"] == "unknown" and not r["complete"], r)
+        gone(ep, er)
     # two more sessions: one of the same home, one of another
     home2 = os.path.join(HOME, ".codex2")
     two = new()
