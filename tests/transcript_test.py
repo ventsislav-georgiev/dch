@@ -1144,12 +1144,13 @@ def main():
         # --- "subagents" (#712): from <sid>/subagents/ and the main ------
         # transcript; "row" off a fake agent panel in Claude Code's format,
         # "<glyph> <agentType>  <activity>", reprinted per case from a file
+        # (taken by mv first: an rm after the cat could take the next one)
         sa = "tt-sa"
         sapf = os.path.join(tmp, "sa-panel")
         # <sapf>.sh names a .output: a background shell on it (#758)
         sap = spawn(sa, "--size", "300x40", "/bin/sh", "-c",
-                    "while :; do if [ -f %s ]; then printf '\\033[2J\\033[H'; "
-                    "cat %s; rm -f %s; fi; if [ -f %s.sh ]; then "
+                    "while :; do if mv -f %s %s.now 2>/dev/null; then "
+                    "printf '\\033[2J\\033[H'; cat %s.now; fi; if [ -f %s.sh ]; then "
                     "o=$(cat %s.sh); rm -f %s.sh; sleep 120 > \"$o\" & fi; "
                     "sleep 0.2; done" % ((sapf,) * 6))
         sa_sid = "71271271-2712-7127-1271-271271271271"
