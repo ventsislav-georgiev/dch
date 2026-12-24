@@ -12,6 +12,12 @@
 ** stands before and after: "/tmp/x" is not in "/tmp/xy" or "/foo/tmp/x".
 ** Where the text does not say, it matches: a false trace keeps a folder, a
 ** missed one can lose it.
+**
+** Named or listed (#945): the line a place is on is read as JSON, once, and
+** the parts of it that hold a tool's output and the like (the closed list
+** below) become spans. A place in one is "listed", any other "named", and so
+** is each on a line that cannot be read. A listed one does not end the search:
+** older text may name the folder.
 */
 #include <ctype.h>
 #include <errno.h>
@@ -20,6 +26,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "pathuse.h"
+#include "bridge.h"
 #include "vendor/zstd/zstd.h"
 
 #define NONE ((size_t)-1)
@@ -40,6 +47,8 @@ struct gram
 	int pat, off, next;	/* off: the gram's place from the anchor's start */
 };
 
+struct span;
+
 struct pu
 {
 	struct pat *v;
@@ -53,6 +62,23 @@ struct pu
 	int ng, slow;		/* slow: a form with no anchor is wanted */
 	unsigned char tab[1 << HBITS];
 	int head[1 << HBITS];
+	/* the file being read (fd -1: a stream) and its block's place; mid: the
+	** block's first line began before it, start its text (a stream's) */
+	int fd, mid, bad;
+	char *b;
+	size_t bn;
+	uint64_t size, base;
+	char start[256];
+	size_t headn;
+	/* the line last looked at: [ls, le), its time, its spans */
+	uint64_t ls, le;
+	char ts[40];
+	struct span *sp;
+	int nsp, spcap;
+	/* what was found: snap, st by snapshots, last: the line of got.l */
+	struct pu_found got;
+	uint64_t snap, last[PU_MAX];
+	struct pu_hit st[PU_MAX];
 };
 
 struct pu *
@@ -69,7 +95,7 @@ pu_free(struct pu *p)
 	for (i = 0; p && i < p->n; i++)
 		free(p->v[i].s);
 	if (p)
-		free(p->v), free(p->g);
+		free(p->v), free(p->g), free(p->sp);
 	free(p);
 }
 
@@ -615,25 +641,27 @@ ends(const char *b, size_t n, size_t at)
 	return !wordly(cp) || (dots && cp >= 0x80);
 }
 
-/* Form t, whose bytes s[a, a + l) stand at b[at]: where it starts, or NONE */
+/* Form t, whose bytes s[a, a + l) stand at b[at]: where it starts, or NONE;
+** its end into *end */
 static size_t
 whole(const struct pat *t, const char *b, size_t n, size_t at, size_t a,
-      size_t l)
+      size_t l, size_t *end)
 {
 	size_t e = eat(b, n, at + l, t->s + a + l, t->n - a - l), s;
 
 	if (e == NONE || (s = eatback(b, at, t->s, a)) == NONE ||
 	    !starts(b, s) || !ends(b, n, e))
 		return NONE;
+	*end = e;
 	return s;
 }
 
 uint64_t
 pu_match(struct pu *p, const char *b, size_t n, size_t lo, size_t hi,
-         uint64_t want, size_t *off)
+         uint64_t want, size_t *off, pu_place *ok, void *arg)
 {
 	uint64_t got = 0;
-	size_t i, s, l, end;
+	size_t i, s, l, e, end;
 	int k;
 
 	if (hi > n)
@@ -666,7 +694,8 @@ pu_match(struct pu *p, const char *b, size_t n, size_t lo, size_t hi,
 				s++, a++, l--;
 			}
 			if (n - s < l || memcmp(b + s, t->s + a, l) ||
-			    (s = whole(t, b, n, s, a, l)) == NONE)
+			    (s = whole(t, b, n, s, a, l, &e)) == NONE ||
+			    (ok && !ok(arg, t->f, s, e)))
 				continue;
 			got |= 1ull << t->f;
 			off[t->f] = s;
@@ -680,8 +709,9 @@ pu_match(struct pu *p, const char *b, size_t n, size_t lo, size_t hi,
 			const struct pat *t = &p->v[k];
 
 			if (t->al || !(want >> t->f & 1) ||
-			    (s = whole(t, b, n, i - 1, t->a, 0)) == NONE ||
-			    ((got >> t->f & 1) && off[t->f] >= s))
+			    (s = whole(t, b, n, i - 1, t->a, 0, &e)) == NONE ||
+			    ((got >> t->f & 1) && off[t->f] >= s) ||
+			    (ok && !ok(arg, t->f, s, e)))
 				continue;
 			got |= 1ull << t->f;
 			off[t->f] = s;
@@ -756,37 +786,400 @@ get(int fd, char *b, size_t n, uint64_t at)
 	return (ssize_t)got;
 }
 
-/* The timestamp of the line that holds offset at, "" none; b a buffer */
+/* One line's text at a time is read as JSON; a longer one is not */
+enum { LINEMAX = 16 << 20 };
+
+/* What stands as "listed": this closed list and nothing else. A place in no
+** span of the line's is "named": a kind not known here, a line that is no
+** JSON. A kind is on it only when the words and the actions it holds, if any,
+** also stand in a line of their own. (A Claude's tool results: prints().) */
+static const struct { const char *line, *kind, *field; } listed[] = {
+	/* the request as sent, a message a line, no time: calls (also as the
+	** model wrote them, then in deferred_tools_record's toolInputCopies),
+	** results, text and attachments from the lines before it */
+	{ "api-request-blob", NULL, NULL },
+	/* a hook's command line (from the settings) and what it printed */
+	{ "attachment", "hook_success", NULL },
+	{ "attachment", "hook_additional_context", NULL },
+	{ "attachment", "hook_cancelled", NULL },
+	{ "attachment", "hook_non_blocking_error", NULL },
+	{ "attachment", "async_hook_response", NULL },
+	/* the skills', agents', tools' and MCP servers' own descriptions */
+	{ "attachment", "invoked_skills", NULL },
+	{ "attachment", "skill_listing", NULL },
+	{ "attachment", "agent_listing_delta", NULL },
+	{ "attachment", "deferred_tools_delta", NULL },
+	{ "attachment", "mcp_instructions_delta", NULL },
+	/* the text of a file; its name counts */
+	{ "attachment", "file", "content" },
+	{ "attachment", "edited_text_file", "snippet" },
+	/* Codex: what a call printed, and its copy in the finished item */
+	{ "response_item", "function_call_output", "output" },
+	{ "response_item", "custom_tool_call_output", "output" },
+	{ "event_msg", "CommandExecution", "aggregated_output" },
+	{ "event_msg", "FileChange", "stdout" },
+	{ "event_msg", "FileChange", "stderr" },
+	{ "event_msg", "McpToolCall", "result" },
+	{ "event_msg", "McpToolCall", "error" },
+};
+
+/* Output with one of these anywhere in it holds the person's own words, too.
+** (As written, escapes too.) The last one is a Codex's answers. */
+static const char *const said[] = {
+	"he user said:", "he user edited", "\\\"answers\\\":" };
+
+/* SNAP: named, but by a list that is written again and again; ts is when */
+enum { NAMED, LISTED, SNAP };
+
+struct span
+{
+	size_t s, e;	/* in the line */
+	int way;
+	char ts[40];
+};
+
+/* o's value of key; -1: o is no object, or it has none or two */
 static int
-line_time(struct pu *p, int fd, uint64_t size, uint64_t at, char *b, size_t cap,
-          struct pu_hit *h)
+field(const struct json_parser *j, int o, const char *key)
+{
+	return o < 0 || j->tok[o].kind != JSON_OBJECT ? -1 :
+	       dch_json_field(j, o, key);
+}
+
+static int
+is(const struct json_parser *j, int t, const char *s)
+{
+	size_t n = strlen(s);
+
+	return t >= 0 && j->tok[t].kind == JSON_STRING &&
+	       (size_t)(j->tok[t].end - j->tok[t].start) == n &&
+	       !memcmp(j->text + j->tok[t].start, s, n);
+}
+
+/* Is one of said[] in string t? */
+static int
+words(const struct json_parser *j, int t)
+{
+	const char *b, *e, *c;
+	size_t k, n;
+
+	if (t < 0 || j->tok[t].kind != JSON_STRING)
+		return 0;
+	e = j->text + j->tok[t].end;
+	for (k = 0; k < sizeof said / sizeof *said; k++)
+		for (n = strlen(said[k]), b = j->text + j->tok[t].start;
+		     (size_t)(e - b) >= n &&
+		     (c = memchr(b, said[k][0], (size_t)(e - b) - n + 1)); b = c + 1)
+			if (!memcmp(c, said[k], n))
+				return 1;
+	return 0;
+}
+
+/* From token a's start to token b's end: way. A later span wins. No memory:
+** the line has none, all of it is named. */
+static void
+span(struct pu *p, const struct json_parser *j, int a, int b, int way)
+{
+	struct span *v;
+
+	if (a < 0 || b < 0 || p->nsp < 0)
+		return;
+	if (p->nsp == p->spcap)
+	{
+		int cap = p->spcap ? p->spcap * 2 : 16;
+
+		if (!(v = realloc(p->sp, (size_t)cap * sizeof *v)))
+		{
+			p->nsp = -1;
+			return;
+		}
+		p->sp = v;
+		p->spcap = cap;
+	}
+	v = &p->sp[p->nsp++];
+	v->s = (size_t)j->tok[a].start;
+	v->e = (size_t)j->tok[b].end;
+	v->way = way;
+	v->ts[0] = '\0';
+}
+
+/* Tool output t: a string, blocks of text, or an object of parts */
+static void
+output(struct pu *p, const struct json_parser *j, int t)
+{
+	int i, x;
+
+	span(p, j, t, t, LISTED);
+	if (t < 0)
+		return;
+	for (i = t; i < j->tok[t].next; i = i == t ? t + 1 : j->tok[i].next)
+	{
+		x = j->tok[i].kind == JSON_OBJECT ? field(j, i, "text") : i;
+		if (words(j, x))
+			span(p, j, x, x, NAMED);
+	}
+}
+
+/* Is the copy of a Claude's tool result that of a tool that only prints? Known
+** by its parts: a shell command (stdout; one that failed is a string), a file
+** read (file), a search (filenames), an edit or a write (structuredPatch) the
+** person did not change before they allowed it. */
+static int
+prints(const struct json_parser *j, int r)
+{
+	static const char *const part[] = { "stdout", "file", "filenames",
+	                                    "structuredPatch" };
+	static const char failed[] = "Error: Exit code ";
+	size_t k;
+	int i;
+
+	if (r >= 0 && j->tok[r].kind == JSON_STRING)
+		return (size_t)(j->tok[r].end - j->tok[r].start) >= sizeof failed &&
+		       !memcmp(j->text + j->tok[r].start, failed, sizeof failed - 1);
+	i = field(j, r, "userModified");
+	if (i >= 0 && j->text[j->tok[i].start] != 'f')
+		return 0;
+	for (k = 0; k < sizeof part / sizeof *part; k++)
+		if (field(j, r, part[k]) >= 0)
+			return 1;
+	return 0;
+}
+
+/* A Claude's "user" line with one tool result, and toolUseResult, the same
+** once more in parts. The other tools' are named: an answer, a refusal, a
+** plan, another agent's message, what no tool of today returns. So are text,
+** prompts and everything else in the line. */
+static void
+claude(struct pu *p, const struct json_parser *j)
+{
+	int c = field(j, field(j, 0, "message"), "content"), i, n = 0, t = -1,
+	    r = field(j, 0, "toolUseResult");
+
+	if (c < 0 || j->tok[c].kind != JSON_ARRAY || !prints(j, r))
+		return;
+	for (i = c + 1; i < j->tok[c].next; i = j->tok[i].next)
+		if (is(j, field(j, i, "type"), "tool_result"))
+			t = i, n++;
+	if (n != 1)
+		return;
+	output(p, j, field(j, t, "content"));
+	output(p, j, r);
+}
+
+/* A "file-history-snapshot" line lists again, with no time of its own, every
+** file edited so far: named, at the time of that file's backup. (Mostly a copy
+** of the edits, but not of one a shell command made in a file it named by a
+** variable.) */
+static void
+snapshot(struct pu *p, const struct json_parser *j)
+{
+	int o = field(j, field(j, 0, "snapshot"), "trackedFileBackups"), i, t;
+
+	if (o < 0 || j->tok[o].kind != JSON_OBJECT)
+		return;
+	for (i = o + 1; i < j->tok[o].next; i = j->tok[i + 1].next)
+	{
+		span(p, j, i, i + 1, SNAP);
+		t = field(j, i + 1, "backupTime");
+		if (t >= 0 && p->nsp > 0 && dch_json_decode(j, t,
+		    p->sp[p->nsp - 1].ts, sizeof p->sp->ts) < 0)
+			p->sp[p->nsp - 1].ts[0] = '\0';
+	}
+}
+
+/* The spans of the line s[0, n), s[n] is ours to change */
+static void
+spans(struct pu *p, char *s, size_t n)
+{
+	struct json_parser j;
+	int ty, o, kind;
+	char c = s[n];
+	size_t k;
+
+	p->nsp = 0;
+	if (n >= LINEMAX)
+		return;
+	s[n] = '\0';
+	if (dch_json_parse(&j, s) == 0 && j.len == n)
+	{
+		ty = field(&j, 0, "type");
+		if (is(&j, ty, "user"))
+			claude(p, &j);
+		else if (is(&j, ty, "file-history-snapshot"))
+			snapshot(p, &j);
+		o = field(&j, 0, is(&j, ty, "attachment") ? "attachment"
+		          : "payload");
+		if (is(&j, field(&j, o, "type"), "item_completed"))
+			o = field(&j, o, "item");
+		kind = field(&j, o, "type");
+		for (k = 0; k < sizeof listed / sizeof *listed; k++)
+		{
+			if (!is(&j, ty, listed[k].line) ||
+			    (listed[k].kind && !is(&j, kind, listed[k].kind)))
+				continue;
+			if (listed[k].field)
+				output(p, &j, field(&j, o, listed[k].field));
+			else
+				span(p, &j, listed[k].kind ? o : 0,
+				     listed[k].kind ? o : 0, LISTED);
+		}
+	}
+	dch_json_free(&j);
+	s[n] = c;
+	if (p->nsp < 0)
+		p->nsp = 0;
+}
+
+/* The line b[at] is on, b the block at p->base of a file or a stream: its
+** place, time and spans, into p. Kept: the next place is often on it too.
+** -1: it could not be read. */
+static int
+line_at(struct pu *p, char *b, size_t n, size_t at)
 {
 	struct tsf t = {0};
-	uint64_t ls = at;
-	size_t n;
+	size_t s = at, e, k;
+	const char *nl;
+	uint64_t ls;
+	char *lb;
+	int full, rc = -1;
 
-	h->ts[0] = '\0';
-	while (ls)
+	if (p->ls <= p->base + at && p->base + at < p->le)
+		return 0;
+	while (s && b[s - 1] != '\n')
+		s--;
+	nl = memchr(b + at, '\n', n - at);
+	e = nl ? (size_t)(nl - b) : n;
+	full = (s || !p->mid) && (nl || p->base + n == p->size);
+	p->nsp = 0;
+	p->ts[0] = '\0';
+	if (full || p->fd < 0)
 	{
-		n = ls < cap ? (size_t)ls : cap;
-		if (p->stop || get(fd, b, n, ls - n) != (ssize_t)n)
-			return -1;
-		while (n && b[n - 1] != '\n')
-			n--, ls--;
-		if (n)
+		/* a stream's that is longer than its window: all of it is named,
+		** its time stood at its start */
+		if (full)
+			spans(p, b + s, e - s);
+		if (s || !p->mid)
+			(void)ts_feed(&t, b + s, e - s);
+		else
+			(void)ts_feed(&t, p->start, p->headn);
+		p->ls = p->base + s;
+		p->le = p->base + e;
+		if (t.done)
+			memcpy(p->ts, t.s, sizeof p->ts);
+		return 0;
+	}
+	/* a file's that the block does not hold whole */
+	if (!(lb = malloc(LINEMAX + 1)))
+		return -1;
+	lb[0] = '\0';
+	for (ls = p->base + s; !s && ls; )
+	{
+		k = ls < LINEMAX ? (size_t)ls : LINEMAX;
+		k = k < 1 << 16 ? k : 1 << 16;
+		if (p->stop || get(p->fd, lb, k, ls - k) != (ssize_t)k)
+			goto out;
+		for (; k && lb[k - 1] != '\n'; k--)
+			ls--;
+		if (k)
 			break;
 	}
-	for (; ls < size; ls += n)
+	p->ls = ls;
+	for (p->le = ls; p->le < p->size; p->le += k)
 	{
-		n = size - ls < cap ? (size_t)(size - ls) : cap;
-		if (p->stop || get(fd, b, n, ls) != (ssize_t)n)
-			return -1;
-		if (ts_feed(&t, b, n))
+		size_t have = p->le - ls < LINEMAX ? (size_t)(p->le - ls) : 0;
+
+		/* its start is kept, up to LINEMAX; then each piece goes over
+		** the start, for its time and its end alone */
+		k = LINEMAX - have < 1 << 16 ? LINEMAX - have : 1 << 16;
+		if (p->size - p->le < k)
+			k = (size_t)(p->size - p->le);
+		if (p->stop || get(p->fd, lb + have, k, p->le) != (ssize_t)k)
+			goto out;
+		nl = memchr(lb + have, '\n', k);
+		e = nl ? (size_t)(nl - (lb + have)) : k;
+		if (!t.done)
+			(void)ts_feed(&t, lb + have, e);
+		if (nl)
+		{
+			p->le += e;
 			break;
+		}
 	}
+	if (p->le - ls < LINEMAX)
+		spans(p, lb, (size_t)(p->le - ls));
 	if (t.done)
-		memcpy(h->ts, t.s, sizeof h->ts);
-	return 0;
+		memcpy(p->ts, t.s, sizeof p->ts);
+	rc = 0;
+out:
+	if (rc)
+		p->ls = p->le = 0;
+	free(lb);
+	return rc;
+}
+
+/* pu_match found folder f at p->b[s, e): 1, no older place of it is wanted */
+static int
+place(void *arg, int f, size_t s, size_t e)
+{
+	struct pu *p = arg;
+	const struct span *v = NULL;
+	uint64_t bit = 1ull << f;
+	size_t a;
+	int i;
+
+	if (p->bad || line_at(p, p->b, p->bn, s) < 0)
+		return p->bad = 1;
+	a = (size_t)(p->base + s - p->ls);
+	for (i = 0; i < p->nsp; i++)
+		if (p->sp[i].s <= a && a + (e - s) <= p->sp[i].e)
+			v = &p->sp[i];
+	if (v && v->way == LISTED)
+	{
+		/* a file is read backward, a stream forward: the last line's */
+		if (!(p->got.listed & bit) || p->ls > p->last[f])
+		{
+			memcpy(p->got.l[f].ts, p->ts, sizeof p->ts);
+			p->last[f] = p->ls;
+		}
+		p->got.listed |= bit;
+		return 0;
+	}
+	if (v && v->way == SNAP)
+	{
+		if (!(p->snap & bit) || strcmp(v->ts, p->st[f].ts) > 0)
+			memcpy(p->st[f].ts, v->ts, sizeof v->ts);
+		p->snap |= bit;
+		return 0;
+	}
+	memcpy(p->got.n[f].ts, p->ts, sizeof p->ts);
+	p->got.named |= bit;
+	return 1;
+}
+
+/* A new file (fd -1: a stream) for p */
+static void
+begin(struct pu *p, int fd, uint64_t size)
+{
+	p->fd = fd;
+	p->size = size;
+	p->base = p->ls = p->le = p->snap = 0;
+	p->got.named = p->got.listed = 0;
+	p->bad = p->mid = 0;
+	memset(p->last, 0, sizeof p->last);
+}
+
+/* What it named, the snapshots' word with it: the newer time */
+static void
+result(struct pu *p, struct pu_found *r)
+{
+	int f;
+
+	*r = p->got;
+	for (f = 0; f < PU_MAX; f++)
+		if (p->snap >> f & 1 && (!(r->named >> f & 1) ||
+		    (r->n[f].ts[0] && strcmp(p->st[f].ts, r->n[f].ts) > 0)))
+			r->n[f] = p->st[f];
+	r->named |= p->snap;
 }
 
 /* What a name at a block's edge needs of its neighbours: the longest form
@@ -821,18 +1214,18 @@ pu_ahead(int fd, uint64_t size, int head)
 }
 
 int
-pu_file(struct pu *p, int fd, uint64_t size, uint64_t want, uint64_t *found,
-        struct pu_hit *hit)
+pu_file(struct pu *p, int fd, uint64_t size, uint64_t want,
+        struct pu_found *r)
 {
 	size_t ov = around(p), off[PU_MAX];
-	char *b = malloc(BLOCK + 2 * ov + PU_PAD), *lb = NULL;
+	char *b = malloc(BLOCK + 2 * ov + PU_PAD);
 	uint64_t hi = size, lo, a, e, got;
-	int f, rc = b ? 0 : -1;
 
-	*found = 0;
+	begin(p, fd, size);
+	p->bad = !b;
 	/* read backward, the system does not read ahead by itself */
 	pu_ahead(fd, size, 0);
-	for (; !rc && hi && want; hi = lo)
+	for (; !p->bad && hi && want; hi = lo)
 	{
 		lo = hi > BLOCK ? hi - BLOCK : 0;
 		if (lo > AHEAD - BLOCK)
@@ -841,49 +1234,43 @@ pu_file(struct pu *p, int fd, uint64_t size, uint64_t want, uint64_t *found,
 		e = size - hi > ov ? hi + ov : size;
 		if (p->stop || get(fd, b, (size_t)(e - a), a) != (ssize_t)(e - a))
 		{
-			rc = -1;
+			p->bad = 1;
 			break;
 		}
 		memset(b + (e - a), 0, PU_PAD);
-		got = pu_match(p, b, (size_t)(e - a), (size_t)(lo - a),
-		               (size_t)(hi - a), want, off);
+		p->b = b;
+		p->bn = (size_t)(e - a);
+		p->base = a;
+		p->mid = a > 0;
+		got = pu_match(p, b, p->bn, (size_t)(lo - a), (size_t)(hi - a),
+		               want, off, place, p);
 		if (p->built != want)
-			rc = -1;	/* no memory for the table */
-		if (got && !lb && !(lb = malloc(1 << 16)))
-			rc = -1;
-		for (f = 0; !rc && f < PU_MAX; f++)
-			if (got >> f & 1)
-				rc = line_time(p, fd, size, a + off[f], lb, 1 << 16,
-				               &hit[f]);
-		if (!rc)
-			*found |= got;
+			p->bad = 1;	/* no memory for the table */
 		want &= ~got;
 	}
 	free(b);
-	free(lb);
-	return rc;
+	result(p, r);
+	return p->bad ? -1 : 0;
 }
 
 int
-pu_zst(struct pu *p, int fd, uint64_t want, uint64_t *found,
-       struct pu_hit *hit)
+pu_zst(struct pu *p, int fd, uint64_t want, struct pu_found *r)
 {
 	size_t ov = around(p), cap = BLOCK + 2 * ov, isz = ZSTD_DStreamInSize();
-	size_t off[PU_MAX], n = 0, lo = 0, hi, r = 0, k, l;
-	ZSTD_DStream *z = ZSTD_createDStream();
-	char *b = malloc(cap + PU_PAD), *ib = malloc(isz);
-	/* the start of the line b[0] is on: Codex writes "timestamp" first */
-	char head[256];
-	size_t headn = 0;
+	size_t off[PU_MAX], n = 0, lo = 0, hi, z = 0, k, l;
+	ZSTD_DStream *d = ZSTD_createDStream();
+	char *b = malloc(cap + PU_PAD), *ib = malloc(isz), *nb;
 	ZSTD_inBuffer in = {ib, 0, 0};
-	uint64_t got;
-	int f, eof = 0, bad = !z || !b || !ib || ZSTD_isError(ZSTD_initDStream(z));
+	int eof = 0;
 	ssize_t rd;
 
-	*found = 0;
-	while (!bad)
+	begin(p, -1, UINT64_MAX);
+	p->bad = !d || !b || !ib || ZSTD_isError(ZSTD_initDStream(d));
+	while (!p->bad)
 	{
-		while (!bad && !eof && n < cap)
+		int cut = 0;	/* the stream is broken: what came is searched */
+
+		while (!cut && !eof && n < cap)
 		{
 			ZSTD_outBuffer out = {b, cap, n};
 
@@ -891,56 +1278,66 @@ pu_zst(struct pu *p, int fd, uint64_t want, uint64_t *found,
 			{
 				rd = read(fd, ib, isz);
 				if (p->stop || (rd < 0 && errno != EINTR))
-					bad = 1;
+					cut = 1;
 				else if (rd == 0)
 				{
 					eof = 1;
-					bad = r || !n;	/* cut in a frame, or empty */
+					cut = z || !n;	/* cut in a frame, or empty */
 				}
 				in.size = rd > 0 ? (size_t)rd : 0;
 				in.pos = 0;
 				if (rd <= 0)
 					continue;
 			}
-			if (ZSTD_isError(r = ZSTD_decompressStream(z, &out, &in)))
-				bad = 1;
+			if (ZSTD_isError(z = ZSTD_decompressStream(d, &out, &in)))
+				cut = 1;
 			n = out.pos;
 		}
 		memset(b + n, 0, PU_PAD);
-		hi = eof || bad ? n : n - ov;
-		got = pu_match(p, b, n, lo, hi, want, off);
-		if (lo < hi && p->built != want)
-			bad = 1;
-		*found |= got;
-		for (f = 0; f < PU_MAX; f++)
-			if (got >> f & 1)
+		/* whole lines; one longer than the window makes it wider, up to
+		** LINEMAX: then its parts, each with what is around them */
+		for (hi = n; hi > lo && b[hi - 1] != '\n'; hi--)
+			;
+		if (eof || cut)
+			hi = n;
+		else if (hi == lo && cap < LINEMAX)
+		{
+			if (!(nb = realloc(b, 2 * cap + PU_PAD)))
 			{
-				struct tsf t = {0};
-
-				for (k = off[f]; k && b[k - 1] != '\n'; k--)
-					;
-				if (k || !headn)
-					(void)ts_feed(&t, b + k, n - k);
-				else
-					(void)ts_feed(&t, head, headn);
-				memcpy(hit[f].ts, t.done ? t.s : "", t.done ?
-				       sizeof t.s : 1);
+				p->bad = 1;
+				break;
 			}
-		if (eof || bad)
+			b = nb;
+			cap *= 2;
+			continue;
+		}
+		else if (hi == lo)
+			hi = n - ov;
+		p->b = b;
+		p->bn = n;
+		if (eof && !cut)
+			p->size = p->base + n;
+		(void)pu_match(p, b, n, lo, hi, want, off, place, p);
+		if (cut || (lo < hi && p->built != want))
+			p->bad = 1;
+		if (eof || p->bad)
 			break;
-		/* keep what the next names' starts may need, ov before hi */
-		k = hi - ov;
+		/* a line that goes on: its start, for its time, and ov before hi */
+		k = b[hi - 1] == '\n' ? hi : hi - ov;
 		for (l = k; l && b[l - 1] != '\n'; l--)
 			;
-		if (l || !headn)
-			memcpy(head, b + l, headn = n - l < sizeof head ? n - l
-			                            : sizeof head);
+		if (k < hi && (l || !p->mid))
+			memcpy(p->start, b + l, p->headn = n - l < sizeof p->start ?
+			       n - l : sizeof p->start);
+		p->mid = k < hi && (l < k || p->mid);
 		memmove(b, b + k, n - k);
 		n -= k;
 		lo = hi - k;
+		p->base += k;
 	}
-	ZSTD_freeDStream(z);
+	ZSTD_freeDStream(d);
 	free(b);
 	free(ib);
-	return bad ? -1 : 0;
+	result(p, r);
+	return p->bad ? -1 : 0;
 }

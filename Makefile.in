@@ -79,7 +79,7 @@ bridge.o: @srcdir@/bridge.c @srcdir@/bridge.h @srcdir@/dtach.h @srcdir@/remote.h
 json.o: @srcdir@/json.c @srcdir@/bridge.h
 ring.o: @srcdir@/ring.c @srcdir@/ring.h
 cargv.o: @srcdir@/cargv.c @srcdir@/cargv.h
-pathuse.o: @srcdir@/pathuse.c @srcdir@/pathuse.h @srcdir@/vendor/zstd/zstd.h
+pathuse.o: @srcdir@/pathuse.c @srcdir@/pathuse.h @srcdir@/bridge.h @srcdir@/vendor/zstd/zstd.h
 xray.o: @srcdir@/xray.c @srcdir@/xray.h @srcdir@/xray_uni.h @srcdir@/ring.h @srcdir@/bridge.h config.h
 xcmd.o: @srcdir@/xcmd.c @srcdir@/xcmd.h @srcdir@/xray.h @srcdir@/bridge.h
 xmem.o: @srcdir@/xmem.c @srcdir@/xmem.h @srcdir@/xray.h @srcdir@/bridge.h config.h

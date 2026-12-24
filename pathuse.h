@@ -10,11 +10,20 @@ enum { PU_MAX = 64 };	/* folders: a bit each */
 
 struct pu;
 
-/* the newest line of a file that names a folder: its top-level "timestamp"
-** as written, "" none */
+/* a line's top-level "timestamp" as written, "" none */
 struct pu_hit
 {
 	char ts[40];
+};
+
+/* The folders a file names, a bit each, and when last. named: a string of
+** what somebody did or said holds the folder, or it is not known what the
+** string is. listed: other text holds it (a tool's output), see pathuse.c's
+** closed list; said also of a named one, for the text newer than its name. */
+struct pu_found
+{
+	uint64_t named, listed;
+	struct pu_hit n[PU_MAX], l[PU_MAX];
 };
 
 struct pu *pu_new(void);
@@ -30,19 +39,21 @@ int pu_inside(const char *path, const char *dir);
 
 /* The folders of want named in b[0, n), PU_PAD readable bytes past it: a
 ** bit each, off[f] where the last one starts. Only names whose text is near
-** [lo, hi) are looked for; the rest of b is what is around them. */
+** [lo, hi) are looked for; the rest of b is what is around them. ok, unless
+** NULL, is asked for each place [s, e): 0, look on for an older one. */
 enum { PU_PAD = 8 };
+typedef int pu_place(void *arg, int f, size_t s, size_t e);
 uint64_t pu_match(struct pu *p, const char *b, size_t n, size_t lo,
-                  size_t hi, uint64_t want, size_t *off);
+                  size_t hi, uint64_t want, size_t *off, pu_place *ok,
+                  void *arg);
 
-/* The folders of want that fd's first size bytes name, hit[f] set for
-** each: read from the end backward, a folder found is not looked for in
-** older text. pu_zst: a zstd stream, read whole. 0 with *found, -1 when it
-** could not be read whole (*found holds what was seen). */
+/* The folders of want that fd's first size bytes hold: read from the end
+** backward, a folder found named is not looked for in older text. pu_zst: a
+** zstd stream, read whole. -1 when it could not be read whole (*r holds what
+** was seen). */
 int pu_file(struct pu *p, int fd, uint64_t size, uint64_t want,
-            uint64_t *found, struct pu_hit *hit);
-int pu_zst(struct pu *p, int fd, uint64_t want, uint64_t *found,
-           struct pu_hit *hit);
+            struct pu_found *r);
+int pu_zst(struct pu *p, int fd, uint64_t want, struct pu_found *r);
 /* fd, of size bytes, is read soon: asks the system for the part that is read
 ** first, its end or, head set (a pu_zst one), its start. Waits for nothing. */
 void pu_ahead(int fd, uint64_t size, int head);
