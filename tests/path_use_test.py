@@ -10,7 +10,8 @@ with no timestamp; subagents with no meta file or ended long ago; each how
 one session; ended sessions --revive would start or refuse; a Codex's
 rollouts, plain, compressed, and those of the threads it started; what
 cannot be read is unknown, never none_seen; what an agent or a person named
-apart from what only a tool's output listed (#945); the time limit, signals, a closed
+apart from what only a tool's output listed (#945); the conversations no session
+has, a plain claude's or codex's (#946); the time limit, signals, a closed
 stdout, the one-at-a-time lock; nothing written; the usage errors; a folder
 newer than a transcript.
 
@@ -92,7 +93,7 @@ def iso(t):
 
 def line(text, t=None, **kw):
     """A transcript line whose string holds text as it is (already JSON)"""
-    d = json.dumps(dict(type="user", **kw))[:-1] + ',"t":"%s"' % text
+    d = json.dumps(dict(dict(type="user", cwd=OK), **kw))[:-1] + ',"t":"%s"' % text
     return d + (',"timestamp":"%s"}\n' % iso(t) if t else "}\n")
 
 
@@ -871,8 +872,9 @@ def ended():
         if os.getuid():
             os.chmod(p, 0)
             r = use(young, W + "/e9")
-            check("... nor leave it unknown, only the other",
-                  [x["complete"] for x in r] == [True, False], r)
+            check("... one that cannot be read may have worked there "
+                  "before the folder was made again (#946)",
+                  [x["complete"] for x in r] == [False, False], r)
             os.chmod(p, 0o600)
         os.utime(p, (now - 30, now - 30))
         r = use(young)[0]
@@ -1109,7 +1111,7 @@ def codex():
         src = {"subagent": {"thread_spawn": {"parent_thread_id": up,
                                              "depth": 1}}} if up else "cli"
         return json.dumps({"timestamp": iso(now - 99), "type": "session_meta",
-                           "payload": {"id": t, "source": src}},
+                           "payload": {"id": t, "cwd": OK, "source": src}},
                           separators=(",", ":")) + "\n"
 
     def item(text, t):
@@ -1289,6 +1291,588 @@ def codex():
     gone(*[os.path.join(REC, x) for x in os.listdir(REC)])
 
 
+def outside():
+    """Conversations no session of the answer has (#946)"""
+    now = int(time.time())
+    made = []
+
+    def conv(*text, home=".claude", proj="-o", mt=None, i=None):
+        i = i or new()
+        made.append(write(os.path.join(HOME, home, "projects", proj,
+                                       i + ".jsonl"), b"".join(
+            x if isinstance(x, bytes) else x.encode() for x in text), mt))
+        return i
+
+    def said(cwd, t=None, text="hi", role="user", **kw):
+        if cwd:
+            kw["cwd"] = cwd
+        return js(role, t, sessionId="x", message={
+            "role": role, "content": [{"type": "text", "text": text}]}, **kw)
+
+    def got(x):
+        return [(c["agent"], c["id"], c["cwd"], c["last"])
+                for c in x["conversations"]]
+
+    def row(what, x, want, use_="resumable", whole=True):
+        check(what, got(x) == want and x["use"] == use_ and x["complete"] is
+              whole and x["conversations_total"] == len(want), x)
+
+    def clean():
+        gone(*[p for p in made if os.path.lexists(p)])
+        made.clear()
+    title = js("ai-title", aiTitle="x") + js("summary", summary="x")
+    a, b, c, d = (W + "/out" + x for x in "abcd")
+    i = conv(title, said(a, now - 90), said(a, now - 80), title)
+    r = use(a, W, a + "/kid", W + "/ou", a + "-2", d)
+    row("no record, its own folder", r[0], [("claude", i, a, now - 80)])
+    row("... the one above", r[1], [("claude", i, a, now - 80)])
+    for k, what in ((2, "one below"), (3, "one its name starts with"),
+                    (4, "one that starts the same"), (5, "another")):
+        row("... not " + what, r[k], [], "none_seen")
+    check("the keys, in order", list(r[0]) == [
+        "path", "use", "by", "conversations", "conversations_total",
+        "complete"] and list(r[0]["conversations"][0]) ==
+        ["agent", "id", "cwd", "last"], r[0])
+    clean()
+
+    i = conv(said(a + "/in", now - 90), said(c, now - 85), said(b, now - 80))
+    r = use(a, b, c, W)
+    row("the first folder, one below it", r[0],
+        [("claude", i, a + "/in", now - 80)])
+    row("the last folder", r[1], [("claude", i, b, now - 80)])
+    row("one between is not said", r[2], [], "none_seen")
+    row("both in the folder: the last", r[3], [("claude", i, b, now - 80)])
+    clean()
+
+    j = '{"cwd":"%s"} "cwd":"%s"' % (b, b)
+    conv(said(a, now - 9, j) + result(j, now - 8, cwd=a, toolUseResult={
+        "stdout": j, "cwd": b}) + said(a, now - 7, j))
+    row("a quoted cwd is no folder of it", use(b)[0], [], "none_seen")
+    clean()
+
+    # whose: a revivable record, one that is not, the id before a /clear
+    i, k, was = conv(said(a, now - 9)), conv(said(b, now - 8)), conv(
+        said(a, now - 7))
+    recs = [plant("orev", sid=i, cwd=OK), plant("olost", sid=k, cwd=W + "/no")]
+    r = use(a, b)
+    check("a revivable session's: only the one from before its /clear",
+          got(r[0]) == [("claude", was, a, now - 7)] and hows(r[0]) ==
+          [("orev", "revivable", "named")] and r[0]["use"] == "revivable" and
+          r[0]["conversations_total"] == 1, r[0])
+    row("one whose session cannot come back", r[1],
+        [("claude", k, b, now - 8)])
+    # a folder made again since: that session's text is not read for it
+    mk = W + "/oborn"
+    os.makedirs(mk)
+    for what, t in (("the first", [said(mk, now - 9000), said(OK, now - 8990)]),
+                    ("the last", [said(OK, now - 9000), said(mk, now - 8990)])):
+        i2 = conv(*t, mt=now - 8990)
+        rec2 = plant("oborn", sid=i2, cwd=OK, ended=now - 8980)
+        row("a revivable session's older than the folder, %s cwd" % what,
+            use(mk)[0], [("claude", i2, mk, now - 8990)])
+        gone(rec2, made.pop())
+    # ... though a newer file of the session lists the folder
+    i2 = conv(said(mk, now - 9000), mt=now - 8990)
+    rec2 = plant("oborn", sid=i2, cwd=OK, ended=now)
+    sub_file(i2, "agent-a1.jsonl", result("see %s\n" % mk, now), now)
+    r = use(mk)[0]
+    check("... that a newer file of the session only lists: still said",
+          hows(r) == [("oborn", "revivable", "listed")] and got(r) ==
+          [("claude", i2, mk, now - 9000)] and r["use"] == "resumable", r)
+    gone(rec2, made.pop(), os.path.join(PROJ, i2))
+    # ... and one with a broken line
+    i2 = conv(said(OK, now - 9000), said(mk, now)[:-30], mt=now - 8990)
+    rec2 = plant("oborn", sid=i2, cwd=OK, ended=now - 8980)
+    row("a revivable session's with a broken line: a folder made since",
+        use(mk)[0], [], "unknown", False)
+    gone(rec2, made.pop())
+    # ... and one cut inside the folder's name
+    at = said(d, now)
+    i2 = conv(said(OK, now - 9), at[:at.index(d) + len(d) - 2])
+    rec2 = plant("oborn", sid=i2, cwd=OK, ended=now - 5)
+    row("a revivable session's, cut inside the folder's name", use(d)[0], [],
+        "unknown", False)
+    gone(rec2, made.pop())
+    # ... and one that does not say where it worked
+    i2 = conv(js("odd-new-kind"), mt=now - 8990)
+    rec2 = plant("oborn", sid=i2, cwd=OK, ended=now - 8980)
+    old = W + "/oborn-not-there"
+    row("a revivable session's that does not say where: a folder made since",
+        use(mk)[0], [], "unknown", False)
+    row("... one not there: it was read", use(old)[0], [], "none_seen")
+    gone(rec2, made.pop())
+    # ... that session's own file by another name: still its own
+    os.makedirs(HOME + "/.claude-l")
+    os.symlink(HOME + "/.claude/projects", HOME + "/.claude-l/projects")
+    ENV["CLAUDE_CONFIG_DIR"] = HOME + "/.claude-l"
+    r = use(a, b)
+    check("... a home whose projects are a link: each once",
+          got(r[0]) == [("claude", was, a, now - 7)] and got(r[1]) ==
+          [("claude", k, b, now - 8)], r)
+    del ENV["CLAUDE_CONFIG_DIR"]
+    gone(HOME + "/.claude-l", *recs)
+    clean()
+
+    # a live one
+    f = W + "/olive"
+    os.mkdir(f)
+    pid = spawn("oliv", f, "sleep", "300")
+    i, k = conv(said(f, now - 9)), conv(said(f, now - 8))
+    start = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)],
+                           capture_output=True, text=True,
+                           env={"LC_ALL": "C", "TZ": "UTC"}).stdout.strip()
+    s = write(os.path.join(SESS, "%d.json" % pid), json.dumps(
+        {"pid": pid, "sessionId": i, "cwd": f, "procStart": start,
+         "version": "2.1.0", "kind": "interactive", "status": "idle",
+         "updatedAt": now * 1000, "statusUpdatedAt": now * 1000}))
+    os.chmod(s, 0o600)
+    r = use(f)[0]
+    check("a live session's is left out, another one is not", r["use"] ==
+          "live" and got(r) == [("claude", k, f, now - 8)], r)
+    kill("oliv")
+    gone(s, *[os.path.join(REC, x) for x in os.listdir(REC)])
+    clean()
+
+    # homes: this shell's, a record's, one a link to another
+    ENV["CLAUDE_CONFIG_DIR"] = HOME + "/.claude-e"
+    os.symlink(HOME + "/.claude", HOME + "/.claude-s")
+    i, k, m = conv(said(a, now - 9)), conv(said(a, now - 8), home=".claude-e"), \
+        conv(said(a, now - 7), home=".claude-r")
+    recs = [plant("o%d" % n, cwd=W + "/no", agent=dict(
+        kind="claude", session_id=new(), name="", cwd=OK, launch=["claude"],
+        config_dir=HOME + "/" + h)) for n, h in enumerate(
+            (".claude-r", ".claude-s", ".claude-none"))]
+    row("four homes, a link and one that is gone: each conversation once",
+        use(a)[0], [("claude", m, a, now - 7), ("claude", k, a, now - 8),
+                    ("claude", i, a, now - 9)])
+    del ENV["CLAUDE_CONFIG_DIR"]
+    gone(*recs)
+    os.unlink(HOME + "/.claude-s")
+    clean()
+    gone(HOME + "/.claude-e", HOME + "/.claude-r")
+    # one id, two files: the newer one's word; in two folders, both
+    i = conv(said(a, now - 9), said(b, now - 8), proj="-o1")
+    conv(said(a, now - 7), i=i)
+    r = use(a, b)
+    row("one id in two files: once, the newer", r[0],
+        [("claude", i, a, now - 7)])
+    row("... a folder only the older has", r[1], [("claude", i, b, now - 8)])
+    clean()
+
+    # forms of a path; a folder that is not there; a link
+    real = os.path.realpath
+    i = conv(said(real(W) + "/gone/x", now - 9))
+    r = use(W + "/gone", real(W) + "/gone")
+    row("/tmp for /private/tmp, a folder that is not there", r[0],
+        [("claude", i, real(W) + "/gone/x", now - 9)])
+    clean()
+    i = conv(said(W + "/gone", now - 9))
+    row("... the other way round", use(real(W) + "/gone")[0],
+        [("claude", i, W + "/gone", now - 9)])
+    clean()
+    os.mkdir(W + "/oreal")
+    os.symlink(W + "/oreal", W + "/olink")
+    i = conv(said(W + "/olink/lost/x", now - 9))
+    row("by a link, a folder in it that is gone", use(W + "/oreal")[0],
+        [("claude", i, W + "/olink/lost/x", now - 9)])
+    clean()
+    os.mkdir(a)
+    i = conv(said(a, now - 9000), mt=now - 9000)
+    row("older than the folder", use(a)[0], [("claude", i, a, now - 9000)])
+    os.rmdir(a)
+    clean()
+
+    # what a file may hold
+    conv()
+    conv("\n\n")
+    conv(title, js("queue-operation", now, operation="enqueue",
+                   content="in " + a))
+    r = use(a)[0]
+    row("empty ones, one with no message: no conversations", r, [],
+        "none_seen")
+    clean()
+    for what, text in (("a message with no cwd", said(None, now)),
+                       ("a cut first line", said(a, now)[:-30]),
+                       ("a cwd that is no path", said("x", now)),
+                       ("a line of an unknown kind", title + js("news", now)),
+                       ("a line that is no object", "[]\n")):
+        conv(text)
+        row(what + ": not known", use(d)[0], [], "unknown", False)
+        clean()
+    # a broken line may have said another folder; so not between two good ones
+    ok, end = said(a, now - 9), said(b, now - 9)
+    for what, bad in (("cut", end[:-30] + "\n"), ("with a NUL", "\0" + end),
+                      ("not UTF-8", end[:-3].encode() + b"\xff" + b'"}\n'),
+                      ("with two folders", end[:-2] + ',"cwd":"%s"}\n' % b),
+                      ("with a number for one", '{"cwd":1}\n'),
+                      ("with one by ..", said(b + "/../outb", now - 9)),
+                      ("too deep", '{"x":' + "[" * 1100 + "]" * 1100 + "}\n")):
+        for at, text in (("last", (ok, bad)), ("last but a title", (
+                ok, bad, title)), ("first", (bad, ok))):
+            i = conv(*text)
+            r = use(a, b)
+            row("%s line %s: the good one's" % (at, what), r[0],
+                [("claude", i, a, now - 9)], whole=False)
+            row("... another folder is not known", r[1], [], "unknown", False)
+            clean()
+        i = conv(ok, bad, ok)
+        row("... between two good ones: no matter", use(b)[0], [],
+            "none_seen")
+        clean()
+    env, home = dict(ENV), ENV.pop("HOME")
+    r = use(d)[0]
+    row("no HOME: not known", r, [], "unknown", False)
+    ENV["HOME"] = home
+    check("(HOME is back)", ENV == env, sorted(ENV))
+    # one that moves to a folder listed before, while they are read
+    big = said(a, now - 9, "z" * 40000)
+    for k in range(200):
+        conv(big, proj="-m")
+    lost = []
+    for k in range(20):
+        i = conv(said(b, now - 9), proj="-m2")
+        p = subprocess.Popen([DCH, "--path-use", "--json", b], env=ENV,
+                             stdout=subprocess.PIPE)
+        time.sleep(0.004 + 0.001 * k)
+        to = os.path.join(HOME, ".claude/projects/-m", i + ".jsonl")
+        os.rename(made.pop(), to)
+        r = json.loads(p.communicate()[0])[0]
+        if r["use"] == "none_seen":
+            lost.append((k, r))
+        os.unlink(to)
+    check("one that moves meanwhile is never lost for sure (20 tries)",
+          not lost, lost[:2])
+    clean()
+    # a /cd, as the strings in Claude's program have it
+    i = conv(ok, js("x", relocatedCwd=b, cwd=a))
+    row("a /cd with nothing said after it", use(b)[0],
+        [("claude", i, b, now - 9)])
+    clean()
+    to = js("x", relocatedCwd=a)
+    i = conv(said(OK, now - 9), to, said(b, now - 9), to)
+    r = use(a, b)
+    row("... said again after a later folder: both", r[0],
+        [("claude", i, a, now - 9)])
+    row("... the later one, too", r[1], [("claude", i, b, now - 9)])
+    clean()
+    i = conv(ok, to, js("x", relocatedCwd=b))
+    row("... two of them: the newer one", use(b)[0],
+        [("claude", i, b, now - 9)])
+    clean()
+    conv(ok, js("x", relocatedCwd=1, cwd=a))
+    row("... with a number for one", use(b)[0], [], "unknown", False)
+    clean()
+    i = conv(said(a, now - 9), said(b, now - 8)[:-1])
+    row("a last line with no newline", use(b)[0], [("claude", i, b, now - 8)])
+    clean()
+    i = conv(said(a, now - 9)[:-1])
+    row("one line with no newline", use(a)[0], [("claude", i, a, now - 9)])
+    clean()
+    i = conv(said(a, now - 9, "z" * 300000))
+    row("a first line of 300 KB", use(a)[0], [("claude", i, a, now - 9)])
+    clean()
+    i = conv(said(a, now - 9), said(b))
+    r = use(a, b)
+    row("a last line with no time: its folder, the time before", r[1],
+        [("claude", i, b, now - 9)])
+    clean()
+    i = conv(said(W + "/olink", now - 9))
+    row("a folder that is a link to it", use(W + "/oreal")[0],
+        [("claude", i, W + "/olink", now - 9)])
+    clean()
+    # files that are not named as a conversation is
+    for x in (new() + ".jsonl.bak", new() + ".jsonx", "x" * 36 + ".jsonl"):
+        made.append(write(os.path.join(HOME, ".claude/projects/-o", x),
+                          said(a, now)))
+    row("files of other names", use(a)[0], [], "none_seen")
+    clean()
+    # the newer of two files first, too; a held id's text in another home
+    i, k = conv(said(a, now - 7), proj="-o1"), conv(said(b, now - 6))
+    conv(said(a, now - 9), i=i)
+    conv(said(a, now - 5), i=k, home=".claude-r")
+    recs = [plant("oh1", sid=k), plant("oh2", cwd=W + "/no", agent=dict(
+        kind="claude", session_id=new(), name="", cwd=OK, launch=["claude"],
+        config_dir=HOME + "/.claude-r"))]
+    row("the older file last; a session's id in a home not its own",
+        use(a)[0], [("claude", k, a, now - 5), ("claude", i, a, now - 7)])
+    gone(*recs)
+    clean()
+
+    snap = js("file-history-snapshot", snapshot={"x": "y" * 40000})
+    big = said(b, now - 7, "z" * 300000, "assistant")
+    i = conv(snap * 5, said(a, now - 9), snap * 5, big, snap * 5,
+             js("mode", now - 6))
+    r = use(a, b)
+    row("cwd past the first 64 KB", r[0], [("claude", i, a, now - 6)])
+    row("... and before the last, on a line of 300 KB", r[1],
+        [("claude", i, b, now - 6)])
+    clean()
+    i = conv(said(a), title, mt=now - 77)
+    row("no timestamp: the file's time", use(a)[0],
+        [("claude", i, a, now - 77)])
+    clean()
+    long = said(b, now, "z" * (17 << 20))
+    i = conv(said(a, now - 9), long, title, mt=now - 5)
+    r = use(a, d)
+    row("a last line that is too long: said, not complete", r[0],
+        [("claude", i, a, now - 5)], whole=False)
+    row("... and any other folder is not known", r[1], [], "unknown", False)
+    clean()
+
+    # no conversation of its own: a subagent's, an old one's beside it
+    i = new()
+    made += [write(os.path.join(HOME, ".claude/projects/-o", x), said(
+        a, now, isSidechain=True)) for x in (
+            i + "/subagents/agent-a1.jsonl", "agent-a2.jsonl")]
+    row("a Claude's subagents", use(a)[0], [], "none_seen")
+    clean()
+
+    # not readable
+    if os.getuid():
+        i = conv(said(a, now - 9), proj="-ok")
+        conv(said(b, now - 9))
+        for what, p in (("file", made[-1]), ("project folder",
+                        os.path.dirname(made[-1])),
+                        ("projects folder", HOME + "/.claude/projects"),
+                        ("home", HOME + "/.claude")):
+            os.chmod(p, 0)
+            r = use(d, a)
+            os.chmod(p, 0o700)
+            row("an unreadable %s: unknown" % what, r[0], [], "unknown", False)
+            if "project" not in what[:8] and what != "home":
+                row("... what is found still counts", r[1],
+                    [("claude", i, a, now - 9)], whole=False)
+        rec = plant("ohome", cwd=W + "/no", codex=new(), home=CODEX + "/shut/in")
+        os.makedirs(CODEX + "/shut/in/sessions")
+        os.chmod(CODEX + "/shut", 0)
+        row("a home below an unreadable folder: unknown", use(d)[0], [],
+            "unknown", False)
+        os.chmod(CODEX + "/shut", 0o700)
+        gone(CODEX + "/shut", rec)
+        clean()
+
+    # the 20 newest
+    ids = [conv(said(a, now - 100 - k)) for k in range(20)]
+    row("20 of them", use(a)[0], [("claude", x, a, now - 100 - k)
+                                 for k, x in enumerate(ids)])
+    first = conv(said(a, now - 50))
+    r = use(a, b)
+    check("21: the 20 newest, and how many there are", got(r[0]) == [
+        ("claude", x, a, t) for x, t in zip([first] + ids, [now - 50] + [
+            now - 100 - k for k in range(19)])] and
+        r[0]["conversations_total"] == 21 and r[0]["use"] == "resumable" and
+        r[1]["conversations_total"] == 0, r)
+    clean()
+
+    # Codex
+    def roll(first, *rest, z="", t=None, day=DAY, **kw):
+        t = t or new()
+        kw.setdefault("source", "cli")
+        if first:
+            kw["cwd"] = first
+        text = cx("session_meta", now - 99, id=t, **kw) + "".join(rest)
+        made.append(write(os.path.join(
+            day, "rollout-2026-11-10T10-00-00-%s.jsonl%s" % (t, z)),
+            zst(text.encode()) if z else text))
+        return t
+
+    def turn(cwd, t):
+        return cx("turn_context", t, cwd=cwd)
+    pad = cx("event_msg", now - 60, m='"turn_context" ' + "w" * 2000) * 200
+    quote = cx("response_item", now - 55, type="function_call_output",
+               output=turn(d, now), cwd=d, name="turn_context")
+    for z in ("", ".zst"):
+        i = roll(a, turn(c, now - 90), turn(b, now - 80), pad, quote, z=z)
+        r = use(a, b, c, d)
+        row("Codex%s: where it began" % z, r[0], [("codex", i, a, now - 55)])
+        row("... its last turn's folder", r[1], [("codex", i, b, now - 55)])
+        row("... not one between", r[2], [], "none_seen")
+        check("... nor one an output quotes", r[3]["conversations"] == [] and
+              r[3]["use"] == "none_seen", r[3])
+        clean()
+        big = cx("event_msg", now - 50, m="w" * 300000)
+        i = roll(a, big, turn(b, now - 40)[:-1], z=z)
+        row("... after a long line, with no newline", use(b)[0],
+            [("codex", i, b, now - 40)])
+        clean()
+        i = roll(a, z=z)
+        roll(b, z=z, source={"subagent": {"thread_spawn": {
+            "parent_thread_id": i}}})
+        roll(b, z=z, source={"subagent": "review"})
+        r = use(a, b)
+        row("... no turn yet", r[0], [("codex", i, a, now - 99)])
+        check("... a subagent's is none", r[1]["conversations"] == [] and
+              r[1]["conversations_total"] == 0, r[1])
+        clean()
+        roll(None, cx("event_msg", now, m="in " + a), z=z)
+        r = use(a, b)
+        row("... that says no folder: not known where it names it", r[0], [],
+            "unknown", False)
+        row("... and no matter elsewhere", r[1], [], "none_seen")
+        clean()
+
+    for z in ("", ".zst"):
+        ok, end = turn(a, now - 80), turn(b, now - 70)
+        for what, bad in (("cut", end[:-30] + "\n"), ("cut early", end[:20] +
+                          "\n"), ("cut, no newline", '{"timest' +
+                          '{"timestamp":"%s","type":"event_msg"}\n' %
+                          iso(now - 65)), ("with a NUL", "\0" + end), (
+                          "with a NUL in its name", end.replace("n_c", "\0")),
+                          ("with no start", end[end.index("context"):]),
+                          ("with a number "
+                          "for one", cx("turn_context", now, cwd=1))):
+            i = roll(a, ok, bad, pad, z=z)
+            r = use(a, b)
+            row("Codex%s, last turn %s: the good one's" % (z, what), r[0],
+                [("codex", i, a, now - 60)], whole=False)
+            row("... another folder is not known", r[1], [], "unknown", False)
+            clean()
+            roll(a, bad, ok, z=z)
+            row("... with a good turn after it: no matter", use(d)[0], [],
+                "none_seen")
+            clean()
+        roll(None, "", z=z)
+        p = made[-1]
+        i = os.path.basename(p)[28:64]
+        text = cx("session_meta", now - 99, id=i, cwd=b)[:-30] + "\n" + ok
+        write(p, zst(text.encode()) if z else text)
+        row("Codex%s, a cut first line, a turn elsewhere" % z, use(b)[0], [],
+            "unknown", False)
+        clean()
+
+    # one that moves while the folders are listed, from one not listed yet to
+    # one that was: tests/moves.c does it as they are opened
+    lib = os.path.join(HOME, "moves.so")
+    mac = sys.platform == "darwin"
+    var = "DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD"
+    cc = shutil.which("cc")
+    if not cc or subprocess.run(
+            [cc, "-shared", "-fPIC", "-o", lib, os.path.join(HERE, "moves.c")]
+            + ([] if mac else ["-ldl"])).returncode:
+        print("  skip exact moves (no cc)")
+        cc = None
+    old = [os.path.join(HOME, ".claude/projects", x) for x in ("-m", "-m3")]
+    for z, two in (("claude", old),
+                   ("codex", [CODEX + "/archived_sessions", DAY])):
+        for x in two:
+            os.makedirs(x, exist_ok=True)
+        for at, on in ((0, ""), (1, ""), (0, "1"), (1, "1")):
+            if not cc:
+                continue
+            if z == "claude":
+                i = conv(said(b, now - 9), proj=os.path.basename(two[at]))
+            else:
+                i = roll(b, turn(b, now - 9), day=two[at])
+            name = os.path.basename(made.pop())
+            env = {var: lib, "MOVE_A": two[0], "MOVE_B": two[1],
+                   "MOVE_F": name, "MOVE_ON": on}
+            ENV.update(env)
+            r = use(b)[0]
+            for k in env:
+                del ENV[k]
+            if on:
+                row("%s %d: one that moves all the time" % (z, at), r, [],
+                    "unknown", False)
+            else:
+                row("%s %d: one that moves once" % (z, at), r,
+                    [(z, i, b, now - 9)])
+            for x in two:
+                if os.path.exists(os.path.join(x, name)):
+                    os.unlink(os.path.join(x, name))
+    clean()
+
+    i = roll(a, turn(a, now - 80), day=CODEX + "/archived_sessions")
+    row("an archived one", use(a)[0], [("codex", i, a, now - 80)])
+    clean()
+    i = roll(a, pad, z=".zst")
+    with open(made[-1], "rb+") as h:
+        h.truncate(os.path.getsize(made[-1]) - 9)
+    r = use(a, d)
+    row("a cut compressed one: said, not complete", r[0],
+        [("codex", i, a, now - 60)], whole=False)
+    row("... nor is any other folder", r[1], [], "unknown", False)
+    clean()
+    long = cx("event_msg", now - 50, m="w" * (17 << 20))
+    i = roll(a, long, turn(b, now - 40), z=".zst")
+    r = use(a, b, d)
+    row("a compressed one, over a line that is too long", r[1],
+        [("codex", i, b, now - 40)], whole=False)
+    row("... not complete only where it names it", r[2], [], "none_seen")
+    clean()
+    if os.getuid():
+        roll(a)
+        os.chmod(made[-1], 0)
+        row("an unreadable rollout: unknown", use(d)[0], [], "unknown", False)
+        clean()
+    ENV["CODEX_HOME"] = HOME + "/.codex-e"
+    i, k = roll(a), roll(a, turn(a, now - 9), day=HOME +
+                         "/.codex-e/sessions/2026/11/10")
+    rec = plant("ocx", codex=i, argv=["codex"])
+    r = use(a)[0]
+    check("a revivable session's is left out, $CODEX_HOME is read",
+          got(r) == [("codex", k, a, now - 9)] and r["use"] == "revivable", r)
+    del ENV["CODEX_HOME"]
+    gone(rec)
+    clean()
+    gone(HOME + "/.codex-e")
+
+    # the decoder holds the end of the last block when the text's part before
+    # it left less room
+    lost = []
+    for n in range(12):
+        i = roll(a, *[cx("event_msg", now, m="v%d" % x * 500) for x in
+                      range(100 + n * 7)], turn(b, now - 40), z=".zst")
+        r = use(b)[0]
+        if got(r) != [("codex", i, b, now - 40)] or not r["complete"]:
+            lost.append((n, r))
+        clean()
+    check("compressed ones of many sizes: the last turn", not lost, lost[:2])
+    # one folder is both agents' home
+    ENV["CODEX_HOME"] = ENV["CLAUDE_CONFIG_DIR"] = HOME + "/.both"
+    i, k = conv(said(a, now - 9), home=".both"), roll(
+        a, turn(a, now - 8), day=HOME + "/.both/sessions/2026/11/10")
+    row("one home of both", use(a)[0], [("codex", k, a, now - 8),
+                                        ("claude", i, a, now - 9)])
+    clean()
+    gone(HOME + "/.both")
+    # homes only a live session's programs have
+    day = HOME + "/.codex-l/sessions/2026/11/10"
+    os.makedirs(HOME + "/.claude-l/sessions")
+    i, k = conv(said(a, now - 9), home=".claude-l"), roll(
+        a, turn(a, now - 8), day=day)
+    t = roll(OK, cx("event_msg", now - 7, m="in " + b), day=day)
+    ENV.update(CLAUDE_CONFIG_DIR=HOME + "/.claude-l",
+               CODEX_HOME=HOME + "/.codex-l", FAKE_CODEX_SNAP_TID=t)
+    spawn("ohl", OK, os.path.join(REAL, "bin", "codex"))
+    until(lambda: os.path.isdir(HOME + "/.codex-l/shell_snapshots") and
+          os.listdir(HOME + "/.codex-l/shell_snapshots"))
+    for x in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "FAKE_CODEX_SNAP_TID"):
+        del ENV[x]
+    r = use(a, b)
+    row("homes only a live session's programs have", r[0],
+        [("codex", k, a, now - 8), ("claude", i, a, now - 9)])
+    check("... its own thread there is read", hows(r[1]) ==
+          [("ohl", "live", "named")] and r[1]["complete"], r[1])
+    kill("ohl")
+    clean()
+    gone(HOME + "/.claude-l", HOME + "/.codex-l",
+         *[os.path.join(REC, x) for x in os.listdir(REC)])
+
+    # said before the long reads: another one holds their lock
+    i = conv(said(a, now - 9))
+    with open(SOCK + "/.questions.lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        r = use(a, b, ms=500)
+    gone(SOCK + "/.questions.lock")
+    row("cut at the limit: said", r[0], [("claude", i, a, now - 9)],
+        whole=False)
+    row("... the rest unknown", r[1], [], "unknown", False)
+    before = tree(SOCK, STATE, HOME, REAL)
+    use(a)
+    check("nothing written", before == tree(SOCK, STATE, HOME, REAL))
+    clean()
+
+
 def stops():
     """One huge file (a hole, no disk), named at its end"""
     sid, now = new(), int(time.time())
@@ -1373,7 +1957,8 @@ def usage():
 
 
 try:
-    for part in (usage, matching, newest, named, ended, live, codex, stops):
+    for part in (usage, matching, newest, named, ended, live, codex, outside,
+                 stops):
         print("-- " + part.__name__)
         part()
 finally:

@@ -396,11 +396,12 @@ the remote rows or records too (the picker always shows them).
 .IR folder ...
 Which sessions still use each of 1 to 64 folders. Read only: it writes no
 file and starts no process. Prints one JSON array in the order given, each
-{path, use, by, complete}:
+{path, use, by, conversations, conversations_total, complete}:
 .I use
 is live, revivable (only an ended session that
 .B \-\-revive
-could still start again uses it), unknown (no such trace, but something could
+could still start again uses it), resumable (no such session, but a conversation
+that worked there can be resumed), unknown (no such trace, but something could
 not be read), listed (sessions were only shown it, by a tool's output or the
 like), or none_seen.
 .I complete
@@ -429,11 +430,30 @@ anything dch does not know. Listed: it holds it only in other text, such as a
 tool's output; such a session does not make the folder live or revivable. A
 folder an agent saw only in output and then used through a variable, a
 relative path or a pipe is listed.
+.I conversations
+holds the conversations that worked there and that no session in by stands for:
+of a claude or codex started without dch, of a session whose record is gone or
+cannot be revived, from before a /clear, or of an ended session that worked
+there before the folder was made again. The 20 newest, newest first, each
+with
+.I agent
+(claude or codex),
+.IR id ,
+.I cwd
+(the folder it worked in) and
+.I last
+(epoch seconds of its newest line);
+.I conversations_total
+counts them all. One is there when its first or last working folder is the
+folder or lies in it, however old, not when it only names the folder.
+Looked through are ~/.claude, $CLAUDE_CONFIG_DIR, ~/.codex, $CODEX_HOME and
+every home a record or a live session names.
 For an ended session, a transcript last written more than 60 s before the
 folder was made is not read; a live session's always are.
 Not seen: text held only in memory, a path built from parts, with .. in it,
 percent-encoded, or in other letter case or Unicode form than the folder's,
-the conversation from before a /clear, tool results saved to their own files,
+what a conversation no session holds said of a folder it did not work in, other
+programs outside dch, tool results saved to their own files,
 and processes that left the session's tree.
 Exit status 2: no
 .BR \-\-json ,
