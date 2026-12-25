@@ -29341,8 +29341,10 @@ static struct
 	struct pu *m;
 	struct pu_trs roll;	/* the rollouts of every Codex home met */
 	struct pu_trs claude;	/* the main transcripts of every Claude home */
-	struct pu_conv *h;	/* the homes listed: home, codex alone */
+	struct pu_conv *h;	/* the homes: home, codex alone */
 	int nh;
+	struct pu_seen { char *path; struct stat st; } *l;	/* folders listed */
+	int nl;
 } pu;
 
 static void
@@ -29717,6 +29719,28 @@ pu_tr_at(struct pu_trs *t, const struct stat *st, int added)
 	}
 }
 
+/* Folder p as it is now; all 0 none */
+static void
+pu_stat(const char *p, struct stat *st)
+{
+	if (stat(p, st) < 0 || !S_ISDIR(st->st_mode))
+		memset(st, 0, sizeof *st);
+}
+
+/* Folder p is listed next: as it was before, for pu_list */
+static void
+pu_listing(const char *p)
+{
+	struct pu_seen *l = realloc(pu.l, (size_t)(pu.nl + 1) * sizeof *l);
+
+	if (l)
+		pu.l = l;
+	if (!l || !(l[pu.nl].path = strdup(p)))
+		pu_inc(pu.all);
+	else
+		pu_stat(p, &l[pu.nl++].st);
+}
+
 /* Every file below dir (to `deep` more levels) that ends .jsonl, or for a
 ** Codex .jsonl.zst, into t */
 static void
@@ -29727,9 +29751,11 @@ pu_walk(struct pu_trs *t, const char *dir, int deep, int codex)
 	struct dirent *de;
 	struct stat st;
 	size_t l;
-	DIR *d = opendir(dir);
+	DIR *d;
 
-	if (!d)
+	if (codex)
+		pu_listing(dir);
+	if (!(d = opendir(dir)))
 	{
 		if (errno != ENOENT && errno != ENOTDIR)
 			pu_inc(pu.all);
@@ -30179,7 +30205,8 @@ pu_outside(struct pu_trs *t, int codex)
 			pu_inc(pu.all);
 			continue;
 		}
-		if (s < 0 && w.odd)
+		/* a live one's may be half written, and its folders are known */
+		if (w.odd && (s < 0 || !pu.s[s].live))
 			pu_inc(pu.all);
 		if (rc < 0 || (rc && (w.part || w.odd)))
 		{
@@ -30197,6 +30224,8 @@ pu_outside(struct pu_trs *t, int codex)
 			last = (long)v->mt;
 		b = pu_in(w.last);
 		a = strcmp(w.first, w.last) ? pu_in(w.first) : 0;
+		if (w.moved[0])
+			pu_out_add(pu_in(w.moved), v, codex, s, w.moved, last);
 		pu_out_add(b, v, codex, s, w.last, last);
 		pu_out_add(a, v, codex, s, w.first, last);
 	}
@@ -30214,6 +30243,7 @@ pu_claude_home(const char *h)
 	int l;
 
 	snprintf(p, sizeof p, "%s/projects", h);
+	pu_listing(p);
 	if (!(d = opendir(p)))
 	{
 		if (errno != ENOENT)
@@ -30225,6 +30255,7 @@ pu_claude_home(const char *h)
 		if (de->d_name[0] == '.')
 			continue;
 		l = snprintf(p, sizeof p, "%s/projects/%s", h, de->d_name);
+		pu_listing(p);
 		if (!(e = opendir(p)))
 		{
 			if (errno != ENOENT && errno != ENOTDIR)
@@ -30260,8 +30291,44 @@ pu_claude_home(const char *h)
 	closedir(d);
 }
 
-/* An agent's home folder, "" or NULL none: its transcripts are listed, once
-** by whatever name */
+static void
+pu_trs_free(struct pu_trs *t)
+{
+	while (t->n)
+		free(t->v[--t->n].path);
+}
+
+/* The transcripts of every home. One that moves from a folder not listed yet
+** to one that was is in neither: a folder that is not as it was before it was
+** listed has them all listed once more, and then it is not known. */
+static void
+pu_list(void)
+{
+	struct stat st;
+	int i, t;
+
+	for (t = 0; t < 2; t++)
+	{
+		pu_trs_free(&pu.claude);
+		pu_trs_free(&pu.roll);
+		while (pu.nl)
+			free(pu.l[--pu.nl].path);
+		for (i = 0; i < pu.nh; i++)
+			(pu.h[i].codex ? pu_codex_home : pu_claude_home)(pu.h[i].home);
+		for (i = 0; i < pu.nl; i++)
+		{
+			pu_stat(pu.l[i].path, &st);
+			if (!snap_same(&st, &pu.l[i].st))
+				break;
+		}
+		if (i == pu.nl)
+			return;
+	}
+	pu_inc(pu.all);
+}
+
+/* An agent's home folder, "" or NULL none: its transcripts are to be listed,
+** once by whatever name */
 static void
 pu_home(const char *home, int codex)
 {
@@ -30291,10 +30358,6 @@ pu_home(const char *home, int codex)
 	pu.nh++;
 	strcpy(v[i].home, rp);	/* its length: checked above */
 	v[i].codex = codex;
-	if (codex)
-		pu_codex_home(rp);
-	else
-		pu_claude_home(rp);
 }
 
 /* pu_outside for every home there is: the usual ones, this shell's, and those
@@ -30322,6 +30385,7 @@ pu_homes(const struct hrec *r, int n)
 	for (s = 0; s < pu.ns; s++)
 		for (k = 0; k < pu.s[s].nc; k++)
 			pu_home(pu.s[s].c[k].home, pu.s[s].c[k].codex);
+	pu_list();
 	pu_outside(&pu.claude, 0);
 	pu_outside(&pu.roll, 1);
 }

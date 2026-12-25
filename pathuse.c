@@ -1378,10 +1378,10 @@ own(const struct json_parser *j, int o, const char *key, char w[PATH_MAX])
 
 /* The own folder of the line s[0, n), s[n] ours to change, into cwd: 1; 0 it
 ** is one that needs none, -1 it has none and may be a message, -2 it is
-** broken: no JSON, or what it says is no folder. (relocatedCwd: a Claude's
-** new one after a /cd, by the strings in its program.) */
+** broken: no JSON, or what it says is no folder. moved, unless NULL or known:
+** its relocatedCwd */
 static int
-line_cwd(char *s, size_t n, int codex, char cwd[PATH_MAX])
+line_cwd(char *s, size_t n, int codex, char cwd[PATH_MAX], char *moved)
 {
 	struct json_parser j;
 	char c = s[n], w[PATH_MAX];
@@ -1402,12 +1402,18 @@ line_cwd(char *s, size_t n, int codex, char cwd[PATH_MAX])
 				rc = 0;
 		if (!codex || rc)
 		{
-			t = codex ? -1 : own(&j, 0, "relocatedCwd", w);
-			if (t == -1)
-				t = own(&j, codex ? field(&j, 0, "payload") : 0, "cwd", w);
+			t = own(&j, codex ? field(&j, 0, "payload") : 0, "cwd", w);
 			if (t >= 0)
 				strcpy(cwd, w);
 			rc = t >= 0 ? 1 : t == -2 ? -2 : rc;
+		}
+		if (!codex && moved && !moved[0])
+		{
+			t = own(&j, 0, "relocatedCwd", w);
+			if (t >= 0)
+				strcpy(moved, w);
+			else if (t == -2)
+				rc = -2;
 		}
 	}
 	dch_json_free(&j);
@@ -1415,16 +1421,18 @@ line_cwd(char *s, size_t n, int codex, char cwd[PATH_MAX])
 	return rc;
 }
 
-/* May the line s[0, n) say where a Codex works now? */
+/* May the line s[0, n) say where a Codex works now? Or is it one cut with the
+** next one after it: each starts so, and in a string the quotes are escaped */
 static int
 turn(const char *s, size_t n)
 {
-	static const char w[] = "\"turn_context\"";
-	const char *e = s + n;
+	static const char w[] = "\"turn_context\"", x[] = "\"timestamp\"";
+	const char *b = s, *e = s + n;
 
 	for (; (size_t)(e - s) >= sizeof w - 1 &&
 	     (s = memchr(s, '"', (size_t)(e - s) - sizeof w + 2)); s++)
-		if (!memcmp(s, w, sizeof w - 1))
+		if (!memcmp(s, w, sizeof w - 1) ||
+		    (s > b + 1 && s[-1] == '{' && !memcmp(s, x, sizeof x - 1)))
 			return 1;
 	return 0;
 }
@@ -1485,7 +1493,7 @@ pu_where(struct pu *p, int fd, uint64_t size, int codex, struct pu_where *w)
 			if (!nl && at + n < size)
 				break;
 			e = nl ? (size_t)(nl - b) : n;
-			if ((r = line_cwd(b + s, e - s, codex, w->first)) == 1)
+			if ((r = line_cwd(b + s, e - s, codex, w->first, NULL)) == 1)
 				got = 1;
 			else if (r)
 				rc = -1;
@@ -1532,7 +1540,7 @@ pu_where(struct pu *p, int fd, uint64_t size, int codex, struct pu_where *w)
 			if (last)
 				continue;
 			r = !codex || turn(b + k, f - k)
-			    ? line_cwd(b + k, f - k, codex, w->last)
+			    ? line_cwd(b + k, f - k, codex, w->last, w->moved)
 			    : broken(b + k, f - k) ? -2 : 0;
 			last = r == 1;
 			w->odd |= r == -2;
@@ -1586,7 +1594,7 @@ pu_where_zst(struct pu *p, int fd, struct pu_where *w)
 			if (!over)
 				line_time(b + s, e - s, w);
 			r = over ? 0 : !got || turn(b + s, e - s)
-			    ? line_cwd(b + s, e - s, 1, w->last)
+			    ? line_cwd(b + s, e - s, 1, w->last, NULL)
 			    : broken(b + s, e - s) ? -2 : 0;
 			if (r == 1 && !got++)
 			{

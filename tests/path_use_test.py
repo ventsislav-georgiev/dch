@@ -1386,6 +1386,13 @@ def outside():
     row("a revivable session's with a broken line: a folder made since",
         use(mk)[0], [], "unknown", False)
     gone(rec2, made.pop())
+    # ... and one cut inside the folder's name
+    at = said(d, now)
+    i2 = conv(said(OK, now - 9), at[:at.index(d) + len(d) - 2])
+    rec2 = plant("oborn", sid=i2, cwd=OK, ended=now - 5)
+    row("a revivable session's, cut inside the folder's name", use(d)[0], [],
+        "unknown", False)
+    gone(rec2, made.pop())
     # ... and one that does not say where it worked
     i2 = conv(js("odd-new-kind"), mt=now - 8990)
     rec2 = plant("oborn", sid=i2, cwd=OK, ended=now - 8980)
@@ -1541,6 +1548,20 @@ def outside():
     row("a /cd with nothing said after it", use(b)[0],
         [("claude", i, b, now - 9)])
     clean()
+    to = js("x", relocatedCwd=a)
+    i = conv(said(OK, now - 9), to, said(b, now - 9), to)
+    r = use(a, b)
+    row("... said again after a later folder: both", r[0],
+        [("claude", i, a, now - 9)])
+    row("... the later one, too", r[1], [("claude", i, b, now - 9)])
+    clean()
+    i = conv(ok, to, js("x", relocatedCwd=b))
+    row("... two of them: the newer one", use(b)[0],
+        [("claude", i, b, now - 9)])
+    clean()
+    conv(ok, js("x", relocatedCwd=1, cwd=a))
+    row("... with a number for one", use(b)[0], [], "unknown", False)
+    clean()
     i = conv(said(a, now - 9), said(b, now - 8)[:-1])
     row("a last line with no newline", use(b)[0], [("claude", i, b, now - 8)])
     clean()
@@ -1693,7 +1714,9 @@ def outside():
     for z in ("", ".zst"):
         ok, end = turn(a, now - 80), turn(b, now - 70)
         for what, bad in (("cut", end[:-30] + "\n"), ("cut early", end[:20] +
-                          "\n"), ("with a NUL", "\0" + end), (
+                          "\n"), ("cut, no newline", '{"timest' +
+                          '{"timestamp":"%s","type":"event_msg"}\n' %
+                          iso(now - 65)), ("with a NUL", "\0" + end), (
                           "with a NUL in its name", end.replace("n_c", "\0")),
                           ("with no start", end[end.index("context"):]),
                           ("with a number "
@@ -1716,6 +1739,47 @@ def outside():
         row("Codex%s, a cut first line, a turn elsewhere" % z, use(b)[0], [],
             "unknown", False)
         clean()
+
+    # one that moves while the folders are listed, from one not listed yet to
+    # one that was: tests/moves.c does it as they are opened
+    lib = os.path.join(HOME, "moves.so")
+    mac = sys.platform == "darwin"
+    var = "DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD"
+    cc = shutil.which("cc")
+    if not cc or subprocess.run(
+            [cc, "-shared", "-fPIC", "-o", lib, os.path.join(HERE, "moves.c")]
+            + ([] if mac else ["-ldl"])).returncode:
+        print("  skip exact moves (no cc)")
+        cc = None
+    old = [os.path.join(HOME, ".claude/projects", x) for x in ("-m", "-m3")]
+    for z, two in (("claude", old),
+                   ("codex", [CODEX + "/archived_sessions", DAY])):
+        for x in two:
+            os.makedirs(x, exist_ok=True)
+        for at, on in ((0, ""), (1, ""), (0, "1"), (1, "1")):
+            if not cc:
+                continue
+            if z == "claude":
+                i = conv(said(b, now - 9), proj=os.path.basename(two[at]))
+            else:
+                i = roll(b, turn(b, now - 9), day=two[at])
+            name = os.path.basename(made.pop())
+            env = {var: lib, "MOVE_A": two[0], "MOVE_B": two[1],
+                   "MOVE_F": name, "MOVE_ON": on}
+            ENV.update(env)
+            r = use(b)[0]
+            for k in env:
+                del ENV[k]
+            if on:
+                row("%s %d: one that moves all the time" % (z, at), r, [],
+                    "unknown", False)
+            else:
+                row("%s %d: one that moves once" % (z, at), r,
+                    [(z, i, b, now - 9)])
+            for x in two:
+                if os.path.exists(os.path.join(x, name)):
+                    os.unlink(os.path.join(x, name))
+    clean()
 
     i = roll(a, turn(a, now - 80), day=CODEX + "/archived_sessions")
     row("an archived one", use(a)[0], [("codex", i, a, now - 80)])
