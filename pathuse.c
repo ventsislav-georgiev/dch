@@ -1341,3 +1341,229 @@ pu_zst(struct pu *p, int fd, uint64_t want, struct pu_found *r)
 	result(p, r);
 	return p->bad ? -1 : 0;
 }
+
+/* ---- where a conversation worked (#946) ------------------------------- */
+
+/* No cwd in the first FAR bytes: it is not looked for any further */
+enum { WHERE = 1 << 16, FAR = 64 << 20 };
+
+/* A Claude's lines that are no message: titles, switches, bookkeeping (those
+** xray.c passes over, too). A file of only these has nothing to go back to:
+** what is said, done or attached stands in a user, assistant, system or
+** attachment line. A prompt that a queue-operation holds was not sent yet. */
+static const char *const quiet[] = {
+	"queue-operation", "atis-latch", "last-prompt", "mode",
+	"permission-mode", "ai-title", "custom-title", "agent-name",
+	"api-request", "api-request-blob", "api-request-shape",
+	"file-history-snapshot", "file-history-delta", "cost-state",
+	"bridge-session", "session-owner", "pr-link", "frame-link", "tools-used",
+	"artifact-autoreact-ledger", "artifact-comment-monitor", "summary" };
+
+/* The own folder of the line s[0, n), s[n] ours to change, into cwd: 1; 0 it
+** is one that needs none, -1 it has none and may be a message, or is no JSON */
+static int
+line_cwd(char *s, size_t n, int codex, char cwd[PATH_MAX])
+{
+	struct json_parser j;
+	char c = s[n], w[PATH_MAX];
+	int t, rc = -1;
+	size_t k;
+
+	if (n && s[n - 1] == '\r')
+		return line_cwd(s, n - 1, codex, cwd);
+	if (!n)
+		return 0;
+	s[n] = '\0';
+	if (dch_json_parse(&j, s) == 0 && j.len == n &&
+	    j.tok[0].kind == JSON_OBJECT)
+	{
+		t = field(&j, 0, "type");
+		if (codex && !is(&j, t, "session_meta") && !is(&j, t, "turn_context"))
+			rc = 0;
+		for (k = 0; !codex && k < sizeof quiet / sizeof *quiet; k++)
+			if (is(&j, t, quiet[k]))
+				rc = 0;
+		t = field(&j, codex ? field(&j, 0, "payload") : 0, "cwd");
+		if (rc && t >= 0 && j.tok[t].kind == JSON_STRING &&
+		    dch_json_decode(&j, t, w, sizeof w) >= 0 && w[0] == '/')
+		{
+			strcpy(cwd, w);
+			rc = 1;
+		}
+	}
+	dch_json_free(&j);
+	s[n] = c;
+	return rc;
+}
+
+/* May the line s[0, n) say where a Codex works now? */
+static int
+turn(const char *s, size_t n)
+{
+	static const char w[] = "\"turn_context\"";
+	const char *e = s + n;
+
+	for (; (size_t)(e - s) >= sizeof w - 1 &&
+	     (s = memchr(s, '"', (size_t)(e - s) - sizeof w + 2)); s++)
+		if (!memcmp(s, w, sizeof w - 1))
+			return 1;
+	return 0;
+}
+
+static void
+line_time(const char *s, size_t n, struct pu_where *w)
+{
+	struct tsf t = {0};
+
+	(void)ts_feed(&t, s, n);
+	if (t.done && t.s[0])
+		memcpy(w->ts, t.s, sizeof w->ts);
+}
+
+/* More room for a line that *b, of *cap bytes and one, does not hold: 0; -1
+** it is over LINEMAX, or no memory */
+static int
+wider(char **b, size_t *cap)
+{
+	char *nb;
+
+	if (*cap >= LINEMAX || !(nb = realloc(*b, *cap * 4 + 1)))
+		return -1;
+	*b = nb;
+	*cap *= 4;
+	return 0;
+}
+
+int
+pu_where(struct pu *p, int fd, uint64_t size, int codex, struct pu_where *w)
+{
+	size_t cap = WHERE, n, s, e, k;
+	char *b = malloc(cap + 1), *nl;
+	int rc = 0, got = 0, last = 0;
+	uint64_t at, end;
+
+	memset(w, 0, sizeof *w);
+	for (at = 0; b && !got && at < size; at += s)
+	{
+		n = size - at < cap ? (size_t)(size - at) : cap;
+		if (p->stop || at >= FAR || get(fd, b, n, at) != (ssize_t)n)
+			goto bad;
+		for (s = 0; !got && s < n; s = e + 1)
+		{
+			nl = memchr(b + s, '\n', n - s);
+			if (!nl && at + n < size)
+				break;
+			e = nl ? (size_t)(nl - b) : n;
+			if ((k = (size_t)line_cwd(b + s, e - s, codex, w->first)) == 1)
+				got = 1;
+			else if (k)
+				rc = -1;
+		}
+		if (!s && wider(&b, &cap) < 0)
+			goto bad;
+	}
+	if (!b)
+		goto bad;
+	if (!got)
+	{
+		free(b);
+		return codex ? -1 : rc;
+	}
+	strcpy(w->last, w->first);
+	for (end = size; end && !last; )
+	{
+		n = end < cap ? (size_t)end : cap;
+		at = end - n;
+		if (p->stop || get(fd, b, n, at) != (ssize_t)n)
+		{
+			w->part = 1;
+			break;
+		}
+		/* its first whole line; the end of the one before is no line */
+		nl = at ? memchr(b, '\n', n) : NULL;
+		s = nl ? (size_t)(nl - b) + 1 : 0;
+		if (at && (!nl || s == n))
+		{
+			if (!wider(&b, &cap))
+				continue;
+			w->part = 1;
+			break;
+		}
+		for (e = n; e > s && !(last && w->ts[0]); e = k)
+		{
+			size_t f = b[e - 1] == '\n' ? e - 1 : e;
+
+			for (k = f; k > s && b[k - 1] != '\n'; k--)
+				;
+			if (!w->ts[0])
+				line_time(b + k, f - k, w);
+			if (!last && (!codex || turn(b + k, f - k)))
+				last = line_cwd(b + k, f - k, codex, w->last) == 1;
+		}
+		end = at + s;
+	}
+	free(b);
+	return 1;
+bad:
+	free(b);
+	return -1;
+}
+
+int
+pu_where_zst(struct pu *p, int fd, struct pu_where *w)
+{
+	size_t cap = WHERE, isz = ZSTD_DStreamInSize(), n = 0, s, e, z = 0;
+	ZSTD_DStream *d = ZSTD_createDStream();
+	char *b = malloc(cap + 1), *ib = malloc(isz), *nl;
+	ZSTD_inBuffer in = {ib, 0, 0};
+	int got = 0, eof = 0, over = 0, more = 0,
+	    bad = !d || !b || !ib || ZSTD_isError(ZSTD_initDStream(d));
+	ssize_t rd;
+
+	memset(w, 0, sizeof *w);
+	while (!bad && !eof)
+	{
+		ZSTD_outBuffer out = {b, cap, n};
+
+		/* more: the decoder holds what b had no room for */
+		if (!more && in.pos == in.size)
+		{
+			while ((rd = read(fd, ib, isz)) < 0 && errno == EINTR)
+				;
+			in.size = rd > 0 ? (size_t)rd : 0;
+			in.pos = 0;
+			eof = !rd;
+			bad = rd < 0 || p->stop;
+		}
+		if (!eof && !bad)
+		{
+			bad = ZSTD_isError(z = ZSTD_decompressStream(d, &out, &in));
+			more = z && out.pos == cap;
+			n = out.pos;
+		}
+		for (s = 0; s < n; s = e + 1)
+		{
+			nl = memchr(b + s, '\n', n - s);
+			if (!nl && !eof)
+				break;
+			e = nl ? (size_t)(nl - b) : n;
+			if (!over)
+				line_time(b + s, e - s, w);
+			if (!over && (!got || turn(b + s, e - s)) &&
+			    line_cwd(b + s, e - s, 1, w->last) == 1 && !got++)
+				strcpy(w->first, w->last);
+			over = 0;
+		}
+		s = s < n ? s : n;
+		memmove(b, b + s, n -= s);
+		/* a line with no room is passed over */
+		if (n == cap && wider(&b, &cap) < 0)
+			over = w->part = 1, n = 0;
+	}
+	/* broken, cut in a frame, or not read to its end */
+	w->part |= bad || z;
+	ZSTD_freeDStream(d);
+	free(ib);
+	free(b);
+	return got ? 1 : -1;
+}

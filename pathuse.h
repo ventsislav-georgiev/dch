@@ -3,6 +3,7 @@
 #ifndef pathuse_h
 #define pathuse_h
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -31,7 +32,8 @@ void pu_free(struct pu *p);
 /* Folder f (0..PU_MAX-1) is also written as form: normalized, no trailing
 ** slash, with at least one '/' ("/tmp/x", "~/x", "$HOME/x"). 0, -1 memory. */
 int pu_add(struct pu *p, int f, const char *form);
-/* Set to nonzero: a pu_file or pu_zst under way returns -1 soon. */
+/* Set to nonzero: a read under way (pu_file, pu_where and theirs) ends soon,
+** as one that failed. */
 void pu_stop(struct pu *p);
 
 /* Is path (absolute, normalized) dir or inside it? */
@@ -57,5 +59,20 @@ int pu_zst(struct pu *p, int fd, uint64_t want, struct pu_found *r);
 /* fd, of size bytes, is read soon: asks the system for the part that is read
 ** first, its end or, head set (a pu_zst one), its start. Waits for nothing. */
 void pu_ahead(int fd, uint64_t size, int head);
+
+/* Where the conversation in a transcript worked (#946): the first and the
+** last folder its lines give as their own (a Claude's "cwd", a Codex's
+** session_meta and turn_context), and its newest line's "timestamp" ("" none
+** near the end). part: a later folder may have been missed. */
+struct pu_where
+{
+	char first[PATH_MAX], last[PATH_MAX], ts[40];
+	int part;
+};
+/* 1; 0 fd's file is no conversation: it holds no message; -1 it could not be
+** read, or does not say. pu_where_zst: a Codex's, compressed. */
+int pu_where(struct pu *p, int fd, uint64_t size, int codex,
+             struct pu_where *w);
+int pu_where_zst(struct pu *p, int fd, struct pu_where *w);
 
 #endif

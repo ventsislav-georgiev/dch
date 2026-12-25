@@ -21,7 +21,10 @@ dch --read  <name> --cursor                     # + "cursor row col visible wrap
 dch --wait  <name> --match <str> [--timeout ms] # block until screen shows <str>
 dch --ls-json                                   # sessions as JSON (incl. version)
 dch --path-use --json [--timeout ms] <folder>... # which sessions still use a folder (read only)
-                                                # "use": live, revivable, unknown, listed (only
+                                                # "use": live, revivable, resumable (a
+                                                # conversation no dch session holds worked
+                                                # there: "conversations", the 20 newest, and
+                                                # "conversations_total"), unknown, listed (only
                                                 # in tool output), none_seen; by[].how "named":
                                                 # an agent or a person named it, else "listed"
 dch --perf-log [--json]                         # slow operations (> 20 ms), newest first

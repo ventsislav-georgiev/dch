@@ -29299,14 +29299,22 @@ struct pu_sess
 
 /* A transcript; agent: its subagent. In pu.roll: a Codex rollout, agent its
 ** thread, up the one that started it, base the one it was forked from (""
-** none), loose: whose is not known, taken: a session's */
+** none), loose: whose is not known, taken: a session's, doubt: no session's,
+** and where it worked is not known */
 struct pu_tr
 {
 	char *path, agent[64], up[64], base[64];
 	time_t mt;
-	int zst, loose, taken;
+	dev_t dev;
+	ino_t ino;
+	int zst, loose, taken, doubt;
 };
 struct pu_trs { struct pu_tr *v; int n, cap; };
+
+/* A conversation no session of the answer has (#946) that worked in folder f:
+** cwd is where, last when */
+struct pu_out { int f, codex; char id[64], *cwd; long last; };
+enum { PU_OUT = 20 };	/* the most said of a folder: the newest */
 
 struct pu_dir		/* a folder asked for */
 {
@@ -29318,9 +29326,11 @@ struct pu_dir		/* a folder asked for */
 
 static struct
 {
-	pthread_mutex_t mu;	/* e, ne, inc, s: main prints them at any time */
+	pthread_mutex_t mu;	/* e, ne, o, no, inc, s: main prints them any time */
 	struct pu_ent *e;
 	int ne;
+	struct pu_out *o;
+	int no;
 	uint64_t inc;		/* the folders something could not be read for */
 	struct pu_sess *s;
 	int ns;
@@ -29330,6 +29340,9 @@ static struct
 	uint64_t all;
 	struct pu *m;
 	struct pu_trs roll;	/* the rollouts of every Codex home met */
+	struct pu_trs claude;	/* the main transcripts of every Claude home */
+	struct pu_conv *h;	/* the homes listed: home, codex alone */
+	int nh;
 } pu;
 
 static void
@@ -29437,12 +29450,33 @@ pu_conv_add(int s, const char *home, const char *id, int codex, int need)
 	c->need = need;
 }
 
+/* p as it resolves, one that is not there by its nearest parent that is, into
+** r: 1, 0 not known */
+static int
+pu_real(const char *p, char r[PATH_MAX])
+{
+	char q[PATH_MAX], b[PATH_MAX], *sl;
+
+	if (realpath(p, r))
+		return 1;
+	if (snprintf(q, sizeof q, "%s", p) >= (int)sizeof q)
+		return 0;
+	while ((sl = strrchr(q, '/')) && sl > q)
+	{
+		*sl = '\0';
+		if (realpath(q, b))
+			return snprintf(r, PATH_MAX, "%s%s", b[1] ? b : "",
+			                p + (sl - q)) < PATH_MAX;
+	}
+	return 0;
+}
+
 /* The folders `path` is or lies in, as given and as it resolves */
 static uint64_t
 pu_in(const char *path)
 {
 	char rp[PATH_MAX];
-	const char *r = realpath(path, rp);
+	const char *r = pu_real(path, rp) ? rp : NULL;
 	uint64_t got = 0;
 	int f, k;
 
@@ -29483,6 +29517,8 @@ pu_cwd(long pid, char *out, size_t sz)
 		pu_inc(pu.all);
 	return -1;
 }
+
+static void pu_home(const char *home, int codex);
 
 /* Every live Claude below root, once per conversation */
 struct pu_claudes { long root; struct crec *v; int n; };
@@ -29578,7 +29614,11 @@ pu_live(const char *name, const struct hrec *r)
 		a.root = ci.pid;
 		n = claude_dirs(ci.pid, d, 0, 16, &cx);
 		for (k = 0; k < n; k++)
-			(void)visit_records_in(d[k], pu_claude_visit, &a);
+		{
+				(void)visit_records_in(d[k], pu_claude_visit, &a);
+			*strrchr(d[k], '/') = '\0';	/* <home>/sessions */
+			pu_home(d[k], 0);
+		}
 		if (!a.n && claude_proc(ci.pid))
 			pu_inc(pu.all);	/* a Claude with no record */
 		if (cx > 0 && xr_codex_at(cx, &x) > 0)
@@ -29666,6 +29706,17 @@ bad:
 	return 0;
 }
 
+/* added: t's last one is the file of st */
+static void
+pu_tr_at(struct pu_trs *t, const struct stat *st, int added)
+{
+	if (added)
+	{
+		t->v[t->n - 1].dev = st->st_dev;
+		t->v[t->n - 1].ino = st->st_ino;
+	}
+}
+
 /* Every file below dir (to `deep` more levels) that ends .jsonl, or for a
 ** Codex .jsonl.zst, into t */
 static void
@@ -29712,7 +29763,7 @@ pu_walk(struct pu_trs *t, const char *dir, int deep, int codex)
 		l -= 6;
 		if (!codex && !strncmp(b, "agent-", 6))
 			b += 6, l -= 6;
-		(void)pu_tr_add(t, p, st.st_mtime, z, b, codex ? 0 : l);
+		pu_tr_at(t, &st, pu_tr_add(t, p, st.st_mtime, z, b, codex ? 0 : l));
 	}
 	closedir(d);
 }
@@ -29834,34 +29885,37 @@ pu_rooted(const struct pu_tr *v)
 	return 0;
 }
 
+/* The rollouts of Codex home h into pu.roll */
+static void
+pu_codex_home(const char *h)
+{
+	enum { HEAD = 256 << 10 };
+	struct pu_trs *a = &pu.roll;
+	char p[PATH_MAX + 32], *b = malloc(2 * HEAD);
+	int k = a->n;
+
+	snprintf(p, sizeof p, "%s/sessions", h);
+	pu_walk(a, p, 3, 1);
+	snprintf(p, sizeof p, "%s/archived_sessions", h);
+	pu_walk(a, p, 3, 1);
+	if (!b)
+		pu_inc(pu.all);
+	for (; b && k < a->n; k++)
+		pu_rollout(&a->v[k], b, b + HEAD, HEAD);
+	free(b);
+}
+
 /* Codex thread c's rollouts under its home: its own, a reverted one's too,
 ** those of the threads it started or was forked from, and so on. How many of
 ** its own. inc: the folders a missing base leaves incomplete. */
 static int
 pu_codex_files(const struct pu_conv *c, struct pu_trs *t, uint64_t inc)
 {
-	enum { HEAD = 256 << 10 };
 	struct pu_trs *a = &pu.roll;
-	char p[1500], *b, ids[64][64];
+	char ids[64][64];
 	uint64_t base = 1, seen = 0;	/* of ids: no subagent; has a rollout */
-	int k, i, j, w, nid = 1, hits = 0,
-	    hl = snprintf(p, sizeof p, "%s/", c->home);
+	int k, i, j, w, nid = 1, hits = 0;
 
-	for (k = 0; k < a->n && strncmp(a->v[k].path, p, (size_t)hl); k++)
-		;
-	if (k == a->n)
-	{
-		/* a home not listed yet */
-		strcpy(p + hl, "sessions");
-		pu_walk(a, p, 3, 1);
-		strcpy(p + hl, "archived_sessions");
-		pu_walk(a, p, 3, 1);
-		if (!(b = malloc(2 * HEAD)))
-			pu_inc(pu.all);
-		for (; b && k < a->n; k++)
-			pu_rollout(&a->v[k], b, b + HEAD, HEAD);
-		free(b);
-	}
 	snprintf(ids[0], sizeof ids[0], "%s", c->id);
 	for (i = 0; i < nid; i++)
 		for (k = 0; k < a->n; k++)
@@ -29942,7 +29996,8 @@ pu_read(int s)
 		    pu.s[s].ended + 60 < pu.d[f].born)
 			late |= 1ull << f;
 	for (k = 0; s == pu.ns && k < pu.roll.n; k++)
-		if (!pu.roll.v[k].taken && !pu_rooted(&pu.roll.v[k]))
+		if (pu.roll.v[k].doubt ||
+		    (!pu.roll.v[k].taken && !pu_rooted(&pu.roll.v[k])))
 			(void)pu_tr_add(&t, pu.roll.v[k].path, pu.roll.v[k].mt,
 			                pu.roll.v[k].zst, "", 0);
 	for (k = 0; s < pu.ns && k < pu.s[s].nc; k++)
@@ -30006,6 +30061,252 @@ pu_read(int s)
 		free(v->path);
 	}
 	free(t.v);
+}
+
+/* A transcript of a session of this answer? */
+static int
+pu_held(const struct pu_tr *v)
+{
+	int s, k;
+
+	for (s = 0; s < pu.ns; s++)
+		for (k = 0; k < pu.s[s].nc; k++)
+			if (!strcmp(pu.s[s].c[k].id, v->agent) &&
+			    pu_inside(v->path, pu.s[s].c[k].home))
+				return 1;
+	return 0;
+}
+
+/* Conversation v, last written to at `last`, worked in cwd, in the folders of
+** f: once in each, its newest file's word */
+static void
+pu_out_add(uint64_t in, const struct pu_tr *v, int codex, const char *cwd,
+           long last)
+{
+	struct pu_out *o;
+	char *w;
+	int f, i;
+
+	pthread_mutex_lock(&pu.mu);
+	for (f = 0; f < pu.nd; f++)
+	{
+		if (!(in >> f & 1))
+			continue;
+		for (i = 0; i < pu.no && (pu.o[i].f != f || pu.o[i].codex != codex ||
+		     strcmp(pu.o[i].id, v->agent)); i++)
+			;
+		if (i < pu.no && pu.o[i].last >= last)
+			continue;
+		if (i == pu.no && (o = realloc(pu.o, (size_t)(i + 1) * sizeof *o)))
+		{
+			pu.o = o;
+			memset(&o[i], 0, sizeof *o);
+		}
+		else if (i == pu.no)
+		{
+			pu.inc |= 1ull << f;
+			continue;
+		}
+		if (!(w = strdup(cwd)))
+		{
+			pu.inc |= 1ull << f;
+			continue;
+		}
+		o = &pu.o[i];
+		free(o->cwd);
+		*o = (struct pu_out){ f, codex, "", w, last };
+		snprintf(o->id, sizeof o->id, "%s", v->agent);
+		pu.no += i == pu.no;
+	}
+	pthread_mutex_unlock(&pu.mu);
+}
+
+/* The same file one after another, a session's first */
+static int
+pu_file_cmp(const void *a, const void *b)
+{
+	const struct pu_tr *x = a, *y = b;
+
+	return x->dev != y->dev ? (x->dev < y->dev ? -1 : 1) :
+	       x->ino != y->ino ? (x->ino < y->ino ? -1 : 1) :
+	       y->taken - x->taken;
+}
+
+/* The conversations in t that no session of this answer has (#946), by the
+** first and the last folder they worked in. A file two names lead to counts
+** once. Of a Codex's rollouts, not one that another thread started, nor one
+** that does not say whose it is: pu_read asks that one's text, and so it does
+** of one whose folder is not known. */
+static void
+pu_outside(struct pu_trs *t, int codex)
+{
+	struct pu_where w;
+	struct stat st;
+	uint64_t a, b;
+	int k, fd, rc;
+	long last;
+
+	for (k = 0; k < t->n; k++)
+		t->v[k].taken = pu_held(&t->v[k]);
+	if (t->n)
+		qsort(t->v, (size_t)t->n, sizeof *t->v, pu_file_cmp);
+	for (k = 0; k < t->n; k++)
+	{
+		struct pu_tr *v = &t->v[k];
+
+		if (k && v->dev == v[-1].dev && v->ino == v[-1].ino)
+			v->taken = 1;
+		if (v->taken || v->loose || (v->up[0] && strcmp(v->up, v->agent)))
+			continue;
+		rc = -1;
+		if ((fd = open(v->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)) >= 0)
+		{
+			if (v->zst)
+				rc = pu_where_zst(pu.m, fd, &w);
+			else if (fstat(fd, &st) == 0)
+				rc = pu_where(pu.m, fd, (uint64_t)st.st_size, codex, &w);
+			close(fd);
+		}
+		else if (errno == ENOENT)
+			continue;
+		if (rc < 0 || (rc && w.part))
+		{
+			if (codex)
+				v->doubt = 1;
+			else
+				pu_inc(pu.all);
+		}
+		if (rc <= 0)
+			continue;
+		if ((last = w.ts[0] ? iso_epoch(w.ts) : -1) < 0)
+			last = (long)v->mt;
+		b = pu_in(w.last);
+		a = strcmp(w.first, w.last) ? pu_in(w.first) & ~b : 0;
+		pu_out_add(b, v, codex, w.last, last);
+		pu_out_add(a, v, codex, w.first, last);
+	}
+}
+
+/* The main transcripts of Claude home h, <h>/projects/<any>/<id>.jsonl, into
+** pu.claude. (A subagent's stand deeper, an old one's as agent-<id>.) */
+static void
+pu_claude_home(const char *h)
+{
+	char p[PATH_MAX + 1500];
+	struct dirent *de, *fe;
+	struct stat st;
+	DIR *d, *e;
+	int l;
+
+	snprintf(p, sizeof p, "%s/projects", h);
+	if (!(d = opendir(p)))
+	{
+		if (errno != ENOENT)
+			pu_inc(pu.all);
+		return;
+	}
+	while ((errno = 0, de = readdir(d)))
+	{
+		if (de->d_name[0] == '.')
+			continue;
+		l = snprintf(p, sizeof p, "%s/projects/%s", h, de->d_name);
+		if (!(e = opendir(p)))
+		{
+			if (errno != ENOENT && errno != ENOTDIR)
+				pu_inc(pu.all);
+			continue;
+		}
+		while ((errno = 0, fe = readdir(e)))
+		{
+			char id[64] = "";
+
+			if (strlen(fe->d_name) != 36 + 6 ||
+			    strcmp(fe->d_name + 36, ".jsonl") != 0)
+				continue;
+			memcpy(id, fe->d_name, 36);
+			if (!uuid_shaped(id))
+				continue;
+			snprintf(p + l, sizeof p - (size_t)l, "/%s", fe->d_name);
+			if (stat(p, &st) < 0)
+			{
+				if (errno != ENOENT)
+					pu_inc(pu.all);
+			}
+			else if (S_ISREG(st.st_mode))
+				pu_tr_at(&pu.claude, &st, pu_tr_add(&pu.claude, p,
+				         st.st_mtime, 0, id, 36));
+		}
+		if (errno)
+			pu_inc(pu.all);
+		closedir(e);
+	}
+	if (errno)
+		pu_inc(pu.all);
+	closedir(d);
+}
+
+/* An agent's home folder, "" or NULL none: its transcripts are listed, once
+** by whatever name */
+static void
+pu_home(const char *home, int codex)
+{
+	struct pu_conv *v;
+	char rp[PATH_MAX], *r;
+	int i;
+
+	if (!home || !home[0])
+		return;
+	if ((r = realpath(home, rp)) && strlen(r) >= sizeof v->home)
+		r = NULL, errno = ENAMETOOLONG;
+	if (!r)
+	{
+		if (errno != ENOENT && errno != ENOTDIR)
+			pu_inc(pu.all);
+		return;
+	}
+	for (i = 0; i < pu.nh; i++)
+		if (pu.h[i].codex == codex && !strcmp(pu.h[i].home, rp))
+			return;
+	if (!(v = realloc(pu.h, (size_t)(i + 1) * sizeof *v)))
+	{
+		pu_inc(pu.all);
+		return;
+	}
+	pu.h = v;
+	pu.nh++;
+	snprintf(v[i].home, sizeof v[i].home, "%s", rp);
+	v[i].codex = codex;
+	if (codex)
+		pu_codex_home(rp);
+	else
+		pu_claude_home(rp);
+}
+
+/* pu_outside for every home there is: the usual ones, this shell's, and those
+** the n records r and the sessions name (pu_live adds its programs') */
+static void
+pu_homes(const struct hrec *r, int n)
+{
+	const char *h = getenv("HOME");
+	char p[PATH_MAX];
+	int k, s;
+
+	if (h && h[0] && snprintf(p, sizeof p, "%s/.claude", h) < (int)sizeof p)
+		pu_home(p, 0);
+	if (h && h[0] && snprintf(p, sizeof p, "%s/.codex", h) < (int)sizeof p)
+		pu_home(p, 1);
+	pu_home(getenv("CLAUDE_CONFIG_DIR"), 0);
+	pu_home(getenv("CODEX_HOME"), 1);
+	for (k = 0; k < n; k++)
+	{
+		pu_home(r[k].acfg, 0);
+		pu_home(r[k].cxhome, 1);
+	}
+	for (s = 0; s < pu.ns; s++)
+		for (k = 0; k < pu.s[s].nc; k++)
+			pu_home(pu.s[s].c[k].home, pu.s[s].c[k].codex);
+	pu_outside(&pu.claude, 0);
+	pu_outside(&pu.roll, 1);
 }
 
 /* A record of ours that cannot be opened is a session not known of */
@@ -30095,6 +30396,8 @@ pu_reader(void *arg)
 			pu_put_in(r[k].acwd, s, PU_CWD, "");
 		pu_rec_conv(&r[k], s, 1);
 	}
+	/* before that lock and the long reads: a cut answer has it */
+	pu_homes(r, n);
 	/* one whole-transcript read at a time on this Mac: the questions
 	** refresh's lock (xr_qs_refresh), or with none made yet the socket
 	** folder itself; neither is written. The exit lets it go. */
@@ -30230,7 +30533,7 @@ static int
 pu_folder(int f, const char *arg)
 {
 	struct pu_dir *d = &pu.d[f];
-	char p[PATH_MAX], q[PATH_MAX], r[PATH_MAX], b[2 * PATH_MAX], *sl;
+	char p[PATH_MAX], r[PATH_MAX];
 
 	d->arg = arg;
 	d->born = -1;
@@ -30247,16 +30550,20 @@ pu_folder(int f, const char *arg)
 	if (realpath(arg, r) && r[1] && pu_form(f, r) < 0)
 		return -2;
 	/* not there: its nearest parent that is, and the rest */
-	strcpy(q, p);
-	while (!realpath(q, r) && (sl = strrchr(q, '/')) && sl > q)
-		*sl = '\0';
-	if (q[1] && realpath(q, r))
-	{
-		snprintf(b, sizeof b, "%s%s", r[1] ? r : "", p + strlen(q));
-		if (b[0] && strlen(b) < PATH_MAX && pu_form(f, b) < 0)
-			return -2;
-	}
+	if (pu_real(p, r) && r[1] && pu_form(f, r) < 0)
+		return -2;
 	return 0;
+}
+
+/* By folder, the newest first */
+static int
+pu_out_cmp(const void *a, const void *b)
+{
+	const struct pu_out *x = a, *y = b;
+
+	return x->f != y->f ? x->f - y->f :
+	       x->last != y->last ? (x->last < y->last ? 1 : -1) :
+	       strcmp(x->id, y->id);
 }
 
 /* The answer as it stands, cut: the time ran out */
@@ -30265,8 +30572,10 @@ pu_print(int cut)
 {
 	static const char *const how[] = { "cwd", "shell", "process",
 	                                   "named", "listed" };
-	int f, k, n, live, seen;
+	int f, k, n, live, seen, o = 0, out;
 
+	if (pu.no)
+		qsort(pu.o, (size_t)pu.no, sizeof *pu.o, pu_out_cmp);
 	putchar('[');
 	for (f = 0; f < pu.nd; f++)
 	{
@@ -30278,10 +30587,13 @@ pu_print(int cut)
 				seen = 1;
 			else if (pu.e[k].f == f)
 				n++, live |= pu.e[k].live;
+		for (out = 0; o + out < pu.no && pu.o[o + out].f == f; out++)
+			;
 		printf("%s{\"path\":", f ? "," : "");
 		put_json_str(pu.d[f].arg);
 		printf(",\"use\":\"%s\",\"by\":[", live ? "live" : n ? "revivable"
-		       : part ? "unknown" : seen ? "listed" : "none_seen");
+		       : out ? "resumable" : part ? "unknown" : seen ? "listed"
+		       : "none_seen");
 		for (k = n = 0; k < pu.ne; k++)
 		{
 			const struct pu_ent *e = &pu.e[k];
@@ -30300,7 +30612,19 @@ pu_print(int cut)
 				printf(",\"last\":%ld", e->last);
 			putchar('}');
 		}
-		printf("],\"complete\":%s}", part ? "false" : "true");
+		fputs("],\"conversations\":[", stdout);
+		for (k = 0; k < out && k < PU_OUT; k++)
+		{
+			printf("%s{\"agent\":\"%s\",\"id\":", k ? "," : "",
+			       pu.o[o + k].codex ? "codex" : "claude");
+			put_json_str(pu.o[o + k].id);
+			fputs(",\"cwd\":", stdout);
+			put_json_str(pu.o[o + k].cwd);
+			printf(",\"last\":%ld}", pu.o[o + k].last);
+		}
+		o += out;
+		printf("],\"conversations_total\":%d,\"complete\":%s}", out,
+		       part ? "false" : "true");
 	}
 	puts("]");
 }
