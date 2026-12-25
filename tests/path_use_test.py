@@ -133,6 +133,16 @@ def plant(name, cwd=OK, sid=None, codex=None, ended=None, file=None,
     return p
 
 
+def kill(name):
+    """End a session, and wait for its record: the master renames the ended
+    one into place, maybe after its socket is gone"""
+    dch("-k", name)
+    until(lambda: not os.path.exists("%s/%s.sock" % (SOCK, name)) and
+          all(x.endswith(".json") and
+              json.load(open(os.path.join(REC, x))).get("ended")
+              for x in os.listdir(REC)))
+
+
 def gone(*paths):
     for p in paths:
         (shutil.rmtree if os.path.isdir(p) else os.unlink)(p)
@@ -1083,8 +1093,7 @@ def live():
         os.kill(mpid, signal.SIGCONT)
     check("a stopped master: unknown", r["use"] == "unknown" and
           not r["complete"], r)
-    dch("-k", "liv")
-    until(lambda: not os.path.exists(SOCK + "/liv.sock"))
+    kill("liv")
     r = use(f["start"])[0]
     check("killed: revivable", hows(r) == [("liv", "revivable", "cwd")], r)
     gone(*[os.path.join(REC, x) for x in os.listdir(REC)],
@@ -1276,8 +1285,7 @@ def codex():
     r = use(b)[0]
     check("a live Codex whose thread is not known: unknown",
           r["use"] == "unknown" and not r["complete"], r)
-    dch("-k", "cxl")
-    until(lambda: not os.path.exists(SOCK + "/cxl.sock"))
+    kill("cxl")
     gone(*[os.path.join(REC, x) for x in os.listdir(REC)])
 
 
