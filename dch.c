@@ -30186,7 +30186,7 @@ pu_outside(struct pu_trs *t, int codex)
 			v->taken = 1;
 			continue;
 		}
-		if (v->loose || (v->up[0] && strcmp(v->up, v->agent)))
+		if (v->up[0] && strcmp(v->up, v->agent))
 			continue;
 		s = pu_held(v);
 		rc = -1;
@@ -30205,9 +30205,11 @@ pu_outside(struct pu_trs *t, int codex)
 			pu_inc(pu.all);
 			continue;
 		}
-		/* a live one's may be half written, and its folders are known */
-		if (w.odd && (s < 0 || !pu.s[s].live))
+		if (w.odd)
 			pu_inc(pu.all);
+		/* its text is read for the folders */
+		if (v->loose)
+			continue;
 		if (rc < 0 || (rc && (w.part || w.odd)))
 		{
 			/* a session's is read, but not for a folder made since */
