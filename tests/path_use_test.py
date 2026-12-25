@@ -1181,21 +1181,26 @@ def codex():
     src = '"payload":{"id":"x","source":{"subagent":"review"}}}\n'
     odd = roll(new(), '{"type":"session_meta",' + src + item(W + "/cxodd", now))
     new1 = roll(new(), '{"type":"other"}\n' + item(W + "/cxnew", now))
-    cut = roll(new(), '{"type":"session_meta" ' + W + "/cxcut")
     nid = write(os.path.join(DAY, "rollout-%s.jsonl" % ("x" * 70)),
                 meta(other) + item(W + "/cxnid", now))
-    r = use(W + "/cxodd", W + "/cxnew", W + "/cxcut", W + "/cxnid",
-            W + "/cxno", a)
+    r = use(W + "/cxodd", W + "/cxnew", W + "/cxnid", W + "/cxno", a)
     check("rollouts that do not say whose they are: unknown where they name it",
-          [(x["use"], x["complete"]) for x in r] == [("unknown", False)] * 4 +
+          [(x["use"], x["complete"]) for x in r] == [("unknown", False)] * 3 +
           [("none_seen", True), ("revivable", True)], r)
+    # one whose first line is damaged may have said any folder (#947)
+    cut = roll(new(), '{"type":"session_meta" ' + W + "/cxcut")
+    r = use(W + "/cxcut", W + "/cxno", a)
+    check("... with a damaged first line: not known for any",
+          [(x["use"], x["complete"]) for x in r] == [("unknown", False)] * 2 +
+          [("revivable", False)], r)
+    gone(cut)
     # one of these written long before the folder was made: whose it is, so
     # whether that one is live, is not known
     os.mkdir(W + "/cxodd")
     os.utime(odd, (now - 7200, now - 7200))
     r = use(W + "/cxodd")[0]
     check("... also one older than the folder", r["use"] == "unknown", r)
-    gone(odd, new1, cut, nid)
+    gone(odd, new1, nid)
     # a thread between the session and the one that names the folder
     q = os.path.join(DAY, "rollout-2026-11-10T10-00-00-%s.jsonl" % kid)
     whole = open(q).read()
@@ -1207,7 +1212,8 @@ def codex():
         r = use(d, W + "/cxno")
         check("a started thread's parent is %s: unknown" % what,
               [(x["use"], x["complete"]) for x in r] ==
-              [("unknown", False), ("none_seen", True)], r)
+              [("unknown", False), ("unknown", False) if what == "cut" else
+               ("none_seen", True)], r)
         write(q, whole)
     # a fork: the thread it came from holds its older text
     fork, mid, root = new(), new(), new()
@@ -1429,6 +1435,15 @@ def outside():
     r = use(f)[0]
     check("a live session's is left out, another one is not", r["use"] ==
           "live" and got(r) == [("claude", k, f, now - 8)], r)
+    # its last line, damaged in the name of a folder no other line has
+    p = [x for x in made if i in x][0]
+    text = open(p).read()
+    row("(before its line is cut)", use(d)[0], [], "none_seen")
+    at = said(d, now)
+    write(p, text + at[:at.index(d) + len(d) - 2])
+    row("a live session's, cut inside the folder's name", use(d)[0], [],
+        "unknown", False)
+    write(p, text)
     kill("oliv")
     gone(s, *[os.path.join(REC, x) for x in os.listdir(REC)])
     clean()
@@ -1738,6 +1753,10 @@ def outside():
         write(p, zst(text.encode()) if z else text)
         row("Codex%s, a cut first line, a turn elsewhere" % z, use(b)[0], [],
             "unknown", False)
+        text = '{"timestamp":"2026\n' + ok
+        write(p, zst(text.encode()) if z else text)
+        row("... cut before it says what it is", use(b)[0], [], "unknown",
+            False)
         clean()
 
     # one that moves while the folders are listed, from one not listed yet to
