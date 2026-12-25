@@ -12,7 +12,9 @@
 # Builds the full variant (the Claude composer gate only exists there;
 # -- --without-libghostty for lite) in a scratch copy, so the tree is left
 # alone and its seeds are never rewritten (libFuzzer adds to the corpus dir
-# it runs on). A crashing input lands in $FUZZ_ARTIFACTS (default ./fuzz-artifacts).
+# it runs on). A crashing input lands in $FUZZ_ARTIFACTS (default
+# ./fuzz-artifacts), a smaller one that still crashes beside it as
+# TARGET-min-*, and the commands that reproduce it are printed.
 set -eu
 src=$(cd "$(dirname "$0")/.." && pwd)
 secs=${1:-60}
@@ -47,6 +49,28 @@ make attach.o master.o serve.o rframe.o remote.o bridge.o json.o picker.o xview.
 $CC $CF -Dmain=dch_main -c dch.c -o dch.o
 
 mkdir -p "$art"
+
+# #943: target $1's crashing input made smaller, and how to run it again. A
+# slow or a memory-hungry one is kept as it is. The alarm bounds the whole
+# reduction: -max_total_time is for each of its steps.
+reduce() {
+	in=$(sed -n 's/^.*Test unit written to //p' "$1.log" | tail -n 1)
+	case ${in##*/} in "$1"-crash-*) ;; *) return ;; esac
+	min=$art/$1-min-${in##*-}
+	perl -e 'alarm 60; exec @ARGV' "./fuzz_$1" -minimize_crash=1 \
+		-max_total_time=10 -timeout=25 -exact_artifact_path="$min" \
+		"$in" >"$1.min" 2>&1 || :
+	[ -s "$min" ] || min=$in
+	echo "fuzz_$1: $(($(wc -c <"$in"))) bytes, reduced to $(($(wc -c <"$min"))); to reproduce, in the checkout:"
+	seed=tests/fuzz/corpus/$1/${min##*/}
+	if [ "$(wc -c <"$min")" -le 2048 ]; then
+		echo "  echo $(base64 <"$min" | tr -d '\n') | base64 -d >$seed"
+	else
+		echo "  cp $min $seed"
+	fi
+	echo "  CC=$CC scripts/fuzz.sh 1 $1"
+}
+
 # fuzz_ring makes a terminal per input: on Linux its mmap64 wrapper keeps
 # libghostty's mappings from drifting through ASan shadow (fuzz_ring.c).
 ringld=
@@ -91,6 +115,7 @@ for t in $targets; do
 		fi
 		echo "fuzz_$t FAILED: input in $art/" >&2
 		rc=1
+		reduce "$t" || :
 	}
 	grep -E '^stat::(number_of_executed_units|new_units_added)' \
 		"$t.log" || :
