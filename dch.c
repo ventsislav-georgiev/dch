@@ -29311,9 +29311,9 @@ struct pu_tr
 };
 struct pu_trs { struct pu_tr *v; int n, cap; };
 
-/* A conversation no session of the answer has (#946) that worked in folder f:
-** cwd is where, last when */
-struct pu_out { int f, codex; char id[64], *cwd; long last; };
+/* A conversation that worked in folder f (#946): cwd is where, last when; s:
+** the session that has it, -1 none */
+struct pu_out { int f, codex, s; char id[64], *cwd; long last; };
 enum { PU_OUT = 20 };	/* the most said of a folder: the newest */
 
 struct pu_dir		/* a folder asked for */
@@ -29615,7 +29615,7 @@ pu_live(const char *name, const struct hrec *r)
 		n = claude_dirs(ci.pid, d, 0, 16, &cx);
 		for (k = 0; k < n; k++)
 		{
-				(void)visit_records_in(d[k], pu_claude_visit, &a);
+			(void)visit_records_in(d[k], pu_claude_visit, &a);
 			*strrchr(d[k], '/') = '\0';	/* <home>/sessions */
 			pu_home(d[k], 0);
 		}
@@ -30063,7 +30063,7 @@ pu_read(int s)
 	free(t.v);
 }
 
-/* A transcript of a session of this answer? */
+/* The session of this answer whose transcript v is, -1 none */
 static int
 pu_held(const struct pu_tr *v)
 {
@@ -30073,15 +30073,15 @@ pu_held(const struct pu_tr *v)
 		for (k = 0; k < pu.s[s].nc; k++)
 			if (!strcmp(pu.s[s].c[k].id, v->agent) &&
 			    pu_inside(v->path, pu.s[s].c[k].home))
-				return 1;
-	return 0;
+				return s;
+	return -1;
 }
 
 /* Conversation v, last written to at `last`, worked in cwd, in the folders of
 ** f: once in each, its newest file's word */
 static void
-pu_out_add(uint64_t in, const struct pu_tr *v, int codex, const char *cwd,
-           long last)
+pu_out_add(uint64_t in, const struct pu_tr *v, int codex, int s,
+           const char *cwd, long last)
 {
 	struct pu_out *o;
 	char *w;
@@ -30114,7 +30114,7 @@ pu_out_add(uint64_t in, const struct pu_tr *v, int codex, const char *cwd,
 		}
 		o = &pu.o[i];
 		free(o->cwd);
-		*o = (struct pu_out){ f, codex, "", w, last };
+		*o = (struct pu_out){ f, codex, s, "", w, last };
 		snprintf(o->id, sizeof o->id, "%s", v->agent);
 		pu.no += i == pu.no;
 	}
@@ -30132,9 +30132,10 @@ pu_file_cmp(const void *a, const void *b)
 	       y->taken - x->taken;
 }
 
-/* The conversations in t that no session of this answer has (#946), by the
-** first and the last folder they worked in. A file two names lead to counts
-** once. Of a Codex's rollouts, not one that another thread started, nor one
+/* The conversations in t (#946), by the first and the last folder they worked
+** in. One a session has is said where `by` does not say that session: pu_read
+** passes over an ended one's transcript older than the folder. A file two names lead to
+** counts once. Of a Codex's rollouts, not one that another thread started, nor one
 ** that does not say whose it is: pu_read asks that one's text, and so it does
 ** of one whose folder is not known. */
 static void
@@ -30143,11 +30144,11 @@ pu_outside(struct pu_trs *t, int codex)
 	struct pu_where w;
 	struct stat st;
 	uint64_t a, b;
-	int k, fd, rc;
-	long last;
+	int k, s, fd, rc;
+	long last, any[PU_MAX] = {0};
 
 	for (k = 0; k < t->n; k++)
-		t->v[k].taken = pu_held(&t->v[k]);
+		t->v[k].taken = pu_held(&t->v[k]) >= 0;
 	if (t->n)
 		qsort(t->v, (size_t)t->n, sizeof *t->v, pu_file_cmp);
 	for (k = 0; k < t->n; k++)
@@ -30155,9 +30156,13 @@ pu_outside(struct pu_trs *t, int codex)
 		struct pu_tr *v = &t->v[k];
 
 		if (k && v->dev == v[-1].dev && v->ino == v[-1].ino)
+		{
 			v->taken = 1;
-		if (v->taken || v->loose || (v->up[0] && strcmp(v->up, v->agent)))
 			continue;
+		}
+		if (v->loose || (v->up[0] && strcmp(v->up, v->agent)))
+			continue;
+		s = pu_held(v);
 		rc = -1;
 		if ((fd = open(v->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)) >= 0)
 		{
@@ -30171,7 +30176,10 @@ pu_outside(struct pu_trs *t, int codex)
 			continue;
 		if (rc < 0 || (rc && w.part))
 		{
-			if (codex)
+			/* a session's is read, but not for a folder made since */
+			if (s >= 0)
+				pu_inc(pu.all & ~pu_want(v, any, 1));
+			else if (codex)
 				v->doubt = 1;
 			else
 				pu_inc(pu.all);
@@ -30182,8 +30190,8 @@ pu_outside(struct pu_trs *t, int codex)
 			last = (long)v->mt;
 		b = pu_in(w.last);
 		a = strcmp(w.first, w.last) ? pu_in(w.first) : 0;
-		pu_out_add(b, v, codex, w.last, last);
-		pu_out_add(a, v, codex, w.first, last);
+		pu_out_add(b, v, codex, s, w.last, last);
+		pu_out_add(a, v, codex, s, w.first, last);
 	}
 }
 
@@ -30555,6 +30563,19 @@ pu_folder(int f, const char *arg)
 	return 0;
 }
 
+/* Does `by` say the session that has conversation o, as using its folder? */
+static int
+pu_said(const struct pu_out *o)
+{
+	int k;
+
+	for (k = 0; k < pu.ne; k++)
+		if (pu.e[k].f == o->f && pu.e[k].s == o->s &&
+		    pu.e[k].how != PU_LISTED)
+			return 1;
+	return 0;
+}
+
 /* By folder, the newest first */
 static int
 pu_out_cmp(const void *a, const void *b)
@@ -30574,6 +30595,10 @@ pu_print(int cut)
 	                                   "named", "listed" };
 	int f, k, n, live, seen, o = 0, out;
 
+	for (k = n = 0; k < pu.no; k++)
+		if (!pu_said(&pu.o[k]))
+			pu.o[n++] = pu.o[k];
+	pu.no = n;
 	if (pu.no)
 		qsort(pu.o, (size_t)pu.no, sizeof *pu.o, pu_out_cmp);
 	putchar('[');

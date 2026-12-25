@@ -872,8 +872,9 @@ def ended():
         if os.getuid():
             os.chmod(p, 0)
             r = use(young, W + "/e9")
-            check("... nor leave it unknown, only the other",
-                  [x["complete"] for x in r] == [True, False], r)
+            check("... one that cannot be read may have worked there "
+                  "before the folder was made again (#946)",
+                  [x["complete"] for x in r] == [False, False], r)
             os.chmod(p, 0o600)
         os.utime(p, (now - 30, now - 30))
         r = use(young)[0]
@@ -1360,6 +1361,33 @@ def outside():
           r[0]["conversations_total"] == 1, r[0])
     row("one whose session cannot come back", r[1],
         [("claude", k, b, now - 8)])
+    # a folder made again since: that session's text is not read for it
+    mk = W + "/oborn"
+    os.makedirs(mk)
+    for what, t in (("the first", [said(mk, now - 9000), said(OK, now - 8990)]),
+                    ("the last", [said(OK, now - 9000), said(mk, now - 8990)])):
+        i2 = conv(*t, mt=now - 8990)
+        rec2 = plant("oborn", sid=i2, cwd=OK, ended=now - 8980)
+        row("a revivable session's older than the folder, %s cwd" % what,
+            use(mk)[0], [("claude", i2, mk, now - 8990)])
+        gone(rec2, made.pop())
+    # ... though a newer file of the session lists the folder
+    i2 = conv(said(mk, now - 9000), mt=now - 8990)
+    rec2 = plant("oborn", sid=i2, cwd=OK, ended=now)
+    sub_file(i2, "agent-a1.jsonl", result("see %s\n" % mk, now), now)
+    r = use(mk)[0]
+    check("... that a newer file of the session only lists: still said",
+          hows(r) == [("oborn", "revivable", "listed")] and got(r) ==
+          [("claude", i2, mk, now - 9000)] and r["use"] == "resumable", r)
+    gone(rec2, made.pop(), os.path.join(PROJ, i2))
+    # ... and one that does not say where it worked
+    i2 = conv(js("odd-new-kind"), mt=now - 8990)
+    rec2 = plant("oborn", sid=i2, cwd=OK, ended=now - 8980)
+    old = W + "/oborn-not-there"
+    row("a revivable session's that does not say where: a folder made since",
+        use(mk)[0], [], "unknown", False)
+    row("... one not there: it was read", use(old)[0], [], "none_seen")
+    gone(rec2, made.pop())
     # ... that session's own file by another name: still its own
     os.makedirs(HOME + "/.claude-l")
     os.symlink(HOME + "/.claude/projects", HOME + "/.claude-l/projects")
