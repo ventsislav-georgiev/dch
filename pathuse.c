@@ -1513,7 +1513,7 @@ pu_where_zst(struct pu *p, int fd, struct pu_where *w)
 	ZSTD_DStream *d = ZSTD_createDStream();
 	char *b = malloc(cap + 1), *ib = malloc(isz), *nl;
 	ZSTD_inBuffer in = {ib, 0, 0};
-	int got = 0, eof = 0, over = 0, more = 0,
+	int got = 0, eof = 0, over = 0,
 	    bad = !d || !b || !ib || ZSTD_isError(ZSTD_initDStream(d));
 	ssize_t rd;
 
@@ -1522,8 +1522,8 @@ pu_where_zst(struct pu *p, int fd, struct pu_where *w)
 	{
 		ZSTD_outBuffer out = {b, cap, n};
 
-		/* more: the decoder holds what b had no room for */
-		if (!more && in.pos == in.size)
+		/* what b had no room for keeps a byte of the input unread */
+		if (in.pos == in.size)
 		{
 			while ((rd = read(fd, ib, isz)) < 0 && errno == EINTR)
 				;
@@ -1535,7 +1535,6 @@ pu_where_zst(struct pu *p, int fd, struct pu_where *w)
 		if (!eof && !bad)
 		{
 			bad = ZSTD_isError(z = ZSTD_decompressStream(d, &out, &in));
-			more = z && out.pos == cap;
 			n = out.pos;
 		}
 		for (s = 0; s < n; s = e + 1)
