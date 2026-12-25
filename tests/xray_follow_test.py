@@ -1649,7 +1649,7 @@ def test_follow_fast():
               (ks, tk1, mm1))
         fl.stop()
 
-        # #849: a tasks_command (0.2 s) and the three blocks: the full
+        # #849: a tasks_command (0.05 s) and the three blocks: the full
         # read runs in slices between events, so the command's block
         # comes before its reset; each snapshot's blocks cheapest first.
         # The range cut to 1 MB + 200 MB (DCH_XRAY_CAPS, tests only): the
@@ -1663,7 +1663,7 @@ def test_follow_fast():
             # .first: the first run's start (timer reruns move the mark's
             # mtime on a slow runner)
             f.write("#!/bin/sh\n[ -e %s.first ] || : > %s.first\n"
-                    "echo run >> %s; sleep 0.2; cat %s\n" %
+                    "echo run >> %s; sleep 0.05; cat %s\n" %
                     (mark, mark, mark, rows))
         os.chmod(sh, 0o755)
         nruns = lambda: (sum(1 for _ in open(mark))

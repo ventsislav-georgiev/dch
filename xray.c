@@ -1164,6 +1164,33 @@ g_emit(struct gscan *g, const struct xr_span *sp)
 		g->stop = 1;
 }
 
+/* #942: past the ASCII bytes of s[i, b) no rule can start on, most of a
+** text: the rest of a word, a plain lowercase word, a blank or mark no rule
+** knows. i when try_rules must look. A new rule or a new first byte of one
+** belongs here too. */
+static size_t
+no_rule(const char *s, size_t i, size_t b, uint32_t prev)
+{
+	unsigned char c = (unsigned char)s[i];
+	size_t j = i;
+
+	if (u_word(prev))
+	{
+		while (j < b && (A_ALNUM((unsigned char)s[j]) || s[j] == '_'))
+			j++;
+		return j;
+	}
+	if (!A_LO(c))
+		return c >= 0x80 || path_c(c) || c == '#' || c == '*' ? i : i + 1;
+	while (j < b && A_LO((unsigned char)s[j]))
+		j++;
+	/* more of a path or an identifier, repo#n, https: */
+	if (j < b && ((unsigned char)s[j] >= 0x80 || path_c((unsigned char)s[j]) ||
+	              s[j] == '#' || s[j] == ':'))
+		return i;
+	return j;
+}
+
 /* Greedy by start, then rule order (v2.1 2.3): a span accepted at i hides
 ** every candidate starting inside it. whole: a code span, where only U may
 ** match short of the whole trimmed run. */
@@ -1203,6 +1230,14 @@ scan_run(struct gscan *g, size_t a, size_t b, int rules, int code, int whole)
 		return;
 	while (i < b && !g->stop)
 	{
+		size_t j = no_rule(s, i, b, prev);
+
+		if (j > i)
+		{
+			prev = (unsigned char)s[j - 1];
+			i = j;
+			continue;
+		}
 		c = u8_next((const unsigned char *)s + i, b - i, &adv);
 		if (!u_word(prev) && try_rules(s, b, i, prev, rules, code, g->cwd,
 		                               &sp))
@@ -2206,8 +2241,14 @@ j_str(const struct json_parser *p, int t, size_t *n)
 
 		if (c != '\\')
 		{
-			o[k++] = (char)c;
-			i++;
+			/* the piece up to the next escape, whole (#942) */
+			const char *b = p->tok[t].esc
+			                ? memchr(s + i, '\\', (size_t)(e - i)) : NULL;
+			size_t l = b ? (size_t)(b - (s + i)) : (size_t)(e - i);
+
+			memcpy(o + k, s + i, l);
+			k += l;
+			i += (int)l;
 			continue;
 		}
 		c = (unsigned char)s[i + 1];
@@ -2262,8 +2303,7 @@ j_field(const struct json_parser *p, int obj, const char *key)
 		if ((size_t)(t->end - t->start) == kl &&
 		    !memcmp(p->text + t->start, key, kl))
 			found = i + 1;
-		else if (memchr(p->text + t->start, '\\',
-		                (size_t)(t->end - t->start)))
+		else if (t->esc)
 		{
 			char *d = j_str(p, i, &n);
 
@@ -2885,9 +2925,81 @@ rm_count(void *ctx, const struct xr_span *sp)
 	return 0;
 }
 
+/* #942: spans held until the scan's end, the newest max of them (a ring) */
+struct hold
+{
+	struct held { size_t at; struct xr_span sp; } *v;
+	size_t n, cap, max;	/* n: every one added */
+};
+
+struct keep
+{
+	struct hold ref, name;
+	size_t at;		/* the scan's next span's number */
+	int oom;
+};
+
+static int
+hold_add(struct hold *h, const struct xr_span *sp, size_t at)
+{
+	size_t k = h->n % h->max;
+
+	if (k == h->cap)
+	{
+		size_t nc = h->cap ? h->cap * 2 : 8;
+		struct held *v = realloc(h->v, (nc < h->max ? nc : h->max) * sizeof *v);
+
+		if (!v)
+			return -1;
+		h->v = v;
+		h->cap = nc < h->max ? nc : h->max;
+	}
+	h->v[k].at = at;
+	h->v[k].sp = *sp;
+	h->n++;
+	return 0;
+}
+
+/* What rm_span will take: the newest refs, the first names and bolds */
+static int
+rm_keep(void *ctx, const struct xr_span *sp)
+{
+	struct keep *k = ctx;
+	int name = sp->rule == 'N' || sp->rule == 'B';
+
+	/* the scan can bring one more after it was told to stop */
+	if (k->oom)
+		return 1;
+	if (rel_file(sp) || (name && k->name.n == k->name.max))
+		return 0;
+	k->oom = hold_add(name ? &k->name : &k->ref, sp, k->at++) < 0;
+	return k->oom;
+}
+
+/* The spans held, in the scan's order, to rm_span */
+static void
+rm_replay(struct remit *r, const struct keep *k)
+{
+	const struct hold *a = &k->ref, *b = &k->name;
+	size_t i = a->n > a->max ? a->n - a->max : 0, j = 0;
+
+	while (i < a->n || j < b->n)
+	{
+		const struct held *h;
+
+		if (j == b->n || (i < a->n && a->v[i % a->max].at < b->v[j].at))
+			h = &a->v[i++ % a->max];
+		else
+			h = &b->v[j++];
+		if (rm_span(r, &h->sp))
+			break;
+	}
+}
+
 /* Every span of text[0..n) in mode to the sink; text NUL-terminated. Past
-** left spans the newest are kept (recency first): a counting pass finds how
-** many oldest to skip. The pass costs one more scan of a bounded block. */
+** left spans the newest are kept (recency first): the scan's spans are held,
+** then replayed (#942). Without memory for that, a counting pass finds how
+** many oldest to skip. */
 static struct xr_index *ix_of(const struct xr_sink *k);
 static void ix_hit(void *ctx, const struct xr_hit *h);
 static void ix_word(void *ctx, const char *w, size_t l, int code);
@@ -2895,6 +3007,8 @@ static void ix_word(void *ctx, const char *w, size_t l, int code);
 static void
 rm_scan(struct remit *r, const char *text, size_t n, int mode)
 {
+	struct keep k = { .ref.max = r->left > 0 ? (size_t)r->left : 0,
+	                  .name.max = XR_SPANS };
 	long all = 0;
 
 	r->text = text;
@@ -2903,12 +3017,21 @@ rm_scan(struct remit *r, const char *text, size_t n, int mode)
 	r->skip = 0;
 	r->nb = 0;
 	if (r->left > 0)
+		(void)xr_grammar(text, n, mode, r->cwd, rm_keep, &k);
+	if (r->left > 0 && !k.oom)
+		rm_replay(r, &k);
+	else
 	{
-		(void)xr_grammar(text, n, mode, r->cwd, rm_count, &all);
-		if (all > r->left)
-			r->skip = all - r->left;
+		if (r->left > 0)
+		{
+			(void)xr_grammar(text, n, mode, r->cwd, rm_count, &all);
+			if (all > r->left)
+				r->skip = all - r->left;
+		}
+		(void)xr_grammar(text, n, mode, r->cwd, rm_span, r);
 	}
-	(void)xr_grammar(text, n, mode, r->cwd, rm_span, r);
+	free(k.ref.v);
+	free(k.name.v);
 	/* #460: an index learns the prose's lowercase words: a capitalised
 	** word also said lowercase is a common word, no name */
 	if ((mode & XR_TERMS) && ix_of(r->k))
@@ -8866,7 +8989,8 @@ tokens_max(const char *s, size_t n)
 	for (k = 0; k < n; k++)
 		if (s[k] == '"')
 		{
-			for (k++; k < n && s[k] != '"'; k++)
+			for (k++; k < n && (k = dch_json_plain(s, k, n)) < n &&
+			          s[k] != '"'; k++)
 				if (s[k] == '\\')
 					k++;
 		}
@@ -9555,7 +9679,8 @@ xr_claude_line(struct xr_claude *d, const char *line, size_t len,
 	/* shortcut: a line past XR_LINE_TOKENS is one failed step, as an
 	** oversized one; upgrade to a streaming tokenizer if real lines do */
 	if (oversized || memchr(line, '\0', len) ||
-	    tokens_max(line, len) > XR_LINE_TOKENS ||
+	    /* a line has a token a byte at most (#942) */
+	    (len >= XR_LINE_TOKENS && tokens_max(line, len) > XR_LINE_TOKENS) ||
 	    dch_json_parse(&p, line) < 0 || p.tok[0].kind != JSON_OBJECT)
 	{
 		dch_json_free(&p);

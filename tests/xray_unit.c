@@ -294,9 +294,73 @@ tok_bad(const char *s)
 	return ok;
 }
 
+/* #942: json.c's scans of 8 and 32 bytes at a time find what a byte at a
+** time does, for every length to 80 and one odd byte at every place of an
+** exact block (ASan) */
+static int
+scan8(void)
+{
+	static const unsigned char odd[] = { 0, 1, 0x1f, ' ', '!', '"', '#', '[',
+	                                     '\\', ']', 0x7f, 0x80, 0xa2, 0xff };
+	size_t n, at, k;
+	int bad = 0;
+
+	for (n = 1; n <= 80; n++)
+		for (at = 0; at < n; at++)
+		{
+			char *s = malloc(n);
+
+			if (!s)
+				return 0;
+			for (k = 0; k < sizeof odd; k++)
+			{
+				unsigned char c = odd[k];
+				int stop = c < 0x20 || c == '"' || c == '\\';
+
+				memset(s, 'a', n);
+				s[at] = (char)c;
+				bad += dch_json_plain(s, 0, n) != (stop ? at : n);
+				bad += dch_json_plain(s, at, n) != (stop ? at : n);
+				bad += dch_json_plain(s, at + 1, n) != n;
+				bad += dch_utf8_ok((unsigned char *)s, n) !=
+				       (c && c < 0x80);
+			}
+			/* a character over a block's end, and one cut off */
+			s[at] = '\xc3';
+			if (at + 1 < n)
+				s[at + 1] = '\xa9';
+			bad += dch_utf8_ok((unsigned char *)s, n) != (at + 1 < n);
+			free(s);
+		}
+	return !bad;
+}
+
+/* Every byte around every token of {"a":[1,2]}: a parse for JSON's four
+** blanks only */
+static int
+blanks(void)
+{
+	struct json_parser p;
+	char s[64];
+	int c, bad = 0;
+
+	for (c = 1; c < 256; c++)
+	{
+		sprintf(s, "%c{%c\"a\"%c:%c[%c1%c,%c2%c]%c}%c", c, c, c, c, c, c, c,
+		        c, c, c);
+		bad += (dch_json_parse(&p, s) == 0) !=
+		       (c == ' ' || c == '\t' || c == '\r' || c == '\n');
+		dch_json_free(&p);
+	}
+	return !bad;
+}
+
 static void
 t_tokens(void)
 {
+	CHECK("tokens: 8 bytes at a time as one at a time", scan8());
+	CHECK("tokens: each JSON blank, and no other byte, between tokens",
+	      blanks());
 	CHECK("tokens: a line at XR_LINE_TOKENS is read",
 	      tok_line(XR_LINE_TOKENS - 24) == 1);
 	CHECK("tokens: one over is a failed step",
@@ -1027,6 +1091,10 @@ t_grammar(void)
 		{ "o/r#7 https://x.org/y", XR_CODE, "pull:o/r#7 url:https://x.org/y" },
 		{ "src/a.c:3 and src/b.c", XR_CODE, "file:/home/demo/proj/src/a.c" },
 		{ "x #831_", XR_PROSE, "" },
+		/* #942: a lowercase word a rule may start on is not passed over */
+		{ "in src\xc3\xa9/a.c, src/b.c, https://x.org/y, a widgets#12",
+		  XR_PROSE, "file:/home/demo/proj/src\xc3\xa9/a.c "
+		  "file:/home/demo/proj/src/b.c url:https://x.org/y issue:widgets#12" },
 		/* L2: r has R's left guard, no repo#n tail of a path or host */
 		{ "x/acme/widgets#12", XR_PROSE, "" },
 		{ "example.com/page#12", XR_PROSE, "" },
@@ -1632,6 +1700,104 @@ headings(size_t n, int keys, long long *ms)
 	free(r);
 	free(out);
 	return c;
+}
+
+/* #942: a mention's key after the ones before it */
+static void
+held_hit(void *ctx, const struct xr_hit *h)
+{
+	char *b = ctx;
+
+	if (!h->title)
+		sprintf(b + strlen(b), "%s ", h->sp->key);
+}
+
+/* A prompt of nr shas, a name after each of the first nn (last: one more
+** name at the end), gives the shas from r0 on and the first n1 names (last
+** 2: that one too), in the text's order */
+static int
+held(size_t nr, size_t nn, int last, size_t r0, size_t n1)
+{
+	struct xr_chapters ch;
+	char *row = malloc(20000), *got = calloc(1, 20000), *want = calloc(1, 20000);
+	struct xr_sink k = { held_hit, got };
+	size_t i, o, w = 0;
+	int ok = 0;
+
+	if (row && got && want)
+	{
+		o = (size_t)sprintf(row, "{\"type\":\"user\",\"message\":"
+		                    "{\"content\":\"");
+		for (i = 0; i < nr; i++)
+		{
+			int a = (int)('a' + i / 26), b = (int)('a' + i % 26);
+
+			o += (size_t)sprintf(row + o, "at a%06zx ", i);
+			if (i >= r0)
+				w += (size_t)sprintf(want + w, "commit:a%06zx ", i);
+			if (i < nn)
+				o += (size_t)sprintf(row + o, "by Zq%c%c ", a, b);
+			if (i < n1)
+				w += (size_t)sprintf(want + w, "term:Zq%c%c ", a, b);
+		}
+		if (last)
+			o += (size_t)sprintf(row + o, "by Quux ");
+		if (last > 1)
+			sprintf(want + w, "term:Quux ");
+		strcpy(row + o, "ok\"}}");
+		begin();
+		xr_claude_refs(D, &k, 1, NULL, NULL);
+		line(row);
+		end(&ch);
+		xr_chapters_free(&ch);
+		ok = !strcmp(got, want);
+	}
+	free(row);
+	free(got);
+	free(want);
+	return ok;
+}
+
+/* A sha, then 200 files with no cwd to join (dropped, LOW-7): the sha keeps
+** its room */
+static int
+held_rel(void)
+{
+	struct xr_chapters ch;
+	char *row = malloc(8000), *got = calloc(1, 20000);
+	struct xr_sink k = { held_hit, got };
+	size_t i, o;
+	int ok = 0;
+
+	if (row && got)
+	{
+		o = (size_t)sprintf(row, "{\"type\":\"user\",\"message\":"
+		                    "{\"content\":\"at a000001 ");
+		for (i = 0; i < 200; i++)
+			o += (size_t)sprintf(row + o, "in src/a%zu.c ", i);
+		strcpy(row + o, "ok\"}}");
+		begin();
+		xr_claude_refs(D, &k, 1, NULL, NULL);
+		line(row);
+		end(&ch);
+		xr_chapters_free(&ch);
+		ok = !strcmp(got, "commit:a000001 ");
+	}
+	free(row);
+	free(got);
+	return ok;
+}
+
+static void
+t_held(void)
+{
+	CHECK("held: 200 shas and 200 names give the newest 128 and the first "
+	      "128, in order", held(200, 200, 0, 72, 128));
+	CHECK("held: 300 shas, past twice the cap", held(300, 3, 0, 172, 3));
+	CHECK("held: 128 shas end the scan, a name after them is not taken",
+	      held(128, 5, 1, 0, 5));
+	CHECK("held: after 127 shas it is", held(127, 5, 2, 0, 5));
+	CHECK("held: files with no cwd take no room", held_rel());
 }
 
 static void
@@ -8767,6 +8933,7 @@ main(int argc, char **argv)
 	t_ref();
 	t_index();
 	t_caps();
+	t_held();
 	t_rooms();
 	t_follow_cut();
 	t_out_cap_order();

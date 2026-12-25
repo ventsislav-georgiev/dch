@@ -52,7 +52,8 @@ int dch_process_start_is(long pid, const char *recorded);
 ** duplicated. dch_json_decode(): a string token, unescaped, into out[cap]. */
 enum json_kind { JSON_STRING, JSON_OBJECT, JSON_ARRAY, JSON_PRIMITIVE };
 struct json_token {
-  enum json_kind kind;
+  unsigned char kind; /* enum json_kind */
+  unsigned char esc;  /* a string holding a backslash */
   int start, end, parent, next;
 };
 struct json_parser {
@@ -61,6 +62,8 @@ struct json_parser {
   struct json_token *tok;
   int ntok, cap, depth;
 };
+/* The first '"', '\\' or byte below 0x20 of s[i, n), n for none (#942). */
+size_t dch_json_plain(const char *s, size_t i, size_t n);
 int dch_json_parse(struct json_parser *p, const char *text);
 void dch_json_free(struct json_parser *p);
 int dch_json_field(const struct json_parser *p, int object, const char *key);
