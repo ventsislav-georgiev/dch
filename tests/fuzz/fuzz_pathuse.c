@@ -65,7 +65,8 @@ put(FILE *t, const void *b, size_t n)
 ** picks a line whose folder is known, and the first and the last must be
 ** those (not the first byte: it says whether to come here); a Codex's file
 ** packed (blocks as they are) must say what it says
-** plain, unless a line was over the limits. */
+** plain, unless a line was over the limits. bad 2: a broken line, odd when no
+** good one stands before it, or none after it. */
 static void
 where(struct pu *p, const uint8_t *d, size_t n)
 {
@@ -74,7 +75,7 @@ where(struct pu *p, const uint8_t *d, size_t n)
 		{ "{\"cwd\":\"\\/b\",\"type\":\"assistant\",\"timestamp\":\"1\"}", 2, 0 },
 		{ "{\"type\":\"summary\",\"summary\":\"\\\"cwd\\\":\\\"/c\\\"\"}", 0, 0 },
 		{ "{\"type\":\"user\",\"message\":{\"cwd\":\"/c\"}}", 0, 1 },
-		{ "{\"type\":\"user\",\"cwd\":\"/c", 0, 1 }, { "", 0, 0 },
+		{ "{\"type\":\"user\",\"cwd\":\"/c", 0, 2 }, { "", 0, 0 },
 		{ "{\"type\":\"mode\",\"timestamp\":\"2\"}", 0, 0 }, { "[]", 0, 1 } },
 	  codex[] = {
 		{ "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/a\"}}", 1, 0 },
@@ -83,15 +84,15 @@ where(struct pu *p, const uint8_t *d, size_t n)
 		{ "{\"type\":\"x\",\"payload\":{\"type\":\"turn_context\",\"cwd\":\"/c\""
 		  "}}", 0, 0 },
 		{ "{\"type\":\"turn_context\",\"cwd\":\"/c\"}", 0, 0 },
-		{ "{\"type\":\"turn_context\",\"payload\":{\"cwd\":\"/c\"}", 0, 0 },
+		{ "{\"type\":\"turn_context\",\"payload\":{\"cwd\":\"/c\"}", 0, 2 },
 		{ "", 0, 0 }, { "{\"type\":\"y\",\"timestamp\":\"2\"}", 0, 0 },
-		{ "{\"type\":\"turn_context\",\"payload\":{\"cwd\":\"c\"}}", 0, 0 } };
+		{ "{\"type\":\"turn_context\",\"payload\":{\"cwd\":\"c\"}}", 0, 2 } };
 	static const char *const dir[] = { "", "/a", "/b" };
 	static struct pu_where w, z;
 	static char b[1 << 20], f[(1 << 20) + 64];
 	static FILE *t;
 	size_t k, l, len, fl;
-	int cx, first, last, bad, rc;
+	int cx, first, last, bad, rc, odd, late;
 
 	if (!t && !(t = tmpfile()))
 		abort();
@@ -101,7 +102,7 @@ where(struct pu *p, const uint8_t *d, size_t n)
 	(void)pu_where_zst(p, fileno(t), &w);
 	for (cx = 0; cx < 2; cx++)
 	{
-		first = last = bad = 0;
+		first = last = bad = odd = late = 0;
 		for (k = 1, len = 0; k < n && k < 24; k++)
 		{
 			int i = d[k] & 7, dr = cx ? codex[i].dir : claude[i].dir;
@@ -117,6 +118,10 @@ where(struct pu *p, const uint8_t *d, size_t n)
 			len += strlen(s);
 			b[len++] = '\n';
 			bad |= !cx && claude[i].bad && !first;
+			if ((cx ? codex[i].bad : claude[i].bad) == 2)
+				*(first ? &late : &odd) = 1;
+			if (dr && (!cx || dr == 2))
+				late = 0;
 			/* the first of a Codex is any, the last is a turn's */
 			if (dr && !first)
 				first = last = dr;
@@ -128,6 +133,7 @@ where(struct pu *p, const uint8_t *d, size_t n)
 		put(t, b, len);
 		rc = pu_where(p, fileno(t), len, cx, &w);
 		if (rc != (first ? 1 : cx || bad ? -1 : 0) || w.part ||
+		    w.odd != (odd | late) ||
 		    (rc == 1 && (strcmp(w.first, dir[first]) ||
 		                 strcmp(w.last, dir[last]))))
 			abort();
@@ -144,7 +150,7 @@ where(struct pu *p, const uint8_t *d, size_t n)
 			fl += l;
 		}
 		put(t, f, fl);
-		if (pu_where_zst(p, fileno(t), &z) != rc || z.part ||
+		if (pu_where_zst(p, fileno(t), &z) != rc || z.part || z.odd != w.odd ||
 		    strcmp(z.first, w.first) || strcmp(z.last, w.last) ||
 		    (w.ts[0] && strcmp(z.ts, w.ts)))
 			abort();

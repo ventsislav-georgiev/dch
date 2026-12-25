@@ -1359,14 +1359,33 @@ static const char *const quiet[] = {
 	"bridge-session", "session-owner", "pr-link", "frame-link", "tools-used",
 	"artifact-autoreact-ledger", "artifact-comment-monitor", "summary" };
 
+/* Object o's folder under key: its string, -1 none, -2 there but no use: twice,
+** no string, no whole path */
+static int
+own(const struct json_parser *j, int o, const char *key, char w[PATH_MAX])
+{
+	int t = field(j, o, key), k;
+
+	if (t >= 0)
+		return j->tok[t].kind == JSON_STRING &&
+		       dch_json_decode(j, t, w, PATH_MAX) >= 0 && w[0] == '/' &&
+		       !strstr(w, "/..") ? t : -2;
+	for (k = 0; o >= 0 && k < j->ntok; k++)
+		if (j->tok[k].parent == o && is(j, k, key))
+			return -2;
+	return -1;
+}
+
 /* The own folder of the line s[0, n), s[n] ours to change, into cwd: 1; 0 it
-** is one that needs none, -1 it has none and may be a message, or is no JSON */
+** is one that needs none, -1 it has none and may be a message, -2 it is
+** broken: no JSON, or what it says is no folder. (relocatedCwd: a Claude's
+** new one after a /cd, by the strings in its program.) */
 static int
 line_cwd(char *s, size_t n, int codex, char cwd[PATH_MAX])
 {
 	struct json_parser j;
 	char c = s[n], w[PATH_MAX];
-	int t, rc = -1;
+	int t, rc = -2;
 	size_t k;
 
 	if (!n)
@@ -1375,17 +1394,20 @@ line_cwd(char *s, size_t n, int codex, char cwd[PATH_MAX])
 	if (dch_json_parse(&j, s) == 0 && j.len == n)
 	{
 		t = field(&j, 0, "type");
+		rc = -1;
 		if (codex && !is(&j, t, "session_meta") && !is(&j, t, "turn_context"))
 			rc = 0;
 		for (k = 0; !codex && k < sizeof quiet / sizeof *quiet; k++)
 			if (is(&j, t, quiet[k]))
 				rc = 0;
-		t = field(&j, codex ? field(&j, 0, "payload") : 0, "cwd");
-		if (rc && t >= 0 && j.tok[t].kind == JSON_STRING &&
-		    dch_json_decode(&j, t, w, sizeof w) >= 0 && w[0] == '/')
+		if (!codex || rc)
 		{
-			strcpy(cwd, w);
-			rc = 1;
+			t = codex ? -1 : own(&j, 0, "relocatedCwd", w);
+			if (t == -1)
+				t = own(&j, codex ? field(&j, 0, "payload") : 0, "cwd", w);
+			if (t >= 0)
+				strcpy(cwd, w);
+			rc = t >= 0 ? 1 : t == -2 ? -2 : rc;
 		}
 	}
 	dch_json_free(&j);
@@ -1405,6 +1427,18 @@ turn(const char *s, size_t n)
 		if (!memcmp(s, w, sizeof w - 1))
 			return 1;
 	return 0;
+}
+
+/* Is the line s[0, n) cut, or damaged? What is seen without reading it all as
+** JSON: a Codex's other lines are many and long */
+static int
+broken(const char *s, size_t n)
+{
+	while (n && strchr(" \t\r", s[n - 1]) && s[n - 1])
+		n--;
+	while (n && strchr(" \t\r", *s) && *s)
+		s++, n--;
+	return n && (*s != '{' || s[n - 1] != '}' || memchr(s, '\0', n));
 }
 
 static void
@@ -1436,7 +1470,7 @@ pu_where(struct pu *p, int fd, uint64_t size, int codex, struct pu_where *w)
 {
 	size_t cap = WHERE, n, s, e, k;
 	char *b = malloc(cap + 1), *nl;
-	int rc = 0, got = 0, last = 0;
+	int rc = 0, got = 0, last = 0, r;
 	uint64_t at, end;
 
 	memset(w, 0, sizeof *w);
@@ -1451,10 +1485,11 @@ pu_where(struct pu *p, int fd, uint64_t size, int codex, struct pu_where *w)
 			if (!nl && at + n < size)
 				break;
 			e = nl ? (size_t)(nl - b) : n;
-			if ((k = (size_t)line_cwd(b + s, e - s, codex, w->first)) == 1)
+			if ((r = line_cwd(b + s, e - s, codex, w->first)) == 1)
 				got = 1;
-			else if (k)
+			else if (r)
 				rc = -1;
+			w->odd |= r == -2;
 		}
 		if (!s && wider(&b, &cap) < 0)
 			goto bad;
@@ -1494,8 +1529,13 @@ pu_where(struct pu *p, int fd, uint64_t size, int codex, struct pu_where *w)
 				;
 			if (!w->ts[0])
 				line_time(b + k, f - k, w);
-			if (!last && (!codex || turn(b + k, f - k)))
-				last = line_cwd(b + k, f - k, codex, w->last) == 1;
+			if (last)
+				continue;
+			r = !codex || turn(b + k, f - k)
+			    ? line_cwd(b + k, f - k, codex, w->last)
+			    : broken(b + k, f - k) ? -2 : 0;
+			last = r == 1;
+			w->odd |= r == -2;
 		}
 		end = at + s;
 	}
@@ -1513,7 +1553,7 @@ pu_where_zst(struct pu *p, int fd, struct pu_where *w)
 	ZSTD_DStream *d = ZSTD_createDStream();
 	char *b = malloc(cap + 1), *ib = malloc(isz), *nl;
 	ZSTD_inBuffer in = {ib, 0, 0};
-	int got = 0, eof = 0, over = 0,
+	int got = 0, eof = 0, over = 0, odd = 0, r,
 	    bad = !d || !b || !ib || ZSTD_isError(ZSTD_initDStream(d));
 	ssize_t rd;
 
@@ -1545,9 +1585,16 @@ pu_where_zst(struct pu *p, int fd, struct pu_where *w)
 			e = nl ? (size_t)(nl - b) : n;
 			if (!over)
 				line_time(b + s, e - s, w);
-			if (!over && (!got || turn(b + s, e - s)) &&
-			    line_cwd(b + s, e - s, 1, w->last) == 1 && !got++)
+			r = over ? 0 : !got || turn(b + s, e - s)
+			    ? line_cwd(b + s, e - s, 1, w->last)
+			    : broken(b + s, e - s) ? -2 : 0;
+			if (r == 1 && !got++)
+			{
 				strcpy(w->first, w->last);
+				w->odd = odd;
+			}
+			/* one between the first and the last says nothing new */
+			odd = r != 1 && (odd || r == -2);
 			over = 0;
 		}
 		s = s < n ? s : n;
@@ -1558,6 +1605,7 @@ pu_where_zst(struct pu *p, int fd, struct pu_where *w)
 	}
 	/* broken, cut in a frame, or not read to its end */
 	w->part |= bad || z;
+	w->odd |= odd;
 	ZSTD_freeDStream(d);
 	free(ib);
 	free(b);

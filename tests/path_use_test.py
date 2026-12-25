@@ -1380,6 +1380,12 @@ def outside():
           hows(r) == [("oborn", "revivable", "listed")] and got(r) ==
           [("claude", i2, mk, now - 9000)] and r["use"] == "resumable", r)
     gone(rec2, made.pop(), os.path.join(PROJ, i2))
+    # ... and one with a broken line
+    i2 = conv(said(OK, now - 9000), said(mk, now)[:-30], mt=now - 8990)
+    rec2 = plant("oborn", sid=i2, cwd=OK, ended=now - 8980)
+    row("a revivable session's with a broken line: a folder made since",
+        use(mk)[0], [], "unknown", False)
+    gone(rec2, made.pop())
     # ... and one that does not say where it worked
     i2 = conv(js("odd-new-kind"), mt=now - 8990)
     rec2 = plant("oborn", sid=i2, cwd=OK, ended=now - 8980)
@@ -1486,9 +1492,54 @@ def outside():
         conv(text)
         row(what + ": not known", use(d)[0], [], "unknown", False)
         clean()
-    i = conv(said(a, now - 9), said(b, now)[:-30], mt=now - 5)
-    row("a cut last line: the one before", use(a)[0],
-        [("claude", i, a, now - 9)])
+    # a broken line may have said another folder; so not between two good ones
+    ok, end = said(a, now - 9), said(b, now - 9)
+    for what, bad in (("cut", end[:-30] + "\n"), ("with a NUL", "\0" + end),
+                      ("not UTF-8", end[:-3].encode() + b"\xff" + b'"}\n'),
+                      ("with two folders", end[:-2] + ',"cwd":"%s"}\n' % b),
+                      ("with a number for one", '{"cwd":1}\n'),
+                      ("with one by ..", said(b + "/../outb", now - 9)),
+                      ("too deep", '{"x":' + "[" * 1100 + "]" * 1100 + "}\n")):
+        for at, text in (("last", (ok, bad)), ("last but a title", (
+                ok, bad, title)), ("first", (bad, ok))):
+            i = conv(*text)
+            r = use(a, b)
+            row("%s line %s: the good one's" % (at, what), r[0],
+                [("claude", i, a, now - 9)], whole=False)
+            row("... another folder is not known", r[1], [], "unknown", False)
+            clean()
+        i = conv(ok, bad, ok)
+        row("... between two good ones: no matter", use(b)[0], [],
+            "none_seen")
+        clean()
+    env, home = dict(ENV), ENV.pop("HOME")
+    r = use(d)[0]
+    row("no HOME: not known", r, [], "unknown", False)
+    ENV["HOME"] = home
+    check("(HOME is back)", ENV == env, sorted(ENV))
+    # one that moves to a folder listed before, while they are read
+    big = said(a, now - 9, "z" * 40000)
+    for k in range(200):
+        conv(big, proj="-m")
+    lost = []
+    for k in range(20):
+        i = conv(said(b, now - 9), proj="-m2")
+        p = subprocess.Popen([DCH, "--path-use", "--json", b], env=ENV,
+                             stdout=subprocess.PIPE)
+        time.sleep(0.004 + 0.001 * k)
+        to = os.path.join(HOME, ".claude/projects/-m", i + ".jsonl")
+        os.rename(made.pop(), to)
+        r = json.loads(p.communicate()[0])[0]
+        if r["use"] == "none_seen":
+            lost.append((k, r))
+        os.unlink(to)
+    check("one that moves meanwhile is never lost for sure (20 tries)",
+          not lost, lost[:2])
+    clean()
+    # a /cd, as the strings in Claude's program have it
+    i = conv(ok, js("x", relocatedCwd=b, cwd=a))
+    row("a /cd with nothing said after it", use(b)[0],
+        [("claude", i, b, now - 9)])
     clean()
     i = conv(said(a, now - 9), said(b, now - 8)[:-1])
     row("a last line with no newline", use(b)[0], [("claude", i, b, now - 8)])
@@ -1637,6 +1688,33 @@ def outside():
         row("... that says no folder: not known where it names it", r[0], [],
             "unknown", False)
         row("... and no matter elsewhere", r[1], [], "none_seen")
+        clean()
+
+    for z in ("", ".zst"):
+        ok, end = turn(a, now - 80), turn(b, now - 70)
+        for what, bad in (("cut", end[:-30] + "\n"), ("cut early", end[:20] +
+                          "\n"), ("with a NUL", "\0" + end), (
+                          "with a NUL in its name", end.replace("n_c", "\0")),
+                          ("with no start", end[end.index("context"):]),
+                          ("with a number "
+                          "for one", cx("turn_context", now, cwd=1))):
+            i = roll(a, ok, bad, pad, z=z)
+            r = use(a, b)
+            row("Codex%s, last turn %s: the good one's" % (z, what), r[0],
+                [("codex", i, a, now - 60)], whole=False)
+            row("... another folder is not known", r[1], [], "unknown", False)
+            clean()
+            roll(a, bad, ok, z=z)
+            row("... with a good turn after it: no matter", use(d)[0], [],
+                "none_seen")
+            clean()
+        roll(None, "", z=z)
+        p = made[-1]
+        i = os.path.basename(p)[28:64]
+        text = cx("session_meta", now - 99, id=i, cwd=b)[:-30] + "\n" + ok
+        write(p, zst(text.encode()) if z else text)
+        row("Codex%s, a cut first line, a turn elsewhere" % z, use(b)[0], [],
+            "unknown", False)
         clean()
 
     i = roll(a, turn(a, now - 80), day=CODEX + "/archived_sessions")

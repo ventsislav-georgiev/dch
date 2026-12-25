@@ -63,11 +63,12 @@ void pu_ahead(int fd, uint64_t size, int head);
 /* Where the conversation in a transcript worked (#946): the first and the
 ** last folder its lines give as their own (a Claude's "cwd", a Codex's
 ** session_meta and turn_context), and its newest line's "timestamp" ("" none
-** near the end). part: a later folder may have been missed. */
+** near the end). part: a later folder may have been missed; odd: a line before
+** the first or after the last is broken, it may have said another one. */
 struct pu_where
 {
 	char first[PATH_MAX], last[PATH_MAX], ts[40];
-	int part;
+	int part, odd;
 };
 /* 1; 0 fd's file is no conversation: it holds no message; -1 it could not be
 ** read, or does not say. pu_where_zst: a Codex's, compressed. */

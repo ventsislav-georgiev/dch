@@ -30164,6 +30164,7 @@ pu_outside(struct pu_trs *t, int codex)
 			continue;
 		s = pu_held(v);
 		rc = -1;
+		w.odd = 0;
 		if ((fd = open(v->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)) >= 0)
 		{
 			if (v->zst)
@@ -30173,8 +30174,14 @@ pu_outside(struct pu_trs *t, int codex)
 			close(fd);
 		}
 		else if (errno == ENOENT)
+		{
+			/* moved since it was listed, maybe into a folder listed before */
+			pu_inc(pu.all);
 			continue;
-		if (rc < 0 || (rc && w.part))
+		}
+		if (s < 0 && w.odd)
+			pu_inc(pu.all);
+		if (rc < 0 || (rc && (w.part || w.odd)))
 		{
 			/* a session's is read, but not for a folder made since */
 			if (s >= 0)
@@ -30282,7 +30289,7 @@ pu_home(const char *home, int codex)
 	}
 	pu.h = v;
 	pu.nh++;
-	snprintf(v[i].home, sizeof v[i].home, "%s", rp);
+	strcpy(v[i].home, rp);	/* its length: checked above */
 	v[i].codex = codex;
 	if (codex)
 		pu_codex_home(rp);
@@ -30299,6 +30306,8 @@ pu_homes(const struct hrec *r, int n)
 	char p[PATH_MAX];
 	int k, s;
 
+	if (!h || !h[0])
+		pu_inc(pu.all);	/* the usual ones are not known */
 	if (h && h[0] && snprintf(p, sizeof p, "%s/.claude", h) < (int)sizeof p)
 		pu_home(p, 0);
 	if (h && h[0] && snprintf(p, sizeof p, "%s/.codex", h) < (int)sizeof p)
