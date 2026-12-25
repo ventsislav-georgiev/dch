@@ -4511,10 +4511,12 @@ def test_light_377():
                 "--json")
             fulls.append(time.time() - t0)
         full = min(fulls)
-        t0 = time.time()
-        r = dch("--xray", "xr-377", "--ref", "PROJ-77", "--budget-ms", "50",
-                "--json")
-        dt = time.time() - t0
+        dt = None
+        for _ in range(3):  # here too: one stall is not a slow walk
+            t0 = time.time()
+            r = dch("--xray", "xr-377", "--ref", "PROJ-77", "--budget-ms",
+                    "50", "--json")
+            dt = min(dt or 1e9, time.time() - t0)
         lim = max(15 * full, 1.0)
         ls = ref_lines(r.stdout) or [{}]
         m = [l["mention"]["line"][5:8] for l in ls if "mention" in l]
