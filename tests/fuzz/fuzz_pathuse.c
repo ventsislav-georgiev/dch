@@ -63,7 +63,8 @@ put(FILE *t, const void *b, size_t n)
 
 /* pu_where (#946): the input as a file must only not crash. Then each byte
 ** picks a line whose folder is known, and the first and the last must be
-** those; a Codex's file packed (blocks as they are) must say what it says
+** those (not the first byte: it says whether to come here); a Codex's file
+** packed (blocks as they are) must say what it says
 ** plain, unless a line was over the limits. */
 static void
 where(struct pu *p, const uint8_t *d, size_t n)
@@ -101,7 +102,7 @@ where(struct pu *p, const uint8_t *d, size_t n)
 	for (cx = 0; cx < 2; cx++)
 	{
 		first = last = bad = 0;
-		for (k = len = 0; k < n && k < 24; k++)
+		for (k = 1, len = 0; k < n && k < 24; k++)
 		{
 			int i = d[k] & 7, dr = cx ? codex[i].dir : claude[i].dir;
 			const char *s = cx ? codex[i].s : claude[i].s;
