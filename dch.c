@@ -30181,7 +30181,7 @@ pu_outside(struct pu_trs *t, int codex)
 		if ((last = w.ts[0] ? iso_epoch(w.ts) : -1) < 0)
 			last = (long)v->mt;
 		b = pu_in(w.last);
-		a = strcmp(w.first, w.last) ? pu_in(w.first) & ~b : 0;
+		a = strcmp(w.first, w.last) ? pu_in(w.first) : 0;
 		pu_out_add(b, v, codex, w.last, last);
 		pu_out_add(a, v, codex, w.first, last);
 	}

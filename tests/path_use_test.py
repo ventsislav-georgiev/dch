@@ -1465,6 +1465,39 @@ def outside():
     i = conv(said(a, now - 9), said(b, now - 8)[:-1])
     row("a last line with no newline", use(b)[0], [("claude", i, b, now - 8)])
     clean()
+    i = conv(said(a, now - 9)[:-1])
+    row("one line with no newline", use(a)[0], [("claude", i, a, now - 9)])
+    clean()
+    i = conv(said(a, now - 9, "z" * 300000))
+    row("a first line of 300 KB", use(a)[0], [("claude", i, a, now - 9)])
+    clean()
+    i = conv(said(a, now - 9), said(b))
+    r = use(a, b)
+    row("a last line with no time: its folder, the time before", r[1],
+        [("claude", i, b, now - 9)])
+    clean()
+    i = conv(said(W + "/olink", now - 9))
+    row("a folder that is a link to it", use(W + "/oreal")[0],
+        [("claude", i, W + "/olink", now - 9)])
+    clean()
+    # files that are not named as a conversation is
+    for x in (new() + ".jsonl.bak", new() + ".jsonx", "x" * 36 + ".jsonl"):
+        made.append(write(os.path.join(HOME, ".claude/projects/-o", x),
+                          said(a, now)))
+    row("files of other names", use(a)[0], [], "none_seen")
+    clean()
+    # the newer of two files first, too; a held id's text in another home
+    i, k = conv(said(a, now - 7), proj="-o1"), conv(said(b, now - 6))
+    conv(said(a, now - 9), i=i)
+    conv(said(a, now - 5), i=k, home=".claude-r")
+    recs = [plant("oh1", sid=k), plant("oh2", cwd=W + "/no", agent=dict(
+        kind="claude", session_id=new(), name="", cwd=OK, launch=["claude"],
+        config_dir=HOME + "/.claude-r"))]
+    row("the older file last; a session's id in a home not its own",
+        use(a)[0], [("claude", k, a, now - 5), ("claude", i, a, now - 7)])
+    gone(*recs)
+    clean()
+
     snap = js("file-history-snapshot", snapshot={"x": "y" * 40000})
     big = said(b, now - 7, "z" * 300000, "assistant")
     i = conv(snap * 5, said(a, now - 9), snap * 5, big, snap * 5,
@@ -1547,7 +1580,7 @@ def outside():
         return cx("turn_context", t, cwd=cwd)
     pad = cx("event_msg", now - 60, m='"turn_context" ' + "w" * 2000) * 200
     quote = cx("response_item", now - 55, type="function_call_output",
-               output=turn(d, now), cwd=d)
+               output=turn(d, now), cwd=d, name="turn_context")
     for z in ("", ".zst"):
         i = roll(a, turn(c, now - 90), turn(b, now - 80), pad, quote, z=z)
         r = use(a, b, c, d)
@@ -1612,6 +1645,48 @@ def outside():
     gone(rec)
     clean()
     gone(HOME + "/.codex-e")
+
+    # the decoder holds the end of the last block when the text's part before
+    # it left less room
+    lost = []
+    for n in range(12):
+        i = roll(a, *[cx("event_msg", now, m="v%d" % x * 500) for x in
+                      range(100 + n * 7)], turn(b, now - 40), z=".zst")
+        r = use(b)[0]
+        if got(r) != [("codex", i, b, now - 40)] or not r["complete"]:
+            lost.append((n, r))
+        clean()
+    check("compressed ones of many sizes: the last turn", not lost, lost[:2])
+    # one folder is both agents' home
+    ENV["CODEX_HOME"] = ENV["CLAUDE_CONFIG_DIR"] = HOME + "/.both"
+    i, k = conv(said(a, now - 9), home=".both"), roll(
+        a, turn(a, now - 8), day=HOME + "/.both/sessions/2026/11/10")
+    row("one home of both", use(a)[0], [("codex", k, a, now - 8),
+                                        ("claude", i, a, now - 9)])
+    clean()
+    gone(HOME + "/.both")
+    # homes only a live session's programs have
+    day = HOME + "/.codex-l/sessions/2026/11/10"
+    os.makedirs(HOME + "/.claude-l/sessions")
+    i, k = conv(said(a, now - 9), home=".claude-l"), roll(
+        a, turn(a, now - 8), day=day)
+    t = roll(OK, cx("event_msg", now - 7, m="in " + b), day=day)
+    ENV.update(CLAUDE_CONFIG_DIR=HOME + "/.claude-l",
+               CODEX_HOME=HOME + "/.codex-l", FAKE_CODEX_SNAP_TID=t)
+    spawn("ohl", OK, os.path.join(REAL, "bin", "codex"))
+    until(lambda: os.path.isdir(HOME + "/.codex-l/shell_snapshots") and
+          os.listdir(HOME + "/.codex-l/shell_snapshots"))
+    for x in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "FAKE_CODEX_SNAP_TID"):
+        del ENV[x]
+    r = use(a, b)
+    row("homes only a live session's programs have", r[0],
+        [("codex", k, a, now - 8), ("claude", i, a, now - 9)])
+    check("... its own thread there is read", hows(r[1]) ==
+          [("ohl", "live", "named")] and r[1]["complete"], r[1])
+    kill("ohl")
+    clean()
+    gone(HOME + "/.claude-l", HOME + "/.codex-l",
+         *[os.path.join(REC, x) for x in os.listdir(REC)])
 
     # said before the long reads: another one holds their lock
     i = conv(said(a, now - 9))

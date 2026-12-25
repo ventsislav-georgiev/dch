@@ -1369,13 +1369,10 @@ line_cwd(char *s, size_t n, int codex, char cwd[PATH_MAX])
 	int t, rc = -1;
 	size_t k;
 
-	if (n && s[n - 1] == '\r')
-		return line_cwd(s, n - 1, codex, cwd);
 	if (!n)
 		return 0;
 	s[n] = '\0';
-	if (dch_json_parse(&j, s) == 0 && j.len == n &&
-	    j.tok[0].kind == JSON_OBJECT)
+	if (dch_json_parse(&j, s) == 0 && j.len == n)
 	{
 		t = field(&j, 0, "type");
 		if (codex && !is(&j, t, "session_meta") && !is(&j, t, "turn_context"))
