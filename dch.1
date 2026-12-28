@@ -389,7 +389,8 @@ remote host (a
 after it is ignored). Standard input is read to its end before dch connects.
 Exits 0 once the host has answered; it answers the same for bytes that are not
 an image. A connection that takes no data for 30 s, or no answer
-30 s after the last byte, is lost. SIGINT or SIGTERM closes the connection
+30 s after the last byte, is lost; one under about 20 KB/s may be taken for
+lost too. SIGINT or SIGTERM closes the connection
 and ends dch by that signal: the host never uses an image cut short, but
 once the last byte is sent it may already have it. With
 .B \-\-json
@@ -5064,8 +5065,10 @@ or, for
 .PP
 .BR \-\-put\-image :
 0 the host answered: done; 1 bad usage, an unknown host,
-nothing on standard input or an error the host sent without a code; 4 refused
-by the host; 6 the host takes no images; 7 unreachable, or the connection was
+nothing on standard input, a host with a newer protocol or an error the host
+sent for the image without a code; 4 refused
+by the host; 6 the host takes no images; 7 unreachable, an error without a
+code before the host's hello, or the connection was
 lost before the host's answer; 8 the image is over 32 MiB.
 .SH ENVIRONMENT
 .TP

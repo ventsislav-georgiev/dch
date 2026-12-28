@@ -5085,8 +5085,8 @@ stdin to its end first, 32 MiB at most, then connects as a control verb does
 answered. dch does not check that the bytes are an image, and a Prosper
 answers the same when they are not. A connection that takes no data for 30 s,
 or no answer within 30 s of the last byte, is a lost one; a slow one that
-still moves is never cut (`DCH_REMOTE_PUT_MS`, for tests, replaces both,
-`100`–`600000`). Ctrl-C or SIGTERM closes the connection at once and dch dies
+still moves goes on, but one under about 20 KB/s may be taken for lost
+(`DCH_REMOTE_PUT_MS`, for tests, replaces both, `100`–`600000`). Ctrl-C or SIGTERM closes the connection at once and dch dies
 of the signal (128+N in a shell): the host never uses an image cut short, but
 after the last byte is sent the image may already be on its clipboard, as it
 may after an exit 7.
@@ -5094,10 +5094,10 @@ may after an exit 7.
 | Code | `code` in `--json` | Means |
 | --- | --- | --- |
 | 0 | | The host answered: done. |
-| 1 | `error` | Bad usage (no `--json` line), an unknown host, nothing on stdin, or an error the host sent without a refusal code. |
+| 1 | `error` | Bad usage (no `--json` line), an unknown host, nothing on stdin, a host with a newer protocol, or an error the host sent for the image without a refusal code. |
 | 4 | `refused` | The host refused, with a code. |
 | 6 | `unsupported` | The host takes no images; nothing is sent. |
-| 7 | `unreachable` | The host could not be reached, or the connection was lost before its answer. |
+| 7 | `unreachable` | The host could not be reached, sent an error without a refusal code before its hello, or the connection was lost before its answer. |
 | 8 | `too_large` | Over 32 MiB; nothing is sent. |
 
 With `--json` stdout is one line, `{"host":"<host>","ok":true}` or
