@@ -2513,6 +2513,151 @@ def put_image_checks(check, cenv, fakes, tmp):
           "stderr or in the trace", traced and not leaks, (traced, leaks))
 
 
+def row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
+    """#952: a remote row hands on the host's other keys, by their names and
+    types; absent, too long or of a wrong type: no key; null kept for group,
+    group_manual and block; the same from the cache once the host is gone."""
+    block = {"type": "notes", "title": "T \u00e9", "beside": "s1"}
+    full = {"activity": 1700000040, "agents": 0, "block": block,
+            "effort": "high", "group": "Ops", "group_manual": "Core",
+            "harness": "a \"title\" \u202e\u0085", "meta": {"prs": {"open": [
+                {"url": "https://github.com/o/r/pull/5", "title": "\u202eT"}],
+                "merged": 2}, "f": 1.5e3, "n": None},
+            "meta_epoch": 1700000000, "model": "Opus 4.7", "questions": 3,
+            "schedules": 0, "shells": 2}
+    keys = set(full)
+    nulls = {"group": None, "group_manual": None, "block": None}
+    nest = lambda n: {"d": json.loads("[" * n + "]" * n)}  # noqa: E731
+    # name: (what the host sends, the keys the row must have); a str is JSON
+    rows = {
+        "full": (full, full),
+        "bare": ({}, {}),
+        "nulls": (nulls, nulls),
+        "allnull": ({k: None for k in keys}, nulls),
+        "strs": ({k: "7" for k in keys},
+                 {k: "7" for k in ("harness", "model", "effort", "group",
+                                   "group_manual")}),
+        "nums": ({k: 7 for k in keys},
+                 {k: 7 for k in ("activity", "agents", "meta_epoch",
+                                 "questions", "schedules", "shells")}),
+        "lists": ({k: [1] for k in keys}, {}),
+        "objs": ({k: {} for k in keys}, {"meta": {}}),
+        "bools": ({k: True for k in keys}, {}),
+        "neg": ({k: -1 for k in keys}, {}),
+        "frac": ({k: 1.5 for k in keys}, {}),
+        "huge": ('"agents":%s,"shells":1e999,"questions":9223372036854775807'
+                 % ("9" * 400), {"questions": 2 ** 63 - 1}),
+        "long": ({k: "x" * 256 for k in ("harness", "model", "effort",
+                                         "group", "group_manual")}, {}),
+        "fits": ({k: "x" * 255 for k in ("harness", "group")},
+                 {k: "x" * 255 for k in ("harness", "group")}),
+        "nogrp": ({"group": "", "group_manual": ""}, {}),
+        "ctl": ({"model": "\x1b[2J\x7f\u009b", "group": "\n\u2028"},
+                {"model": "\x1b[2J\x7f\u009b", "group": "\n\u2028"}),
+        "dupkey": ('"group":"a","group":"b","model":"m"', {"model": "m"}),
+        "dupmeta": ('"meta":{"a":1,"b":{"c":1,"\\u0063":2}},"agents":1',
+                    {"agents": 1}),
+        "deepok": ({"meta": nest(64)}, {"meta": nest(64)}),
+        "deep": ({"meta": nest(65)}, {}),
+        "big": ({"meta": {"k": "x" * 32759}, "agents": 1},
+                {"meta": {"k": "x" * 32759}, "agents": 1}),
+        "toobig": ({"meta": {"k": "x" * 32760}, "agents": 1}, {"agents": 1}),
+        # 2 bytes each raw, 6 once escaped: past the cap only then
+        "escbig": ('"meta":{"k":"%s"}' % ("\u0085" * 6000), {}),
+        "metanum": ('"meta":{"n":1e999}', {}),
+        "metasur": ('"meta":{"s":"\\ud800"}', {}),
+        "strsur": ('"model":"\\ud800","effort":"a\\u0000b"', {}),
+        "blkmin": ({"block": {"type": "t-1", "more": [1]}},
+                   {"block": {"type": "t-1", "title": "", "beside": ""}}),
+        "blktype": ({"block": {"type": "A b", "title": "", "beside": ""}}, {}),
+        "blkempty": ({"block": {"type": "", "title": "", "beside": ""}}, {}),
+        "blktlong": ({"block": {"type": "t" * 33}}, {}),
+        "blktitle": ({"block": {"type": "t", "title": 1}}, {}),
+        "blkbig": ({"block": {"type": "t", "title": "x" * 481}}, {}),
+        "blkbeside": ({"block": {"type": "t", "beside": None}}, {}),
+        "blkblong": ({"block": {"type": "t", "beside": "x" * 256}}, {}),
+    }
+    raw = []
+    for n, (sent, _) in rows.items():
+        s = sent if isinstance(sent, str) else json.dumps(
+            sent, ensure_ascii=n == "ctl")[1:-1]
+        raw.append('{"name":"%s"%s}' % (n, "," + s if s else ""))
+    f = Fake("list", rows=("[" + ",".join(raw) + "]").encode())
+    fakes.append(f)
+
+    def remote(host, port, ok):
+        """The output once ok(it), as `listed` waits: the 300 ms box."""
+        end = time.time() + 10
+        while True:
+            r = dch(cenv, "--ls-json", "--remote", "--hosts",
+                    "%s=127.0.0.1:%d" % (host, port))
+            if ok(r.stdout) or time.time() > end:
+                return r.stdout
+            time.sleep(0.2)
+
+    old = ["name", "alias", "host", "state", "stale", "cwd"]
+    for stale in (False, True):
+        if stale:
+            f.close()
+        out = remote("rk", f.port, lambda o: '"stale":%s' % (
+            "true" if stale else "false") in o)
+        got = {x["name"]: x for x in json.loads(out) if "host" in x}
+        how = "from the cache" if stale else "fresh"
+        for n, (_, want) in rows.items():
+            row = got.get(n, {"missing": 1})
+            check("#952: %s, row %s: its keys and no other" % (how, n),
+                  row.get("stale") is stale and
+                  {k: v for k, v in row.items() if k not in old} == want
+                  and [type(row[k]) for k in want] ==
+                  [type(v) for v in want.values()], str(row)[:600])
+        check("#952: %s: a row with none of the keys is 1.304.0's, byte for "
+              "byte" % how, '{"name":"bare","alias":"","host":"rk","state":"",'
+              '"stale":%s,"cwd":null}' % ("true" if stale else "false") in out)
+        check("#952: %s: no raw control or bidi byte in the output" % how,
+              not re.search("[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u202e]", out))
+        check("#952: %s: cwd stays last" % how,
+              list(got.get("full", {}))[-1:] == ["cwd"], got.get("full"))
+
+    # 9 hosts of 1 MB each: past the 8 MiB the cache may have, so the last
+    # ones are left out of it and the rest still load
+    many = [Fake("list", rows=[{"name": "m%02d" % i, "meta": {"k": "x" * 32000}}
+                               for i in range(31)]) for _ in range(9)]
+    fakes.extend(many)
+    env = dict(cenv, DCH_REMOTE_BOX_MS="5000")
+    args = ("--ls-json", "--remote", "--hosts", ",".join(
+        "m%d=127.0.0.1:%d" % (i, m.port) for i, m in enumerate(many)))
+    n = [json.loads(dch(env, *args).stdout)]
+    for m in many:
+        m.close()
+    n.append(json.loads(dch(env, *args).stdout))
+    n = [[x for x in v if x.get("host", "")[:1] == "m"] for v in n]
+    check("#952: more metas than the cache may hold: the rows that fit are "
+          "still cached", len(n[0]) == 279 and 200 < len(n[1]) < 279 and
+          all(x["stale"] and "meta" in x for x in n[1]),
+          [len(v) for v in n])
+
+    # dch serve's own rows, end to end
+    with open(senv["DCH_CONFIG"], "a") as c:
+        c.write("\ngroup = Ops = ^rk-ops$\ngroup = Core = ^rk-none$\n")
+    dch(senv, "--spawn", "rk-ops", "--size", "80x24", "--", "/bin/sh")
+    dch(senv, "--spawn", "rk-block", "--block", "notes", "--block-title",
+        "My notes", "--block-beside", "rk-ops", "--size", "80x24", "--",
+        "/bin/sh")
+    dch(senv, "--group-set", "rk-block", "Core")
+    port = serve_at(os.path.join(tmp, "rk-serve.log"))
+    out = remote("srv", port, lambda o: '"rk-block"' in o and '"rk-ops"' in o)
+    got = {x["name"]: x for x in json.loads(out) if x.get("host") == "srv"}
+    three = lambda n: {k: got.get(n, {}).get(k, "absent")  # noqa: E731
+                       for k in ("group", "group_manual", "block")}
+    check("#952: dch serve: a session in a group by pattern, block null",
+          three("rk-ops") == {"group": "Ops", "group_manual": None,
+                              "block": None}, out)
+    check("#952: dch serve: a block in a group by hand",
+          three("rk-block") == {"group": "Core", "group_manual": "Core",
+                                "block": {"type": "notes", "title": "My notes",
+                                          "beside": "rk-ops"}}, out)
+
+
 def main(part="a"):
     # POSIX only, so windows_client_test.py can import Fake and frame
     import fcntl, pty, termios
@@ -2623,9 +2768,10 @@ def main(part="a"):
         return port
 
     try:
-        if part == "b":  # split for run time: the #180 and #951 checks
+        if part == "b":  # split for run time: the #180, #951 and #952 checks
             robust_checks(dch, check, cenv, fakes, tmp)
             put_image_checks(check, cenv, fakes, tmp)
+            row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp)
         else:
             # the server and its session
             log = os.path.join(tmp, "serve.log")

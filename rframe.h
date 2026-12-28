@@ -73,6 +73,9 @@ int jint(const struct json_parser *jp, int obj, const char *key,
          long long *v);
 int jcont(const struct json_parser *jp, int obj, const char *key,
           enum json_kind kind);
+int jnull(const struct json_parser *jp, int obj, const char *key);
+void sb_block(struct sb *b, const char *key, const struct json_parser *jp,
+              int obj);
 int jnode(const struct json_parser *jp, int obj, const char *key, char *out);
 int has_tags(const struct json_parser *jp, int obj);
 int status_self(const char *js, long long *uid, char *node, int *tagged);

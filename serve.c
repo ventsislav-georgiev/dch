@@ -443,8 +443,8 @@ meta_wire(struct sb *b, size_t base, const struct json_parser *jp, int meta,
 ** the harness name; state when one of the four; agents when > 0; shells (the live
 ** background shells' count) when > 0 (#722); agent
 ** when claude or codex (#677); meta; group and group_manual, each a
-** string or null (#714); questions and schedules when present (#755,
-** #766); cwd
+** string or null (#714); block, as --ls-json has it (#952); questions and
+** schedules when present (#755, #766); cwd
 ** when known (#115, a dch client's --ls-json --remote shows it). Keys
 ** sorted, so equal rows are equal bytes (the watch stream compares). Rows
 ** that would take the payload past the send limit are left out. 0, or -1
@@ -521,6 +521,7 @@ rows_wire(const char *ls, struct sb *b)
 			sb_key(&r, base, "alias");
 			sb_q(&r, alias);
 		}
+		sb_block(&r, r.n > base ? ",\"block\":" : "\"block\":", &jp, i);
 		if (cwd[0])
 		{
 			sb_key(&r, base, "cwd");

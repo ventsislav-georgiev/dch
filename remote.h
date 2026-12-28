@@ -18,7 +18,11 @@ struct dch_rrow
 	char agent[8];		/* claude|codex, "" the host did not say (#677) */
 	long at;		/* when the host answered, epoch seconds */
 	int stale;		/* the host did not answer this time */
+	char *more;		/* its other --ls-json keys (#952), checked and
+				** ready to print, ,"key":value...; NULL none.
+				** The row owns it: dch_remote_rfree */
 };
+void dch_remote_rfree(struct dch_rrow *v, int n);
 int dch_remote_set_hosts(const char *list);
 const char *dch_remote_hosts(void);	/* --hosts, or NULL */
 int dch_remote_rows(struct dch_rrow **out, int now);

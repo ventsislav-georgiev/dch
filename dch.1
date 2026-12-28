@@ -526,7 +526,17 @@ for an ordinary session and
 .B {type,title,beside}
 for a block (see
 .BR \-\-spawn ),
-with \(dq\(dq for what was not given; only local rows have it.
+with \(dq\(dq for what was not given.
+A
+.B \-\-remote
+row has
+.BR name ", " alias ", " host ", " state ", " stale " and " cwd ,
+and
+.BR agent ", " harness ", " model ", " effort ", " activity ", " meta_epoch ,
+.BR agents ", " questions ", " schedules ", " shells
+(a count),
+.BR meta ", " group ", " group_manual " and " block
+only when its host sends them.
 .I prompt
 is there only while a session is blocked at a startup prompt of Claude Code
 that dch knows:

@@ -705,6 +705,39 @@ def main():
             s.line(0.2)
         f6.set_rows([{"name": "fend"}])
         nf = len(s.lines) - n0
+        # #952: a change of any new key alone is an array; a tick of 60 s, so
+        # it is the push that makes it
+        s2 = follow("--remote", "--follow", "--hosts", fh,
+                    DCH_REMOTE_EVERY_MS="60000")
+        s2.until(lambda x: rem(x, "f") == {"fend": False}, 10)
+        r6, val = {"name": "fend"}, {}
+        for k, v in (("harness", "h"), ("model", "m"), ("effort", "low"),
+                     ("activity", 60), ("agents", 1), ("meta_epoch", 5),
+                     ("questions", 1), ("schedules", 1), ("shells", 1),
+                     ("meta", {"a": 1}), ("meta", {"a": 2}), ("group", None),
+                     ("group", "Ops"), ("group_manual", None),
+                     ("block", None), ("block", {"type": "t", "title": "",
+                                                 "beside": ""})):
+            val[k] = v
+            f6.set_rows([dict(r6, **val)])
+            rows, dt = s2.until(lambda x: any(
+                y.get("host") == "f" and
+                {i: y.get(i, "absent") for i in val} == val for y in x),
+                BUDGET * 2)
+            check("#952: a changed %s alone makes an array" % k,
+                  rows is not None, s2.lines[-1:])
+        s2.stop()
+        # a new follower, the host silent: its cached rows have them too
+        f6.hang = True
+        s2 = follow("--remote", "--follow", "--hosts", fh)
+        rows, dt = s2.until(lambda x: rem(x, "f") == {"fend": True}, 10)
+        check("#952: a follower's stale rows, from the cache, keep the keys",
+              rows is not None and
+              {i: y.get(i, "absent") for y in rows if y.get("host") == "f"
+               for i in val} == val, s2.lines[-1:])
+        s2.stop()
+        f6.hang = False
+        f6.set_rows([r6])
         # 4x limit under DCH_TEST_NO_BUDGET (ASan CI saw 1.06 s)
         rows, dt = s.until(lambda x: rem(x, "f") == {"fend": False},
                            5 if SLOW else 2)

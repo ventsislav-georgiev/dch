@@ -173,6 +173,8 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 				abort();
 			printable(r->name);
 			printable(r->alias);
+			if (r->more)	/* printed and cached as it is */
+				inert(r->more);
 			/* the picker prints a cached host raw: a plain label,
 			** answered in (0, now + 60], so the TTL sums cannot
 			** overflow (UBSan) */
@@ -182,7 +184,7 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 			               (NOW - r->at > RM_TTL_S)))
 				abort();
 		}
-		free(l.v);
+		rl_free(&l);
 		break;
 	}
 	case 4:		/* attach.c's packets as frames */
@@ -281,7 +283,7 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 				printable(h->rows.v[i].cwd);
 			}
 			fh_close(h);
-			free(h->rows.v);
+			rl_free(&h->rows);
 			free(h);
 		}
 		break;

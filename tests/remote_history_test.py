@@ -243,8 +243,10 @@ def main():
         r = dch(slow, "--ls-json", "--remote", *H)
         rem = [x for x in json.loads(r.stdout) if "host" in x]
         check("--ls-json --remote: srv:alive with the host's cwd, last",
-              [list(x) for x in rem] == [["name", "alias", "host", "state",
-                                          "stale", "cwd"]]
+              # "schedules" (#766): once its master's first pass ran
+              [[k for k in x if k != "schedules"] for x in rem] ==
+              [["name", "alias", "host", "state", "stale", "group",
+                "group_manual", "block", "cwd"]]
               and rem[0]["name"] == "alive" and rem[0]["cwd"] == wd2, r.stdout)
 
         # --- --history [--json] without --remote: as before, offline -----

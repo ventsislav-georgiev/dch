@@ -116,6 +116,8 @@
 #define RM_TTL_S 120		/* a silent host's cached rows, this long */
 #define RM_TS_MS 1500		/* `tailscale status --json` */
 #define RM_CACHE_MAX (8u << 20)
+#define RM_META_MAX 32768	/* a row's "meta": twice what dch --meta takes, as a
+				** host may write it anew */
 #define RM_HIST_MAX (2u << 20)	/* a host's --history --json, at most */
 #define RM_HRECS 500		/* records kept per host, at most (newest first) */
 #define RM_HIST_EVERY_MS 10000	/* the picker re-fetches history this often */
@@ -482,12 +484,38 @@ rl_new(struct rlist *l)
 	return &l->v[l->n];
 }
 
+void
+dch_remote_rfree(struct dch_rrow *v, int n)
+{
+	int i;
+
+	for (i = 0; v && i < n; i++)
+		free(v[i].more);
+	free(v);
+}
+
+static void
+rl_free(struct rlist *l)
+{
+	dch_remote_rfree(l->v, l->n);
+	memset(l, 0, sizeof *l);
+}
+
+/* A copied row's own more: NULL for none, or when out of memory. */
+static char *
+more_dup(const char *more)
+{
+	return more ? strdup(more) : NULL;
+}
+
+static char *row_more(const struct json_parser *jp, int o);
+
 /* The rows of array token arr: a listResp's (host given, every row
 ** answered at `at`), or the cache's (host NULL: each row names its host, a
 ** plain label, and when it answered, after 0 and at most a minute past
 ** `at`, the time now). A row without a usable name is skipped; the alias
-** kept only when it fits, the state only when it is one of the four. At
-** most RM_ROWS. Pure. */
+** kept only when it fits, the state only when it is one of the four, the
+** other keys as row_more takes them. At most RM_ROWS. Pure. */
 static void
 rows_from(const struct json_parser *jp, int arr, const char *host,
           long long at, struct rlist *l)
@@ -524,6 +552,7 @@ rows_from(const struct json_parser *jp, int arr, const char *host,
 		     strcmp(r->state, "blocked") && strcmp(r->state, "done")))
 			r->state[0] = '\0';
 		r->at = (long)a;
+		r->more = row_more(jp, i);
 		l->n++;
 		took++;
 	}
@@ -770,6 +799,74 @@ hist_dup(const struct json_parser *jp, int o)
 	return dup;
 }
 
+static void
+more_key(struct sb *b, const char *key)
+{
+	sb_s(b, ",\"");
+	sb_s(b, key);
+	sb_s(b, "\":");
+}
+
+/* What else row object o says (#952), ready to print and to cache: each key
+** its host sent, by its name and in this order, so equal rows are equal
+** bytes; a value of another type, too long or out of range left out, null
+** kept for the group keys and block. meta as hist_from takes a record.
+** NULL for none. Pure. */
+static char *
+row_more(const struct json_parser *jp, int o)
+{
+	static const char *const str[] = { "harness", "model", "effort" };
+	static const char *const num[] = { "activity", "agents", "meta_epoch",
+	                                   "questions", "schedules", "shells" };
+	static const char *const grp[] = { "group", "group_manual" };
+	struct sb b = {0};
+	char s[256], *m;
+	long long v;
+	size_t i;
+	int t;
+
+	for (i = 0; i < sizeof str / sizeof *str; i++)
+		if (jstr(jp, o, str[i], s, sizeof s) == 1)
+		{
+			more_key(&b, str[i]);
+			sb_q(&b, s);
+		}
+	for (i = 0; i < sizeof num / sizeof *num; i++)
+		if (jint(jp, o, num[i], &v) == 1 && v >= 0)
+		{
+			more_key(&b, num[i]);
+			sb_ll(&b, v);
+		}
+	if ((t = jcont(jp, o, "meta", JSON_OBJECT)) >= 0 && hist_strict(jp, t) &&
+	    !hist_dup(jp, t) && (m = obj_safe(jp, t)))
+	{
+		if (strlen(m) <= RM_META_MAX)
+		{
+			more_key(&b, "meta");
+			sb_s(&b, m);
+		}
+		free(m);
+	}
+	for (i = 0; i < sizeof grp / sizeof *grp; i++)
+		if (jnull(jp, o, grp[i]))
+		{
+			more_key(&b, grp[i]);
+			sb_s(&b, "null");
+		}
+		else if (jstr(jp, o, grp[i], s, sizeof s) == 1 && s[0])
+		{
+			more_key(&b, grp[i]);
+			sb_q(&b, s);
+		}
+	sb_block(&b, ",\"block\":", jp, o);
+	if (b.bad)
+	{
+		free(b.p);
+		return NULL;
+	}
+	return b.p;
+}
+
 /* The records of array token arr, host's --history --json answered at at:
 ** each an object with a "name", at most RM_HRECS. One without a name, or
 ** with a "host" or "stale" key of its own (dch adds those), or one
@@ -992,7 +1089,7 @@ dch_remote_known(const char *host)
 		cache_load(&l, (long long)time(NULL));
 		for (k = 0; k < l.n && !hit; k++)
 			hit = !strcasecmp(l.v[k].host, host);
-		free(l.v);
+		rl_free(&l);
 	}
 	if (!hit)
 	{
@@ -1050,8 +1147,8 @@ cache_save(const struct rlist *l)
 	int i;
 
 	sb_s(&b, "[");
-	for (i = 0; i < l->n && b.n + 6 * (DCH_RHOST_MAX + 3 * 256 + 512) + 64 <
-	     RM_CACHE_MAX; i++)
+	for (i = 0; i < l->n && b.n + 6 * (DCH_RHOST_MAX + 3 * 256 + 512) + 64 +
+	     (l->v[i].more ? strlen(l->v[i].more) : 0) < RM_CACHE_MAX; i++)
 	{
 		const struct dch_rrow *r = &l->v[i];
 
@@ -1067,6 +1164,8 @@ cache_save(const struct rlist *l)
 		sb_q(&b, r->name);
 		sb_s(&b, ",\"state\":");
 		sb_q(&b, r->state);
+		if (r->more)
+			sb_s(&b, r->more);
 		sb_s(&b, "}");
 	}
 	sb_s(&b, "]\n");
@@ -1787,11 +1886,12 @@ rows_now(struct rlist *l, int ms, int loud, int lfd, int hist)
 			    old.v[k].at < now - RM_TTL_S || !(r = rl_new(l)))
 				continue;
 			*r = old.v[k];
+			old.v[k].more = NULL;	/* moved */
 			r->stale = 1;
 			l->n++;
 		}
 	}
-	free(old.v);
+	rl_free(&old);
 	probes_free(pv, n);
 	cache_save(l);
 	if (hist)
@@ -1834,8 +1934,7 @@ bg_stop(void)
 	CloseHandle(bg_th);
 	bg_th = NULL;
 	g_stop = 0;
-	free(bg_new.v);
-	memset(&bg_new, 0, sizeof bg_new);
+	rl_free(&bg_new);
 }
 
 /* The picker's rows into l: the last probe's (a silent host's stale), re-
@@ -1852,7 +1951,7 @@ bg_rows(struct rlist *l, long long t)
 	{
 		CloseHandle(bg_th);
 		bg_th = NULL;
-		free(bg_last.v);
+		rl_free(&bg_last);
 		bg_last = bg_new;
 		memset(&bg_new, 0, sizeof bg_new);
 		bg_got = 1;
@@ -1868,6 +1967,8 @@ bg_rows(struct rlist *l, long long t)
 		{
 			memcpy(l->v, bg_last.v, (size_t)bg_last.n * sizeof *l->v);
 			l->n = l->cap = bg_last.n;
+			for (i = 0; i < l->n; i++)
+				l->v[i].more = more_dup(l->v[i].more);
 		}
 		return;
 	}
@@ -1878,6 +1979,8 @@ bg_rows(struct rlist *l, long long t)
 			l->v[k] = l->v[i];
 			l->v[k++].stale = l->v[i].at < t - RM_FRESH_S;
 		}
+		else
+			free(l->v[i].more);
 	l->n = k;
 }
 #else
@@ -2021,6 +2124,8 @@ dch_remote_rows(struct dch_rrow **out, int now)
 				l.v[k] = l.v[i];
 				l.v[k++].stale = l.v[i].at < t - RM_FRESH_S;
 			}
+			else
+				free(l.v[i].more);
 		l.n = k;
 	}
 #endif
@@ -2084,8 +2189,7 @@ dch_remote_stop(void)
 {
 #ifdef _WIN32
 	bg_stop();
-	free(bg_last.v);
-	memset(&bg_last, 0, sizeof bg_last);
+	rl_free(&bg_last);
 	bg_got = 0;
 #else
 	if (bg_pid > 0)
@@ -4572,7 +4676,9 @@ rows_same(const struct rlist *a, const struct rlist *b)
 		    strcmp(a->v[i].alias, b->v[i].alias) ||
 		    strcmp(a->v[i].state, b->v[i].state) ||
 		    strcmp(a->v[i].cwd, b->v[i].cwd) ||
-		    strcmp(a->v[i].agent, b->v[i].agent))
+		    strcmp(a->v[i].agent, b->v[i].agent) ||
+		    strcmp(a->v[i].more ? a->v[i].more : "",
+		           b->v[i].more ? b->v[i].more : ""))
 			return 0;
 	return a->n == b->n;
 }
@@ -4632,13 +4738,13 @@ fh_frames(struct fhost *h, long long now, long long quiet)
 			h->p.list = t;	/* the last list, for the test above */
 			if (bad)
 			{
-				free(l.v);
+				rl_free(&l);
 				pr_end(&h->p, PR_FAIL, "sent an unreadable list");
 			}
 			else
 			{
 				rc |= !rows_same(&l, &h->rows);
-				free(h->rows.v);
+				rl_free(&h->rows);
 				h->rows = l;
 				continue;
 			}
@@ -4690,7 +4796,7 @@ fh_settle(struct fhost *h, long long now, long long every, long long quiet)
 	if (h->p.st == PR_OK && rows_doc(h->p.list, h->p.h.label,
 	                                 (long long)time(NULL), &l) == 0)
 	{
-		free(h->rows.v);
+		rl_free(&h->rows);
 		h->rows = l;
 		h->at = (long long)time(NULL);
 		h->ok = 1;
@@ -4719,7 +4825,7 @@ fh_settle(struct fhost *h, long long now, long long every, long long quiet)
 		free(b.p);
 		return 1;
 	}
-	free(l.v);
+	rl_free(&l);
 	if (h->p.st == PR_OK)
 		pr_end(&h->p, PR_FAIL, "sent an unreadable list");
 	if ((h->p.st == PR_NEWER || h->p.st == PR_REFUSED) && !h->gone)
@@ -4728,7 +4834,7 @@ fh_settle(struct fhost *h, long long now, long long every, long long quiet)
 	if (h->p.st == PR_NEWER || h->p.st == PR_REFUSED)
 	{
 		h->gone = 1;	/* as --ls-json --remote: none of its rows */
-		h->rows.n = 0;
+		rl_free(&h->rows);
 	}
 	h->ok = 0;
 	h->due = now + (every << (h->fails < 4 ? h->fails : 4));
@@ -4776,7 +4882,7 @@ fl_hosts(struct fhost *v, int *n, long long now, int ms, int loud)
 			continue;
 		}
 		fh_close(&v[i]);
-		free(v[i].rows.v);
+		rl_free(&v[i].rows);
 		v[i] = v[--*n];
 		ch = 1;
 	}
@@ -4804,6 +4910,7 @@ fl_hosts(struct fhost *v, int *n, long long now, int ms, int loud)
 			    old.v[i].at < t - RM_TTL_S || !(r = rl_new(&h->rows)))
 				continue;
 			*r = old.v[i];
+			old.v[i].more = NULL;	/* moved */
 			h->rows.n++;
 			if (r->at > h->at)
 				h->at = r->at;
@@ -4812,7 +4919,7 @@ fl_hosts(struct fhost *v, int *n, long long now, int ms, int loud)
 		ch = 1;
 	}
 #undef FH_SAME
-	free(old.v);
+	rl_free(&old);
 	return ch;
 }
 
@@ -4830,6 +4937,7 @@ fl_rows(const struct fhost *v, int n, struct rlist *l)
 		     k < v[i].rows.n && (r = rl_new(l)); k++)
 		{
 			*r = v[i].rows.v[k];
+			r->more = more_dup(r->more);
 			r->stale = !v[i].ok;
 			l->n++;
 		}
@@ -4845,7 +4953,7 @@ fl_free(struct fhost *v, int n)
 	for (i = 0; i < n; i++)
 	{
 		fh_close(&v[i]);
-		free(v[i].rows.v);
+		rl_free(&v[i].rows);
 	}
 	free(v);
 }
@@ -4871,7 +4979,7 @@ fl_look(const struct fhost *v, int n, struct sb *last, int save,
 	fflush(stdout);
 	if (pipe_ce(p) < 0)
 	{
-		free(l.v);
+		rl_free(&l);
 		return 0;
 	}
 	if ((pid = fork()) == 0)
@@ -4885,7 +4993,7 @@ fl_look(const struct fhost *v, int n, struct sb *last, int save,
 		return 1;
 	}
 	close(p[1]);
-	free(l.v);
+	rl_free(&l);
 	while (pid > 0)
 	{
 		unsigned char buf[RM_READ];

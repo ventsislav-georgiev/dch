@@ -17561,7 +17561,7 @@ pk_load(struct pk *p)
 	** answered (remote.c re-probes them behind the picker) */
 	for (k = 0; p->r[0] && k < nr; k++)
 		pk_rrow(&p->r[0][p->n[0]++], &rr[k]);
-	free(rr);
+	dch_remote_rfree(rr, nr);
 
 	nh = history_load(&h);
 	nrh = pk_remote ? dch_remote_history(&rh, 0) : 0;
@@ -32230,7 +32230,7 @@ main_run(int argc, char **argv)
 					printf("%s:%s%s\n", rr[k].host, en,
 					       rr[k].stale ? " [stale]" : "");
 			}
-			free(rr);
+			dch_remote_rfree(rr, n);
 		}
 		return 0;
 	}
@@ -32310,6 +32310,8 @@ main_run(int argc, char **argv)
 				put_json_str(rr[r].host);
 				printf(",\"state\":\"%s\",\"stale\":%s",
 				       rr[r].state, rr[r].stale ? "true" : "false");
+				if (rr[r].more)	/* #952 */
+					fputs(rr[r].more, stdout);
 				/* only when the host's list says (#677) */
 				if (rr[r].agent[0])
 					printf(",\"agent\":\"%s\"", rr[r].agent);
@@ -32320,7 +32322,7 @@ main_run(int argc, char **argv)
 					fputs("null", stdout);
 				putchar('}');
 			}
-			free(rr);
+			dch_remote_rfree(rr, n);
 		}
 		puts("]");
 		free(cr.v);
@@ -32363,7 +32365,7 @@ main_run(int argc, char **argv)
 				dch_remote_esc(ea, sizeof ea, rr[k].alias);
 				printf("%s:%s\t%s\t0\n", rr[k].host, en, ea);
 			}
-			free(rr);
+			dch_remote_rfree(rr, n);
 		}
 		return 0;
 	}
