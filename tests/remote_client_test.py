@@ -2159,6 +2159,360 @@ def robust_checks(dch, check, cenv, fakes, tmp):
           (r.returncode, r.stdout[:40], r.stderr[:200]))
 
 
+class PutFake:
+    """A host for --put-image (#951): its hello, then one 0x0a taken as
+    `mode` says. The frame's length goes in self.len, the payload read in
+    self.body, anything after the frame in self.extra; self.over is set at
+    the connection's end. "ok" answers the empty 0x14; "late" after 1.5 s,
+    other frames before it; "coded", "uncoded" and "busy" a 0x13; "early" a
+    0x14 on the header, then the close once the frame is whole; "guard" a
+    0x13 and the FIN on the header alone, as a server's receive guard does;
+    "cut" the close on the header; "hold" reads no payload until self.go;
+    "slow" a piece at a time; "mute" never answers; "big" a 0x14 over the
+    client's limit; "refuse" a 0x13 before the hello."""
+
+    def __init__(self, mode, hello=None):
+        self.mode = mode
+        self.hello = {"proto": "1.0", "server": "dch",
+                      "ops": ["ctl", "paste_image"]} if hello is None \
+            else hello
+        self.len, self.body, self.extra = None, bytearray(), b""
+        self.types, self.conns = [], []
+        self.begun, self.go = threading.Event(), threading.Event()
+        self.over = threading.Event()
+        self.sock = socket.socket()
+        if mode in ("hold", "slow"):  # little hides in the kernel
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            self.conns.append(c)
+            threading.Thread(target=self.serve, args=(c,),
+                             daemon=True).start()
+
+    def exact(self, c, n):
+        b = b""
+        while len(b) < n:
+            d = c.recv(n - len(b))
+            if not d:
+                raise EOFError
+            b += d
+        return b
+
+    def serve(self, c):
+        try:
+            if self.mode == "refuse":
+                c.sendall(frame(0x13, REFUSAL))
+                c.shutdown(socket.SHUT_WR)
+            while True:
+                t, n = struct.unpack(">BI", self.exact(c, 5))
+                self.types.append(t)
+                if t == 0x0a:
+                    break
+                self.exact(c, n)
+                if t == 0x08 and self.mode != "refuse":
+                    c.sendall(frame(0x18, self.hello))
+            self.len = n
+            m = self.mode
+            self.begun.set()
+            if m == "guard":
+                c.sendall(frame(0x13, {"message": "frame too large"}))
+                c.shutdown(socket.SHUT_WR)
+                self.go.wait(20)
+            elif m == "cut":
+                return
+            elif m == "early":
+                c.sendall(frame(0x14))
+                time.sleep(0.5)  # it comes while the rest cannot be sent
+            elif m == "hold":
+                self.go.wait(30)
+            while len(self.body) < n:
+                d = c.recv(min(n - len(self.body), 65536))
+                if not d:
+                    return
+                self.body += d
+                if m == "slow":
+                    time.sleep(0.03)
+            if m in ("early", "guard"):
+                return
+            if m == "late":
+                c.sendall(frame(0x10, b"noise") + frame(0x12, {"code": 0}))
+                time.sleep(1.5)
+            if m != "mute":
+                c.sendall({
+                    "coded": frame(0x13, REFUSAL),
+                    "uncoded": frame(0x13, {"message": "no\x1b]0;P\x07"}),
+                    "busy": frame(0x13, BUSY),
+                    "big": struct.pack(">BI", 0x14, 2 << 20),
+                }.get(m, frame(0x14)))
+            while True:
+                d = c.recv(65536)
+                if not d:
+                    return
+                self.extra += d
+        except (OSError, EOFError):
+            pass
+        finally:
+            c.close()
+            self.over.set()
+
+    def close(self):
+        self.go.set()
+        self.sock.close()
+
+
+def put_image_checks(check, cenv, fakes, tmp):
+    """#951: dch --put-image <host>: the bytes arrive as one 0x0a, the exit
+    is 0 only after the 0x14, every other outcome has its exit and --json
+    line, a signal leaves the host a frame cut short and nothing else, and
+    nothing of the image is on stdout, stderr or in the DCH_DEBUG trace."""
+    mark = b"IMAGE-MARK-951\n"
+    small = b"\x89PNG\r\n\x1a\n\0" + mark * 4001
+    large = b"\x89PNG\r\n\x1a\n\0" + mark * 800000  # 12 MB
+    trace = os.path.join(tmp, "puttrace")
+    leaks = []
+
+    def host(mode, hello=None):
+        f = PutFake(mode, hello)
+        fakes.append(f)
+        return f
+
+    def start(f, *args, stdin=subprocess.PIPE, **kw):
+        # both signals ignored by the parent: dch must take them all the same
+        def ign():
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        port = f if isinstance(f, int) else f.port
+        return subprocess.Popen(
+            [DCH, "--hosts", "h=127.0.0.1:%d" % port] + list(args),
+            env=dict(cenv, DCH_DEBUG=trace, **kw), stdin=stdin,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=ign)
+
+    def put(f, img, *args, **kw):
+        p = start(f, *(args or ("--put-image", "h", "--json")), **kw)
+        try:
+            out, err = p.communicate(img, timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err = p.communicate()
+        if img:
+            with open(trace, "rb") as t:
+                said = out + err + t.read()
+            leaks.extend(x for x in (mark[:-1], mark[:8].hex().encode(),
+                                     b"%d" % len(img)) if x in said)
+        return p.returncode, out, err
+
+    def bad(rc, code, msg, err=None):
+        """a failure's exit, --json line and stderr"""
+        return (rc, (json.dumps({"host": "h", "ok": False, "code": code,
+                                 "message": msg}, separators=(",", ":"))
+                     + "\n").encode(),
+                ("dch: " + (err or "h: " + msg) + "\n").encode())
+
+    good = (0, b'{"host":"h","ok":true}\n', b"")
+
+    f = host("ok")
+    r = put(f, large)
+    f.over.wait(10)
+    check("--put-image: one 0x0a, the bytes equal, nothing after it, exit 0",
+          r == good and f.types == [0x08, 0x0a] and f.body == large
+          and f.extra == b"", (r, f.types, len(f.body), f.extra[:40]))
+    f = host("ok")
+    r = put(f, small, "--put-image", "h:some:name")
+    check("--put-image h:name without --json: the host's, nothing printed",
+          r == (0, b"", b"") and f.body == small, r)
+    r = put(host("ok"), small, "--json", "--put-image", "h:x")
+    check("--put-image --json: \"host\" is the label alone", r == good, r)
+
+    # stdin first: whole, within the limit, and only then a connection
+    f = host("ok")
+    p = start(f, "--put-image", "h")
+    p.stdin.write(small[:1000])
+    p.stdin.flush()
+    time.sleep(0.7)
+    early = len(f.conns)
+    r = p.communicate(small[1000:], timeout=30)
+    check("--put-image: nothing is dialled before stdin's end", early == 0
+          and p.returncode == 0 and f.body == small, (early, r))
+    most = bytes(32 << 20)
+    f = host("ok")
+    r = put(f, most)
+    check("--put-image: 32 MiB exactly goes", r == good and f.body == most,
+          (r, len(f.body)))
+    f = host("ok")
+    r = put(f, most + b"\0")
+    check("--put-image: one byte more: exit 8, no connection",
+          r == bad(8, "too_large", "the image is over 32 MiB")
+          and not f.conns, r)
+    r = put(f, b"")
+    check("--put-image: empty stdin: exit 1, no connection",
+          r == bad(1, "error", "no image on stdin") and not f.conns, r)
+    d = os.open(tmp, os.O_RDONLY)
+    r = put(f, None, stdin=d)
+    os.close(d)
+    check("--put-image: an unreadable stdin: exit 1, no connection",
+          r == bad(1, "error", "stdin: Is a directory") and not f.conns, r)
+
+    # the gate: "paste_image", or a Prosper ("server" absent on an old one)
+    for hello, ok in (({"server": "prosper", "ops": []}, True), ({}, True),
+                      ({"server": "dch", "ops": ["ctl"]}, False),
+                      ({"server": "dch"}, False),
+                      ({"server": 7}, False),
+                      ({"server": "prosper-like-but-not"}, False)):
+        f = host("ok", dict(hello, proto="1.0"))
+        r = put(f, small)
+        f.over.wait(10)
+        check("--put-image, hello %s: %s" % (json.dumps(hello), "sent" if ok
+              else "exit 6, nothing sent"),
+              r == (good if ok else bad(UNSUPPORTED_EXIT, "unsupported",
+                                        "does not take images"))
+              and f.types == [0x08, 0x0a][:1 + ok], (r, f.types))
+
+    # the host's answers
+    t0 = time.time()
+    r = put(host("late"), small)
+    check("--put-image: a late 0x14 is waited for, other frames skipped",
+          r == good and time.time() - t0 >= 1.5, (r, time.time() - t0))
+    why = REFUSAL["message"]
+    for m in ("coded", "refuse"):
+        r = put(host(m), small)
+        check("--put-image: a coded 0x13 (%s): exit 4" % m,
+              r == bad(REFUSED_EXIT, "refused", why, "h refused: " + why), r)
+    r = put(host("uncoded"), small)
+    check("--put-image: an uncoded 0x13: exit 1, its message escaped",
+          r == bad(1, "error", "no\\x1b]0;P\\x07"), r)
+    r = put(host("busy"), small)
+    check("--put-image: \"busy\" is no refusal: exit 1",
+          r == bad(1, "error", BUSY["message"]), r)
+    r = put(host("guard"), large)
+    check("--put-image: a 0x13 with the frame half sent: its message, exit 1",
+          r == bad(1, "error", "frame too large"), r)
+
+    def lost(msg):
+        return bad(UNREACHABLE_EXIT, "unreachable", msg,
+                   "h: unreachable: " + msg)
+    r = put(host("early"), large)
+    check("--put-image: a 0x14 before the last byte is not the answer",
+          r == lost("the connection was lost"), r)
+    r = put(host("big"), small)
+    check("--put-image: a reply over the client's limit: exit 7",
+          r == lost("it sent a frame over the size limit"), r)
+    r = put(host("cut"), large)
+    check("--put-image: the link cut while sending: exit 7",
+          r[0] == UNREACHABLE_EXIT and b'"code":"unreachable"' in r[1]
+          and r[2].startswith(b"dch: h: unreachable: "), r)
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    r = put(port, small)
+    check("--put-image: a closed port: exit 7",
+          r == lost(os.strerror(errno.ECONNREFUSED)), r)
+    r = put(host("ok", {"proto": "2.0"}), small)
+    check("--put-image: a newer major: exit 1", r[0] == 1
+          and b'"code":"error"' in r[1] and b"speaks protocol 2.0" in r[2], r)
+
+    # the two limits (30 s, DCH_REMOTE_PUT_MS here)
+    f = host("hold")
+    r = put(f, large, DCH_REMOTE_PUT_MS="1000")
+    f.go.set()
+    check("--put-image: a host that stops reading: exit 7",
+          r == lost("it took no data for 1000 ms"), r)
+    r = put(host("mute"), small, DCH_REMOTE_PUT_MS="1000")
+    check("--put-image: no 0x14 after the last byte: exit 7",
+          r == lost("no answer within 1000 ms"), r)
+    f = host("slow")
+    t0 = time.time()
+    r = put(f, large, DCH_REMOTE_PUT_MS="2500")
+    dt = time.time() - t0
+    check("--put-image: a slow reader past the limit in all, never still: "
+          "exit 0", r == good and f.body == large and dt > 5, (r, dt))
+
+    # signals
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        f = host("hold")
+        p = start(f, "--put-image", "h", "--json")
+        p.stdin.write(large)
+        p.stdin.close()
+        p.stdin = None
+        got = f.begun.wait(20)
+        time.sleep(0.3)
+        t0 = time.time()
+        p.send_signal(sig)
+        try:
+            out, err = p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:  # it lives on: the check says so
+            p.kill()
+            out, err = p.communicate()
+        dt = time.time() - t0
+        f.go.set()
+        over = f.over.wait(20)
+        n = len(f.body)
+        check("--put-image: %s halfway: dies of it at once; the host has a "
+              "short frame and no more" % sig.name, got and over and dt < 5
+              and p.returncode == -sig and (out, err) == (b"", b"")
+              and f.len == len(large) and n < f.len
+              and f.body == large[:n] and f.types == [0x08, 0x0a],
+              (p.returncode, out, err, dt, f.len, n, f.types))
+    f = host("ok")
+    p = start(f, "--put-image", "h")
+    p.stdin.write(small)
+    p.stdin.flush()
+    # sent until it dies: one before dch is up meets the parent's SIG_IGN
+    end = time.time() + 20
+    while p.poll() is None and time.time() < end:
+        time.sleep(0.3)
+        p.send_signal(signal.SIGTERM)
+    if p.poll() is None:
+        p.kill()
+    rc = p.wait()
+    p.stdin.close()
+    check("--put-image: SIGTERM while reading stdin: dies of it, nothing "
+          "dialled", rc == -signal.SIGTERM and not f.conns, rc)
+
+    # usage and an unknown host
+    r = put(f, small, "--put-image", "nope", "--json")
+    check("--put-image: an unknown host: exit 1, said once", r[0] == 1
+          and json.loads(r[1])["code"] == "error"
+          and r[2] == b"dch: nope is not a known host (known: h)\n", r)
+    r = put(f, small, "--put-image", ":x", "--json")
+    check("--put-image :x: no label: exit 1", r[0] == 1
+          and r[2] == b"dch: :x: not a host's label\n", r)
+    r = put(f, small, "--put-image", "h" * 500, "--json")
+    check("--put-image: a label over the limit: exit 1", r[0] == 1
+          and r[2].endswith(b": not a host's label\n"), r)
+    p = start(host("ok"), "--put-image", "h", "--json")
+    p.stdout.close()  # nobody reads the line: the exit still counts
+    p.stdin.write(small)
+    p.stdin.close()
+    try:
+        rc = p.wait(20)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        rc = p.wait()
+    check("--put-image --json into a closed pipe: still exit 0", rc == 0, rc)
+    for a in (["--put-image"], ["--put-image", "--json"],
+              ["--put-image", "h", "extra"],
+              ["--host", "h", "--put-image", "h"],
+              ["-a", "h:x", "--put-image", "h"]):
+        r = put(f, None, *a, stdin=subprocess.DEVNULL)
+        check("%s: usage, exit 1" % " ".join(a), r[0] == 1 and r[1] == b""
+              and b"put-image" in r[2], r)
+    check("--put-image: none of those connected", not f.conns, f.conns)
+    with open(trace, "rb") as t:
+        traced = b"probe h: connected" in t.read()
+    check("--put-image: nothing of an image, its size included, on stdout, "
+          "stderr or in the trace", traced and not leaks, (traced, leaks))
+
+
 def main(part="a"):
     # POSIX only, so windows_client_test.py can import Fake and frame
     import fcntl, pty, termios
@@ -2269,8 +2623,9 @@ def main(part="a"):
         return port
 
     try:
-        if part == "b":  # split for run time: the #180 checks alone
+        if part == "b":  # split for run time: the #180 and #951 checks
             robust_checks(dch, check, cenv, fakes, tmp)
+            put_image_checks(check, cenv, fakes, tmp)
         else:
             # the server and its session
             log = os.path.join(tmp, "serve.log")

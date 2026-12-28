@@ -494,7 +494,7 @@ pyrun "--answer: answer_command, the result line, bounds, self-guard, serve (#69
 pyrun "--questions warm: a kept answer with no process walk (#858)" xray_questions_warm_test.py
 # 45-55 s each, last in the queue before: the pool's tail waited on them (#393)
 pyrun "dch serve: remote frames goldens, peer gate, startup refusals" serve_test.py
-pyrun "remote hosts: dark hosts, stalled readers, hostile lines (#180)" remote_client_more_test.py
+pyrun "remote hosts: dark hosts, stalled readers, hostile lines, --put-image (#180, #951)" remote_client_more_test.py
 pyrun "--ls-json --remote --follow: the list as a stream, watch and polled hosts" ls_follow_test.py
 # #405: define_command, a ref no transcript defines: --ref's lines, the card
 pyrun "xray define_command: definitions from the user's command, limits, the card" xray_define_test.py

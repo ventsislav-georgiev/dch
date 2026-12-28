@@ -420,6 +420,7 @@ dch --meta <name> '<json object>'|clear         # attach metadata (PRs, ...)
 dch --ls-json                                   # sessions as a JSON array
 dch --ls-json [--remote] --follow               # ...again, one line per change
 dch --path-use --json [--timeout ms] <folder>... # which sessions still use a folder (read only)
+dch --put-image <host> [--json] < file          # an image onto a remote host's clipboard
 dch --perf-log [--json]                         # slow operations (> 20 ms), newest first
 dch --restart <name>|--all [-f]                 # upgrade a live session in place
 dch --restart <name>|--all --include-agents [-f] [--json]  # ...then restart its stale Claude agents
@@ -577,6 +578,7 @@ someone is watching is invisible to them.
 | `--stop-shell <n> <id> [--json]` | End one of the session's Claude Bash tool shells or Monitor tasks, the one `--ls-json` lists in `shells` with that `id` (walked and matched the same way; a monitor listed with `"id":null` cannot be named, so it cannot be stopped this way): SIGTERM to the shell and every process below it (collected before any signal), up to 2 s for them to go, then SIGKILL to what is left, and to the shell's process group when it leads its own (never the Claude's, the program's or the caller's). The calling dch is never signalled, so the verb works from inside the shell it stops. Each pid is signalled only while its kernel start time is still the one read first, so a reused pid is never hit; the Claude, the session's program and anything outside the shell's tree are never signalled. Local only: a `host:name` is a usage error. Prints `<n>: stopped <id>` or `<n>: failed — <why>` (`no_session`, `old_master`, `not_claude` — no live Claude there, `no_shell` — no such id now, `changed` — the shell's start time moved between listing and signalling, `survived` — a process of the tree was still there after the SIGKILL and a 1 s re-check). `--json`: one line, `{"name","id","result":"ok\|failed","reason"}`, `reason` `""` when ok. | 0 stopped, 1 failed, 2 usage error |
 | `--agent-list [--json]` | List the native Claude peers, read from Claude Code's own session records, bridged Codex sessions included (see [Native Claude and Codex messages](#native-claude-and-codex-messages)). `--json`: `[{"name","session_id"}]`. | 0 ok, 1 registry ambiguous or too large |
 | `--agent-send <peer> <message...>` | Send one native message to the peer of that exact name, from inside a bridged Codex session only. | 0 written, 1 refused / ambiguous / timed out / not in a bridged Codex session |
+| `--put-image <host> [--json]` | Put the image on stdin (32 MiB at most) on a remote host's clipboard (see [Remote hosts](#remote-hosts)). | 0 done, 1 error, 4 refused, 6 the host takes no images, 7 unreachable, 8 too large |
 
 ### Machine-readable output
 
@@ -5073,6 +5075,34 @@ any connection (exit 2).
 | 128+N | The host's dch died of signal N: `dch: <host>: <verb> on the host ended by signal <N>`. |
 
 `-a`'s codes are unchanged.
+
+**An image onto a host's clipboard.** `dch --put-image <host> [--json] <
+file` (#951) sends the image on stdin to the host named as in `host:name`; a
+`:name` after it is ignored, the clipboard is the whole host's. dch reads
+stdin to its end first, 32 MiB at most, then connects as a control verb does
+(the same whois check). It sends only to a host whose hello lists
+`paste_image`, or that is a Prosper, and exits 0 only once the host has
+answered. dch does not check that the bytes are an image, and a Prosper
+answers the same when they are not. A connection that takes no data for 30 s,
+or no answer within 30 s of the last byte, is a lost one; a slow one that
+still moves is never cut (`DCH_REMOTE_PUT_MS`, for tests, replaces both,
+`100`–`600000`). Ctrl-C or SIGTERM closes the connection at once and dch dies
+of the signal (128+N in a shell): the host never uses an image cut short, but
+after the last byte is sent the image may already be on its clipboard, as it
+may after an exit 7.
+
+| Code | `code` in `--json` | Means |
+| --- | --- | --- |
+| 0 | | The host answered: done. |
+| 1 | `error` | Bad usage (no `--json` line), an unknown host, nothing on stdin, or an error the host sent without a refusal code. |
+| 4 | `refused` | The host refused, with a code. |
+| 6 | `unsupported` | The host takes no images; nothing is sent. |
+| 7 | `unreachable` | The host could not be reached, or the connection was lost before its answer. |
+| 8 | `too_large` | Over 32 MiB; nothing is sent. |
+
+With `--json` stdout is one line, `{"host":"<host>","ok":true}` or
+`{"host":"<host>","ok":false,"code":"...","message":"..."}`; stderr says it
+too. Nothing of the image, its size included, is printed or traced.
 
 **Trust.** Before an attach to a host that discovery found, dch asks
 `tailscale whois` about its address and goes on only when it is your own

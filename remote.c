@@ -5080,4 +5080,248 @@ dch_remote_follow(int remote, struct dch_rrow **out)
 	free(last.p);
 	return -1;
 }
+
+/* ---- dch --put-image <host> (#951) ----------------------------------- */
+
+/* The image on stdin onto host's clipboard: one 0x0a (remote-frames.md),
+** the 0x14 awaited. stdin is read whole before anything is dialled. SIGINT
+** and SIGTERM keep their default all along: the death closes the socket,
+** and the host never uses a frame shorter than its length. Nothing of the
+** image, its size included, is said or traced. */
+
+#define PUT_MAX (32u << 20)	/* an image, at most */
+#define PUT_MS 30000		/* no byte taken, or no 0x14: a lost link */
+/* The kernel's send buffer: "sent" is what it took, and the bytes it holds
+** must drain well within PUT_MS on a slow link. */
+#define PUT_SNDBUF (256 << 10)
+
+/* Whether the host whose 0x18 is js takes a 0x0a: "paste_image" in its
+** ops, or a Prosper ("server" absent on an old one). Pure. */
+static int
+put_takes(const char *js)
+{
+	struct json_parser jp;
+	char s[16];
+	int r = -1;
+
+	if (hello_op(js, "paste_image"))
+		return 1;
+	if (dch_json_parse(&jp, js) == 0 && jp.ntok > 0 &&
+	    jp.tok[0].kind == JSON_OBJECT)
+		r = jstr(&jp, 0, "server", s, sizeof s);
+	dch_json_free(&jp);
+	return !r || (r == 1 && !strcmp(s, "prosper"));
+}
+
+/* stdin into b[cap]: the bytes read, cap when there may be more, or -1
+** with errno. */
+static ssize_t
+put_stdin(unsigned char *b, size_t cap)
+{
+	size_t n = 0;
+	ssize_t k;
+
+	while (n < cap)
+		if ((k = read(0, b + n, cap - n)) > 0)
+			n += (size_t)k;
+		else if (!k)
+			break;
+		else if (errno != EINTR)
+			return -1;
+	return (ssize_t)n;
+}
+
+/* The frame b[0..n) out on p's connection, then its 0x14: 0, else the exit
+** status and why in msg. The host is read all along: its 0x13 may come,
+** and the close behind it, with the frame half sent. */
+static int
+put_run(struct probe *p, const unsigned char *b, size_t n, char *msg,
+        size_t cap)
+{
+	long long lim = env_ms("DCH_REMOTE_PUT_MS", PUT_MS);
+	long long last = now_ms(), left;	/* last: when it took a byte */
+	unsigned char buf[RM_READ];
+	size_t off = 0, at, used;
+	struct rf_frame f;
+	struct pollfd pf;
+	ssize_t k;
+	int r, code;
+
+	for (;;)
+	{
+		for (at = 0; (r = rf_parse(&p->rs, (const unsigned char *)p->in.p
+		                           + at, p->in.n - at, (size_t)-1, &f,
+		                           &used)) != RF_NEED; at += used)
+		{
+			if (r == RF_CLOSE)
+			{
+				snprintf(msg, cap, "it sent a frame over the size "
+				         "limit");
+				return DCH_EXIT_UNREACHABLE;
+			}
+			if (r != RF_FRAME)
+				continue;
+			if (f.type == 0x13)
+			{
+				code = err_text(f.data, f.len, msg, cap);
+				return code == 1 ? 1 : DCH_EXIT_REFUSED;
+			}
+			/* one before our last byte answers something else */
+			if (f.type == 0x14 && off == n)
+				return 0;
+		}
+		if (at)
+		{
+			memmove(p->in.p, p->in.p + at, p->in.n - at);
+			p->in.n -= at;
+		}
+		if ((left = last + lim - now_ms()) <= 0)
+		{
+			snprintf(msg, cap, off < n ? "it took no data for %lld ms"
+			         : "no answer within %lld ms", lim);
+			return DCH_EXIT_UNREACHABLE;
+		}
+		pf.fd = p->fd;
+		pf.events = off < n ? POLLIN | POLLOUT : POLLIN;
+		pf.revents = 0;
+		if ((r = poll(&pf, 1, (int)left)) < 0 && errno != EINTR)
+		{
+			snprintf(msg, cap, "poll: %s", strerror(errno));
+			return DCH_EXIT_UNREACHABLE;
+		}
+		if (r <= 0)
+			continue;
+		if (pf.revents & ~POLLOUT)
+		{
+			k = read(p->fd, buf, sizeof buf);
+			if (k > 0)
+				sb_add(&p->in, buf, (size_t)k);
+			if (p->in.bad)
+			{
+				snprintf(msg, cap, "out of memory");
+				return DCH_EXIT_UNREACHABLE;
+			}
+		}
+		else if ((k = send(p->fd, b + off, n - off, MSG_NOSIGNAL)) > 0)
+		{
+			off += (size_t)k;
+			last = now_ms();
+		}
+		if (k <= 0 && (!k || (errno != EINTR && errno != EAGAIN)))
+		{
+			snprintf(msg, cap, "%s", k ? strerror(errno)
+			         : "the connection was lost");
+			return DCH_EXIT_UNREACHABLE;
+		}
+	}
+}
+
+/* The outcome rc: msg on stderr (unless said: it is there already) and
+** with json its one line on stdout. rc. */
+static int
+put_end(const char *host, int json, int rc, const char *msg, int said)
+{
+	struct sb o = {0};
+	char sh[300];
+
+	logsafe(sh, sizeof sh, host);
+	if (rc && !said)
+		fprintf(stderr, rc == DCH_EXIT_REFUSED ? "dch: %s refused: %s\n"
+		        : rc == DCH_EXIT_UNREACHABLE
+		        ? "dch: %s: unreachable: %s\n" : "dch: %s: %s\n", sh, msg);
+	if (!json)
+		return rc;
+	sb_s(&o, "{\"host\":");
+	sb_q(&o, host);
+	sb_s(&o, rc ? ",\"ok\":false,\"code\":" : ",\"ok\":true");
+	if (rc)
+	{
+		sb_q(&o, rc == DCH_EXIT_REFUSED ? "refused"
+		     : rc == DCH_EXIT_UNSUPPORTED ? "unsupported"
+		     : rc == DCH_EXIT_UNREACHABLE ? "unreachable"
+		     : rc == DCH_EXIT_TOOBIG ? "too_large" : "error");
+		sb_s(&o, ",\"message\":");
+		sb_q(&o, msg);
+	}
+	sb_s(&o, "}\n");
+	if (!o.bad)
+		(void)fwrite(o.p, 1, o.n, stdout);
+	(void)fflush(stdout);
+	free(o.p);
+	return rc;
+}
+
+int
+dch_remote_put_image(const char *name, int json)
+{
+	char hb[DCH_RHOST_MAX], msg[400] = "";
+	size_t hl = strcspn(name, ":");
+	unsigned char *b = NULL;
+	struct probe *p = NULL;
+	struct rhost h;
+	int rc = 1, said = 0, sz = PUT_SNDBUF;
+	ssize_t n;
+
+	if (!hl || hl >= sizeof hb)
+		return put_end(name, json, 1, "not a host's label", 0);
+	memcpy(hb, name, hl);	/* host:name: the clipboard is the host's */
+	hb[hl] = '\0';
+	/* a parent may have left them ignored */
+	signal(SIGINT, SIG_DFL);
+	signal(SIGTERM, SIG_DFL);
+	signal(SIGPIPE, SIG_IGN);
+	/* one byte past the limit tells more from just enough */
+	if (!(b = malloc(RF_HDR + PUT_MAX + 1)))
+		snprintf(msg, sizeof msg, "out of memory");
+	else if ((n = put_stdin(b + RF_HDR, PUT_MAX + 1)) < 0)
+		snprintf(msg, sizeof msg, "stdin: %s", strerror(errno));
+	else if (!n)
+		snprintf(msg, sizeof msg, "no image on stdin");
+	else if (n > (ssize_t)PUT_MAX)
+	{
+		snprintf(msg, sizeof msg, "the image is over %u MiB",
+		         PUT_MAX >> 20);
+		rc = DCH_EXIT_TOOBIG;
+	}
+	else if (host_pick(hb, &h) < 0)
+	{
+		snprintf(msg, sizeof msg, "not a known host, or not shown as your "
+		         "own by tailscale whois");
+		said = 1;
+	}
+	else if (!(p = calloc(1, sizeof *p)))
+		snprintf(msg, sizeof msg, "out of memory");
+	else
+	{
+		p->h = h;
+		p->keep = p->hello_only = 1;
+		probe_all(p, 1, RM_ATTACH_MS);
+		if (p->st != PR_OK)
+		{
+			copy_str(msg, sizeof msg, p->why);
+			rc = p->st == PR_REFUSED ? DCH_EXIT_REFUSED
+			     : p->st == PR_NEWER ? 1 : DCH_EXIT_UNREACHABLE;
+		}
+		else if (!put_takes(p->hello_js))
+		{
+			snprintf(msg, sizeof msg, "does not take images");
+			rc = DCH_EXIT_UNSUPPORTED;
+		}
+		else
+		{
+			b[0] = 0x0a;
+			b[1] = (unsigned char)(n >> 24);
+			b[2] = (unsigned char)(n >> 16);
+			b[3] = (unsigned char)(n >> 8);
+			b[4] = (unsigned char)n;
+			keepalive(p->fd);
+			(void)setsockopt(p->fd, SOL_SOCKET, SO_SNDBUF, &sz,
+			                 sizeof sz);
+			rc = put_run(p, b, RF_HDR + (size_t)n, msg, sizeof msg);
+		}
+		probes_free(p, 1);
+	}
+	free(b);
+	return put_end(hb, json, rc, msg, said);
+}
 #endif

@@ -3502,6 +3502,9 @@ usage(void)
 	    "                   never sets the size or makes the session busy\n"
 	    "  dch --hosts <h1,h2,...>   the remote hosts, [label=]host[:port],\n"
 	    "                   instead of your online tailnet peers\n"
+	    "  dch --put-image <host> [--json]  the image on stdin (32 MiB at\n"
+	    "                   most) onto a remote host's clipboard; exits 6 if\n"
+	    "                   it takes none, 7 if unreachable, 8 if too large\n"
 	    "  dch --remote     with -ls, -lj, --ls-json, --history: remote rows\n"
 	    "                   too, as host:name (the picker always shows them)\n"
 	    "  dch -rl          interactively rename (alias) sessions\n"
@@ -30943,7 +30946,7 @@ main_run(int argc, char **argv)
 	       A_REPORT, A_META, A_RESTART, A_AGENT_LIST, A_AGENT_SEND,
 	       A_RESPAWN, A_CMD, A_HISTORY, A_REVIVE, A_SAY, A_VIEW, A_STOP,
 	       A_PIN, A_UNPIN, A_FORGET, A_FOLLOW, A_PASSIVE, A_GROUPSET, A_GROUPRENAME,
-	       A_PERFLOG }
+	       A_PERFLOG, A_PUTIMAGE }
 	    action = argc == 1 ? A_LIST : A_ATTACH;	/* bare dch is dch -l (#590) */
 	char alias_arg[600] = "";
 	int opt_ansi = 0, opt_recent = -1, opt_timeout = 10000, opt_cursor = 0;
@@ -31076,6 +31079,7 @@ main_run(int argc, char **argv)
 	cskip = calloc((size_t)argc + 1, 1);
 	int opt_block = 0;	/* --spawn --block... (#927) */
 	const char *opt_cwd = NULL;
+	const char *put_host = NULL;	/* --put-image's (#951) */
 	const char *opt_group = NULL;	/* --spawn --group, --group-set's (#714) */
 	int opt_gauto = 0;
 
@@ -31161,6 +31165,16 @@ main_run(int argc, char **argv)
 				remote_host = argv[i];
 			cskip[i - 1] = cskip[i] = 1;
 			i++;
+		}
+		else if (strcmp(a, "--put-image") == 0)
+		{
+			if (++i >= argc || !argv[i][0] || argv[i][0] == '-')
+			{
+				fprintf(stderr, "dch: --put-image needs a host\n");
+				return 1;
+			}
+			put_host = argv[i++];
+			action = A_PUTIMAGE;
 		}
 		else if (strcmp(a, "--group") == 0)
 		{
@@ -31980,6 +31994,16 @@ main_run(int argc, char **argv)
 			return dch_remote_ctl(remote_host, cn, oargv, opt_cwd);
 		}
 	}
+	if (action == A_PUTIMAGE)
+	{
+		if (remote_host || attach_only || inner_argc > 0)
+		{
+			fputs("dch: usage: dch --put-image <host> [--json] < file\n",
+			      stderr);
+			return 1;
+		}
+		return dch_remote_put_image(put_host, opt_json);
+	}
 	if (remote_host && !attach_only)
 	{
 		fprintf(stderr, "dch: --host only works with -a <name> and the "
@@ -32667,6 +32691,8 @@ main_run(int argc, char **argv)
 		return do_run_verb(session_name, inner_argv, inner_argc);
 	case A_HISTORY:
 		return do_history_verb(opt_hist_json, opt_remote);
+	case A_PUTIMAGE:
+		return 1;	/* ran above */
 	case A_PERFLOG:
 		return perf_log_verb(opt_json);
 	case A_SAY:
