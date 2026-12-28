@@ -52,6 +52,7 @@ void dch_remote_hist_tab(int shown);
 #define DCH_EXIT_TAKEN 5	/* another client attached ("taken") */
 #define DCH_EXIT_UNSUPPORTED 6	/* a ctl verb the host's serve lacks (#114) */
 #define DCH_EXIT_UNREACHABLE 7	/* a ctl's host could not be reached (#114) */
+#define DCH_EXIT_TOOBIG 8	/* --put-image: over 32 MiB on stdin (#951) */
 /* host is a named host (--hosts, remote_hosts) or a cached row's. */
 int dch_remote_on(void);
 int dch_remote_known(const char *host);
@@ -66,6 +67,11 @@ int dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd);
 ** each answer wrapped on stdout. 0 at stdin EOF; else no connection: 1, 4,
 ** 6 or 7, said on stderr and as one {"schema":1,"exit":N,...} line. */
 int dch_remote_requests(char *n);
+/* dch --put-image host (#951): the image on stdin (32 MiB at most) onto
+** host's clipboard; a :name after the host is ignored. 0 once the host said
+** so, else 1, 4, 6, 7 or 8, why on stderr; json: one line on stdout too.
+** POSIX only. */
+int dch_remote_put_image(const char *name, int json);
 /* dch --ls-json [--remote] --follow (#103): the list, then again on each
 ** change, until SIGINT, SIGTERM or our stdout closes: -1 then (exit 0), -2
 ** out of memory (exit 1). Each array is printed by a forked child, in
