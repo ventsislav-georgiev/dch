@@ -22,7 +22,7 @@ from xray_follow_test import Follow  # noqa: E402
 import xray_schedules_test as xs  # noqa: E402
 import xray_schedules_state_test as ss  # noqa: E402
 from xray_result_state_test import refs_lines  # noqa: E402
-from xray_follow_dec_test import body, blocks_done, unit, strip, last_snap  # noqa: E402
+from xray_follow_dec_test import body, blocks_done, caught_up, unit, strip, last_snap  # noqa: E402
 
 FLAGS = ["--tasks", "--memory", "--schedules"]
 
@@ -167,9 +167,7 @@ def test_shared():
           os.listdir(os.path.dirname(dp)))
     fl = Follow(n, env=caps, extra=FLAGS)
     try:
-        ok = fl.wait(lambda o: o.get("reset") == {"why": "full"}, 15)
-        ok = ok and wait_for(lambda: blocks_done(fl, last_snap(fl.objs())),
-                             15)
+        ok = caught_up(fl)
         o = fl.objs()
         check("capped: the follow ends complete after its reset full",
               ok and o[last_snap(o)]["snapshot"].get("complete") is True,

@@ -101,6 +101,10 @@ def files(root):
             if re.search(r"(^\.questions\.lock|\.sock\.(questions|schedules)"
                          r"(\.\d+)?)$", f):
                 continue
+            # the masters' own session records, written on their timer: a
+            # slow run reaches it between two looks (#950)
+            if "/state/dch/sessions/" in p:
+                continue
             st = os.lstat(p)
             out[p] = (st.st_size, st.st_mtime_ns)
     return out

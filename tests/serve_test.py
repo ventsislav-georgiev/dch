@@ -1314,6 +1314,7 @@ def main():
 
         def ctl_end(argv):
             s = conn(port)
+            s.settimeout(30)    # a --spawn on a loaded machine (#950)
             send(s, 0x30, {"argv": argv})
             err = b""
             try:
