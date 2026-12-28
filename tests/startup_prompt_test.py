@@ -17,8 +17,8 @@ on a prompt, and a revived agent that never draws.
      is no agent stay as they were.
   F  #932: a relaunched claude that first draws the old conversation, which
      ends in a quoted menu or trust prompt, and its composer 150 or 800 ms
-     later: --revive and --restart send the message. Quoted first, a prompt
-     of its own after: that one is reported.
+     (400 under sanitizers) later: --revive and --restart send the message.
+     Quoted first, a prompt of its own after: that one is reported.
   G  --restart of several: the one at a prompt fails, the others have their
      message. Several at a prompt are reported together.
   H  #933: menus and wrapped questions that are not those two, or not quite:
@@ -42,6 +42,10 @@ HINTS = "enter to confirm \u00b7 esc to cancel"
 MENU = ["  \u276f 1. Resume from summary (instant, recommended)",
         "    2. Resume full session as-is", "", "  " + HINTS]
 OPTS = ["", " \u276f No, exit", "   Yes, I trust it", "", " " + HINTS]
+# F: how long a quoted prompt is up. dch reports one after ASK_STAND_MS (1000
+# ms); a sanitizer build on a slow runner took over 200 ms more to draw the
+# composer. Read here: main() drops every DCH_ variable.
+LATE_MS = 400 if os.environ.get("DCH_TEST_NO_BUDGET") else 800
 OTHER = ["", "  \u276f 1. Go on", "    2. Go back", "", "  " + HINTS]
 
 
@@ -384,7 +388,7 @@ def main():
 
         for verb in ("--revive", "--restart"):
             for what, rows in quoted.items():
-                for ms in (800, 150):
+                for ms in (LATE_MS, 150):
                     n = "f%s%s%d" % (verb[4:6], what, ms)
                     f = relaunch(verb, n, first=[[ms, rows]], above=rows)
                     check("F %s, %s quoted, the composer %d ms later: ok, "
