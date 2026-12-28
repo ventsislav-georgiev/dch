@@ -17,7 +17,7 @@
 ** ellipsis of its own (the classes: marks, variation selectors, keycap,
 ** skin tones; and not the second RI of a pair), nor when the ref itself starts on a mark. For the
 ** selected span xv_csent draws the sentence at EVERY width 8-130: valid UTF-8, within the width, the ref whole when
-** xv_fitlen says it fits, no continuation scalar after its ellipsis and
+** xv_fitlen says it fits and it has no bidi control, no continuation scalar after its ellipsis and
 ** spaces, nothing past a ref the row cuts.
 ** The line also goes through the grammar's scan and rm_scan and their plain
 ** forms (#942): the same spans, or abort; rm_scan also with no memory for
@@ -106,6 +106,22 @@ clean(const unsigned char *u, size_t n)
 	return 1;
 }
 
+/* a bidi control in valid UTF-8: pk_txt draws it as '?' (#949; the oracle's
+** own list, as cont's) */
+static int
+bidi(const char *p, size_t n)
+{
+	for (size_t i = 0, a; i < n; i += a)
+	{
+		uint32_t c = u8_next((const unsigned char *)p + i, n - i, &a);
+
+		if (c == 0x61c || c == 0x200e || c == 0x200f ||
+		    (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069))
+			return 1;
+	}
+	return 0;
+}
+
 static void
 draw(char *o, size_t ss, size_t se, size_t k0, int own)
 {
@@ -155,6 +171,7 @@ draw(char *o, size_t ss, size_t se, size_t k0, int own)
 		}
 		i = 0;
 		if (room >= 1 && clean((const unsigned char *)ref, rl) &&
+		    !bidi(ref, rl) &&
 		    xv_fitlen(ref, rl, room) == rl)
 		{
 			while (i + rl <= pk_fn && memcmp(pk_fb + i, ref, rl))

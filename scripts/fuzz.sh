@@ -105,6 +105,8 @@ for t in $targets; do
 		# deep stack keeps its head and its end (the SUMMARY), not the end only
 		sed -n '/^==[0-9]*== *ERROR:/,$p' "$t.log" >"$t.rep"
 		[ -s "$t.rep" ] || tail -n 40 "$t.log" >"$t.rep"
+		# #949: a target's own "invariant at line N" comes before the ERROR
+		grep -a 'invariant at line' "$t.log" | tail -n 1
 		n=$(wc -l <"$t.rep")
 		if [ "$n" -le 100 ]; then
 			cat "$t.rep"
