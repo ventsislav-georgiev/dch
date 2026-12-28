@@ -98,6 +98,19 @@ def last_snap(objs):
     return max(k for k, o in enumerate(objs) if "snapshot" in o)
 
 
+def caught_up(fl, blocks=BLOCKS):
+    """the catch-up's reset full, its snapshot and each block after that:
+    the reset alone is seen before them on a slow machine (#950)"""
+    def ok():
+        o = fl.objs()
+        rs = [k for k, x in enumerate(o) if x.get("reset") == {"why": "full"}]
+        if not rs or last_snap(o) < rs[-1]:
+            return False
+        blk = unit(o, last_snap(o))[1]
+        return all("done" in blk.get(b, [{}])[-1] for b in blocks)
+    return wait_for(ok, 30)
+
+
 def strip(o):
     """a line, comparable"""
     return json.dumps(o, sort_keys=True)
@@ -108,8 +121,7 @@ def cold(n, dp, what):
     if os.path.lexists(dp):
         os.unlink(dp)
     fl = Follow(n, env=CAPS, extra=FLAGS)
-    ok = fl.wait(lambda o: o.get("reset") == {"why": "full"}, 15)
-    ok = ok and wait_for(lambda: blocks_done(fl, last_snap(fl.objs())), 15)
+    ok = caught_up(fl)
     check("%s: the cold follow caught up (reset full, its blocks)" % what,
           ok, fl.kinds())
     return fl
@@ -199,9 +211,7 @@ def test_dec():
               not os.path.exists(sock(n) + ".xray.dec.4"), ok)
         os.rename(dp, dp + ".keep")
         o = Follow(n, env=CAPS, extra=["--schedules"])
-        o.wait(lambda x: x.get("reset") == {"why": "full"}, 15)
-        wait_for(lambda: sched_blocks(o) and
-                 os.path.exists(sock(n) + ".xray.dec.4"), 15)
+        caught_up(o, ("schedules",))
         oo = o.objs()
         csnap4 = unit(oo, last_snap(oo))
         o.stop()
