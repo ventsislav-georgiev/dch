@@ -31,7 +31,8 @@ passes through. Each view runs on a pty this test owns.
 Run:  python3 tests/xray_claudes_test.py      (uses ./dch)
 """
 import isolate  # noqa: F401  first (#930)
-import fcntl, json, os, pty, random, re, select, shutil, signal, socket
+import fcntl, json, os, pty, random, re, resource, select, shutil, signal
+import socket
 import struct, subprocess, sys, tempfile, termios, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -528,12 +529,22 @@ def trees():
 
 def wide():
     """A session of more processes than a walk of its tree keeps (1024): the
-    Claudes at both ends of it are found."""
+    Claudes at both ends of it are found. Skipped where the user may not have
+    that many (a GitHub Mac), as the tests beside this one need some too."""
+    room = resource.getrlimit(resource.RLIMIT_NPROC)[0]
+    if room == resource.RLIM_INFINITY:
+        room = 1 << 30
+    room -= len(subprocess.run(["/bin/ps", "-U", str(os.getuid()), "-o",
+                                "pid="], capture_output=True).stdout.split())
+    if room < 1500:
+        print("  skip wide: room for %d more processes, 1500 wanted" % room)
+        return
     env = side("wide")
+    err = os.path.join(env["HOME"], "err")
     sess = os.path.join(env["HOME"], ".claude", "sessions")
     ks = []
     dch(env, "--spawn", "nc-wide", "/bin/sh", "-c",
-        "i=0; while [ $i -lt 1060 ]; do /bin/sleep 300 & i=$((i+1)); done; "
+        "exec 2>" + err + "; i=0; while [ $i -lt 1060 ]; do /bin/sleep 300 & i=$((i+1)); done; "
         "wait")
     try:
         sh = until(lambda: child(env, "nc-wide"))
@@ -543,7 +554,8 @@ def wide():
             record(k, "%08d-9571-4000-8000-000000000000" % i, sess)
         o = answer(env, "nc-wide")
         check("wide: both Claudes of a tree of 1061 processes are found",
-              ks and o.get("claudes") == 2, (len(ks), o))
+              ks and o.get("claudes") == 2,
+              (len(ks), room, tail(err, 0)[-200:], o))
     finally:
         for k in ks:
             os.kill(k, signal.SIGTERM)
