@@ -14,6 +14,7 @@ Run:  python3 tests/put_file_test.py        (uses ./dch)
 import isolate  # noqa: F401  first (#930)
 import fcntl
 import stat
+import threading
 import serve_lib as lib
 from serve_lib import *
 from remote_client_test import Fake
@@ -461,6 +462,77 @@ def main():
         r = fin(s)
         check("a client that goes silent: timeout, nothing left",
               r[0] == {"exit": 2, "why": "timeout"} and tree(p) == was, r)
+        s.close()
+        stop(sp)
+
+        # --- a slow link, a verb slow to take its bytes ---------------------
+        sp, port, log = serve(e=dict(benv, TMPDIR=d))
+        ls = socket.socket()
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+        ls.bind(("127.0.0.1", 0))
+        ls.listen(1)
+
+        def back(a, b):
+            try:
+                while True:
+                    x = b.recv(65536)
+                    if not x:
+                        return
+                    a.sendall(x)
+            except OSError:
+                pass
+
+        def slow():
+            """About 4 MiB/s towards the host."""
+            a, _ = ls.accept()
+            b = socket.create_connection(("127.0.0.1", port))
+            threading.Thread(target=back, args=(a, b), daemon=True).start()
+            try:
+                while True:
+                    x = a.recv(65536)
+                    if not x:
+                        break
+                    b.sendall(x)
+                    time.sleep(len(x) / (4 << 20))
+            except OSError:
+                pass
+            b.close()
+        threading.Thread(target=slow, daemon=True).start()
+        t = time.time()
+        # the client gives up after 100 ms and RM_ATTACH_MS with no progress
+        o = end(start(cd, "--hosts", "q=127.0.0.1:%d" % ls.getsockname()[1],
+                      "--put-file", "q", "slow", "--json",
+                      DCH_CTL_TIMEOUT_MS="100"), blob * 32)
+        t = time.time() - t
+        check("32 MiB on a slow link: whole, though it takes longer than the "
+              "client waits without progress", t > 6 and
+              good(o, p, "slow", blob * 32), (t, o))
+        ls.close()
+        stop(sp)
+        sb = os.path.join(tmp, "stand")
+        os.makedirs(sb)
+        with open(os.path.join(sb, "dch"), "w") as h:
+            h.write("#!/bin/sh\ncase \"$2\" in late) sleep 3; cat | wc -c;; "
+                    "*) exec sleep 60;; esac\n")
+        os.chmod(os.path.join(sb, "dch"), 0o755)
+        sp, port, log = serve(e=dict(benv, TMPDIR=d, PATH=sb + ":" +
+                                     benv["PATH"]), argv0="dch")
+        s = conn(port)
+        ask(s, MAX, "late", "--json")
+        tx(s, blob * 32)
+        r = fin(s)
+        check("a verb that takes nothing for 3 s: 32 MiB are held for it",
+              r == ({"exit": 0}, MAX), r)
+        send(s, 0x30, {"argv": ["--follow", "idle"]})
+        ask(s, 1 << 20, "x", "--json")
+        tx(s, blob)
+        r = fin(s)
+        time.sleep(0.5)
+        send(s, 0x34)
+        r2 = fin(s)
+        check("busy with 1 MiB: dropped, the running verb goes on",
+              r[0].get("code") == "busy" and
+              r2[0] == {"exit": 2, "why": "cancel"}, (r, r2))
         s.close()
         stop(sp)
         ops = ["ctl", "ctl-cancel", "ctl-files", "ctl-manage", "ctl-put",
