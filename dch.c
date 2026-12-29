@@ -31206,7 +31206,7 @@ main_run(int argc, char **argv)
 	if (dch_ls_json_host_bad(argc, argv))
 		return 2;
 
-	int i = 1, k;
+	int i = 1;
 	while (i < argc)
 	{
 		const char *a = argv[i];
@@ -32027,7 +32027,9 @@ main_run(int argc, char **argv)
 		{
 			/* argv[1] only (spec 3.1, above), or right after --host
 			** and --hosts (#959) */
-			for (k = 1; k < i && cskip[k]; k++)
+			int k = 1;
+
+			for (; k < i && cskip[k]; k++)
 				;
 			if (remote_host && !opt_cwd && k == i)
 				return xray_main(remote_host, argc - i - 1,
@@ -32061,7 +32063,7 @@ main_run(int argc, char **argv)
 		char *av[] = { "--ls-json", NULL };
 		int n = 0;
 
-		for (k = 1; k < argc; k++)
+		for (int k = 1; k < argc; k++)
 			n += !cskip[k];
 		return n == 1 && !opt_cwd
 		       ? dch_remote_ctl(remote_host, 1, av, NULL)
