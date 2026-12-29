@@ -3562,6 +3562,61 @@ Exits 0 with a text, 1 otherwise and on a usage error.
 .IR host : name
 goes over ctl (dch serve 1.310.0+).
 .TP
+.BR "\-\-put\-file " [ \fIhost\fP "] \fIname\fP \-\-json < " \fIfile\fP
+Put the bytes on stdin (1 byte to 32 MiB) into a new file and print its path as
+one JSON object:
+.BR schema ,
+.BR ok ,
+.BR path ,
+.BR size .
+With
+.I host
+(a label; no
+.IR host : name
+and no
+.BR \-\-host )
+on that host, over ctl (dch serve 1.310.0+); without it here. The file is
+.IR tmp /dch\-files\- uid / "32 hex digits" / name ,
+mode 0600, both folders 0700;
+.I tmp
+is
+.B $TMPDIR
+when that is an absolute path, else the user's temporary folder on macOS, else
+.IR /tmp .
+dch never opens or runs the file.
+.I name
+is 1 to 255 bytes of UTF\-8 with no
+.BR / ,
+no control or text\-direction character and no leading
+.BR \- ,
+and not
+.B .
+or
+.BR .. .
+stdin is read to its end first, so a transfer cut short leaves nothing. All
+such files together are at most 256 MiB; a folder older than 7 days goes at the
+next
+.BR \-\-put\-file .
+A peer needs no
+.B \-\-allow\-create
+for this. Otherwise
+.B ok
+is false with the
+.B code
+.BR empty ,
+.BR too_large ,
+.BR cut ,
+.B full
+(the 256 MiB, or the disk),
+.B busy
+(another one held the lock for 10 s),
+.B no_permission
+or
+.BR error .
+Exits 0 when put, 1 otherwise and on a usage error; with a
+.I host
+also 4, 6 or 7.
+.TP
 .BI \-\-stop " name..." " " [ \-\-json ]
 .TQ
 .BR "\-\-stop \-\-all " [ \-\-json ]
@@ -4305,6 +4360,9 @@ and always lists
 .B ctl\-files
 (dch serve 1.309.0+: it knows
 .BR \-\-read\-file ),
+.B ctl\-put
+(dch serve 1.310.0+: it knows
+.BR \-\-put\-file ),
 .B ctl\-tail
 (dch serve 1.310.0+: it knows
 .BR \-\-tail ),
@@ -4413,6 +4471,7 @@ a session name that passes the attach name check and does not start with
 \-\-view\-agent \fIn\fP \fIid\fP|main \-\-json
 \-\-read\-file \fIn\fP \fIpath\fP \-\-json
 \-\-tail \fIn\fP \-\-shell|\-\-agent \fIid\fP \-\-json
+\-\-put\-file \fIname\fP \-\-json    (and "stdin":N, ctl\-put; never a host)
 \-\-xray \fIn\fP \-\-json [\-\-follow|\-\-clear|\-\-chapter \fIanchor\fP]
 \-\-xray \fIn\fP \-\-ref \fIref\fP [\-\-scope \fIs\fP] [\-\-full] [\-\-budget\-ms \fIms\fP] \-\-json
 \-\-xray \fIn\fP \-\-search \fItext\fP \-\-json
@@ -4775,6 +4834,11 @@ for
 one whose hello lacks
 .BR ctl\-tail :
 .IR "(needs dch serve 1.310.0+)" ;
+for
+.BR \-\-put\-file ,
+one whose hello lacks
+.BR ctl\-put :
+the same;
 for
 .B \-\-restart
 without
