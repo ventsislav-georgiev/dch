@@ -19,7 +19,8 @@ Claudes exits. nc-up (#314, QA 1.63.0 LOW-X21): an open view and --follow
 on one Claude's transcript when a second Claude starts below a subshell
 (deeper, so the master's agent pid stays the first's and only the count
 changes): they keep the first's transcript and say "2 Claude sessions";
-when the second exits, the count goes.
+when the second exits, the count goes. #957: trees() (made-up trees and
+records against the rule), wide() (over 1024 processes).
 Each checked locally on the
 host, then from a client over a real `dch serve` on 127.0.0.1
 (DCH_SERVE_TEST_LOOPBACK=1, --port 0, a fake `tailscale` for whois), as
@@ -29,8 +30,8 @@ passes through. Each view runs on a pty this test owns.
 Run:  python3 tests/xray_claudes_test.py      (uses ./dch)
 """
 import isolate  # noqa: F401  first (#930)
-import fcntl, json, os, pty, re, select, shutil, signal, struct, subprocess
-import sys, tempfile, termios, time
+import fcntl, json, os, pty, random, re, select, shutil, signal
+import struct, subprocess, sys, tempfile, termios, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -388,6 +389,165 @@ def up():
         fl.close()
 
 
+def models(tree, root, good):
+    """(count, shallowest) of the pids of good at or below root, by dch's
+    rule: those below the shallowest are part of it."""
+    dep, q = {root: 0}, [root]
+    for p in q:
+        for k in tree.get(p, []):
+            dep[k] = dep[p] + 1
+            q.append(k)
+    v = sorted((dep[p], p) for p in good if p in dep)
+    if not v:
+        return 0, None
+    sub, q = {v[0][1]}, [v[0][1]]
+    for p in q:
+        sub.update(tree.get(p, []))
+        q.extend(tree.get(p, []))
+    return (1 if all(p in sub for _, p in v) else len(v)), v[0][1]
+
+
+def ps_tree():
+    t = {}
+    for ln in subprocess.run(["/bin/ps", "-axo", "pid=,ppid="],
+                             capture_output=True, text=True).stdout.split("\n"):
+        if ln.strip():
+            p, pp = map(int, ln.split())
+            t.setdefault(pp, []).append(p)
+    return t
+
+
+def below(tree, root):
+    q = [root]
+    for p in q:
+        q.extend(tree.get(p, []))
+    return q
+
+
+SHAPES = ("S", "S S", "(S)", "(S) S", "(S S) (S)", "((S) S) S", "(((S))) S")
+
+
+def shape_cmd(s):
+    """A shape as a shell command: S a sleep, (..) a shell with those below."""
+    out, i = [], 0
+    while i < len(s):
+        if s[i] == "S":
+            out.append("/bin/sleep 300 &")
+        elif s[i] == "(":
+            d = j = 1
+            while d:
+                d += {"(": 1, ")": -1}.get(s[i + j], 0)
+                j += 1
+            out.append("/bin/sh -c '%s' &" %
+                       shape_cmd(s[i + 1:i + j - 1]).replace("'", "'\\''"))
+            i += j - 1
+        i += 1
+    return " ".join(out) + " wait"
+
+
+def trees():
+    """#957: a search for one session opens only the records of the pids in
+    it. Its answer, over made-up trees and records, is the rule's (models):
+    the same rows pass with a dch that read every record."""
+    env = side("trees")
+    sess = os.path.join(env["HOME"], ".claude", "sessions")
+    pdir = os.path.join(env["HOME"], ".claude", "projects", "-t")
+    os.makedirs(pdir)
+    os.makedirs(sess)
+    rnd = random.Random(957)
+    names = []
+    try:
+        for i, s in enumerate(SHAPES):
+            names.append("tr%d" % i)
+            dch(env, "--spawn", names[-1], "/bin/sh", "-c", shape_cmd(s))
+        roots = [until(lambda: child(env, n)) for n in names]
+        want = [1 + s.count("S") + s.count("(") for s in SHAPES]
+        up = until(lambda: (lambda t: t if [len(below(t, r)) for r in roots]
+                            == want else None)(ps_tree()))
+        check("trees: %d sessions up" % len(names), up,
+              (roots, want, [below(ps_tree(), r) for r in roots]))
+        if not up:
+            return
+        bad, seen = [], {0: 0, 1: 0, 2: 0}
+        for rnd_no in range(6):
+            for f in os.listdir(sess):
+                os.unlink(os.path.join(sess, f))
+            good, why = set(), {}
+            for r in roots:
+                for p in below(up, r):
+                    k = why[p] = rnd.choice(
+                        ("ok", "ok", "ok", "none", "none", "zero", "start",
+                         "pid", "kind", "name"))
+                    if k == "none":
+                        continue
+                    record(p, "%08d-9570-4000-8000-%012d" % (rnd_no, p), sess)
+                    path = os.path.join(sess, "%d.json" % p)
+                    with open(path) as f:
+                        o = json.load(f)
+                    if k == "start":		# a dead Claude's, its pid reused
+                        o["procStart"] = "Thu Jan  1 00:00:00 2026"
+                    elif k == "pid":		# name and content disagree
+                        o["pid"] = os.getpid()
+                    elif k == "kind":
+                        o["kind"] = "print"
+                    with open(path, "w") as f:
+                        json.dump(o, f)
+                    if k == "zero":		# still that pid's name
+                        os.rename(path, os.path.join(sess, "0%d.json" % p))
+                    elif k == "name":		# no pid's name
+                        os.rename(path, os.path.join(sess, "%dx.json" % p))
+                    if k in ("ok", "zero"):
+                        good.add(p)
+                    with open(os.path.join(pdir, o["sessionId"] + ".jsonl"),
+                              "w") as f:
+                        f.write(json.dumps({"type": "user", "cwd": T,
+                                            "message": {"role": "user",
+                                                        "content": "t"}})
+                                + "\n")
+            for n, r in zip(names, roots):
+                c, best = models(up, r, good)
+                o = answer(env, n)
+                seen[min(c, 2)] += 1
+                got = (o.get("claudes", 1 if o.get("corpus") == "claude"
+                             else 0),
+                       o.get("session_id") if c == 1 else None)
+                exp = (c, "%08d-9570-4000-8000-%012d" % (rnd_no, best)
+                       if c == 1 else None)
+                if got != exp:
+                    bad.append((n, rnd_no, exp, o,
+                                {p: why[p] for p in below(up, r)}))
+        check("trees: %d answers as the rule says (none, one, more: %s)" %
+              (sum(seen.values()), sorted(seen.values())),
+              not bad and min(seen.values()) > 3, bad[:3])
+    finally:
+        for n in names:
+            dch(env, "-k", n)
+
+
+def wide():
+    """A session of more processes than a walk of its tree keeps (1024): the
+    Claudes at both ends of it are found."""
+    env = side("wide")
+    sess = os.path.join(env["HOME"], ".claude", "sessions")
+    ks = []
+    dch(env, "--spawn", "nc-wide", "/bin/sh", "-c",
+        "i=0; while [ $i -lt 1060 ]; do /bin/sleep 300 & i=$((i+1)); done; "
+        "wait")
+    try:
+        sh = until(lambda: child(env, "nc-wide"))
+        ks = until(lambda: (lambda k: k if len(k) == 1060 else None)(
+            ps_tree().get(sh, [])), 60) or []
+        for i, k in enumerate((min(ks), max(ks)) if ks else ()):
+            record(k, "%08d-9571-4000-8000-000000000000" % i, sess)
+        o = answer(env, "nc-wide")
+        check("wide: both Claudes of a tree of 1061 processes are found",
+              ks and o.get("claudes") == 2, (len(ks), o))
+    finally:
+        for k in ks:
+            os.kill(k, signal.SIGTERM)
+        dch(env, "-k", "nc-wide")
+
+
 def main():
     sp = None
     try:
@@ -395,6 +555,8 @@ def main():
         checks(SENV, "", "local")
         follow()
         up()
+        trees()
+        wide()
         sp, port = serve()
         check("dch serve listens on a loopback test port", port is not None,
               open(SLOG).read())

@@ -1988,9 +1988,12 @@ proc_started(long pid)
 ** the record's last write (2s for the clocks' rounding): one left empty by
 ** a Claude killed mid-write stays empty, and would cost every scan 50ms,
 ** also once its pid is reused (#274). One still empty or changing after
-** the waits goes to visit() as "", len 0: a Claude there, id unknown. */
+** the waits goes to visit() as "", len 0: a Claude there, id unknown.
+** With wants, only the records of the pids it says 1 to are opened (#957):
+** a record is named <pid>.json, and crec_parse takes no other name. */
 static int
-visit_records_in(const char *dir, dch_claude_record_fn visit, void *arg)
+visit_records_in(const char *dir, int (*wants)(long pid, void *arg),
+                 dch_claude_record_fn visit, void *arg)
 {
 	DIR *d;
 	struct dirent *de;
@@ -2009,6 +2012,9 @@ visit_records_in(const char *dir, dch_claude_record_fn visit, void *arg)
 		if (n < 6 || strcmp(de->d_name + n - 5, ".json") ||
 		    snprintf(path, sizeof path, "%s/%s", dir, de->d_name) >=
 		        (int)sizeof path)
+			continue;
+		if (wants && ((rp = strtol(de->d_name, &e, 10)) <= 0 ||
+		              strcmp(e, ".json") || !wants(rp, arg)))
 			continue;
 	again:
 		len = 0;
@@ -2084,7 +2090,7 @@ dch_visit_claude_records(dch_claude_record_fn visit, void *arg)
 	char dir[1100];
 
 	return claude_sessions_dir(0, dir, sizeof dir) < 0 ? 0
-	       : visit_records_in(dir, visit, arg);
+	       : visit_records_in(dir, NULL, visit, arg);
 }
 
 /* Best-effort overlay of the Claude Code session name running inside each
@@ -8474,6 +8480,29 @@ claude_dirs(long root, char (*dirs)[1100], int nd, int max, long *cx)
 	return nd;
 }
 
+/* visit_records_in's wants for a search of one root (#957): crec_visit joins
+** only a record whose pid is at or below it. Asked of the parents, not of
+** claude_dirs' process list: that one is cut at PROC_TREE_MAX and older than
+** the records, and a list would only save these few parent lookups. */
+static int
+crec_wants(long pid, void *arg)
+{
+	return proc_depth(pid, ((struct crec_scan *)arg)->root) >= 0;
+}
+
+/* The records of the live Claudes at or below cs->root, joined to cs (its
+** verify and want set, the rest 0). */
+static void
+claude_scan(struct crec_scan *cs)
+{
+	char dirs[8][1100];
+	int nd = claude_dirs(cs->root, dirs, 0, 8, NULL), i;
+
+	dch_trace("claude_find %ld", cs->root);
+	for (i = 0; i < nd; i++)
+		(void)visit_records_in(dirs[i], crec_wants, crec_visit, cs);
+}
+
 /* Live Claudes at or below `root`, those below another counted as it (see
 ** crec_visit); *best = the shallowest; *held: one of them runs sid. */
 static int
@@ -8481,16 +8510,12 @@ claude_find_sid(long root, int verify, const char *sid, struct crec *best,
                 int *held)
 {
 	struct crec_scan cs;
-	char dirs[8][1100];
-	int nd = claude_dirs(root, dirs, 0, 8, NULL), i;
 
-	dch_trace("claude_find %ld", root);
 	memset(&cs, 0, sizeof cs);
 	cs.root = root;
 	cs.verify = verify;
 	cs.want = sid;
-	for (i = 0; i < nd; i++)
-		(void)visit_records_in(dirs[i], crec_visit, &cs);
+	claude_scan(&cs);
 	*best = cs.best;
 	*held = cs.held;
 	return cs.n;
@@ -19460,7 +19485,7 @@ sid_live(struct sidset *s, const struct hrec *r, int n)
 		if (r[k].acfg[0] && j == k &&
 		    snprintf(sp, sizeof sp, "%s/sessions", r[k].acfg) <
 		    (int)sizeof sp)
-			(void)visit_records_in(sp, sid_visit, s);
+			(void)visit_records_in(sp, NULL, sid_visit, s);
 	}
 }
 
@@ -21962,7 +21987,7 @@ xr_corpus(const char *self, struct xr_cand **out)
 		for (j = 0; j < cm.nd; j++)
 		{
 			cm.bit = 1u << j;
-			(void)visit_records_in(cm.dirs[j], crec_visit_mask, &cm);
+			(void)visit_records_in(cm.dirs[j], NULL, crec_visit_mask, &cm);
 		}
 		proc_depth_keep = 0;
 		for (k = 0; k < sl.n; k++)
@@ -28823,7 +28848,7 @@ ls_prep(const struct slist *sl, int k, const struct crec_rows *cr,
 					crec_rows_join(&one, &lsr[j].c, lsr[j].body,
 					               lsr[j].len);
 			else
-				(void)visit_records_in(d[i], crec_visit_rows, &one);
+				(void)visit_records_in(d[i], NULL, crec_visit_rows, &one);
 	}
 	cmd_info_free(&ci);
 }
@@ -29622,7 +29647,7 @@ pu_live(const char *name, const struct hrec *r)
 		n = claude_dirs(ci.pid, d, 0, 16, &cx);
 		for (k = 0; k < n; k++)
 		{
-			(void)visit_records_in(d[k], pu_claude_visit, &a);
+			(void)visit_records_in(d[k], NULL, pu_claude_visit, &a);
 			*strrchr(d[k], '/') = '\0';	/* <home>/sessions */
 			pu_home(d[k], 0);
 		}
@@ -32275,7 +32300,7 @@ main_run(int argc, char **argv)
 		{
 			if (stat(od, &lsr_st) < 0)
 				memset(&lsr_st, 0, sizeof lsr_st);
-			(void)visit_records_in(od, lsr_visit, &sl);
+			(void)visit_records_in(od, NULL, lsr_visit, &sl);
 		}
 		load_codex_names(&sl);
 		int k;
