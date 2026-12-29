@@ -13188,7 +13188,7 @@ res_commit(const char *sha, const char *cwd, int live, int light,
 	snprintf(rev, sizeof rev, "%s^{commit}", sha);
 	a = res_git_prep(git, dir, home, av, env);
 	/* QA LOW-UQ1: light shares one 300 ms deadline across every call */
-	until = xr_now_ms() + (light ? 300 : XR_GIT_MS);
+	until = xr_now_ms() + (light && !xr_noclock ? 300 : XR_GIT_MS);
 	{
 		static char s0[] = "rev-parse", s1[] = "--is-inside-work-tree";
 
@@ -13722,10 +13722,12 @@ res_issue(const struct xr_span *sp, const char *cwd, int light,
 	if (light)
 	{
 		/* most gh answers land well inside XR_GH_LIGHT_MS: shown at once */
+		int ms = xr_noclock ? XR_GIT_MS : XR_GH_LIGHT_MS;	/* tests: #953 */
+
 		if (!res_fill(av, env, &run, repo, num, r))
-			return res_gh_ask(av, env, xr_now_ms() + XR_GH_LIGHT_MS, &run,
+			return res_gh_ask(av, env, xr_now_ms() + ms, &run,
 			                  repo, num, r);
-		for (until = xr_now_ms() + XR_GH_LIGHT_MS; xr_now_ms() < until;)
+		for (until = xr_now_ms() + ms; xr_now_ms() < until;)
 		{
 			(void)poll(NULL, 0, 50);
 			if (res_cache_get(repo, num, cb, sizeof cb) &&

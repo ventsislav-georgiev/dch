@@ -18,7 +18,7 @@ takes fixed paths only.
 Run:  python3 tests/xray_resolve_test.py        (uses ./dch; run.sh isolates)
 """
 import isolate  # noqa: F401  first (#930)
-import fcntl, json, os, pty, re, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time
+import fcntl, json, os, pty, re, select, shutil, signal, struct, subprocess, sys, tempfile, termios, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
@@ -30,7 +30,7 @@ def check(msg, cond, detail=""):
     if not cond:
         fails[0] += 1
         if detail:
-            print("       " + str(detail)[:900])
+            print("       " + str(detail)[:2000])
 
 
 # /tmp, not TMPDIR: a per-user TMPDIR can sit inside some git work tree
@@ -65,12 +65,63 @@ def lines(out):
         return None
 
 
-def ref(n, text, full=True):
-    """--ref's lines and its resolved objects."""
+def ref(n, text, full=True, noclock=False):
+    """--ref's lines and its resolved objects; r.ms is the time it took.
+    noclock: light's git gets --full's 3 s, not its 300 ms, so a row that
+    wants git's answer does not depend on how busy the machine is (#953)."""
+    t0 = time.time()
     r = dch("--xray", n, "--ref", text, "--scope", "session",
-            *(["--full"] if full else []), "--json")
+            *(["--full"] if full else []), "--json",
+            env=dict(ENV, DCH_XRAY_NOCLOCK="1") if noclock else ENV)
+    r.ms = (time.time() - t0) * 1000
     ls = lines(r.stdout) or []
     return r, ls, [l["resolved"] for l in ls if "resolved" in l]
+
+
+def said(r):
+    """ref()'s whole answer, for a row that failed (#953)."""
+    return "%.0f ms, rc=%d, stderr=%r, stdout:\n%s" % (
+        r.ms, r.returncode, r.stderr, r.stdout or "(empty)")
+
+
+def slow_git_ref(repo, secs, *a, **kw):
+    """ref(*a, **kw) while the first git to read repo's config waits secs.
+    dch runs git from fixed paths only, so no wrapper can stand in: the
+    config includes a FIFO, and git's read of it ends when the writer here
+    closes it (#953)."""
+    conf = os.path.join(repo, ".git", "config")
+    fifo = os.path.join(T, "slow.cfg")
+    stop = threading.Event()
+
+    def feed():
+        wait = secs
+        while not stop.is_set():
+            try:
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:	# no git has it open
+                time.sleep(0.005)
+                continue
+            time.sleep(wait)
+            wait = 0
+            os.close(fd)
+            time.sleep(0.005)
+
+    with open(conf) as f:
+        old = f.read()
+    os.mkfifo(fifo)
+    th = threading.Thread(target=feed, daemon=True)
+    try:
+        with open(conf, "a") as f:
+            f.write("[include]\n\tpath = %s\n" % fifo)
+        th.start()
+        return ref(*a, **kw)
+    finally:
+        stop.set()
+        if th.ident:
+            th.join(10)
+        with open(conf, "w") as f:
+            f.write(old)
+        os.unlink(fifo)
 
 
 def short(sha, n):
@@ -501,13 +552,13 @@ def test_many_dirs():
 
 # ---- #502: the light stream's built-in commit resolver, and the card -------
 
-def card_text(n, text, want, secs=20.0):
+def card_text(n, text, want, secs=20.0, env=None):
     """n's view, text's card opened by / and ^R: the screen text (escapes
     out) once want shows, or all of it after secs."""
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
-        os.execve(DCH, [DCH, "--xray", n], ENV)
+        os.execve(DCH, [DCH, "--xray", n], env or ENV)
     os.set_inheritable(fd, False)
     out, plain = b"", ""
 
@@ -655,7 +706,7 @@ def test_light_file(n, repo, plain):
 def test_light(n, m, repo, sha):
     side = git(repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m",
                "Side work")
-    r, ls, rv = ref(n, short(sha, 10), full=False)
+    r, ls, rv = ref(n, short(sha, 10), full=False, noclock=True)
     check("light #502: a commit on HEAD: one resolved line, ok, the subject, "
           "just before done", r.returncode == 0 and len(rv) == 1 and
           rv[0]["kind"] == "commit" and rv[0]["state"] == "ok" and
@@ -663,14 +714,15 @@ def test_light(n, m, repo, sha):
           "resolved" in ls[-2] and ls[-1].get("done") is True,
           r.stdout[-600:])
     check("light #502: its subtitle ends \" · on HEAD\"", rv and
-          rv[0]["subtitle"].endswith(" · %s · on HEAD" % sha[:7]), rv)
-    r, ls, rv = ref(n, short(side, 10), full=False)
+          rv[0]["subtitle"].endswith(" · %s · on HEAD" % sha[:7]), said(r))
+    r, ls, rv = ref(n, short(side, 10), full=False, noclock=True)
     check("light #502: a commit off HEAD: \" · not on HEAD\"",
           len(rv) == 1 and rv[0]["title"] == "Side work" and
-          rv[0]["subtitle"].endswith(" · %s · not on HEAD" % side[:7]), rv)
+          rv[0]["subtitle"].endswith(" · %s · not on HEAD" % side[:7]),
+          said(r))
     for label, who, text in (("a SHA not in the repo", n, "abcdef1234"),
                              ("not a repo", m, short(sha, 10))):
-        r, ls, rv = ref(who, text, full=False)
+        r, ls, rv = ref(who, text, full=False, noclock=True)
         check("light #502: %s: no resolved line, no warning, done" % label,
               r.returncode == 0 and not rv and not r.stderr and ls and
               ls[-1].get("done") is True and
@@ -684,19 +736,35 @@ def test_light(n, m, repo, sha):
     with open(cfg, "w") as f:
         f.write("define_command = %s\n" % dfn)
     try:
-        r, ls, rv = ref(n, short(sha, 10), full=False)
+        r, ls, rv = ref(n, short(sha, 10), full=False, noclock=True)
         defs = [l["definition"] for l in ls if "definition" in l]
         check("light #502: a define_command's answer wins over the built-in",
               not rv and len(defs) == 1 and defs[0]["source"] == "command"
               and defs[0]["title"] == "From my ledger", r.stdout[-600:])
         with open(dfn, "w") as f:
             f.write("#!/bin/sh\nexit 3\n")
-        r, ls, rv = ref(n, short(sha, 10), full=False)
+        r, ls, rv = ref(n, short(sha, 10), full=False, noclock=True)
         check("light #502: a define_command with no answer: the built-in "
-              "still resolves", len(rv) == 1 and rv[0]["state"] == "ok", rv)
+              "still resolves", len(rv) == 1 and rv[0]["state"] == "ok",
+              said(r))
+        # #953: light gives its git calls 300 ms in all, counted after the
+        # command ended; a git slower than that (a busy machine) is silence.
+        # The first git waits 0.6 s in both rows, whatever the load.
+        r, ls, rv = slow_git_ref(repo, 0.6, n, short(sha, 10), full=False)
+        check("light #953: the same, git slower than the 300 ms: no resolved "
+              "line, the command's define_warn alone", r.returncode == 0 and
+              not rv and ls and ls[-1].get("done") is True and
+              ls[-1].get("define_warn") == "define_command: exit 3", said(r))
+        r, ls, rv = slow_git_ref(repo, 0.6, n, short(sha, 10), full=False,
+                                 noclock=True)
+        check("light #953: DCH_XRAY_NOCLOCK (the rows above): the same slow "
+              "git still resolves", r.ms >= 600 and len(rv) == 1 and
+              rv[0]["state"] == "ok" and
+              rv[0]["subtitle"].endswith(" · on HEAD"), said(r))
     finally:
         os.unlink(cfg)
-    t = card_text(n, short(sha, 10), "commit Add the widget")
+    t = card_text(n, short(sha, 10), "commit Add the widget",
+                  env=dict(ENV, DCH_XRAY_NOCLOCK="1"))
     check("card #502: the light card shows the commit, its subject, on HEAD",
           re.search(r"commit Add the widget +Ann Example · [^\n]*· %s · on "
                     r"HEAD" % sha[:7], t), t[-1500:])
@@ -734,6 +802,9 @@ case "$*" in
 *repos/acme/widgets/issues/703)
   /bin/sleep 1
   echo '{"number":703,"title":"One at a time","state":"open","kind":"issue"}' ;;
+*repos/acme/widgets/issues/705)
+  /bin/sleep 1.4
+  echo '{"number":705,"title":"Past the wait","state":"open","kind":"issue"}' ;;
 *repos/acme/widgets/issues/704)
   /bin/ps -o pgid= -p $PPID > '%(pids)s.pgid'
   echo '{"number":704,"title":"On its own","state":"open","kind":"issue"}' ;;
@@ -1037,6 +1108,8 @@ def test_github(m):
                 if cfgtxt:
                     os.unlink(ENV["DCH_CONFIG"])
         # ---- #522: light never waits for gh; a detached fill warms the cache
+        slow = dict(genv, DCH_XRAY_NOCLOCK="1")
+
         def idle():
             """no fill's lock left, no fake gh and no --ref dch running"""
             ps = subprocess.run(["ps", "-A", "-o", "pid=,command="],
@@ -1067,12 +1140,30 @@ def test_github(m):
               not os.path.exists(os.path.join(ghd, "acme,widgets,700")),
               os.listdir(ghd) if os.path.isdir(ghd) else None)
         t0 = time.time()
-        r, ls, rv, lg = q("acme/widgets#702", full=False)
+        # #953: these rows want the title, so they run with light's 1.2 s wait
+        # at 3 s; #701 and #700 hold the 1.2 s
+        r, ls, rv, lg = q("acme/widgets#702", full=False, env=slow)
         dt = time.time() - t0
         check("#522 light: gh answering in 0.3 s: the first --ref shows the "
-              "title, in < 1 s", len(rv) == 1 and
-              rv[0]["title"] == "Quick enough" and (NO_BUDGET or dt < 1),
+              "title, before the wait ends", len(rv) == 1 and
+              rv[0]["title"] == "Quick enough" and (NO_BUDGET or dt < 3),
               (dt, rv))
+        # gh answers 0.2 s after light's own wait: seen only by the longer one
+        r, ls, rv, lg = q("acme/widgets#705", full=False)
+        check("light #953: gh answering in 1.4 s: no resolved line",
+              r.returncode == 0 and not rv, r.stdout)
+        wait_for(idle, 10)
+        r, ls, rv, lg = q("acme/widgets#705", full=False, env=slow)
+        check("light #953: DCH_XRAY_NOCLOCK: the same gh's title shows, by "
+              "a fill", len(rv) == 1 and rv[0]["title"] == "Past the wait",
+              r.stdout)
+        shutil.rmtree(cache, ignore_errors=True)
+        open(cache, "w").close()
+        r, ls, rv, lg = q("acme/widgets#705", full=False, keep=True, env=slow)
+        os.unlink(cache)
+        check("light #953: DCH_XRAY_NOCLOCK: and asked directly (no cache "
+              "dir)", len(rv) == 1 and rv[0]["title"] == "Past the wait",
+              r.stdout)
         t0 = time.time()
         r, ls, rv, lg = q("acme/widgets#701", full=False)
         dt = time.time() - t0
@@ -1107,11 +1198,12 @@ def test_github(m):
                 else:
                     open(ghd, "w").close()
             t0 = time.time()
-            r, ls, rv, lg = q("acme/widgets#702", full=False, keep=True)
+            r, ls, rv, lg = q("acme/widgets#702", full=False, keep=True,
+                              env=slow)
             dt = time.time() - t0
-            check("#530 light: %s: gh asked directly, the title in < 1 s, "
+            check("#530 light: %s: gh asked directly, the title within 3 s, "
                   "nothing written" % label, len(rv) == 1 and
-                  rv[0]["title"] == "Quick enough" and dt < 1 and lg and
+                  rv[0]["title"] == "Quick enough" and dt < 3 and lg and
                   not os.listdir(tgt), (dt, rv, lg))
             if os.path.isfile(cache):
                 os.unlink(cache)
@@ -1121,7 +1213,8 @@ def test_github(m):
             lock = os.path.join(ghd, "acme,widgets,702.lock")
             open(lock, "w").close()
             os.utime(lock, (time.time() + off,) * 2)
-            r, ls, rv, lg = q("acme/widgets#702", full=False, keep=True)
+            r, ls, rv, lg = q("acme/widgets#702", full=False, keep=True,
+                              env=slow)
             check("#646 light: a leftover unlocked fill lock %s is taken: "
                   "filled, the title" % label, len(rv) == 1 and
                   rv[0]["title"] == "Quick enough" and lg and
@@ -1354,8 +1447,8 @@ def test_hostile():
         r1, ls1, rv1 = ref(n, short(signed, 12))
         r2, ls2, rv2 = ref(n, short(lazy, 12))
         r3, ls3, rv3 = ref(n, "src/w.c:1")
-        r4, ls4, rv4 = ref(n, short(signed, 12), full=False)
-        r5, ls5, rv5 = ref(n, short(parent, 12), full=False)
+        r4, ls4, rv4 = ref(n, short(signed, 12), full=False, noclock=True)
+        r5, ls5, rv5 = ref(n, short(parent, 12), full=False, noclock=True)
         check("hostile #502: light resolves the signed commit (not on HEAD) "
               "and HEAD's parent (on HEAD) under the same guards",
               len(rv4) == 1 and rv4[0]["subtitle"].endswith(" not on HEAD")
