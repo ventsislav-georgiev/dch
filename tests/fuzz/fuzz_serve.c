@@ -509,6 +509,7 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 						abort();
 					why = "input";
 					ctl_in_end(&k);
+					continue;
 				}
 				if (in_held(&k) + k.in_need != (ctl > 0 && !why
 				    ? most : in_held(&k) + was))

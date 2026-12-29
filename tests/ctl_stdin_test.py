@@ -270,22 +270,27 @@ def main():
         check("a verb that takes nothing while bytes wait: timeout at the "
               "idle limit", r[0] == {"exit": 2, "why": "timeout"} and
               1.2 < time.time() - t < 5.5, (r, time.time() - t))
-        t = time.time()
-        ask(s, "drip", size=MAX)
-        s.settimeout(0.5)
-        got = b""
-        while not got and time.time() - t < 20:
-            send(s, 0x38, b"d")
-            try:
-                got = s.recv(5)
-            except socket.timeout:
-                pass
-        s.settimeout(10)
-        got += L["recv_exact"](s, 5 + struct.unpack(">I", got[1:])[0] - 5)
-        check("a byte now and then: timeout at the overall limit",
-              got[0] == 0x33 and json.loads(got[5:]) == {
-                  "exit": 2, "why": "timeout"} and time.time() - t > 5,
-              (got, time.time() - t))
+        for what, n, head, lo, hi in (
+                ("a byte now and then: timeout at the overall limit",
+                 "drip", b"", 5, 60),
+                ("...to a verb that takes nothing: at the idle limit",
+                 "idle", big[:200000], 1.2, 5.5)):
+            t = time.time()
+            ask(s, n, size=MAX)
+            tx(s, head)
+            s.settimeout(0.5)
+            got = b""
+            while not got and time.time() - t < 20:
+                send(s, 0x38, b"d")
+                try:
+                    got = s.recv(5)
+                except socket.timeout:
+                    pass
+            s.settimeout(10)
+            got += L["recv_exact"](s, struct.unpack(">I", got[1:])[0])
+            check(what, got[0] == 0x33 and json.loads(got[5:]) == {
+                "exit": 2, "why": "timeout"} and lo < time.time() - t < hi,
+                (got, time.time() - t))
         s.close()
         stop(p)
 
