@@ -3094,7 +3094,7 @@ open_listed(const struct rhost *h, const char *name, const char *sh,
 		memset(&p->in, 0, sizeof p->in);
 		*rs = p->rs;
 	}
-	free(rows.v);
+	rl_free(&rows);
 	probes_free(p, 1);
 	return fd;
 }

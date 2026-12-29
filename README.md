@@ -4970,7 +4970,9 @@ with no sessions too:
 prints, as one line, and then the whole array again, one complete line and
 flushed, each time anything in it changes: a session started, ended or
 renamed, a `state`, a `stale` mark, a local row's `activity_epoch` (so a
-local session that is printing makes one array per 2 s tick). An unchanged
+local session that is printing makes one array per 2 s tick), a remote row's
+`activity` (whole minutes from Prosper: a busy session there makes an array a
+minute). An unchanged
 list prints nothing, and arrays come at most one per 200 ms: changes faster
 than that are folded into the next one. It
 runs until SIGINT, SIGTERM or the reader closes the pipe, then exits 0
