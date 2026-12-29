@@ -10,7 +10,8 @@
 ** the history cache, and a history probe's hello and ctl frames; #158's
 ** --requests: a stdin line (rq_parse, then rq_check's request forms), a
 ** host's output and a hello wrapped as NDJSON; #103's --ls-json --follow:
-** the server frames of case 5 again as a host's 0x2e stream (fh_frames). Every peer
+** the server frames of case 5 again as a host's 0x2e stream (fh_frames).
+** #954: a host's groups, its answer's, the stream's and the cache's. Every peer
 ** string, once escaped, must hold no
 ** control byte: C0, DEL, C1 or a bidi control. Linked with the rest of dch
 ** minus remote.o, and dch.c built with -Dmain=dch_main. */
@@ -108,6 +109,98 @@ hrec_ok(const struct dch_rrec *r, int cached)
 		abort();
 }
 
+/* A host's groups (#954), groups_text's: nothing raw a terminal acts on, and
+** the keys of an object that parses, RM_GROUPS at most, each with an id and a
+** name. */
+static void
+groups_ok(const char *g)
+{
+	struct json_parser jp;
+	struct sb b = {0};
+	char s[256];
+	long long v;
+	int a, i, k = 0;
+
+	if (!g)
+		return;
+	inert(g);
+	sb_s(&b, "{\"x\":0");
+	sb_s(&b, g);
+	sb_s(&b, "}");
+	if (b.bad || dch_json_parse(&jp, b.p) != 0 ||
+	    (dch_json_field(&jp, 0, "groups_updated") != -1 &&
+	     (jint(&jp, 0, "groups_updated", &v) != 1 || v < 0)))
+		abort();
+	if ((a = dch_json_field(&jp, 0, "groups")) != -1)
+	{
+		if (a < 0 || jp.tok[a].kind != JSON_ARRAY)
+			abort();
+		for (i = a + 1; i < jp.tok[a].next; i = jp.tok[i].next)
+			if (++k > RM_GROUPS ||
+			    jstr(&jp, i, "id", s, sizeof s) != 1 || !s[0] ||
+			    jstr(&jp, i, "name", s, sizeof s) != 1 || !s[0])
+				abort();
+	}
+	dch_json_free(&jp);
+	free(b.p);
+}
+
+/* Host h, found by discovery, is listed (#954) only when it answered or
+** refused now, or the cache has a row or groups of it. No test may dial a
+** tailnet address, so this is checked here. */
+static void
+found_ok(void)
+{
+	static const struct { int st, fresh, row, groups, want; } c[] = {
+		{ PR_FAIL, 0, 0, 0, 0 }, { PR_FAIL, 0, 1, 0, 1 },
+		{ PR_FAIL, 0, 0, 1, 1 }, { PR_OK, 1, 0, 0, 1 },
+		{ PR_NEWER, 0, 0, 0, 1 }, { PR_REFUSED, 0, 0, 0, 1 } };
+	struct ilist il = {0}, old = {0};
+	struct probe *p = calloc(1, sizeof *p);
+	size_t i;
+
+	for (i = 0; p && i < sizeof c / sizeof *c; i++)
+	{
+		struct rlist l = {0};
+		struct dch_rrow *r = c[i].row ? rl_new(&l) : NULL;
+
+		copy_str(p->h.label, sizeof p->h.label, "h");
+		p->h.found = 1;
+		p->st = c[i].st;
+		p->fresh = c[i].fresh;
+		if (r)
+			copy_str(r->host, sizeof r->host, "h");
+		l.n = r != NULL;
+		old.n = 1;
+		copy_str(old.v[0].host, sizeof old.v[0].host, "h");
+		old.v[0].groups = c[i].groups ? strdup(",\"groups\":[]") : NULL;
+		hosts_now(&il, &old, p, 1, &l, NOW);
+		if (il.n != c[i].want || (il.n && il.v[0].stale == c[i].fresh))
+			abort();
+		hosts_free(&il);
+		hosts_free(&old);
+		rl_free(&l);
+	}
+	free(p);
+	/* a follower's: once it answered or refused, or was in the cache */
+	for (i = 0; i < 4; i++)
+	{
+		struct fhost *h = calloc(1, sizeof *h);
+
+		if (!h)
+			break;
+		h->p.h.found = 1;
+		h->ok = i == 1;
+		h->gone = i == 2;
+		h->at = i == 3;
+		il.n = 0;
+		fl_infos(h, 1, &il);	/* il borrows h's: not freed */
+		if (il.n != (i > 0))
+			abort();
+		free(h);
+	}
+}
+
 int
 LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 {
@@ -185,6 +278,35 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 				abort();
 		}
 		rl_free(&l);
+		{
+			/* #954: the cache's groups; the text as a 0x14's */
+			struct ilist il = {0};
+			struct rf_frame f = {0};
+			char *g = NULL;
+
+			hosts_doc(t, NOW, &il);
+			for (i = 0; i < il.n; i++)
+			{
+				label_ok(il.v[i].host, DCH_RHOST_MAX, "-._");
+				if (!il.v[i].groups || il.v[i].at > NOW + 60 ||
+				    il.v[i].at < NOW - RM_TTL_S)
+					abort();
+				groups_ok(il.v[i].groups);
+			}
+			hosts_free(&il);
+			f.type = 0x14;
+			f.data = d + 1;
+			f.len = n - 1;
+			for (i = 0; i < 2; i++)
+			{
+				if (!groups_in(&f, i ? "groups" : NULL, &g) && g)
+					abort();
+				groups_ok(g);
+				free(g);
+				g = NULL;
+			}
+			found_ok();
+		}
 		break;
 	}
 	case 4:		/* attach.c's packets as frames */
@@ -217,12 +339,20 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 	{
 		struct probe *p = calloc(1, sizeof *p);
 		size_t c = n > 1 ? (size_t)d[1] % 64 + 1 : 1, off;
+		int sv[2] = { -1, -1 };
 
 		if (!p)
 			break;
 		p->fd = -1;
 		p->st = PR_WAIT;
 		p->keep = n > 1 && d[1] & 0x80;
+		/* #954: with --with-hosts, on a socket that takes the 0x2f */
+		g_with_hosts = n > 1 && d[1] & 0x40;
+		if (g_with_hosts && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0)
+		{
+			p->fd = sv[0];
+			p->ask = GQ_WANT;
+		}
 		p->rs.from_server = 1;
 		for (off = 2; off < n && p->st == PR_WAIT; off += c)
 			pr_feed(p, d + off, n - off < c ? n - off : c);
@@ -253,6 +383,14 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 		}
 		if (p->in.n > n)
 			abort();	/* what is held came from the input */
+		/* past the 0x2f its rows stand, whatever comes */
+		if ((p->ask == GQ_SENT && p->st != PR_WAIT && p->st != PR_OK) ||
+		    (p->ask == GQ_SAID && p->st != PR_OK) ||
+		    (p->groups && p->ask != GQ_SAID))
+			abort();
+		groups_ok(p->groups);
+		if (sv[1] >= 0)
+			close(sv[1]);
 		probes_free(p, 1);
 		{
 			/* #103: the same bytes as a host's 0x2e stream */
@@ -282,6 +420,10 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 				printable(h->rows.v[i].alias);
 				printable(h->rows.v[i].cwd);
 			}
+			if (h->groups && !g_with_hosts)
+				abort();
+			groups_ok(h->groups);
+			free(h->groups);
 			fh_close(h);
 			rl_free(&h->rows);
 			free(h);

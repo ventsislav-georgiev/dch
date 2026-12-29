@@ -261,14 +261,15 @@ def hosts_checks(check, follow, cenv, fakes, tmp):
 
     w = WFake([{"name": "w1"}], ops=["watch", "groups"],
               groups=wire(1, "a", "b"))
-    e = WFake([], ops=["watch", "groups"], groups=wire(1))
+    # e answers past the box, inside a dial's 2 s
+    e = WFake([], delay=0.8, ops=["watch", "groups"], groups=wire(1))
     n = WFake([{"name": "n1"}])
     fakes.extend((w, e, n))
     hosts = ",".join("%s=127.0.0.1:%d" % (k, f.port)
                      for k, f in (("w", w), ("n", n), ("e", e)))
     E, N = ent("e", False, 1), ent("n", False)
     s = follow("--remote", "--follow", "--with-hosts", "--hosts", hosts,
-               DCH_REMOTE_EVERY_MS="300", DCH_REMOTE_QUIET_MS="1500")
+               DCH_REMOTE_EVERY_MS="60000", DCH_REMOTE_QUIET_MS="1500")
     plain = follow("--remote", "--follow", "--hosts", hosts,
                    XDG_STATE_HOME=st("st-plain"), DCH_REMOTE_EVERY_MS="300")
     o, _ = s.until(has(E, N, ent("w", False, 1, "a", "b"),
@@ -339,6 +340,9 @@ def hosts_checks(check, follow, cenv, fakes, tmp):
             ("no answer: fresh rows, the last groups",
              {"groups": None, "rows": [{"name": "q2"}]},
              ("q", False, 2, "b"), ["q2"]),
+            ("other frames, never the answer: the same",
+             {"groups": [frame(0x55, b"x")] * 40, "rows": [{"name": "q4"}]},
+             ("q", False, 2, "b"), ["q4"]),
             ("a 0x13: the same", {"groups": frame(0x13, {"message": "no"}),
                                   "rows": [{"name": "q3"}]},
              ("q", False, 2, "b"), ["q3"]),
@@ -355,7 +359,9 @@ def hosts_checks(check, follow, cenv, fakes, tmp):
         for k, v in now.items():
             setattr(q, k, v)
         o, dt = s.until(has(ent(*want), names=names), 10)
-        check("#954: polled: %s (%.2f s)" % (what, dt), o is not None,
+        # no 0x14: the rows wait a box for it, not a dial's 2 s
+        check("#954: polled: %s (%.2f s)" % (what, dt), o is not None and
+              (SLOW or isinstance(q.groups, bytes) or dt < 2.0),
               s.lines[-2:])
     asked = q.seen.count((0x2f, b"{}"))
     check("#954: polled: one 0x2f a poll", 6 <= asked <= len(q.conns),

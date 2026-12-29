@@ -145,7 +145,10 @@ class Fake:
         self.attached = threading.Event()
         self.bodies = []  # each 0x01's payload: the name it attaches
         self.seen = []  # each frame: (type, payload)
-        self.groups = None  # the frames that answer a 0x2f; b"": it closes
+        # what answers a 0x2f: bytes (b"": it closes), or a list of them,
+        # one each 0.1 s
+        self.groups = None
+        self.first = b""  # what comes ahead of a list
         threading.Thread(target=self.loop, daemon=True).start()
 
     def loop(self):
@@ -224,9 +227,12 @@ class Fake:
                         }[self.mode])
                         c.shutdown(socket.SHUT_WR)
                     elif t == 0x03:
-                        c.sendall(frame(0x11, self.rows))
+                        c.sendall(self.first + frame(0x11, self.rows))
                     elif t == 0x2f and self.groups is not None:  # #954
-                        c.sendall(self.groups)
+                        for g in (self.groups if isinstance(
+                                self.groups, list) else [self.groups]):
+                            c.sendall(g)
+                            time.sleep(0.1 if g is not self.groups else 0)
                         if not self.groups:
                             c.shutdown(socket.SHUT_WR)
                     elif t == 0x01:
@@ -2748,15 +2754,19 @@ def hosts_checks(dch, check, cenv, fakes):
         "closes": (b"", {}),
         # other frames first; the list again is not taken twice
         "later": (frame(0x55, b"junk") + frame(0x11, []) + good, one),
+        "early": (good, one),  # and a 0x14 ahead of its list: not the answer
         "norows": (good, one),
         "noop": (good, {}),
     }
     byname, hosts = {}, []
     for n, (ans, _) in reversed(cases.items()):
         f = Fake("list", rows=[] if n == "norows" else [{"name": "r-" + n}],
-                 ops=["ctl"] if n == "noop" else ["ctl", "groups"])
+                 ops=["ctl", "watch"] if n == "noop" else
+                 ["ctl", "watch", "groups"])
         f.groups = ans if isinstance(ans, bytes) else frame(
             0x14, ans.encode() if isinstance(ans, str) else ans)
+        if n == "early":
+            f.first = frame(0x14, said(grp("no")))
         fakes.append(f)
         byname[n] = f
         hosts.append("%s=127.0.0.1:%d" % (n, f.port))
@@ -2764,6 +2774,16 @@ def hosts_checks(dch, check, cenv, fakes):
     plain = ("--ls-json", "--remote", "--hosts")
     flag = ("--ls-json", "--with-hosts", "--remote", "--hosts")
     asked = lambda f: [b for t, b in f.seen if t == 0x2f]  # noqa: E731
+
+    def js(text):
+        """text's value, {} for what is not JSON"""
+        try:
+            return json.loads(text)
+        except ValueError:
+            return {}
+
+    def rows(out):
+        return js(out).get("sessions", [])
 
     def entries(out):
         """{host: its entry}; {} for an output that is not the object"""
@@ -2788,13 +2808,13 @@ def hosts_checks(dch, check, cenv, fakes):
           byname["full"].seen)
     check("#954: sessions is the array without the flag, byte for byte",
           r1.returncode == 0 and p.stdout.startswith("[") and
-          len(json.loads(p.stdout)) == len(cases) - 1 and r1.stdout.startswith(
+          len(js(p.stdout)) == len(cases) - 1 and r1.stdout.startswith(
               '{"sessions":' + p.stdout.rstrip("\n") + ',"hosts":['),
           (r1.stdout[:600], p.stdout[:600]))
     dch(env, *flag, ",".join(hosts))  # the plain run's cache has no groups
     with open(glob.glob(os.path.join(cenv["XDG_STATE_HOME"], "**",
                                      ".remote-cache"), recursive=True)[0]) as c:
-        path, cached = c.name, json.load(c)
+        path, cached = c.name, js(c.read())
     # what makes an older dch skip them: an object without a "name"
     check("#954: the cache: groups in objects of their own, with no name",
           {x["host"] for x in cached if "name" not in x} ==
@@ -2814,7 +2834,7 @@ def hosts_checks(dch, check, cenv, fakes):
         check("#954: %s: every host, by label" % how,
               list(got) == sorted(cases), list(got))
         check("#954: %s: every row is there, stale %s" % (how, stale),
-              {x["host"]: x["stale"] for x in json.loads(out)["sessions"]} ==
+              {x["host"]: x["stale"] for x in rows(out)} ==
               {n: stale for n in cases if n != "norows"}, out[:600])
         check("#954: %s: no raw control or bidi byte in the output" % how,
               not re.search("[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u202e\u2066]",
@@ -2840,13 +2860,15 @@ def hosts_checks(dch, check, cenv, fakes):
         check("#954: %s" % what,
               first.get("t") == dict(one, host="t", stale=False) and
               got.get("t") == dict(want, host="t", stale=stale) and
-              [x["stale"] for x in json.loads(r.stdout)["sessions"]] ==
+              [x["stale"] for x in rows(r.stdout)] ==
               ([stale] if listed else []), (first, r.stdout, r.stderr))
         with open(path) as c:
-            return [x for x in json.load(c) if "name" not in x]
+            return [x for x in js(c.read()) if "name" not in x]
 
     two("a host that refuses the 0x2f later: fresh, its cached groups", one,
         groups=frame(0x13, REFUSAL))
+    two("a host whose answer is unreadable: its cached groups", one,
+        groups=frame(0x14, []))
     two("a host that says no groups now: the cached ones are gone", {},
         groups=frame(0x14, {}))
     two("a host that lists groups no more: the cached ones are gone", {},
@@ -2861,6 +2883,14 @@ def hosts_checks(dch, check, cenv, fakes):
     check("#954: and none in the cache", left == [], left)
     two("a newer protocol: listed, no rows, no groups", {}, stale=True,
         listed=False, proto="2.0")
+    f = Fake("list", ops=["groups"])  # its groups are all the cache holds
+    f.groups = good
+    fakes.append(f)
+    dch(env, *flag, "o=127.0.0.1:%d" % f.port)
+    f.close()
+    r = dch(env, *flag, "o=127.0.0.1:%d" % f.port)
+    check("#954: one host, no sessions, down: stale, its cached groups",
+          entries(r.stdout) == {"o": dict(one, host="o", stale=True)}, r)
 
     # a host that never answers its 0x2f: the box, no more
     f = Fake("list", rows=[{"name": "m1"}], ops=["groups"])  # groups None
@@ -2878,7 +2908,7 @@ def hosts_checks(dch, check, cenv, fakes):
     check("#954: a host that never answers its 0x2f: fresh rows, no groups, "
           "within the box (%.2f s of %.1f)" % (took, box),
           entries(r.stdout) == {"m": {"host": "m", "stale": False}} and
-          [x["stale"] for x in json.loads(r.stdout)["sessions"]] == [False]
+          [x["stale"] for x in rows(r.stdout)] == [False]
           and len(asked(f)) >= 1 and box - 0.1 < took < box + BUDGET,
           (took, r.stdout))
 
@@ -2910,6 +2940,9 @@ def hosts_checks(dch, check, cenv, fakes):
         "g17": ([obj("g17", groups=n17)], {"groups": n17[:16]}),
         "twice": ([obj("twice", **gs), obj("twice", groups=[])], gs),
         "missing": ([], {}),
+        # more than the hosts there can be: the rest are not read
+        "rest": ([obj("x%d" % i, **gs) for i in range(70)] +
+                 [obj("rest", **gs)], {}),
     }
     args = flag + (",".join("%s=127.0.0.1:%d" % (n, dead) for n in altered),)
     doc = json.dumps([x for v, _ in altered.values() for x in v],
@@ -2922,20 +2955,39 @@ def hosts_checks(dch, check, cenv, fakes):
         check("#954: an altered cache, host %s" % n,
               got.get(n) == dict(want, host=n, stale=True), got.get(n))
     check("#954: an altered cache: only its one row, no raw control byte",
-          [x["name"] for x in json.loads(r.stdout)["sessions"]] == ["n1"] and
+          [x["name"] for x in rows(r.stdout)] == ["n1"] and
           not re.search("[\x00-\x09\x0b-\x1f\x7f-\x9f\u202e]", r.stdout),
           r.stdout[:600])
     with open(path) as c:
-        at = {x["host"]: x["at"] for x in json.load(c) if "name" not in x}
+        at = {x["host"]: x["at"] for x in js(c.read()) if "name" not in x}
     check("#954: a stale host's groups do not get younger in the cache",
           at.get("recent") == now - 90, at)
-    for bad in ("{}", doc[:-1], ""):
+    for bad in ('{"x":%s}' % json.dumps(obj("ok", **gs)), doc[:-1], ""):
         with open(path, "w") as c:
             c.write(bad)
         r = dch(env, *args)
         check("#954: a cache that is no array (%r): every host, no groups"
               % bad[-9:], entries(r.stdout) ==
               {n: {"host": n, "stale": True} for n in altered}, r.stdout[:600])
+
+    # a cache nearly full of rows, then 9 hosts' groups: it still loads
+    big = [Fake("list", ops=["groups"], rows=[
+        {"name": "b%02d" % i, "meta": {"k": "x" * 32000}} for i in range(27)])
+           for _ in range(9)]
+    for f in big:
+        f.groups = frame(0x14, said(*[grp("\x01" * 255, pattern="\x01" * 1024,
+                                          color=str(i)) for i in range(16)]))
+    fakes.extend(big)
+    args = flag + (",".join("b%d=127.0.0.1:%d" % (i, f.port)
+                            for i, f in enumerate(big)),)
+    r1 = dch(env, *args)
+    for f in big:
+        f.close()
+    r = dch(env, *args)
+    n = [len(rows(x.stdout)) for x in (r1, r)]
+    check("#954: more groups than the cache may hold: the rows and the groups "
+          "that fit are still cached", n == [243, 243] and
+          0 < r.stdout.count('"groups"') < 9, (n, r.stdout.count('"groups"')))
 
     r = dch(cenv, "--ls-json", "--remote", "--with-hosts")
     check("#954: no host at all: both arrays empty",
