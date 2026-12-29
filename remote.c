@@ -3671,6 +3671,8 @@ ctl_older(const char *msg, char *buf, size_t cap)
 	return buf;
 }
 
+#define LSJ_SINCE "1.227.0+"	/* a bare --ls-json over ctl (#778) */
+
 static volatile sig_atomic_t g_ctl_sig;	/* SIGINT or SIGTERM: cancel */
 
 static void
@@ -3841,6 +3843,14 @@ ctl_run(int fd, const char *sh, const char *verb, struct sb *rq,
 	if (msg[0])
 	{
 		/* a 0x13: the host refused this request, nothing ran */
+		if (code == 1 && !strcmp(verb, "--ls-json") &&
+		    !strcmp(msg, "a ctl request takes a verb and a session name"))
+		{
+			/* a dch serve before LSJ_SINCE: ctl, but no bare verb */
+			fprintf(stderr, "dch: %s: does not support --ls-json "
+			        "(needs dch serve " LSJ_SINCE ")\n", sh);
+			return DCH_EXIT_UNSUPPORTED;
+		}
 		if (code == 1)
 			fprintf(stderr, "dch: %s: %s\n", sh,
 			        ctl_older(msg, old, sizeof old));
@@ -3855,6 +3865,29 @@ ctl_run(int fd, const char *sh, const char *verb, struct sb *rq,
 		fprintf(stderr, "%sdch: %s: %s on the host ended by signal "
 		        "%d\n", g_ctl_errmid ? "\n" : "", sh, verb, xit - 128);
 	return xit;
+}
+
+int
+dch_ls_json_host_usage(void)
+{
+	fputs("dch: bad usage: dch [--hosts <l>] --host <h> --ls-json, nothing "
+	      "else\n", stderr);
+	return 2;
+}
+
+int
+dch_ls_json_host_bad(int argc, char **argv)
+{
+	int k, host = 0, ls = 0, other = 0;
+
+	for (k = 1; k < argc; k++)
+		if (!strcmp(argv[k], "--host") || !strcmp(argv[k], "--hosts"))
+			host |= !argv[k++][6];
+		else if (ls)
+			other = 1;
+		else if (!(ls = !strcmp(argv[k], "--ls-json")))
+			return 0;
+	return host && other && dch_ls_json_host_usage();
 }
 
 int
@@ -3955,6 +3988,7 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 		/* the request is not sent (spec #832 4.2: tokens, never proto) */
 		fprintf(stderr, "dch: %s: does not support %s (needs dch serve "
 		        "%s)\n", sh, argv[0], xray ? "1.55.0+"
+		        : !strcmp(argv[0], "--ls-json") ? LSJ_SINCE
 		        : hello_op(p->hello_js, "ctl") ? "--allow-create" : "1.41+");
 		rc = DCH_EXIT_UNSUPPORTED;
 	}

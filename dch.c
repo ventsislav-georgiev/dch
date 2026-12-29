@@ -3492,7 +3492,10 @@ usage(void)
 	    "                   --follow --status -k -m -d --spawn --history\n"
 	    "                   --revive --pin --unpin --forget --stop --say;\n"
 	    "                   --host <h> also works (--history needs it);\n"
+	    "                   --xray takes both forms too;\n"
 	    "                   exits 6 if the host lacks it, 7 if unreachable\n"
+	    "  dch --host <h> --ls-json  what --ls-json prints on host h (its\n"
+	    "                   dch serve 1.227.0+)\n"
 	    "  dch --cwd <dir> --spawn ...  the spawned session's start dir\n"
 	    "  dch --spawn host:name --group <g> ...  in the host's group g\n"
 	    "                   (its dch serve 1.202.0+ --allow-create)\n"
@@ -18372,7 +18375,7 @@ pk_do(struct pk *p, int fd, int c, char *out, size_t outsz)
 
 /* ---- the X-ray view's host (#175; xview.c) ------------------------- */
 
-static int xray_main(int argc, char **argv);
+static int xray_main(const char *host, int argc, char **argv);
 static int name_routes_remote(const char *n);
 /* An X-ray view of a picker row or an attach: 1 remote, -1 local, as the
 ** row is, not as its name routes (a local name may be host:name; QA 1.57.0
@@ -18442,7 +18445,7 @@ xv_spawn(int fd, int ac, char **av, int *out, int *err)
 		xr_pf_main = xr_pf_us();	/* #894: the query's own, not the view's */
 		xr_rd_bytes = 0;
 		rc = !strcmp(av[0], "--read") ? dch_remote_ctl(NULL, ac, av, NULL)
-		     : xray_main(ac, av);
+		     : xray_main(NULL, ac, av);
 		fflush(stdout);
 		_exit(rc);
 	}
@@ -27417,7 +27420,7 @@ attach_xray_view(void)
 #define XQ_TTL_MS 10000LL	/* XR_QS_FRESH_S's 10 s */
 #define XQ_LINE_MAX (64 << 10)
 
-static int xray_main(int argc, char **argv);
+static int xray_main(const char *host, int argc, char **argv);
 
 struct xq_buf
 {
@@ -27810,7 +27813,7 @@ xq_spawn(struct xq_buf *o, long long req, char **av, int ac, int kind,
 		signal(SIGPIPE, SIG_DFL);
 		xr_pf_main = xr_pf_us();	/* exec_ms: the fork's */
 		xr_rd_bytes = 0;
-		k = xray_main(ac, av);
+		k = xray_main(NULL, ac, av);
 		(void)fflush(NULL);
 		_exit(k);
 	}
@@ -28201,9 +28204,10 @@ xr_requests_local(void)
 ** host:name with --json (#157, spec 4.1) runs on the host over ctl once
 ** 3.1's rules pass here, whatever this dch runs locally: the host answers.
 ** --requests (#158, spec 4.3) holds a warm connection for requests read off
-** stdin. */
+** stdin. host: `dch --host <h> --xray ...` (#959): the session is that
+** host's and nothing here is read; else NULL. */
 static int
-xray_main(int argc, char **argv)
+xray_main(const char *host, int argc, char **argv)
 {
 	const char *n = NULL, *ref = NULL, *scope = NULL, *budget = NULL, *e;
 	const char *chapter = NULL, *search = NULL, *since = NULL, *qid = NULL;
@@ -28480,6 +28484,12 @@ xray_main(int argc, char **argv)
 	/* #852: no session, this host's sessions, each ask naming its own */
 	if (requests && !n)
 	{
+		if (host)
+		{
+			fputs("dch: bad usage: --host <h> --xray --requests takes a "
+			      "session name and --json\n", stderr);
+			return 2;
+		}
 		if (!json || argc != 2 || xr_pf.on)
 		{
 			fputs("dch: bad usage: --requests takes host:name and --json, "
@@ -28492,6 +28502,33 @@ xray_main(int argc, char **argv)
 	{
 		fputs("dch: bad session\n", stderr);
 		return 2;
+	}
+	if (host)
+	{
+		size_t hz = strlen(host) + strlen(n) + 2;
+		char *hn;
+
+		if (strchr(n, ':'))
+		{
+			fputs("dch: bad session: with --host a session name takes no "
+			      "':'\n", stderr);
+			return 2;
+		}
+		/* no label is one: every form ends in the ctl's "is not a known
+		** host" (as host:name it would be cut, or read as a local name) */
+		if (strlen(host) >= DCH_RHOST_MAX || !name_ok(host))
+		{
+			char *av[] = { "--xray", argv[ni], "--json", NULL };
+
+			return dch_remote_ctl(host, 3, av, NULL);
+		}
+		if (!(hn = malloc(hz)))
+			return 3;
+		snprintf(hn, hz, "%s:%s", host, n);
+		n = argv[ni] = hn;	/* argv's, so never freed */
+		/* each name_routes_remote below, and the view's children: the
+		** host's, whatever is named host:name here */
+		xv_route = 1;
 	}
 	if (requests)
 	{
@@ -28674,6 +28711,7 @@ xray_main(int argc, char **argv)
 		if (rc != 0 || !xv_go[0])
 			return rc;
 		attach_route = route;
+		remote_host = NULL;	/* xv_go is host:name (#959) */
 		snprintf(session_name, sizeof session_name, "%s", xv_go);
 		attach_only = remote_ok = attach_drop_o = 1;	/* #331 */
 		return attach_with_switch(dch_exe, 1, 1, NULL, 0, 0);
@@ -31066,7 +31104,7 @@ main_run(int argc, char **argv)
 		return serve_main(argc - 2, argv + 2);
 	/* X-ray (#120): its own flag rules (spec 3.1), so first or never. */
 	if (argc >= 2 && strcmp(argv[1], "--xray") == 0)
-		return xray_main(argc - 2, argv + 2);
+		return xray_main(NULL, argc - 2, argv + 2);
 	if (argc >= 2 && strcmp(argv[1], "--stop-shell") == 0)
 		return stop_shell_main(argc - 2, argv + 2);
 	if (argc >= 2 && strcmp(argv[1], "--path-use") == 0)
@@ -31090,7 +31128,10 @@ main_run(int argc, char **argv)
 		return 1;
 	memcpy(oargv, argv, (size_t)argc * sizeof *oargv);
 
-	int i = 1;
+	if (dch_ls_json_host_bad(argc, argv))
+		return 2;
+
+	int i = 1, k;
 	while (i < argc)
 	{
 		const char *a = argv[i];
@@ -31909,7 +31950,19 @@ main_run(int argc, char **argv)
 		}
 		else if (strcmp(a, "--xray") == 0)
 		{
-			/* xray_main takes it as argv[1] only (spec 3.1) */
+			/* argv[1] only (spec 3.1, above), or right after --host
+			** and --hosts (#959) */
+			for (k = 1; k < i && cskip[k]; k++)
+				;
+			if (remote_host && !opt_cwd && k == i)
+				return xray_main(remote_host, argc - i - 1,
+				                 argv + i + 1);
+			if (remote_host)
+			{
+				fputs("dch: bad usage: only --host and --hosts go "
+				      "before --xray\n", stderr);
+				return 2;
+			}
 			fputs("dch: bad usage: --xray comes first: dch --xray <n> "
 			      "--json\n", stderr);
 			return 2;
@@ -31927,6 +31980,18 @@ main_run(int argc, char **argv)
 	int inner_argc = argc - i;
 	char **inner_argv = argv + i;
 
+	/* the host's own --ls-json (#959), never a local list */
+	if (remote_host && action == A_LISTJSON2)
+	{
+		char *av[] = { "--ls-json", NULL };
+		int n = 0;
+
+		for (k = 1; k < argc; k++)
+			n += !cskip[k];
+		return n == 1 && !opt_cwd
+		       ? dch_remote_ctl(remote_host, 1, av, NULL)
+		       : dch_ls_json_host_usage();
+	}
 	if (opt_group && action != A_SPAWN && action != A_GROUPSET &&
 	    action != A_GROUPRENAME && action != A_ATTACH)
 	{
@@ -32014,8 +32079,8 @@ main_run(int argc, char **argv)
 	}
 	if (remote_host && !attach_only)
 	{
-		fprintf(stderr, "dch: --host only works with -a <name> and the "
-		        "control verbs\n");
+		fprintf(stderr, "dch: --host only works with -a <name>, --xray, "
+		        "--ls-json and the control verbs\n");
 		return 1;
 	}
 	if (opt_cwd)
