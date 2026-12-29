@@ -3166,12 +3166,15 @@ def hosts_checks(dch, check, cenv, fakes):
         return js(out).get("sessions", [])
 
     def entries(out):
-        """{host: its entry}; {} for an output that is not the object"""
+        """{host: its entry}; {} for an output that is not the object; the
+        fakes' one address checked and taken off, an entry without it left out
+        (#966)"""
         try:
             o = json.loads(out)
             if list(o) != ["sessions", "hosts"] or out.count("\n") != 1:
                 return {}
-            return {h["host"]: h for h in o["hosts"]}
+            return {h["host"]: h for h in o["hosts"]
+                    if h.pop("addr", 0) == "127.0.0.1"}
         except (ValueError, TypeError):
             return {}
 
@@ -3220,7 +3223,8 @@ def hosts_checks(dch, check, cenv, fakes):
               not re.search("[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u202e\u2066]",
                             out))
     check("#954: an entry's keys and their order",
-          '{"host":"full","stale":false,"groups":[{"id":"a","name":"A",'
+          '{"host":"full","addr":"127.0.0.1","stale":false,"groups":[{"id":'
+          '"a","name":"A",'
           '"pattern":"^a","color":"#ff8800"},{"id":"b","name":"B","pattern":'
           '"^b"},{"id":"c","name":"C","pattern":"^c"}],"groups_updated":'
           '1700000000000}' in r1.stdout, r1.stdout[-600:])
@@ -3385,6 +3389,80 @@ def hosts_checks(dch, check, cenv, fakes):
                                   "[--follow] --with-hosts"), r)
 
 
+def addr_checks(dch, check, cenv, fakes, put):
+    """#966: each hosts entry's "addr" is what dch dials for that label: the
+    host part as written, or the peer's 100.x address. A wrong one is worse
+    than none: Prosper opens a link with a token there."""
+    f, g = (Fake("list", rows=[{"name": n}]) for n in ("f1", "g1"))
+    fakes.extend((f, g))
+    s = socket.socket()  # bound, never listening: refused at once
+    s.bind(("127.0.0.1", 0))
+    down = s.getsockname()[1]
+    state = os.path.join(cenv["XDG_STATE_HOME"], "addr")
+    path = os.path.join(state, os.path.relpath(glob.glob(os.path.join(
+        cenv["XDG_STATE_HOME"], "**", ".remote-cache"), recursive=True)[0],
+        cenv["XDG_STATE_HOME"]))
+    os.makedirs(os.path.dirname(path), mode=0o700)
+    conf = os.path.join(state, "config")
+    env = dict(cenv, XDG_STATE_HOME=state, DCH_CONFIG=conf,
+               DCH_REMOTE_BOX_MS="8000")
+
+    def run(e, *args):
+        """[(host, addr or None, stale)], the fresh rows' names, the output"""
+        r = dch(e, "--ls-json", "--remote", "--with-hosts", *args)
+        try:
+            o = json.loads(r.stdout)
+        except ValueError:
+            return None, None, r
+        return ([(h["host"], h.get("addr"), h["stale"]) for h in o["hosts"]],
+                sorted(x["name"] for x in o["sessions"] if not x["stale"]), r)
+
+    def cache(*labels):
+        with open(path, "w") as c:
+            json.dump([{"at": int(time.time()), "host": h, "name": "old",
+                        "addr": "100.115.92.9"} for h in labels] +
+                      [{"at": int(time.time()), "host": h, "groups": [],
+                        "addr": "100.115.92.9"} for h in labels], c)
+
+    cache("goner", "off")
+    got, names, r = run(env, "--hosts", "ip=127.0.0.1:%d,name=localhost:%d,"
+                        "off=localhost:%d,LOCALHOST:%d,ip=localhost:%d,"
+                        "IP=localhost:%d" % (f.port, g.port, down, f.port,
+                                             g.port, g.port))
+    check("#966: addr is the host as written, no label, no port; a repeated "
+          "label's is the first, the one dialled; a host that is down keeps "
+          "it, one only in the cache is not listed",
+          got == [("LOCALHOST", "LOCALHOST", False),
+                  ("ip", "127.0.0.1", False), ("name", "localhost", False),
+                  ("off", "localhost", True)] and
+          names == ["f1", "f1", "g1"], r)
+    check("#966: addr is right after host", r.stdout.count(
+        '{"host":"off","addr":"localhost","stale":true') == 1, r.stdout)
+    with open(path) as c:
+        text = c.read()
+    check("#966: addr is not cached", '"f1"' in text and "addr" not in text,
+          text)
+
+    # discovery, its one peer in a range Tailscale never assigns (PEERS)
+    put("status.json", PEERS)
+    denv = dict(env, DCH_REMOTE_BOX_MS="3000" if BUDGET > 2 else "1000")
+    del denv["DCH_NO_REMOTE"]
+    cache("mybox", "goner", "sleepy")
+    got, names, r = run(denv)
+    check("#966: a discovered peer: its 100.x address; an offline or "
+          "unknown host of the cache is not listed",
+          got == [("mybox", "100.115.92.1", True)], r)
+    with open(conf, "w") as c:
+        c.write("remote_hosts = mybox=localhost:%d\n" % f.port)
+    cache("mybox")
+    got, names, r = run(denv)
+    check("#966: a label configured and discovered: the configured address, "
+          "the one dialled", got == [("mybox", "localhost", False)] and
+          names == ["f1"], r)
+    put("status.json", OWNER)
+    s.close()
+
+
 def main(part="a"):
     # POSIX only, so windows_client_test.py can import Fake and frame
     import fcntl, pty, termios
@@ -3501,6 +3579,7 @@ def main(part="a"):
             row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp)
             hosts_checks(dch, check, cenv, fakes)
             manage_checks(dch, check, senv, cenv, serve_at, fakes, tmp)
+            addr_checks(dch, check, cenv, fakes, put)  # #966
         else:
             # the server and its session
             log = os.path.join(tmp, "serve.log")
