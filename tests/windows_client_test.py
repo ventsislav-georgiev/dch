@@ -32,8 +32,8 @@ import json, os, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from remote_client_test import (Fake, OWNER, PEERS, REFUSED_EXIT,  # noqa
-                                WHOIS)
+from remote_client_test import (Fake, LIST, OWNER, PEERS,  # noqa: E402
+                                REFUSED_EXIT, WHOIS)
 
 WIN = os.name == "nt"
 ROOT = os.path.join(HERE, "..")
@@ -396,6 +396,38 @@ def main():
         check("-a to a refusing host: its reason, exit 4 (#102)",
               r.returncode == REFUSED_EXIT
               and "dch: rf refused: this host serves only" in r.err, r.err)
+
+        # --- --host with --xray and --ls-json (#959) ------------------
+        cl = Fake("ctllist", ops=["ctl", "xray"])
+        fakes.append(cl)
+        CH = ["--hosts", "c=127.0.0.1:%d" % cl.port, "--host", "c"]
+        S = ["--search", "-x", "--json"]
+        for args, want in (
+                (["--ls-json"], ["--ls-json"]),
+                (["--xray", *S[:2], "s1", "--json"], ["--xray", "s1", *S]),
+                (["--xray", "s1", "--follow", "--json"],
+                 ["--xray", "s1", "--follow", "--json"])):
+            n0 = len(cl.bodies)
+            r = dch(*CH, *args)
+            check("--host c %s: that request, the host's bytes and exit"
+                  % " ".join(args), r.returncode == 3 and r.out == LIST
+                  and [json.loads(x) for x in cl.bodies[n0:]] ==
+                  [{"argv": want}], (r, cl.bodies[n0:]))
+        n0 = len(cl.bodies)
+        for args, err in (
+                (["--ls-json", "--remote"], "--host <h> --ls-json, nothing"),
+                (["--ls-json", "--bogus"], "--host <h> --ls-json, nothing"),
+                (["--xray", "a:b", "--json"], "takes no ':'"),
+                (["--xray", "--requests", "--json"], "--requests"),
+                (["--xray", "--json"], "bad session")) + ((
+                    (["--xray", "s1", "--requests", "--json"],
+                     "--requests is not on Windows yet"),
+                    (["--xray", "s1", "--answer", "q", "-", "--json"],
+                     "--answer is not on Windows yet")) if WIN else ()):
+            r = dch(*CH, *args)
+            check("--host c %s: refused, exit 2, nothing sent"
+                  % " ".join(args), r.returncode == 2 and r.out == ""
+                  and err in r.err and len(cl.bodies) == n0, r)
 
         # --- attach: the checks before the console --------------------
         r = dch("--hosts", qh, "-a", "nope:x")

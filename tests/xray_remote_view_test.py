@@ -845,6 +845,16 @@ def test_same_name():
                 same_attach(what, v, b"o", remote)
             finally:
                 v.close()
+        # #959: --host names the host's whatever is here: the live local
+        # srv:xv-sh, then the History record its end leaves
+        for what in ("a live session", "a History record"):
+            v = Pty([DCH, "--host", "srv", "--xray", "xv-sh"], env=lenv)
+            try:
+                same_attach("o in dch --host srv --xray xv-sh's view, %s "
+                            "here" % what, v, b"o", True)
+            finally:
+                v.close()
+            dch(dict(lenv, DCH_NO_REMOTE="1"), "-k", "srv:xv-sh")
     finally:
         dch(dict(lenv, DCH_NO_REMOTE="1"), "-k", "srv:xv-sh")
 

@@ -71,6 +71,12 @@ int dch_remote_attach(const char *host, const char *name);
 ** dch serve's ctl op, its output onto ours: the remote dch's exit status
 ** (0-3), else 1 (bad request, refused, unknown host), 4, 6 or 7. */
 int dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd);
+/* dch --host <h> --ls-json (#959) takes nothing else: its usage error said,
+** 2. _bad: main's whole argv has --ls-json first, a --host on either side of
+** it and an argument that is neither (--remote, --follow, an unknown flag):
+** the same said, 1; asked before main's parser acts on that argument. */
+int dch_ls_json_host_usage(void);
+int dch_ls_json_host_bad(int argc, char **argv);
 /* dch --xray host:name --requests --json (#158, spec #832 4.3): one warm
 ** ctl connection to host, X-ray requests on name read off stdin as NDJSON,
 ** each answer wrapped on stdout. 0 at stdin EOF; else no connection: 1, 4,
