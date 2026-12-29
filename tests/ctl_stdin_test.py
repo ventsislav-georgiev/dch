@@ -242,6 +242,19 @@ def main():
         check("a verb that reads nothing, a cancel: ended at once",
               r[0] == {"exit": 2, "why": "cancel"} and
               time.time() - t < 10, r)
+        # the 0x34 right behind the 0x30: the verb's fork may not have exec'd
+        slow, one = [], json.dumps({"argv": argv("idle"),
+                                    "stdin": 2}).encode()
+        for k in range(10):
+            t = time.time()
+            s.sendall(struct.pack(">BI", 0x30, len(one)) + one +
+                      struct.pack(">BI", 0x34, 0))
+            r = end(s, 5)
+            if r[0] != {"exit": 2, "why": "cancel"}:
+                slow.append((k, r, time.time() - t))
+                break
+        check("a cancel right behind the request: ended at once, each of ten",
+              not slow, slow)
         ask(s, None, a=["--follow", "idle"])
         send(s, 0x38, b"x")
         r = end(s)

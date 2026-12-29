@@ -286,7 +286,8 @@ MANAGE_BAD = [
     ["--restart", "@", "--include-agents", "--json"] + x for x in (
         ["-f"], ["--all"], ["--model", "opus"], ["--effort", "high"],
         ["--codex-config", "a=b"], ["--codex-drop-provider"],
-        ["--no-message"], ["--env", "K=V"], ["--auto"], ["--", "x"])] + [
+        ["--no-message"], ["--env", "K=V"], ["--auto"], ["--json"],
+        ["--", "x"])] + [
     ["--group-set", "@", "ops"], ["--group-set", "@", "--auto"],
     ["--group-set", "@", "--json"],
     ["--group-set", "@", "ops", "ops2", "--json"],
@@ -296,6 +297,7 @@ MANAGE_BAD = [
     ["--group-set", "@", "", "--json"],
     ["--group-set", "@", "o\tps", "--json"],
     ["--group-set", "@", "ops", "-f", "--json"],
+    ["--group-set", "@", "ops", "--json", "--json"],
     ["--group-set", "@", "--all", "--json"],
     ["--group-set", "--all", "ops", "--json"]] + [
     [v] + x for v in ("--stop-shell", "--view-agent") for x in (
@@ -304,7 +306,7 @@ MANAGE_BAD = [
         ["@", "a 1", "--json"], ["@", "a:1", "--json"],
         ["@", "", "--json"], ["@", "x" * 64, "--json"],
         ["@", "a1", "-f", "--json"], ["@", "a1", "--all", "--json"],
-        ["--all", "a1", "--json"])]
+        ["@", "a1", "--json", "--json"], ["--all", "a1", "--json"])]
 
 
 def manage_claude(run, home, fc, bindir):
