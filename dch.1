@@ -528,7 +528,13 @@ Each output line is one object,
 is the array as without the flag,
 .I hosts
 has each remote host, one with no sessions too, as
-.BR {host,stale,groups,groups_updated} .
+.BR {host,addr,stale,groups,groups_updated} .
+.I addr
+(from 1.307.0) is the address dch dials for it, the host part only: a tailnet
+peer's 100.x address, or the name or address as written in
+.B \-\-hosts
+or
+.BR remote_hosts .
 .I stale
 is true when the host did not answer this time.
 .I groups

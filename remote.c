@@ -884,6 +884,8 @@ static struct sb g_hosts_js;	/* the "hosts" array, once listed */
 struct hinfo
 {
 	char host[DCH_RHOST_MAX];
+	char addr[256];		/* what this run dials for it, as rhost.addr (#966);
+				** never from the cache, so never empty when printed */
 	int stale;		/* it did not answer this time */
 	long long at;		/* when it said its groups, epoch seconds */
 	char *groups;		/* groups_text's; NULL: it did not say */
@@ -1023,6 +1025,7 @@ hosts_add(struct ilist *l, const struct rhost *h, int known, int stale,
 	if (h->found && !known)
 		return;	/* never one with groups */
 	copy_str(i->host, sizeof i->host, h->label);
+	copy_str(i->addr, sizeof i->addr, h->addr);
 	i->stale = stale;
 	i->at = at;
 	i->groups = groups;
@@ -1073,6 +1076,8 @@ hosts_js(struct ilist *l)
 	{
 		sb_s(b, i ? ",{\"host\":" : "{\"host\":");
 		sb_q(b, l->v[i].host);
+		sb_s(b, ",\"addr\":");
+		sb_q(b, l->v[i].addr);
 		sb_s(b, l->v[i].stale ? ",\"stale\":true" : ",\"stale\":false");
 		if (l->v[i].groups)
 			sb_s(b, l->v[i].groups);
