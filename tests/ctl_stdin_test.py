@@ -80,6 +80,9 @@ def main():
         check("%s: the next request on the connection runs" % what,
               "exit" in r[0] and "why" not in r[0] and r[2], r)
 
+    # dch-lite has no screen to wait for: its verb ends by itself at once
+    lite = "lite" in subprocess.run([DCH, "--build"], env=env, text=True,
+                                    capture_output=True).stdout
     try:
         ts()
         quick = dict(benv, DCH_SAY_START_MS="1")
@@ -170,8 +173,9 @@ def main():
             wait(lambda: "ctl done" in text(log))
             check("%s after the first line: the session stays up" % how,
                   t == 0x31 and b'"started"' in pl and n in sessions() and
-                  (how == "close" or r[0] == {"exit": 2, "why": "cancel"}),
-                  (t, pl))
+                  (how == "close" or r[0] == {"exit": 2, "why": "cancel"} or
+                   lite and r[0] == {"exit": 0}),
+                  (t, pl, how == "cancel" and r))
 
         # --- too many, a busy one -----------------------------------------
         n = "sin-over"
@@ -339,7 +343,6 @@ def main():
                 return None, b"", b"hung"
             return pr.returncode, out, err
 
-        lite = "lite" in run("--build").stdout
         big = (b"0123456789abcde " * (MAX // 16))[:MAX - 2] + b"z\n"
         for n, at, data in (("cl-host", ["--host", "q", "--spawn", "cl-host"],
                              b"hello host\r\n"),
