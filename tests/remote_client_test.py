@@ -1748,8 +1748,12 @@ def host_checks(dch, check, senv, cenv, fakes, tmp, slog):
               (r.returncode, r.stdout, r.stderr) == (6, "", old)
               and len(f.bodies) == (mode == "ctlbare"), (r, f.bodies))
 
+    r = dch(denv, "--host", "srv", "--send", "hxs", "--", "--ls-json", "x")
+    check("--host srv --send hxs -- --ls-json x: --send's text, no --ls-json",
+          (r.returncode, r.stderr) == (0, ""), r)
+
     # refused here, nothing sent
-    only = "dch: bad usage: only --host and --hosts go before --xray\n"
+    only ="dch: bad usage: only --host and --hosts go before --xray\n"
     colon = "dch: bad session: with --host a session name takes no ':'\n"
     lsj = ("dch: bad usage: dch [--hosts <l>] --host <h> --ls-json, nothing "
            "else\n")

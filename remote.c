@@ -3843,10 +3843,11 @@ ctl_run(int fd, const char *sh, const char *verb, struct sb *rq,
 	if (msg[0])
 	{
 		/* a 0x13: the host refused this request, nothing ran */
-		if (code == 1 && !strcmp(verb, "--ls-json") &&
-		    !strcmp(msg, "a ctl request takes a verb and a session name"))
+		if (!strcmp(msg, "a ctl request takes a verb and a session name"))
 		{
-			/* a dch serve before LSJ_SINCE: ctl, but no bare verb */
+			/* a dch serve before LSJ_SINCE: ctl, but no bare verb.
+			** ctl_check lets no other verb go bare, so only
+			** --ls-json is answered this */
 			fprintf(stderr, "dch: %s: does not support --ls-json "
 			        "(needs dch serve " LSJ_SINCE ")\n", sh);
 			return DCH_EXIT_UNSUPPORTED;
