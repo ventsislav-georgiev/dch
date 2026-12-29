@@ -892,12 +892,14 @@ def looks():
         respawn_op(env, "nc-lk", b"h")
         os.kill(sh, signal.SIGKILL)
         until(lambda: "child reaped" in tail(tr, off), 5)
-        off = pr.size()
+        # from that line on, not from the file's end: a probe can come first
+        off += len(tail(tr, off).partition("child reaped")[0].encode())
         until(lambda: "agent gone, resumed" in tail(tr, off), 4)
         check("looks: the child is gone and held: its Claude, which outlived "
               "it, no longer pauses the ring",
+              "child reaped" in tail(tr, off) and
               "agent gone, resumed" in tail(tr, off) and
-              "same" not in pr.seen(off), tail(tr, off)[-500:])
+              "same" not in pr.seen(off), (off, tail(tr, off)[-500:]))
     finally:
         pr.fl.close()
         dch(env, "-k", "nc-lk")
