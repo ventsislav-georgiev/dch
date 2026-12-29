@@ -33,7 +33,8 @@
 #define RF_VIEW 0x35
 /* 0x38 (#962, "ctl-stdin" in ops), a client's: bytes for the verb the last
 ** 0x30 runs, at most RF_CTRL_MAX a frame. That 0x30 has "stdin":N, and
-** exactly N bytes follow it; only a 0x34 may come in between. */
+** exactly N bytes follow it; only a 0x34 may come in between. With no verb
+** running, or after its cut, one is dropped (serve.c). */
 #define RF_STDIN 0x38
 #define DASH_MSG "a session name starting with - can't be passed to dch"
 

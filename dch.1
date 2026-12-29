@@ -1202,6 +1202,27 @@ and all three go after
 They are local only. A bad or empty value, or a
 .IR host : name ,
 exits 2 and spawns nothing.
+.TP
+.BI \-\-spawn " name" " ... \-\-say\-stdin \-\-json " " cmd..." " < " text
+Start a session and type a first prompt into its Claude Code or Codex.
+The text is stdin to its end, checked before anything starts: UTF\-8, 1 to
+262144 bytes, no NUL, not blank, no bare / or !. One line end at the end is
+cut off. A bad text exits 1 and starts nothing.
+The first line, at once, is
+.BR {\(dqname\(dq,\(dqresult\(dq:\(dqstarted\(dq} .
+Then dch tries what
+.B \-\-say
+does, every 2 s for up to 90 s, until the agent shows an empty composer. The
+last line and the exit status are those of
+.BR "\-\-say \-\-json" .
+The text is typed once at most, and only into this session, which stays up in
+every case.
+On another host this needs its dch serve 1.308.0+ with
+.BR \-\-allow\-create :
+a request with \(dqstdin\(dq:N has N bytes after it in 0x38 frames
+.RB ( ctl\-stdin
+in ops). A link lost after the text was sent exits 7: the session may run and
+have the prompt, so do not send it again by itself.
 .IP
 A block\(aqs state is only what
 .B \-\-report
@@ -4283,6 +4304,7 @@ a session name that passes the attach name check and does not start with
 \-\-status \fIn\fP
 \-k \fIn\fP;  \-d \fIn\fP;  \-m \fIn\fP \fIalias\fP
 \-\-spawn \fIn\fP [\-\-size \fIC\fPx\fIR\fP] [\-\-] \fIcmd...\fP    (create, and cwd)
+\-\-spawn \fIn\fP ... \-\-say\-stdin \-\-json [\-\-] \fIcmd...\fP    (and "stdin":N, ctl\-stdin)
 \-\-history \-\-json
 \-\-revive \fIn\fP [\-\-as \fInew\fP] [\-\-no\-message] [\-\-codex\-drop\-provider] [\-\-codex\-config \fIK=V\fP]... \-\-json    (create; never \-\-env or \-\-unset)
 \-\-pin|\-\-unpin|\-\-forget \fIn\fP... \-\-json;  \-\-forget \-\-all \-\-json
