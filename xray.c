@@ -13783,6 +13783,8 @@ static const struct { char how; const char *s; } xr_deny[] = {
 	/* QA 1.57.0 LOW-D3: zsh sessions, Copilot's GitHub token, composer */
 	{ 'd', ".zsh_sessions" }, { 'd', ".config/github-copilot" },
 	{ 'd', ".composer/auth.json" },
+	/* #963: containers' mounted tokens, age's private keys */
+	{ 'd', "run/secrets" }, { 'd', "sops/age" },
 	/* single token and password files */
 	{ 'n', ".claude.json" }, { 'n', ".pgpass" }, { 'n', ".my.cnf" },
 	{ 'n', ".vault-token" }, { 'n', ".htpasswd" }, { 'n', ".s3cfg" },

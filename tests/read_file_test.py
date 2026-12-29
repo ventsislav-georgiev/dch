@@ -210,7 +210,8 @@ def main():
                  ".aws/x.txt", "k/a.pem", "k/id_rsa", "k/credentials",
                  "k/.zsh_history", ".git/config", ".claude/settings.json",
                  ".claude/x.txt", ".codex/x.md", ".config/gh/hosts.yml",
-                 ".claude/.env.md", ".claude/.ssh/x.md", "k/.claude.json"]
+                 ".claude/.env.md", ".claude/.ssh/x.md", "k/.claude.json",
+                 "run/secrets/token", ".config/sops/age/keys.txt"]
         for k, x in enumerate(names):
             no("%s, not there" % x, x, "secret_name")
             put(P(x))
@@ -242,6 +243,15 @@ def main():
             o = get("k/credentials/..namedfork/data")
             check("the data fork of a denied file: no text",
                   o.get("ok") is False, o)
+            # other ways this system names a file: the opened one's path or
+            # no real path stops them
+            put(P(".ssh", "alias"))
+            st = os.stat(P(".ssh", "alias"))
+            for x in ("/.nofollow" + os.path.realpath(P(".ssh", "alias")),
+                      "/.vol/%d/%d" % (st.st_dev, st.st_ino)):
+                o = get(x)
+                check("a denied file as %s/...: no text" % x[:x.index("/", 1)],
+                      o.get("ok") is False and "text" not in o, o)
 
         # --- .md in .claude -----------------------------------------------
         for x in ("x.md", "skills/a/SKILL.md", "projects/-p/memory/m.md"):

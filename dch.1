@@ -3519,7 +3519,8 @@ open; files ending in .md in a .claude folder are shown),
 .B no_permission
 or
 .BR no_session .
-It is no guarantee: a secret in a file with an ordinary name is shown.
+It is a guard for well\-known names, no guarantee: a secret in a file with
+another name is shown, also in ~/.config and ~/Library.
 Exits 0 with a text, 1 otherwise and on a usage error.
 .IR host : name
 goes over ctl (dch serve 1.309.0+).
