@@ -4677,7 +4677,8 @@ on its way out never blocks on a full pipe or dies of a SIGPIPE. A `0x34` with n
 (before any `0x30`, after a `0x33`, or once the verb was already cut) is
 ignored. A `0x30` while one runs gets `0x13`
 `{"code":"busy","message":"a ctl is already running on this connection"}`;
-nothing closes and the running one goes on to its `0x33`. A client that
+nothing closes and the running one goes on to its `0x33`; bytes the refused
+one brings (`"stdin":N`, below) are dropped. A client that
 sends a `0x34` and then the FIN still gets the `0x33`.
 
 **Bytes for the verb** (`ctl-stdin` in `ops`, dch serve 1.308.0+). A `0x30`

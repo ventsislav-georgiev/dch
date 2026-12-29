@@ -259,6 +259,24 @@ def main():
                 break
         check("a cancel right behind the request: ended at once, each of ten",
               not slow, slow)
+        # one refused as busy brings its bytes: not the running verb's (#968)
+        for what, first in (("one that takes no bytes",
+                             lambda: ask(s, None, a=["--follow", "idle"])),
+                            ("one that has all its bytes",
+                             lambda: (ask(s, "idle", size=2), tx(s, b"hi")))):
+            first()
+            for k in range(2):
+                ask(s, "whole3", size=5)
+                tx(s, b"abcde")
+                r = end(s)
+                if r[0].get("code") != "busy":
+                    break
+            time.sleep(0.5)
+            send(s, 0x34)
+            r2 = end(s)
+            check("busy with bytes beside %s: it goes on until the cancel"
+                  % what, r[0].get("code") == "busy" and
+                  r2[0] == {"exit": 2, "why": "cancel"}, (r, r2))
         ask(s, None, a=["--follow", "idle"])
         send(s, 0x38, b"x")
         r = end(s)
@@ -347,6 +365,8 @@ def main():
         for n, at, data in (("cl-host", ["--host", "q", "--spawn", "cl-host"],
                              b"hello host\r\n"),
                             ("cl-pre", ["--spawn", "q:cl-pre"], b"hi"),
+                            ("cl-utf", ["--spawn", "q:cl-utf"],
+                             "caf\u00e9, \u0437\u0434\u0440\u0430\u0432\u0435\u0439".encode()),
                             ("cl-max", ["--spawn", "q:cl-max"], big)):
             with open(os.path.join(fc, n + ".ctl"), "w") as f:
                 f.write("{}")

@@ -485,7 +485,7 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 		int r, a, ac, runs = 0, ends = 0, lg = n ? d[0] % 3 : 0;
 		char cwd[PATH_MAX], w[200], **av;
 		struct conn k;		/* the ctl's stdin (#962): never written */
-		size_t most = 0, was;	/* its N */
+		size_t most = 0, was, skip;	/* its N */
 		long long nin;
 
 		memset(&k, 0, sizeof k);
@@ -512,11 +512,13 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 				/* never over N held, none for a verb without
 				** stdin; refused only past N; dropped once cut */
 				was = k.in_need;
+				skip = k.in_skip;
 				k.ctl = ctl;
 				k.ctl_why = why;
 				if (ctl_take(&k, f.data, f.len) < 0)
 				{
-					if (f.len <= was || ctl <= 0 || why)
+					if (f.len <= was || f.len <= skip ||
+					    ctl <= 0 || why)
 						abort();
 					why = "input";
 					ctl_in_end(&k);
@@ -538,6 +540,14 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 				abort();
 			if (a == CA_CANCEL)
 				why = "cancel";
+			else if (a == CA_BUSY && k.in_need)
+			{
+				if (!why)
+					why = "input";
+				ctl_in_end(&k);
+			}
+			else if (a == CA_BUSY)
+				k.in_skip = busy_in(f.data, f.len);
 			else if (a == CA_RUN)
 			{
 				if (ctl_request(f.data, f.len, &av, &ac, cwd, &nin, w,
