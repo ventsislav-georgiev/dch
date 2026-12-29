@@ -327,6 +327,32 @@ def main():
         check("the program ends early: failed/no_session, exit 1",
               rc == 1 and got(o[-1]) == outcome(n, "failed", "no_session") and
               time.time() - t < 30, (rc, o))
+        # another session takes the name: dch is stopped meanwhile, so its
+        # next round meets that one, with a composer ready
+        n = name("swap")
+        pr, _ = start(n, "not yours", "sh")
+        time.sleep(0.5)		# past its first round
+        pr.send_signal(signal.SIGSTOP)
+        run("-k", n)
+        until(lambda: n not in live())
+        run("--spawn", n, "--size", "100x30", "claude")
+        ready = until(lambda: "auto mode on" in run("--read", n).stdout)
+        pr.send_signal(signal.SIGCONT)
+        rc, o, _ = end(pr)
+        check("the session ended and another took its name: failed/"
+              "no_session, no text for that one", ready and rc == 1 and
+              len(o) == 1 and got(o[0]) == outcome(n, "failed", "no_session")
+              and typed(n) == [] and not events(n, "paste") and n in live(),
+              (ready, rc, o, events(n)))
+        # restarted in place meanwhile: the same session, so it goes on
+        n = name("again")
+        pr, _ = start(n, "still yours", "sh", "-c", "sleep 4; exec claude")
+        time.sleep(0.5)
+        r = run("--restart", n)
+        rc, o, _ = end(pr)
+        check("--restart while waiting: goes on, typed once", r.returncode ==
+              0 and rc == 0 and got(o[-1]) == outcome(n, "ok", "") and
+              typed(n) == ["still yours"], (r.stderr, rc, o, typed(n)))
         # every Enter eaten: typed, not sent, and no second round
         n = name("eaten")
         rc, o, _ = first(n, "only once", eat_enters=1000,

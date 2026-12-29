@@ -14958,14 +14958,19 @@ first_read(void)
 /* The new session `name` is up: say so, then --say the text to it, again
 ** every SAY_ROUND_MS while its agent is not there yet, shows no composer or
 ** a prompt of its own. Those three outcomes typed nothing; any other ends
-** it, so the text is never typed twice. The last line is --say's, as is the
-** exit status; the session stays up. */
+** it, so the text is never typed twice. The session is its master's pid
+** (--restart keeps it), as another may take the name. The last line is
+** --say's, as is the exit status; the session stays up. */
 static int
 first_say(char *name, char *text)
 {
 	long long end = wall_ms() + env_ms("DCH_SAY_START_MS", SAY_START_MS);
 	size_t cap = strlen(name) * 6 + 3;
 	char *q = malloc(cap);
+#ifdef HAVE_LIBGHOSTTY_VT
+	char sp[1100];
+	long pid;
+#endif
 	int c;
 
 	ty_arm();
@@ -14976,10 +14981,18 @@ first_say(char *name, char *text)
 	fflush(stdout);
 	free(q);
 #ifdef HAVE_LIBGHOSTTY_VT
+	session_sock_path(name, sp, sizeof sp);
+	pid = sock_peer_pid(sp);
 	for (;;)
 	{
 		long long next;
 
+		/* gone, or another session of this name: not its text */
+		if (pid <= 0 || sock_peer_pid(sp) != pid)
+		{
+			c = SAY_NO_SESSION;
+			break;
+		}
 		say_last = -1;
 		say_quiet = 1;
 		(void)do_say_verb(&name, 1, &text, 1, 1);
@@ -32332,7 +32345,7 @@ main_run(int argc, char **argv)
 	    action != A_GROUPRENAME && action != A_PERFLOG && !opt_sayin)
 	{
 		fprintf(stderr, "dch: --json only works with --restart, --revive, "
-		        "--spawn --say-stdin, --say,--view-agent, --stop, --pin, --unpin, --forget, --group-set, --group-rename, --perf-log\n");
+		        "--spawn --say-stdin, --say, --view-agent, --stop, --pin, --unpin, --forget, --group-set, --group-rename, --perf-log\n");
 		return 1;
 	}
 	/* clean (--forget --all) never removes a pin; a pin has no force */
