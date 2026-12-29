@@ -1871,6 +1871,7 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 	int again = c->ctl_retry;
 	long long nin;
 	char len[32] = "";
+	sigset_t term, old;
 	pid_t pid = -1;
 
 	c->ctl_retry = 0;
@@ -1925,6 +1926,11 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 		** before the fork */
 		if ((sx = ctl_secret(ac, av)) >= 0)
 			argv[sx + 1] = "-";
+		/* a cut may come before the child's exec_prep: its SIGTERM is
+		** kept until then, as our handler there would swallow it */
+		sigemptyset(&term);
+		sigaddset(&term, SIGTERM);
+		sigprocmask(SIG_BLOCK, &term, &old);
 		if (nin > 0)
 			snprintf(len, sizeof len, "%lld", nin);
 		if ((!len[0] || pipe_ce(pi) == 0) &&
@@ -1957,6 +1963,7 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 			execv(argv[0], argv);
 			_exit(127);
 		}
+		sigprocmask(SIG_SETMASK, &old, NULL);
 		if (pid < 0)
 			snprintf(why, sizeof why, "could not run dch: %s",
 			         strerror(errno));

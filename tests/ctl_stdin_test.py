@@ -328,7 +328,7 @@ def main():
                 return None, b"", b"hung"
             return pr.returncode, out, err
 
-        lite = run("--read", "nosuch").returncode == 3
+        lite = "lite" in run("--build").stdout
         big = (b"0123456789abcde " * (MAX // 16))[:MAX - 2] + b"z\n"
         for n, at, data in (("cl-host", ["--host", "q", "--spawn", "cl-host"],
                              b"hello host\r\n"),

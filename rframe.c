@@ -1154,6 +1154,8 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 		return ctl_no(why, cap, "%s needs --include-agents", v->verb);
 	if (v->flags & CTL_JSON && !json)
 		return ctl_no(why, cap, "%s needs --json", v->verb);
+	if (v->flags & CTL_MANAGE && argc > 4)	/* --json twice */
+		return ctl_no(why, cap, "%s has a word too many", v->verb);
 	if (!(v->flags & CTL_JSON) && json != sayin)
 		return ctl_no(why, cap, "%s takes --say-stdin and --json together",
 		              v->verb);
@@ -1167,7 +1169,9 @@ ctl_check(int argc, char *const argv[], long long nin, unsigned char *kind,
           char *why, size_t cap)
 {
 	int fl = ctl_argv(argc, argv, kind, why, cap);
-	long max = fl >= 0 && fl & CTL_STDIN ? ctl_find(argv[0])->in : 0;
+	const struct ctl_verb *v = fl >= 0 && fl & CTL_STDIN ? ctl_find(argv[0])
+	                                                      : NULL;
+	long max = v ? v->in : 0;
 
 	if (fl < 0 || nin == CTL_IN_LATER)
 		return fl;
