@@ -331,10 +331,15 @@ the name stays local.
 .TP
 .BI \-\-host " host"
 With
-.B \-a
+.BR \-a ,
+.B \-\-xray
 or a remote control verb (see
 .BR "REMOTE HOSTS" ):
-the session is on that remote host; its name may hold a colon.
+the session is on that remote host; with
+.B \-a
+its name may hold a colon. Local names are never looked at. With
+.B \-\-ls\-json
+and nothing else: what it prints on that host.
 With remote hosts off
 .RB ( DCH_NO_REMOTE=1 ,
 .BR "remote_hosts = off" )
@@ -2469,9 +2474,16 @@ and exits 6, nothing sent; a refusal by its gate exits 4, an unreachable
 host or a lost connection exits 7, and the host's own refusal exits 1.
 SIGINT, SIGTERM or a
 closed standard output cancel it on the host, as for the control verbs.
-There is no
+.B dch \-\-host
+.I host
+.B \-\-xray
+.I name
+takes every one of these forms too, and never looks at local names; only
 .B \-\-host
-form.
+and
+.B \-\-hosts
+go before
+.BR \-\-xray .
 A Claude Code session's chapters come from its transcript, found by one
 directory listing (a symlinked project directory is not followed; two hits
 answer corpus
@@ -4558,7 +4570,10 @@ none comes at all.
 .B \-\-host
 is the unambiguous form (the one for a host only discovery knows, and the
 only one for
-.BR \-\-history ),
+.B \-\-history
+and
+.BR \-\-ls\-json );
+it never looks at local names,
 and a discovered host must pass the same whois check. Names on two hosts in
 one command are refused. dch runs the verb there and writes its standard
 output and error as they come, byte for byte, and exits with its exit
@@ -4581,7 +4596,10 @@ on
 .IR host : name ,
 one whose hello lacks
 .BR xray :
-.IR "(needs dch serve 1.55.0+)" )
+.IR "(needs dch serve 1.55.0+)" ;
+for
+.BR \-\-ls\-json :
+.IR "(needs dch serve 1.227.0+)" )
 and exits 6; one that cannot be reached, or whose connection is lost before
 the exit status, prints
 .I "dch: host: unreachable: why"
@@ -4624,7 +4642,15 @@ or
 .B \-\-hosts
 and
 .B \-\-cwd
-before the verb), and
+before the verb),
+.B \-\-xray
+works with
+.B \-\-json
+only (no view, no
+.B \-\-requests
+or
+.BR \-\-answer ),
+and
 .B dch
 alone is the picker with the remote rows only (no History, groups,
 row actions or settings).
