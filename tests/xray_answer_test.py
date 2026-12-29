@@ -647,6 +647,23 @@ def remote():
               got["env"].get("DCH_SESSION") == "xq", got)
         check("...the client's own answer_command never ran",
               took(crec) is None)
+        # #959: --host srv, a local History record named srv:xq beside it
+        ended(cenv, "srv:xq")
+        os.unlink(rec)
+        h = subprocess.run([DCH, "--host", "srv", "--xray", "xq", "--answer",
+                            "OQ-ok", "-", "--json"], env=cenv,
+                           input=text.encode() + b"\n", capture_output=True,
+                           timeout=60)
+        check("--host srv --xray xq --answer: the same answer, the same "
+              "text to the host's answer_command, never to ours",
+              (h.returncode, h.stdout, h.stderr) ==
+              (r.returncode, r.stdout, r.stderr) and
+              (took(rec) or {}).get("stdin") == got["stdin"] and
+              took(crec) is None, (h, took(rec), took(crec)))
+        os.unlink(os.path.join(cenv["XDG_STATE_HOME"], "dch", "sessions",
+                               os.path.join(cenv["XDG_RUNTIME_DIR"], "dch-%d"
+                                            % os.getuid()).replace("/", "-"),
+                               "srv:xq.json"))
         # XB2: one LF trimmed in all, as a local --answer does
         for inp in (b"x\n\n", b"x\n"):
             if os.path.exists(rec):

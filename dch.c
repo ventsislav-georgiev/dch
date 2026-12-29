@@ -28514,13 +28514,13 @@ xray_main(const char *host, int argc, char **argv)
 			      "':'\n", stderr);
 			return 2;
 		}
-		/* no label is one: every form ends in the ctl's "is not a known
-		** host" (as host:name it would be cut, or read as a local name) */
+		/* no host:name can carry it: a long one is cut, "-b" (a label may
+		** be one) reads as a flag */
 		if (strlen(host) >= DCH_RHOST_MAX || !name_ok(host))
 		{
-			char *av[] = { "--xray", argv[ni], "--json", NULL };
-
-			return dch_remote_ctl(host, 3, av, NULL);
+			fputs("dch: bad usage: --xray cannot use this --host name\n",
+			      stderr);
+			return 2;
 		}
 		if (!(hn = malloc(hz)))
 			return 3;
