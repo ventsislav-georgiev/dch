@@ -271,7 +271,9 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	    (!ctl_known(av[0]) && strcmp(av[0], "--xray")) ||
 	    kind[0] != CK_VERB ||
 	    (fl & ~(CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_NOCAP |
-	            CTL_GROUP | CTL_MANAGE | CTL_FINISH)) ||
+	            CTL_GROUP | CTL_MANAGE | CTL_FINISH | CTL_STDIN)) ||
+	    (fl & CTL_STDIN && (strcmp(av[0], "--spawn") ||
+	                        !(fl & CTL_LONG))) ||
 	    (fl & CTL_NOCAP && strcmp(av[0], "--xray")) ||
 	    (fl & CTL_GROUP && strcmp(av[0], "--spawn")))
 		abort();
@@ -414,11 +416,15 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 		/* #114: a 0x30 as on_ctl reads it; ctl_check agrees on argv */
 		static unsigned char kind[CTL_ARGV_MAX];
 		char **av, cwd[PATH_MAX], why[200];
-		int ac, fl = ctl_request(d, n, &av, &ac, cwd, why, sizeof why);
+		long long nin;
+		int ac, fl = ctl_request(d, n, &av, &ac, cwd, &nin, why,
+		                         sizeof why);
 
 		if (fl < 0 ? av != NULL || !why[0]
 		           : !av || (cwd[0] && cwd[0] != '/') ||
-		             ctl_check(ac, av, kind, why, sizeof why) != fl)
+		             ctl_check(ac, av, nin, kind, why, sizeof why) != fl ||
+		             (fl & CTL_STDIN ? nin < 1 || nin > SAY_IN_MAX
+		                             : nin != CTL_IN_NONE))
 			abort();
 		if (fl >= 0)
 			ctl_inv(ac, av, kind, fl);
@@ -450,7 +456,8 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 			if ((q = strchr(q, '\n')))
 				*q++ = '\0';
 		}
-		fl = c ? ctl_check(ac, v, kind, why, sizeof why) : -1;
+		fl = c ? ctl_check(ac, v, CTL_IN_LATER, kind, why, sizeof why)
+		       : -1;
 		if (c && fl < 0 && !why[0])
 			abort();
 		if (c)
@@ -466,6 +473,12 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 		const char *why = NULL;
 		int r, a, ac, runs = 0, ends = 0, lg = n ? d[0] % 3 : 0;
 		char cwd[PATH_MAX], w[200], **av;
+		struct conn k;		/* the ctl's stdin (#962): never written */
+		size_t most = 0, was;	/* its N */
+		long long nin;
+
+		memset(&k, 0, sizeof k);
+		k.ctl_in = -1;
 
 		while ((r = rf_parse(&st, d + off, n - off, (size_t)-1, &f,
 		                     &used)) != RF_NEED && r != RF_CLOSE)
@@ -483,6 +496,25 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 				}
 				continue;
 			}
+			if (r == RF_FRAME && f.type == RF_STDIN)
+			{
+				/* never over N held, none for a verb without
+				** stdin; refused only past N; dropped once cut */
+				was = k.in_need;
+				k.ctl = ctl;
+				k.ctl_why = why;
+				if (ctl_take(&k, f.data, f.len) < 0)
+				{
+					if (f.len <= was || ctl <= 0 || why)
+						abort();
+					why = "input";
+					ctl_in_end(&k);
+				}
+				if (in_held(&k) + k.in_need != (ctl > 0 && !why
+				    ? most : in_held(&k) + was))
+					abort();
+				continue;
+			}
 			if (r != RF_FRAME || (f.type != 0x30 && f.type != 0x34))
 				continue;
 			a = ctl_action(f.type, ctl, why);
@@ -496,10 +528,12 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 				why = "cancel";
 			else if (a == CA_RUN)
 			{
-				if (ctl_request(f.data, f.len, &av, &ac, cwd, w,
+				if (ctl_request(f.data, f.len, &av, &ac, cwd, &nin, w,
 				                sizeof w) < 0 || !av)
 					break;	/* refused: the 0x13, the FIN */
 				free(av);
+				ctl_in_end(&k);
+				k.in_need = most = nin > 0 ? (size_t)nin : 0;
 				ctl = ++runs;
 				why = NULL;
 			}
@@ -514,6 +548,7 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 			            : CTL_GRACE_MS)))
 				abort();
 		}
+		ctl_in_end(&k);
 		if (runs != ends + (ctl > 0))
 			abort();
 	}

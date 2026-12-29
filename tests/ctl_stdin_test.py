@@ -1,0 +1,405 @@
+"""Bytes for a verb over ctl (#962): `dch --host H --spawn <n> --say-stdin
+--json <cmd...> < text`, a 0x30 with "stdin":N and 0x38 frames.
+
+Raw frames against a loopback dch serve: the refused requests; a text of one
+byte, 64 KiB, 64 KiB + 1 and the most allowed; a cancel and a close before, in
+and after the transfer; too many bytes; bytes for a verb that takes none; a
+verb that ends early, reads nothing or not all; silence, and a byte now and
+then; a second request on the same connection each time. Verbs that misbehave
+are a stand-in dch on serve's PATH. Then the client: a fake Claude on the
+host, the first line at once, a refused text, an older host, a refusal and a
+lost link in the transfer, SIGTERM.
+
+Run:  python3 tests/ctl_stdin_test.py        (uses ./dch)
+"""
+import isolate  # noqa: F401  first (#930)
+import serve_lib as lib
+from serve_lib import *
+from remote_client_test import Fake
+
+MAX = 262144
+STAND_IN = """#!/bin/sh
+case "$2" in
+idle*) exec sleep 60;;
+part*) head -c 1 >/dev/null; exit 0;;
+early*) echo "dch: its own no" >&2; exit 3;;
+esac
+cat > "%s/$2.bytes"
+echo "len=$DCH_STDIN_LEN"
+"""
+
+
+def main():
+    L = lib.setup()
+    tmp, env, benv, check, ts, serve, stop, text, conn, send, frame, \
+        sessions = (L[k] for k in (
+            "tmp", "env", "benv", "check", "ts", "serve", "stop", "text",
+            "conn", "send", "frame", "sessions"))
+
+    def wait(fn, secs=20):
+        end = time.time() + secs
+        while time.time() < end and not fn():
+            time.sleep(0.05)
+        return fn()
+
+    def argv(n, *cmd):
+        return ["--spawn", n, "--say-stdin", "--json", "--"] + \
+            list(cmd or ("sleep", "600"))
+
+    def ask(s, n, *cmd, size=None, a=None):
+        send(s, 0x30, dict({"argv": a or argv(n, *cmd)},
+                           **({} if size is None else {"stdin": size})))
+
+    def tx(s, data):
+        for k in range(0, len(data), 65536):
+            send(s, 0x38, data[k:k + 65536])
+
+    def end(s, secs=30):
+        """Up to the 0x33 or a 0x13: (its object, stdout, stderr)."""
+        s.settimeout(secs)
+        out, err = b"", b""
+        try:
+            while True:
+                t, p = frame(s)
+                if t == 0x31:
+                    out += p
+                elif t == 0x32:
+                    err += p
+                elif t in (0x13, 0x33):
+                    return json.loads(p), out, err
+        except (EOFError, OSError) as x:
+            return {"lost": str(x)}, out, err
+
+    def again(s, what):
+        """The connection takes the next request."""
+        try:
+            ask(s, None, a=["--status", "no-such"])
+            r = end(s)
+        except OSError as x:
+            r = ({"lost": str(x)}, b"", b"")
+        check("%s: the next request on the connection runs" % what,
+              "exit" in r[0] and "why" not in r[0] and r[2], r)
+
+    try:
+        ts()
+        quick = dict(benv, DCH_SAY_START_MS="1")
+        p, port, log = serve("--allow-create", e=quick)
+
+        # --- refused before anything runs -------------------------------
+        n = "sin-no"
+        for what, a, size in (
+                ("no N", argv(n), None), ("0", argv(n), 0),
+                ("-1", argv(n), -1), ("-2", argv(n), -2),
+                ("over the most", argv(n), MAX + 1),
+                ("a string", argv(n), "5"), ("a fraction", argv(n), 1.5),
+                ("null", argv(n), None if 0 else [5]),
+                ("--status with N", ["--status", n], 5),
+                ("--status with 0", ["--status", n], 0),
+                ("--spawn without --say-stdin",
+                 ["--spawn", n, "--", "sleep", "600"], 5),
+                ("--say-stdin without --json",
+                 ["--spawn", n, "--say-stdin", "--", "sleep", "600"], 5),
+                ("--json without --say-stdin",
+                 ["--spawn", n, "--json", "--", "sleep", "600"], None)):
+            s = conn(port)
+            ask(s, n, size=size, a=a)
+            r = end(s)
+            check("refused: %s" % what, r[0].get("message") and
+                  n not in sessions(), r)
+            s.close()
+        check("...and none ran", "(pid" not in text(log), text(log)[-500:])
+
+        # --- sizes, a whole transfer --------------------------------------
+        s = conn(port)
+        for size in (1, 65536, 65537, MAX):
+            n = "sin-%d" % size
+            ask(s, n, size=size)
+            tx(s, b"x" * size)
+            r = end(s)
+            o = [json.loads(x) for x in r[1].splitlines()]
+            check("%d bytes: started, then --say's object, exit 0" % size,
+                  r[0] == {"exit": 0} and len(o) == 2 and
+                  o[0] == {"name": n, "result": "started"} and
+                  o[1]["result"] == "skipped" and n in sessions(), r)
+        again(s, "after four of them")
+        s.close()
+        check("the log has the verb and N, none of the text",
+              "(stdin 65537)" in text(log) and "xxxx" not in text(log),
+              text(log)[-500:])
+
+        # --- cut before and in the transfer -------------------------------
+        for how in ("cancel", "close"):
+            for part in (0, 1, 70000):
+                n = "sin-%s%d" % (how, part)
+                s = conn(port)
+                ask(s, n, size=MAX)
+                tx(s, b"x" * part)
+                wait(lambda: " %s (stdin" % n in text(log))
+                mark = len(text(log))
+                if how == "cancel":
+                    t = time.time()
+                    send(s, 0x34)
+                    r = end(s)
+                    tx(s, b"x" * 100000)	# still on their way
+                    check("cancel after %d bytes: its 0x33 at once, no "
+                          "session" % part, r[0] == {
+                              "exit": 2, "why": "cancel"} and not r[1] and
+                          time.time() - t < 10 and n not in sessions(), r)
+                    again(s, "cancel after %d bytes, more came" % part)
+                s.close()
+                if how == "close":
+                    done = wait(lambda: "ctl done after the close" in
+                                text(log)[mark:], 10)
+                    check("a close after %d bytes: the verb ended, no session"
+                          % part, done and n not in sessions(),
+                          text(log)[mark:])
+        stop(p)
+
+        # --- cut after the start: the session stays --------------------------
+        p, port, log = serve("--allow-create", e=benv)
+        for how in ("cancel", "close"):
+            n = "sin-late-" + how
+            s = conn(port)
+            ask(s, n, size=2)
+            tx(s, b"hi")
+            t, pl = frame(s)
+            if how == "cancel":
+                send(s, 0x34)
+                r = end(s)
+            s.close()
+            wait(lambda: "ctl done" in text(log))
+            check("%s after the first line: the session stays up" % how,
+                  t == 0x31 and b'"started"' in pl and n in sessions() and
+                  (how == "close" or r[0] == {"exit": 2, "why": "cancel"}),
+                  (t, pl))
+
+        # --- too many, a busy one -----------------------------------------
+        n = "sin-over"
+        s = conn(port)
+        ask(s, n, size=2)
+        tx(s, b"abc")
+        r = end(s)
+        check("three bytes for an N of 2: input, no session",
+              r[0] == {"exit": 2, "why": "input"} and n not in sessions(), r)
+        again(s, "too many")
+        n = "sin-busy"
+        ask(s, n, size=2)
+        ask(s, None, a=["--status", "x"])
+        r, r2 = end(s), end(s)
+        check("a 0x30 while bytes are due: busy, and the ctl is input",
+              r[0].get("code") == "busy" and r2[0] == {
+                  "exit": 2, "why": "input"} and n not in sessions(), (r, r2))
+        again(s, "busy")
+        s.close()
+        stop(p)
+        p, port, log = serve()
+        s = conn(port)
+        ask(s, "sin-nc", size=2)
+        r = end(s)
+        check("without --allow-create: refused", "--allow-create" in
+              r[0].get("message", ""), r)
+        s.close()
+        stop(p)
+
+        # --- verbs that misbehave: a stand-in dch ---------------------------
+        sb = os.path.join(tmp, "stand")
+        os.makedirs(sb)
+        with open(os.path.join(sb, "dch"), "w") as f:
+            f.write(STAND_IN % sb)
+        os.chmod(os.path.join(sb, "dch"), 0o755)
+        senv = dict(benv, PATH=sb + ":" + benv["PATH"])
+        p, port, log = serve("--allow-create", e=senv, argv0="dch")
+        s = conn(port)
+        big = os.urandom(MAX)
+        ask(s, "whole", size=MAX)
+        tx(s, big)
+        r = end(s)
+        with open(os.path.join(sb, "whole.bytes"), "rb") as f:
+            check("the verb gets the very bytes, N in DCH_STDIN_LEN, then the "
+                  "end", r[0] == {"exit": 0} and r[1] == b"len=%d\n" % MAX and
+                  f.read() == big, r)
+        ask(s, "early", size=MAX)
+        tx(s, big)
+        r = end(s)
+        check("a verb that ends before it took them: its own exit and stderr",
+              r[0] == {"exit": 3} and r[2] == b"dch: its own no\n", r)
+        again_ok = True
+        ask(s, "whole2", size=1)
+        tx(s, b"z")
+        r = end(s)
+        check("...and the next request gets only its own bytes",
+              again_ok and r[0] == {"exit": 0} and r[1] == b"len=1\n" and
+              text(os.path.join(sb, "whole2.bytes")) == "z", r)
+        ask(s, "part", size=MAX)
+        tx(s, big)
+        r = end(s)
+        check("a verb that says 0 without having taken them: input",
+              r[0] == {"exit": 2, "why": "input"}, r)
+        for what, a, size, data in (
+                ("reads nothing, a cancel", None, MAX, big),):
+            ask(s, "idle", size=size, a=a)
+            tx(s, data)
+            t = time.time()
+            send(s, 0x34)
+            r = end(s)
+            check("a verb that %s: ended at once" % what, r[0] == {
+                "exit": 2, "why": "cancel"} and time.time() - t < 10, r)
+        ask(s, None, a=["--follow", "idle"])
+        send(s, 0x38, b"x")
+        r = end(s)
+        check("a byte for a verb that takes none: input",
+              r[0] == {"exit": 2, "why": "input"}, r)
+        s.close()
+        stop(p)
+
+        p, port, log = serve("--allow-create", argv0="dch",
+                             e=dict(senv, DCH_CTL_STDIN_MS="1500",
+                                    DCH_CTL_TIMEOUT_MS="6000"))
+        s = conn(port)
+        t = time.time()
+        ask(s, "silent", size=2)
+        tx(s, b"a")
+        r = end(s)
+        check("silence: timeout at the idle limit", r[0] == {
+            "exit": 2, "why": "timeout"} and 1.2 < time.time() - t < 5.5,
+            (r, time.time() - t))
+        t = time.time()
+        ask(s, "idle", size=MAX)
+        tx(s, big)
+        r = end(s)
+        check("a verb that takes nothing while bytes wait: timeout at the "
+              "idle limit", r[0] == {"exit": 2, "why": "timeout"} and
+              1.2 < time.time() - t < 5.5, (r, time.time() - t))
+        t = time.time()
+        ask(s, "drip", size=MAX)
+        s.settimeout(0.5)
+        got = b""
+        while not got and time.time() - t < 20:
+            send(s, 0x38, b"d")
+            try:
+                got = s.recv(5)
+            except socket.timeout:
+                pass
+        s.settimeout(10)
+        got += L["recv_exact"](s, 5 + struct.unpack(">I", got[1:])[0] - 5)
+        check("a byte now and then: timeout at the overall limit",
+              got[0] == 0x33 and json.loads(got[5:]) == {
+                  "exit": 2, "why": "timeout"} and time.time() - t > 5,
+              (got, time.time() - t))
+        s.close()
+        stop(p)
+
+        # --- the client ----------------------------------------------------
+        fb, fc = os.path.join(tmp, "cb"), os.path.join(tmp, "fc")
+        henv = dict(benv, FAKE_CLAUDE_DIR=fc, PATH=fb + ":" + benv["PATH"])
+
+        def run(*a):
+            return subprocess.run([DCH] + list(a), env=henv, text=True,
+                                  capture_output=True, timeout=30)
+
+        start, events, typed, _, _ = lib.manage_claude(run, env["HOME"], fc,
+                                                       fb)
+        p, port, log = serve("--allow-create", e=henv)
+        cenv = dict(env, XDG_RUNTIME_DIR=os.path.join(tmp, "cli"),
+                    DCH_NO_REMOTE="1", DCH_REMOTE_BOX_MS="5000")
+        os.makedirs(cenv["XDG_RUNTIME_DIR"])
+
+        def client(port, at, data, *cmd, bg=False):
+            a = [DCH, "--hosts", "q=127.0.0.1:%d" % port] + at + [
+                "--size", "100x30", "--say-stdin", "--json", "--"] + \
+                list(cmd or ("sleep", "600"))
+            pr = subprocess.Popen(a, env=cenv, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE)
+            if bg:
+                pr.stdin.write(data)
+                pr.stdin.close()
+                pr.stdin = None
+                return pr
+            try:
+                out, err = pr.communicate(data, timeout=60)
+            except subprocess.TimeoutExpired:
+                pr.kill()
+                return None, b"", b"hung"
+            return pr.returncode, out, err
+
+        lite = run("--read", "nosuch").returncode == 3
+        big = (b"0123456789abcde " * (MAX // 16))[:MAX - 2] + b"z\n"
+        for n, at, data in (("cl-host", ["--host", "q", "--spawn", "cl-host"],
+                             b"hello host\r\n"),
+                            ("cl-pre", ["--spawn", "q:cl-pre"], b"hi"),
+                            ("cl-max", ["--spawn", "q:cl-max"], big)):
+            with open(os.path.join(fc, n + ".ctl"), "w") as f:
+                f.write("{}")
+            rc, out, err = client(port, at, data, "claude")
+            o = [json.loads(x) for x in out.splitlines()]
+            check("the client, %s, %d bytes: started, then ok, typed once on "
+                  "the host" % (n, len(data)), rc == 0 and len(o) == 2 and
+                  o[0] == {"name": n, "result": "started"} and
+                  (o[1]["reason"] == "no_screen" if lite else
+                   o[1]["result"] == "ok" and typed(n) ==
+                   [data.decode().rstrip("\r\n")]),
+                  (rc, o, err, [len(x) for x in typed(n)]))
+        rc, out, err = client(port, ["--spawn", "q:cl-pre"], big)
+        check("a name in use: the host dch's own message and exit",
+              rc not in (0, 2, None) and not out and b"cl-pre" in err,
+              (rc, out, err))
+        if not lite:
+            pr = client(port, ["--spawn", "q:cl-wait"], b"hi", bg=True)
+            l1 = pr.stdout.readline()
+            up = pr.poll() is None
+            time.sleep(0.5)
+            up = up and pr.poll() is None
+            pr.send_signal(signal.SIGTERM)
+            out, err = pr.communicate(timeout=20)
+            check("the first line is out while the host still waits",
+                  json.loads(l1 or b"{}") == {
+                      "name": "cl-wait", "result": "started"} and up,
+                  (l1, out, err))
+            check("SIGTERM: the client ends by it, the session stays up",
+                  pr.returncode == -signal.SIGTERM and
+                  "cl-wait" in sessions(), (pr.returncode, out, err))
+        ops = ["create", "create_group", "ctl", "ctl-cancel", "ctl-manage",
+               "ctl-stdin", "watch", "xray"]
+        f = Fake("ctldrop", ops=ops)
+        for what, data in (("empty", b""), ("blank", b" \n"),
+                           ("a bare /", b"/\n"), ("a NUL", b"a\0b"),
+                           ("not UTF-8", b"\xff"),
+                           ("too long", b"x" * (MAX + 1))):
+            rc, out, err = client(f.port, ["--spawn", "q:x"], data)
+            check("a text that is %s: refused here, the host not dialled"
+                  % what, rc == 1 and not out and
+                  err.startswith(b"dch: --say-stdin: ") and not f.seen,
+                  (rc, err, f.seen))
+        rc, out, err = client(f.port, ["--spawn", "q:x"], b"y" * 65537)
+        wait(lambda: len(f.seen) >= 4)
+        check("sent as \"stdin\":N and 0x38s of at most 64 KiB",
+              json.loads(f.bodies[0]) == {
+                  "argv": ["--spawn", "x", "--size", "100x30", "--say-stdin",
+                           "--json", "--", "sleep", "600"],
+                  "stdin": 65537} and
+              [(t, len(b)) for t, b in f.seen if t == 0x38] ==
+              [(0x38, 65536), (0x38, 1)], [(t, len(b)) for t, b in f.seen])
+        check("the link lost after the text: exit 7, says unreachable",
+              rc == 7 and b"q: unreachable: the connection was lost" in err,
+              (rc, out, err))
+        f.close()
+        f = Fake("ctlcoded", ops=ops)
+        rc, out, err = client(f.port, ["--spawn", "q:x"], big)
+        check("a refusal in the transfer: exit 4, its words", rc == 4 and
+              not out and b"q refused: " in err, (rc, out, err))
+        f.close()
+        f = Fake("ctldrop", ops=[o for o in ops if o != "ctl-stdin"])
+        rc, out, err = client(f.port, ["--spawn", "q:x"], b"hi")
+        check("an older host: exit 6, nothing sent", rc == 6 and not f.bodies
+              and err == b"dch: q: does not support --say-stdin (needs dch "
+              b"serve 1.308.0+)\n", (rc, err, f.bodies))
+        f.close()
+        stop(p)
+    finally:
+        lib.cleanup(L)
+    lib.verdict(L)
+
+
+if __name__ == "__main__":
+    main()

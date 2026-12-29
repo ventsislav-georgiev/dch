@@ -960,7 +960,7 @@ def main():
         check("ops lists create, create_group (and ctl, ctl-cancel, xray) "
               "with --allow-create", info.get("ops")
               == ["create", "create_group", "ctl", "ctl-cancel",
-                  "ctl-manage", "watch", "xray"])
+                  "ctl-manage", "ctl-stdin", "watch", "xray"])
         send(s, 0x08, {"proto": "2.0"})
         t, pl = frame(s)
         check("a newer proto major gets 0x13",
@@ -1761,7 +1761,7 @@ def main():
         info = json.loads(frame(s)[1])
         check("no create, create_group in ops without --allow-create "
               "(ctl, xray are)",
-              info.get("ops") == ["ctl", "ctl-cancel", "ctl-manage", "watch",
+              info.get("ops") == ["ctl", "ctl-cancel", "ctl-manage", "ctl-stdin", "watch",
                                   "xray"])
         check("device_id is stable across runs", info["device_id"] == dev1)
         send(s, 0x02, {"name": "svc-nope"})
