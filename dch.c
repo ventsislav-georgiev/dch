@@ -31378,7 +31378,7 @@ main_run(int argc, char **argv)
 			for (i++; i < argc; i++)
 				if (strcmp(argv[i], "--json") == 0)
 					opt_json = 1;
-				else if (nw == 2)
+				else if (nw >= 2)
 					nw = 3;
 				else
 					w[nw++] = argv[i];
