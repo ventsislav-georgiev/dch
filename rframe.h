@@ -31,6 +31,10 @@
 ** the master answers queries as with no client, the stream stays up. Empty;
 ** the next 0x07 ends it. A serve before it streams it to nowhere. */
 #define RF_VIEW 0x35
+/* 0x38 (#962, "ctl-stdin" in ops), a client's: bytes for the verb the last
+** 0x30 runs, at most RF_CTRL_MAX a frame. That 0x30 has "stdin":N, and
+** exactly N bytes follow it; only a 0x34 may come in between. */
+#define RF_STDIN 0x38
 #define DASH_MSG "a session name starting with - can't be passed to dch"
 
 enum { RF_NEED, RF_FRAME, RF_CHUNK, RF_CLOSE };
@@ -118,11 +122,21 @@ int rf_run(char *const argv[], char **out, size_t *outn, size_t cap,
 #define CTL_FINISH 256		/* cut, it still ends at its own safe point: no
 				** SIGKILL 2 s after a timeout, none when serve
 				** stops (#960) */
+#define CTL_STDIN 1024		/* takes "stdin":N and 0x38 frames (#962) */
 #define CTL_ARGV_MAX 1024
 enum { CK_VERB = 1, CK_FLAG, CK_VALUE, CK_NAME, CK_TEXT };
-int ctl_check(int argc, char *const argv[], unsigned char *kind, char *why,
-              size_t cap);
+/* nin: the request's "stdin" N, CTL_IN_NONE without one, CTL_IN_LATER for a
+** client that has not read its stdin yet (never for a peer's request). */
+#define CTL_IN_NONE (-1)
+#define CTL_IN_LATER (-2)
+int ctl_check(int argc, char *const argv[], long long nin,
+              unsigned char *kind, char *why, size_t cap);
 int ctl_known(const char *verb);
+/* --say-stdin's text (#962), at most SAY_IN_MAX bytes of stdin */
+#define SAY_IN_MAX 262144
+char *say_in_read(size_t *n, const char **why);
+size_t say_in_cut(const char *b, size_t n);
+int say_empty(const char *t);
 /* #696: s is a --codex-config K=V: K of [A-Za-z0-9_.-]+, '=', at most
 ** 1024 bytes, no control character. 1 or 0. */
 int ctl_codex_cfg_ok(const char *s);

@@ -1591,7 +1591,7 @@ ctl_request(const unsigned char *p, size_t n, char ***av, int *ac, char *cwd,
 		         "array of strings, cwd a string");
 		return -1;
 	}
-	if ((t = ctl_check(*ac, *av, kind, why, cap)) >= 0 && r == 1 &&
+	if ((t = ctl_check(*ac, *av, CTL_IN_NONE, kind, why, cap)) >= 0 && r == 1 &&
 	    cwd[0] != '/')
 	{
 		snprintf(why, cap, "no such directory");
@@ -1746,7 +1746,8 @@ ctl_secret(int ac, char *const av[])
 	char why[8];
 	int i;
 
-	if (strcmp(av[0], "--xray") || ctl_check(ac, av, kind, why, sizeof why) < 0)
+	if (strcmp(av[0], "--xray") ||
+	    ctl_check(ac, av, CTL_IN_NONE, kind, why, sizeof why) < 0)
 		return -1;
 	for (i = 2; i + 1 < ac; i++)
 		if (kind[i] == CK_FLAG &&

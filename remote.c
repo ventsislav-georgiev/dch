@@ -3913,7 +3913,7 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 	struct probe *p = NULL;
 	int fl, i, rc = 1, xray = argc > 0 && !strcmp(argv[0], "--xray");
 
-	if ((fl = ctl_check(argc, argv, kind, why, sizeof why)) < 0)
+	if ((fl = ctl_check(argc, argv, CTL_IN_LATER, kind, why, sizeof why)) < 0)
 	{
 		fprintf(stderr, "dch: can't run on a remote host: %s\n", why);
 		return 1;
@@ -3956,7 +3956,7 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 	if (!host)
 	{
 		host = hb;
-		if (ctl_check(argc, av, kind, why, sizeof why) < 0)
+		if (ctl_check(argc, av, CTL_IN_LATER, kind, why, sizeof why) < 0)
 		{
 			fprintf(stderr, "dch: can't run on a remote host: %s\n", why);
 			goto out;
@@ -4148,7 +4148,7 @@ rq_check(char *name, int ac, char **av, char *msg, size_t cap)
 		return -1;
 	}
 	/* the ctl allowlist's --xray entries (4.4), less --follow */
-	if ((fl = ctl_check(ac + 2, xv, kind, why, sizeof why)) < 0)
+	if ((fl = ctl_check(ac + 2, xv, CTL_IN_NONE, kind, why, sizeof why)) < 0)
 		snprintf(msg, cap, "dch: %s%s", strncmp(why, "bad ", 4)
 		         ? "bad usage: " : "", why);
 	else if (fl & CTL_FOREVER)
