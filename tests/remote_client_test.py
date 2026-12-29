@@ -1137,7 +1137,7 @@ def requests_checks(dch, check, senv, cenv, serve_at, fakes, tmp, slog):
     ready = rq.line()
     check("requests: the ready line carries the host's ops",
           ready == b'{"schema":1,"ready":{"ops":["ctl","ctl-cancel",'
-          b'"watch","xray"]}}', ready)
+          b'"ctl-manage","watch","xray"]}}', ready)
     c0 = conns()
 
     def same(req, argv, mask=False):

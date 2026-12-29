@@ -31354,7 +31354,7 @@ main_run(int argc, char **argv)
 					opt_json = 1;
 				else if (strcmp(argv[i], "--auto") == 0)
 					opt_gauto = 1;
-				else if (argv[i][0] == '-' || !argv[i][0] || nw == 2)
+				else if (argv[i][0] == '-' || !argv[i][0] || nw >= 2)
 					nw = 3;
 				else
 					w[nw++] = argv[i];
