@@ -4962,7 +4962,12 @@ with no sessions too:
   after its list, inside the same 300 ms; without an answer in time the groups
   are the cached ones, or absent. `--follow` reads them off the watch stream,
   so its first line can come before them; a change of only the groups makes a
-  line. dch never changes a host's groups.
+  line. A host that lists `groups` but no `watch` is asked with the `0x2f` at
+  each poll instead; while it lists but leaves that unanswered, a running
+  `--follow` keeps its last groups with no two-minute limit. dch never changes
+  a host's groups.
+- Any run without `--with-hosts` (the picker too) rewrites the cache without
+  groups, so a host that is down then has no `groups` in a new process.
 
 #### Following the list
 

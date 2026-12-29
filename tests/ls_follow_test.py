@@ -36,7 +36,8 @@ polled, its rows never stale; a watch connection's rename is refused
 (DCH_REMOTE_BOX_MS) over that, stale and dialled again under the default
 one; the 16 and the 17th followers get a box that scales with the runner.
 
-#954: --with-hosts: hosts_checks.
+#954: --with-hosts: hosts_checks. #955: a host whose list is in is fresh in
+the first array, its 0x2f unanswered or not.
 
 Run:  python3 tests/ls_follow_test.py        (uses ./dch)
 """
@@ -59,12 +60,13 @@ class WFake:
     a 0x14 every `beat` s. push() sends bytes down every open stream;
     hang stops the beats and every answer (connections are still taken);
     delay holds each hello's answer that many seconds (a slow link);
-    groups is what a stream says of them after its list (#954)."""
+    groups is what a stream says of them after its list (#954), and what
+    answers a 0x2f, `answer` s after it (#955)."""
 
     def __init__(self, rows, beat=0.3, delay=0, ops=("ctl", "watch"),
-                 groups=None):
+                 groups=None, answer=0):
         self.rows, self.beat, self.hang = rows, beat, False
-        self.delay = delay
+        self.delay, self.answer = delay, answer
         self.ops, self.groups, self.seen = ops, groups, []  # #954
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
@@ -107,6 +109,9 @@ class WFake:
                                                self.ops}))
                     elif t == 0x03:
                         c.sendall(frame(0x11, self.rows))
+                    elif t == 0x2f and self.groups is not None:
+                        time.sleep(self.answer)
+                        c.sendall(frame(0x14, self.groups))
                     elif t == 0x2e:
                         self.watches.append(body)
                         with self.lock:
@@ -352,10 +357,12 @@ def hosts_checks(check, follow, cenv, fakes, tmp):
              ("q", False, 3, "c"), ["q3"]),
             ("it lists the op no more", {"ops": []}, ("q", False), ["q3"]),
             ("and again", {"ops": ["groups"]}, ("q", False, 3, "c"), ["q3"]),
+            ("a list that is no array: stale, its last rows", {"rows": {}},
+             ("q", True, 3, "c"), ["q3"]),
             ("it refuses us: listed, no rows, no groups", {"mode": "refuse"},
              ("q", True), []),
-            ("it lets us in", {"mode": "list"}, ("q", False, 3, "c"),
-             ["q3"])):
+            ("it lets us in", {"mode": "list", "rows": [{"name": "q3"}]},
+             ("q", False, 3, "c"), ["q3"])):
         for k, v in now.items():
             setattr(q, k, v)
         o, dt = s.until(has(ent(*want), names=names), 10)
@@ -367,6 +374,28 @@ def hosts_checks(check, follow, cenv, fakes, tmp):
     check("#954: polled: one 0x2f a poll", 6 <= asked <= len(q.conns),
           (asked, len(q.conns)))
     check("#954: SIGTERM ends it with 0", s.stop() == 0)
+
+    # #955: its list comes inside the first array's box, its groups past it
+    # but inside their own and the dial's 2 s: 0.4 and 1.2 s of a 1 s box
+    f = WFake([{"name": "f1"}], delay=0.4, ops=["groups"],
+              groups=wire(1, "a"), answer=0.8)
+    fakes.append(f)
+    s = follow("--remote", "--follow", "--with-hosts", "--hosts",
+               "f=127.0.0.1:%d" % f.port, XDG_STATE_HOME=st("st-first"),
+               DCH_REMOTE_EVERY_MS="1000", DCH_REMOTE_BOX_MS="1000")
+    nxt = lambda: json.loads(s.line(10) or b'{"hosts":0}')  # noqa: E731
+    o = nxt()
+    check("#955: the first line has the rows of a host that listed, its "
+          "groups still to come", has(ent("f", False), names=["f1"])(o), o)
+    o, c = nxt(), f.conns
+    check("#955: the next line has them, off the same dial",
+          has(ent("f", False, 1, "a"), names=["f1"])(o) and c == 1, (o, c))
+    # the next poll: a tick's look falls between its list and its groups
+    f.rows, f.groups = [{"name": "f2"}], wire(2, "b")
+    o = nxt()
+    check("#955: later rows wait for their groups: one line",
+          has(ent("f", False, 2, "b"), names=["f2"])(o), o)
+    s.stop()
 
     o, _ = sold.until(has(ent("z", True)), 20)
     first = json.loads(sold.lines[0])["hosts"] if sold.lines else None
