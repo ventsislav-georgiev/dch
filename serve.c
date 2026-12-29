@@ -30,7 +30,9 @@
 ** CTL_GRACE_MS, or for a 0x34 or the close of a CTL_LONG verb (--say,
 ** --stop, --revive, --run) after CTL_LONG_MS (#124): on a SIGTERM --stop
 ** types resume messages, the other three type nothing more and take back
-** what they typed, never an Enter (#126). Until the reap the pipes are
+** what they typed, never an Enter (#126). A --restart (CTL_FINISH, #960)
+** gets that long for any cut, and is left to finish when the server stops.
+** Until the reap the pipes are
 ** still read (and dropped once cut), so a dch that writes never blocks or
 ** takes a SIGPIPE on its way out. Each 0x30 that runs gets exactly
 ** one 0x33; after it the connection stays open (warm) for the next 0x30,
@@ -241,20 +243,6 @@ gh_pull(const char *url, char *repo, size_t rcap, long long *num)
 	return 0;
 }
 
-/* s cut to its first `max` code points. */
-static void
-cut_scalars(char *s, size_t max)
-{
-	size_t k = 0;
-
-	for (; *s; s++)
-		if (((unsigned char)*s & 0xc0) != 0x80 && k++ == max)
-		{
-			*s = '\0';
-			return;
-		}
-}
-
 /* `"key":` into an object being written from b->p[base] on, after a comma
 ** when a key is already there. */
 static void
@@ -269,11 +257,7 @@ sb_key(struct sb *b, size_t base, const char *key)
 static int
 jtrue(const struct json_parser *jp, int obj, const char *key)
 {
-	int t = dch_json_field(jp, obj, key);
-
-	return t >= 0 && jp->tok[t].kind == JSON_PRIMITIVE &&
-	       jp->tok[t].end - jp->tok[t].start == 4 &&
-	       !strncmp(jp->text + jp->tok[t].start, "true", 4);
+	return jbool(jp, obj, key) == 1;
 }
 
 /* A GitHub login as the kit's statusOf takes it: ^[A-Za-z0-9-]{1,39}$. */
@@ -444,7 +428,9 @@ meta_wire(struct sb *b, size_t base, const struct json_parser *jp, int meta,
 ** background shells' count) when > 0 (#722); agent
 ** when claude or codex (#677); meta; group and group_manual, each a
 ** string or null (#714); block, as --ls-json has it (#952); questions and
-** schedules when present (#755, #766); cwd
+** schedules when present (#755, #766); claude_foreground when it is a
+** boolean, state_reason when it is a non-empty string, its first 200 code
+** points (#961); cwd
 ** when known (#115, a dch client's --ls-json --remote shows it). Keys
 ** sorted, so equal rows are equal bytes (the watch stream compares). Rows
 ** that would take the payload past the send limit are left out. 0, or -1
@@ -468,7 +454,7 @@ rows_wire(const char *ls, struct sb *b)
 		static const char *const gk[2] = { "group", "group_manual" };
 		int g;
 		long long agents = 0, ep = 0, qn = -1, sn = -1;
-		int sh, shells = 0;
+		int sh, shells = 0, fg;
 		struct sb r = {0};
 		size_t base;
 
@@ -522,6 +508,11 @@ rows_wire(const char *ls, struct sb *b)
 			sb_q(&r, alias);
 		}
 		sb_block(&r, r.n > base ? ",\"block\":" : "\"block\":", &jp, i);
+		if ((fg = jbool(&jp, i, "claude_foreground")) >= 0)
+		{
+			sb_key(&r, base, "claude_foreground");
+			sb_s(&r, fg ? "true" : "false");
+		}
 		if (cwd[0])
 		{
 			sb_key(&r, base, "cwd");
@@ -558,6 +549,7 @@ rows_wire(const char *ls, struct sb *b)
 			sb_key(&r, base, "state");
 			sb_q(&r, state);
 		}
+		sb_reason(&r, ",\"state_reason\":", &jp, i);
 		sb_s(&r, "}");
 		if (!r.bad && b->n + r.n + 1 <= RF_SEND_MAX)
 			sb_add(b, r.p, r.n);
@@ -916,8 +908,9 @@ build_hello(void)
 	sb_q(&g_hello, host);
 	sb_s(&g_hello, g_allow_create
 	     ? ",\"ops\":[\"create\",\"create_group\",\"ctl\",\"ctl-cancel\","
-	       "\"watch\",\"xray\"]"
-	     : ",\"ops\":[\"ctl\",\"ctl-cancel\",\"watch\",\"xray\"]");
+	       "\"ctl-manage\",\"watch\",\"xray\"]"
+	     : ",\"ops\":[\"ctl\",\"ctl-cancel\",\"ctl-manage\",\"watch\","
+	       "\"xray\"]");
 	sb_s(&g_hello, ",\"os\":");
 	sb_q(&g_hello, os);
 	sb_s(&g_hello, ",\"proto\":\"1.1\",\"server\":\"dch\"}");
@@ -962,7 +955,7 @@ struct conn
 	** fifth subscriber's busy); the next on_ctl is its rerun; when that
 	** rerun is due (0 none) */
 	pid_t ctl;
-	int ctl_fd[2], ctl_st, ctl_reaped, ctl_long;
+	int ctl_fd[2], ctl_st, ctl_reaped, ctl_long;	/* ctl_long: 2 CTL_FINISH */
 	size_t ctl_sent, ctl_cap;
 	long long ctl_end, ctl_kill;
 	const char *ctl_why;
@@ -1654,12 +1647,14 @@ ctl_sigkill(pid_t pid)
 ** still waiting to pause), and only one slow to reach it meets the
 ** SIGKILL. Anything else, or any cut while the server stops, CTL_GRACE_MS:
 ** the parent SIGKILLs handlers 3 s after their SIGTERM, which would orphan
-** the ctl with no deadline. Pure, for fuzz_serve. */
+** the ctl with no deadline. long_ 2 (CTL_FINISH, #960: --restart, killed
+** between /exit and the relaunch, leaves a session without its agent)
+** always CTL_LONG_MS. Pure, for fuzz_serve. */
 static long
 ctl_grace(int long_, const char *why, int stopping)
 {
-	return long_ && !stopping && (!strcmp(why, "cancel") ||
-	                              !strcmp(why, "closed"))
+	return long_ == 2 || (long_ && !stopping && (!strcmp(why, "cancel") ||
+	                                             !strcmp(why, "closed")))
 	       ? CTL_LONG_MS : CTL_GRACE_MS;
 }
 
@@ -1674,7 +1669,11 @@ ctl_cut(struct conn *c, const char *why)
 	c->ctl_hold = 0;	/* a cut one does not run again */
 	if (!c->ctl_reaped)
 	{
-		kill(c->ctl, SIGTERM);
+		/* a CTL_FINISH one runs on past the server's end (ctl_wait): no
+		** signal, as a service manager may send its own, and a second
+		** makes --restart give up on an agent it told to /exit */
+		if (c->ctl_long != 2 || !g_stop)
+			kill(c->ctl, SIGTERM);
 		c->ctl_kill = now_ms() + ctl_grace(c->ctl_long, why, g_stop);
 	}
 	slog("%s: ctl cut short: %s", c->ipstr, why);
@@ -1791,7 +1790,10 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 		out_err(c, why);
 		return;
 	}
-	if (fl & CTL_CREATE && !g_allow_create)
+	if (fl & CTL_MANAGE && fl & CTL_CREATE && !g_allow_create)
+		snprintf(why, sizeof why, "%s is off on this host (needs dch "
+		         "serve --allow-create)", av[0]);
+	else if (fl & CTL_CREATE && !g_allow_create)
 		snprintf(why, sizeof why, "creating sessions is off on this "
 		         "host (dch serve --allow-create)");
 	else if (cwd[0] && (stat(cwd, &st) < 0 || !S_ISDIR(st.st_mode)))
@@ -1876,7 +1878,7 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 	nonblock(po[0]);
 	nonblock(pe[0]);
 	c->closing = 0;
-	c->ctl_long = !!(fl & CTL_LONG);
+	c->ctl_long = fl & CTL_FINISH ? 2 : !!(fl & CTL_LONG);
 	c->ctl = pid;
 	c->ctl_reaped = 0;
 	c->ctl_sent = 0;
@@ -2023,7 +2025,8 @@ ctl_tick(struct conn *c, long long now)
 ** MAX_PER_PEER: it is that peer's dch still running). One not cut yet
 ** was cut "closed" by conn_end. Its pipes are drained (dropped) while it
 ** runs. Wait out its deadline (ctl_cut's), then SIGKILL; a server stop
-** shortens it to CTL_GRACE_MS. */
+** shortens it to CTL_GRACE_MS, but leaves a CTL_FINISH one running: it has
+** its own time limits and ignores the closed pipes (dch.c's ag_run). */
 static void
 ctl_wait(struct conn *c)
 {
@@ -2037,6 +2040,13 @@ ctl_wait(struct conn *c)
 	{
 		long long now = now_ms();
 
+		if (g_stop && c->ctl_long == 2)
+		{
+			slog("%s: ctl (pid %ld) left to finish", c->ipstr,
+			     (long)c->ctl);
+			ran = 0;
+			break;
+		}
 		if (g_stop && c->ctl_kill > now + CTL_GRACE_MS)
 			c->ctl_kill = now + CTL_GRACE_MS;
 		/* ctl_kill 0: ctl_tick has SIGKILLed it already */
@@ -3467,8 +3477,8 @@ serve_main(int argc, char **argv)
 	nonblock(np[1]);
 	g_notify = np[1];
 	slog("listening on %s:%ld (dch %s, proto 1.1, ops: %s)", ipstr, port,
-	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, watch, xray"
-	                                 : "ctl, ctl-cancel, watch, xray");
+	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, ctl-manage, watch, xray"
+	                                 : "ctl, ctl-cancel, ctl-manage, watch, xray");
 	if (g_gate.self_uid >= 0)
 		slog("accepting nodes of user %lld%s", g_gate.self_uid,
 		     g_gate.nallow ? " and --allow-user" : "");

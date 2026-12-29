@@ -342,6 +342,33 @@ jnull(const struct json_parser *jp, int obj, const char *key)
 	       jp->text[jp->tok[t].start] == 'n';
 }
 
+/* Field `key` of `obj` as a JSON boolean: 1, 0, or -1 when it is absent, of
+** another type or duplicated. */
+int
+jbool(const struct json_parser *jp, int obj, const char *key)
+{
+	int t = dch_json_field(jp, obj, key);
+
+	if (t < 0 || jp->tok[t].kind != JSON_PRIMITIVE)
+		return -1;
+	return jp->text[jp->tok[t].start] == 't' ? 1 :
+	       jp->text[jp->tok[t].start] == 'f' ? 0 : -1;
+}
+
+/* s cut to its first `max` code points. */
+void
+cut_scalars(char *s, size_t max)
+{
+	size_t k = 0;
+
+	for (; *s; s++)
+		if (((unsigned char)*s & 0xc0) != 0x80 && k++ == max)
+		{
+			*s = '\0';
+			return;
+		}
+}
+
 /* Row obj's "block" (#927) onto b after key, as --ls-json has it: null, or
 ** its type, title and beside, "" for one not given. Nothing when it is absent
 ** or of another shape. */
@@ -371,6 +398,29 @@ sb_block(struct sb *b, const char *key, const struct json_parser *jp, int obj)
 	sb_s(b, ",\"beside\":");
 	sb_q(b, beside);
 	sb_s(b, "}");
+}
+
+/* Row obj's "state_reason" (#961) onto b after key, cut to its first 200
+** code points. Nothing when it is absent, null, "" or of another type. */
+void
+sb_reason(struct sb *b, const char *key, const struct json_parser *jp, int obj)
+{
+	int t = dch_json_field(jp, obj, "state_reason");
+	size_t cap;
+	char *s;
+
+	if (t < 0 || jp->tok[t].kind != JSON_STRING)
+		return;
+	/* decoded it is no longer than as written: jstr would refuse a text
+	** past a fixed buffer, not cut it */
+	cap = (size_t)(jp->tok[t].end - jp->tok[t].start) + 1;
+	if ((s = malloc(cap)) && dch_json_decode(jp, t, s, cap) == 0 && *s)
+	{
+		cut_scalars(s, 200);
+		sb_s(b, key);
+		sb_q(b, s);
+	}
+	free(s);
 }
 
 /* Field `key` of `obj` as a StableNodeID (status Self.ID, whois
@@ -505,16 +555,19 @@ text_ok(const char *s, int max)
 }
 
 enum { CN_NONE, CN_ONE, CN_MANY };	/* the session names a verb takes */
-enum { CT_NONE, CT_TEXT, CT_ALIAS, CT_SAY };	/* free text after them */
+enum { CT_NONE, CT_ID, CT_GROUP,		/* one checked word after the name */
+       CT_TEXT, CT_ALIAS, CT_SAY };	/* free text after them */
 #define CTL_JSON 8	/* --json, required */
 #define CTL_ALL 16	/* --all instead of the names (--forget only) */
+#define CTL_AGENTS 512	/* --include-agents, required (--restart, #960) */
 
 /* The allowlist (remote frames 1.1, #114). Each verb's shape is dch's own
 ** parser's (dch.c main), narrowed: the names right after the verb (CN_ONE)
 ** or anywhere among the flags (CN_MANY); then only the flags in `opts`;
 ** then, for CT_TEXT, an optional `--` and free text (--send's words,
 ** --keys' keys, --spawn's command), for CT_SAY a required `--` and the
-** text, for CT_ALIAS exactly one word. --recent takes an optional count,
+** text, for CT_ALIAS exactly one word, for CT_ID an agent's or shell's id,
+** for CT_GROUP a group name or --auto. --recent takes an optional count,
 ** --size COLSxROWS, --as a session name. Nothing else ever runs. */
 static const struct ctl_verb
 {
@@ -544,6 +597,13 @@ static const struct ctl_verb
 	{ "--forget",   CN_MANY, CT_NONE,  CTL_JSON | CTL_ALL, "" },
 	{ "--stop",     CN_MANY, CT_NONE,  CTL_LONG | CTL_JSON, "" },
 	{ "--say",      CN_ONE,  CT_SAY,   CTL_LONG | CTL_JSON, "" },
+	/* #960, "ctl-manage" in ops; CTL_CREATE alone gates a row */
+	{ "--restart",  CN_ONE,  CT_NONE,  CTL_MANAGE | CTL_CREATE | CTL_LONG |
+	                CTL_FINISH | CTL_JSON | CTL_AGENTS, "" },
+	{ "--group-set", CN_ONE, CT_GROUP, CTL_MANAGE | CTL_JSON, " --auto " },
+	{ "--stop-shell", CN_ONE, CT_ID,   CTL_MANAGE | CTL_JSON, "" },
+	/* long: a cancelled one first puts Claude's view back */
+	{ "--view-agent", CN_ONE, CT_ID,   CTL_MANAGE | CTL_LONG | CTL_JSON, "" },
 };
 
 static const struct ctl_verb *
@@ -628,6 +688,17 @@ ctl_no(char *why, size_t cap, const char *fmt, ...)
 	vsnprintf(why, cap, fmt, ap);
 	va_end(ap);
 	return -1;
+}
+
+/* An id --ls-json lists (subagents, shells) or "main": 1 to 63 of
+** [A-Za-z0-9._-], never a leading '-'. */
+static int
+ctl_id_ok(const char *s)
+{
+	size_t n = strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	                     "0123456789._-");
+
+	return n >= 1 && n <= 63 && !s[n] && s[0] != '-';
 }
 
 /* A session name in a ctl: 0, or -1 with why. */
@@ -927,6 +998,7 @@ ctl_check(int argc, char *const argv[], unsigned char *kind, char *why,
 {
 	const struct ctl_verb *v;
 	int i = 1, names = 0, json = 0, all = 0, dd = 0, cxn = 0, grp = 0;
+	int agents = 0, words = 0;	/* --include-agents; the id, group or --auto */
 
 	/* --ls-json alone is the one verb that takes nothing (#778) */
 	if (argc < 2 && (argc < 1 || strcmp(argv[0], "--ls-json")))
@@ -976,6 +1048,24 @@ ctl_check(int argc, char *const argv[], unsigned char *kind, char *why,
 			kind[i] = CK_FLAG;
 			continue;
 		}
+		if (v->flags & CTL_AGENTS && !strcmp(a, "--include-agents"))
+		{
+			agents = 1;
+			kind[i] = CK_FLAG;
+			continue;
+		}
+		/* the group itself: the host's dch checks it by its config */
+		if ((v->tail == CT_ID || v->tail == CT_GROUP) && a[0] != '-')
+		{
+			if (v->tail == CT_ID ? !ctl_id_ok(a)
+			                     : !a[0] || !text_ok(a, NAME_CAP))
+				return ctl_no(why, cap, v->tail == CT_ID ? "%s wants an "
+				              "id as --ls-json lists it" : "%s wants a "
+				              "group name", v->verb);
+			words++;
+			kind[i] = CK_TEXT;
+			continue;
+		}
 		if ((v->names == CN_MANY || v->tail == CT_SAY) && a[0] &&
 		    a[0] != '-')
 		{
@@ -1003,6 +1093,8 @@ ctl_check(int argc, char *const argv[], unsigned char *kind, char *why,
 				              "lines");
 			kind[i] = CK_VALUE;
 		}
+		else if (!strcmp(a, "--auto"))
+			words++;
 		else if (!strcmp(a, "--size"))
 		{
 			if (++i >= argc || !ctl_size(argv[i]))
@@ -1043,9 +1135,16 @@ ctl_check(int argc, char *const argv[], unsigned char *kind, char *why,
 	if (v->names == CN_MANY && !!names == all)
 		return ctl_no(why, cap, "%s takes session names%s", v->verb,
 		              v->flags & CTL_ALL ? ", or --all" : "");
+	if ((v->tail == CT_ID || v->tail == CT_GROUP) && words != 1)
+		return ctl_no(why, cap, v->tail == CT_ID ? "%s takes a session "
+		              "name and one id" : "%s takes a session name and one "
+		              "group, or --auto", v->verb);
+	if (v->flags & CTL_AGENTS && !agents)
+		return ctl_no(why, cap, "%s needs --include-agents", v->verb);
 	if (v->flags & CTL_JSON && !json)
 		return ctl_no(why, cap, "%s needs --json", v->verb);
-	return (v->flags & (CTL_CREATE | CTL_LONG | CTL_FOREVER)) |
+	return (v->flags & (CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_MANAGE |
+	                    CTL_FINISH)) |
 	       (grp ? CTL_GROUP : 0);
 }
 

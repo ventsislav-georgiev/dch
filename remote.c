@@ -812,7 +812,8 @@ more_key(struct sb *b, const char *key)
 /* What else row object o says (#952), ready to print and to cache: each key
 ** its host sent, by its name and in this order, so equal rows are equal
 ** bytes; a value of another type, too long or out of range left out, null
-** kept for the group keys and block. meta as hist_from takes a record.
+** kept for the group keys and block; state_reason cut, not left out, when
+** too long (#961). meta as hist_from takes a record.
 ** NULL for none. Pure. */
 static char *
 row_more(const struct json_parser *jp, int o)
@@ -861,6 +862,12 @@ row_more(const struct json_parser *jp, int o)
 			sb_q(&b, s);
 		}
 	sb_block(&b, ",\"block\":", jp, o);
+	if ((t = jbool(jp, o, "claude_foreground")) >= 0)
+	{
+		more_key(&b, "claude_foreground");
+		sb_s(&b, t ? "true" : "false");
+	}
+	sb_reason(&b, ",\"state_reason\":", jp, o);
 	if (b.bad)
 	{
 		free(b.p);
@@ -877,6 +884,8 @@ static struct sb g_hosts_js;	/* the "hosts" array, once listed */
 struct hinfo
 {
 	char host[DCH_RHOST_MAX];
+	char addr[256];		/* what this run dials for it, as rhost.addr (#966);
+				** never from the cache, so never empty when printed */
 	int stale;		/* it did not answer this time */
 	long long at;		/* when it said its groups, epoch seconds */
 	char *groups;		/* groups_text's; NULL: it did not say */
@@ -1016,6 +1025,7 @@ hosts_add(struct ilist *l, const struct rhost *h, int known, int stale,
 	if (h->found && !known)
 		return;	/* never one with groups */
 	copy_str(i->host, sizeof i->host, h->label);
+	copy_str(i->addr, sizeof i->addr, h->addr);
 	i->stale = stale;
 	i->at = at;
 	i->groups = groups;
@@ -1066,6 +1076,8 @@ hosts_js(struct ilist *l)
 	{
 		sb_s(b, i ? ",{\"host\":" : "{\"host\":");
 		sb_q(b, l->v[i].host);
+		sb_s(b, ",\"addr\":");
+		sb_q(b, l->v[i].addr);
 		sb_s(b, l->v[i].stale ? ",\"stale\":true" : ",\"stale\":false");
 		if (l->v[i].groups)
 			sb_s(b, l->v[i].groups);
@@ -3980,6 +3992,19 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 	{
 		fprintf(stderr, "dch: %s: does not support --group (needs dch "
 		        "serve 1.202.0+)\n", sh);
+		rc = DCH_EXIT_UNSUPPORTED;
+	}
+	else if (fl & CTL_MANAGE && !hello_op(p->hello_js, "ctl-manage"))
+	{
+		fprintf(stderr, "dch: %s: does not support %s (needs dch serve "
+		        "1.307.0+)\n", sh, argv[0]);
+		rc = DCH_EXIT_UNSUPPORTED;
+	}
+	else if (fl & CTL_MANAGE && fl & CTL_CREATE &&
+	         !hello_op(p->hello_js, "create"))
+	{
+		fprintf(stderr, "dch: %s: %s is off there (needs dch serve "
+		        "--allow-create)\n", sh, argv[0]);
 		rc = DCH_EXIT_UNSUPPORTED;
 	}
 	else if (!hello_op(p->hello_js, "ctl") ||
