@@ -1334,8 +1334,9 @@ rec_probe(void)
 ** After an agent's first search the look is another's (rec_probe): one more
 ** search settles it. Not before mem_typed is settled, nor once dch --stop
 ** left its mark. Unseen, until the next full search: a second Claude whose
-** record is in neither folder, or goes into a file that was there, and a
-** change of who is whose parent that ends no counted Claude. */
+** record is in neither folder, goes into a file that was there or is
+** rewritten in it, and a change of who is whose parent that ends no counted
+** Claude. */
 static int
 rec_same(void)
 {

@@ -45,6 +45,18 @@
 ** session (#202, spec v3.2.4): a third closes the oldest as a timeout cut
 ** would, so a peer that stops reading cannot hold all 4 of the master's
 ** subscriber slots, and one that reconnects is never cut.
+**
+** Bytes for the verb ("ctl-stdin" in ops, #962): a 0x30 with "stdin":N, N
+** within the verb's limit (ctl_check), has exactly N bytes after it in 0x38
+** frames. They go to the verb's stdin, a pipe closed after the last one;
+** what it has not taken is held here, so a 0x34 or a close is seen at once.
+** It has N in DCH_STDIN_LEN, so it can tell a cut text from a whole one. More
+** than N, a 0x38 for a verb that takes none, or an exit 0 before the verb took
+** all N, is the why "input"; a client that sends nothing or a verb that takes
+** nothing for CTL_IN_MS is "timeout". A 0x30 while bytes are still due is
+** "busy", and the running one is cut ("input"). A 0x38 with no ctl running, or
+** after its cut, is dropped: those on their way when the 0x33 went out do the
+** next 0x30 no harm. Nothing of the bytes is logged.
 */
 #include "dtach.h"
 #include "rframe.h"
@@ -110,6 +122,7 @@
 				** waits up to 600 s for an agent itself */
 #define CTL_CAP (8u << 20)	/* a ctl's stdout and stderr together */
 #define CTL_GRACE_MS 2000	/* a cut ctl: SIGTERM, then SIGKILL */
+#define CTL_IN_MS 30000		/* a ctl's stdin (0x38) without progress */
 #define CTL_IDLE_MS 300000	/* a warm ctl connection, no frame: closes */
 #define CTL_CHUNK 65536
 
@@ -908,9 +921,9 @@ build_hello(void)
 	sb_q(&g_hello, host);
 	sb_s(&g_hello, g_allow_create
 	     ? ",\"ops\":[\"create\",\"create_group\",\"ctl\",\"ctl-cancel\","
-	       "\"ctl-manage\",\"watch\",\"xray\"]"
-	     : ",\"ops\":[\"ctl\",\"ctl-cancel\",\"ctl-manage\",\"watch\","
-	       "\"xray\"]");
+	       "\"ctl-manage\",\"ctl-stdin\",\"watch\",\"xray\"]"
+	     : ",\"ops\":[\"ctl\",\"ctl-cancel\",\"ctl-manage\",\"ctl-stdin\","
+	       "\"watch\",\"xray\"]");
 	sb_s(&g_hello, ",\"os\":");
 	sb_q(&g_hello, os);
 	sb_s(&g_hello, ",\"proto\":\"1.1\",\"server\":\"dch\"}");
@@ -961,12 +974,20 @@ struct conn
 	const char *ctl_why;
 	int ctl_follow, ctl_hold, ctl_retry;
 	long long ctl_again;
+	/* its stdin (0x38, #962): the pipe's end (-1 closed, or none), the
+	** bytes the client still owes, those here that the verb has not taken
+	** (in_hold from in_off on), and when either last moved */
+	int ctl_in;
+	size_t in_need, in_off;
+	struct sb in_hold;
+	long long in_at;
 };
 
 static struct conn C;	/* one connection per handler process */
 static long g_ctl_ms;		/* DCH_CTL_TIMEOUT_MS (tests): every ctl's */
 static size_t g_ctl_cap = CTL_CAP;	/* DCH_CTL_CAP (tests), at most 8 MiB */
 static long g_ctl_idle = CTL_IDLE_MS;	/* DCH_CTL_IDLE_MS (tests) */
+static long g_ctl_in = CTL_IN_MS;	/* DCH_CTL_STDIN_MS (tests) */
 /* SIGUSR1 from the parent: a newer attach took this handler's session */
 static volatile sig_atomic_t g_taken;
 /* SIGUSR2 from the parent (or set at fork): slots are short, so a warm ctl
@@ -1558,19 +1579,20 @@ on_kill_rename(struct conn *c, int kill_, const unsigned char *p, size_t n)
 /* ---- ctl (0x30, remote frames 1.1, #114) ---------------------------- */
 
 /* A 0x30's payload: its argv (dch_json_strv's block: free it) into *av and
-** *ac, and "cwd" ("" when absent) into cwd[PATH_MAX], checked against the
-** allowlist (ctl_check) and the cwd for being absolute. The CTL_* flags, or
-** -1 with why. Pure. */
+** *ac, and "cwd" ("" when absent) into cwd[PATH_MAX], "stdin" into *nin
+** (CTL_IN_NONE when absent), checked against the allowlist (ctl_check) and
+** the cwd for being absolute. The CTL_* flags, or -1 with why. Pure. */
 static int
 ctl_request(const unsigned char *p, size_t n, char ***av, int *ac, char *cwd,
-            char *why, size_t cap)
+            long long *nin, char *why, size_t cap)
 {
 	static unsigned char kind[CTL_ARGV_MAX];
 	struct json_parser jp;
-	int t, r, any, arr;
+	int t, r, any, arr, in;
 
 	*av = NULL;
 	*ac = 0;
+	*nin = CTL_IN_NONE;
 	cwd[0] = '\0';
 	if (rq_json(&jp, rq_text, p, n) < 0)
 	{
@@ -1579,19 +1601,21 @@ ctl_request(const unsigned char *p, size_t n, char ***av, int *ac, char *cwd,
 		return -1;
 	}
 	r = jstr(&jp, 0, "cwd", cwd, PATH_MAX);
+	if ((in = jint(&jp, 0, "stdin", nin)) == 1 && *nin < 0)
+		*nin = 0;	/* a peer cannot say NONE or LATER with it */
 	t = dch_json_field(&jp, 0, "argv");
 	arr = t >= 0 && jp.tok[t].kind == JSON_ARRAY;
 	any = arr && jp.tok[t].next > t + 1;
 	dch_json_free(&jp);
-	if (r < 0 || t == -2 || (t >= 0 && !arr) ||
+	if (r < 0 || in < 0 || t == -2 || (t >= 0 && !arr) ||
 	    (any && !(*av = dch_json_strv(rq_text, NULL, "argv", ac))))
 	{
 		cwd[0] = '\0';
 		snprintf(why, cap, "malformed ctl request: argv must be an "
-		         "array of strings, cwd a string");
+		         "array of strings, cwd a string, stdin a number");
 		return -1;
 	}
-	if ((t = ctl_check(*ac, *av, kind, why, cap)) >= 0 && r == 1 &&
+	if ((t = ctl_check(*ac, *av, *nin, kind, why, cap)) >= 0 && r == 1 &&
 	    cwd[0] != '/')
 	{
 		snprintf(why, cap, "no such directory");
@@ -1658,10 +1682,80 @@ ctl_grace(int long_, const char *why, int stopping)
 	       ? CTL_LONG_MS : CTL_GRACE_MS;
 }
 
+static size_t
+in_held(const struct conn *c)
+{
+	return c->in_hold.n - c->in_off;
+}
+
+/* The ctl's stdin is over: the pipe closed, what it had not taken dropped. */
+static void
+ctl_in_end(struct conn *c)
+{
+	if (c->ctl_in >= 0)
+		close(c->ctl_in);
+	c->ctl_in = -1;
+	c->in_need = c->in_off = 0;
+	free(c->in_hold.p);
+	memset(&c->in_hold, 0, sizeof c->in_hold);
+}
+
+/* A 0x38's bytes for the running ctl: held for ctl_feed. 0, or -1 when they
+** are more than its N (0 for a verb that takes none): the caller cuts it.
+** With no ctl running, or once it is cut, they are dropped. Pure, for
+** fuzz_serve, but for the clock. */
+static int
+ctl_take(struct conn *c, const unsigned char *p, size_t n)
+{
+	if (c->ctl <= 0 || c->ctl_why || !n)
+		return 0;
+	if (n > c->in_need)
+		return -1;
+	/* while the verb has bytes to take, only its taking them is progress */
+	if (!in_held(c))
+		c->in_at = now_ms();
+	sb_add(&c->in_hold, p, n);
+	c->in_need -= n;
+	return c->in_hold.bad ? -1 : 0;
+}
+
+/* What is held, into the ctl's stdin as far as it takes it now; closed after
+** the last of the N. A verb that closed its stdin leaves the rest held: its
+** exit 0 is then no "ok", and it ends as one that takes nothing. */
+static void
+ctl_feed(struct conn *c)
+{
+	ssize_t w;
+
+	while (c->ctl_in >= 0 && in_held(c))
+	{
+		w = write(c->ctl_in, c->in_hold.p + c->in_off, in_held(c));
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w <= 0)
+		{
+			if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+			{
+				close(c->ctl_in);
+				c->ctl_in = -1;
+			}
+			return;
+		}
+		c->in_at = now_ms();
+		if ((c->in_off += (size_t)w) == c->in_hold.n)
+			c->in_hold.n = c->in_off = 0;
+	}
+	if (c->ctl_in >= 0 && !c->in_need)
+	{
+		close(c->ctl_in);
+		c->ctl_in = -1;
+	}
+}
+
 /* Stop forwarding the ctl's output (its pipes are still read, and what
 ** comes is dropped, so it never meets a SIGPIPE) and SIGTERM it; ctl_tick
 ** (or ctl_wait) SIGKILLs its group ctl_grace() later. Its 0x33 says why
-** once it is reaped. */
+** once it is reaped. Its stdin ends after the signal, and short of N. */
 static void
 ctl_cut(struct conn *c, const char *why)
 {
@@ -1676,6 +1770,7 @@ ctl_cut(struct conn *c, const char *why)
 			kill(c->ctl, SIGTERM);
 		c->ctl_kill = now_ms() + ctl_grace(c->ctl_long, why, g_stop);
 	}
+	ctl_in_end(c);
 	slog("%s: ctl cut short: %s", c->ipstr, why);
 }
 
@@ -1746,7 +1841,8 @@ ctl_secret(int ac, char *const av[])
 	char why[8];
 	int i;
 
-	if (strcmp(av[0], "--xray") || ctl_check(ac, av, kind, why, sizeof why) < 0)
+	if (strcmp(av[0], "--xray") ||
+	    ctl_check(ac, av, CTL_IN_NONE, kind, why, sizeof why) < 0)
 		return -1;
 	for (i = 2; i + 1 < ac; i++)
 		if (kind[i] == CK_FLAG &&
@@ -1758,8 +1854,8 @@ ctl_secret(int ac, char *const av[])
 }
 
 /* 0x30: dch itself with the request's argv, no shell, stdin /dev/null (an
-** --xray's --search or --ref text there, ctl_secret), in its cwd or else
-** HOME. Refused (a 0x13, nothing runs): anything off the
+** --xray's --search or --ref text there, ctl_secret; a pipe for the 0x38s
+** when it has "stdin"), in its cwd or else HOME. Refused (a 0x13, nothing runs): anything off the
 ** allowlist, a create verb with create off, a cwd that is no directory;
 ** then the FIN. Not called while a ctl runs (ctl_action: a 0x13 "busy").
 ** After its 0x33 the connection takes the next 0x30 (#118). */
@@ -1773,6 +1869,9 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 	int ac, fl, po[2] = { -1, -1 }, pe[2] = { -1, -1 }, k;
 	int pi[2] = { -1, -1 }, sx = -1;
 	int again = c->ctl_retry;
+	long long nin;
+	char len[32] = "";
+	sigset_t term, old;
 	pid_t pid = -1;
 
 	c->ctl_retry = 0;
@@ -1783,8 +1882,8 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 		return;
 	}
 	c->closing = 1;		/* until the ctl runs: the 0x13, then the FIN */
-	if ((fl = ctl_request(p, n, &av, &ac, cwd, why, sizeof why)) < 0 ||
-	    !av)
+	if ((fl = ctl_request(p, n, &av, &ac, cwd, &nin, why,
+	                      sizeof why)) < 0 || !av)
 	{
 		slog("%s: ctl refused: %s", c->ipstr, why);
 		out_err(c, why);
@@ -1827,7 +1926,15 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 		** before the fork */
 		if ((sx = ctl_secret(ac, av)) >= 0)
 			argv[sx + 1] = "-";
-		if ((sx < 0 || (pipe_ce(pi) == 0 &&
+		/* a cut may come before the child's exec_prep: its SIGTERM is
+		** kept until then, as our handler there would swallow it */
+		sigemptyset(&term);
+		sigaddset(&term, SIGTERM);
+		sigprocmask(SIG_BLOCK, &term, &old);
+		if (nin > 0)
+			snprintf(len, sizeof len, "%lld", nin);
+		if ((!len[0] || pipe_ce(pi) == 0) &&
+		    (sx < 0 || (pipe_ce(pi) == 0 &&
 		     write(pi[1], av[sx], strlen(av[sx])) ==
 		     (ssize_t)strlen(av[sx]) &&
 		     /* the child trims one LF, as the client did (XB2) */
@@ -1850,10 +1957,13 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 					_exit(127);
 			if (sx >= 0)	/* the child reads it: xray_main */
 				setenv("DCH_XRAY_STDIN", "1", 1);
+			if (len[0])	/* and this one first_read */
+				setenv("DCH_STDIN_LEN", len, 1);
 			exec_prep();
 			execv(argv[0], argv);
 			_exit(127);
 		}
+		sigprocmask(SIG_SETMASK, &old, NULL);
 		if (pid < 0)
 			snprintf(why, sizeof why, "could not run dch: %s",
 			         strerror(errno));
@@ -1864,7 +1974,7 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 			close(po[k]);
 		if (pe[k] >= 0 && (pid < 0 || k))
 			close(pe[k]);
-		if (pi[k] >= 0)
+		if (pi[k] >= 0 && (pid < 0 || !k || !len[0]))
 			close(pi[k]);
 	}
 	if (why[0])
@@ -1877,6 +1987,14 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 	setpgid(pid, pid);	/* either side may win the race */
 	nonblock(po[0]);
 	nonblock(pe[0]);
+	ctl_in_end(c);
+	if (len[0])
+	{
+		nonblock(pi[1]);
+		c->ctl_in = pi[1];
+		c->in_need = (size_t)nin;
+		c->in_at = now_ms();
+	}
 	c->closing = 0;
 	c->ctl_long = fl & CTL_FINISH ? 2 : !!(fl & CTL_LONG);
 	c->ctl = pid;
@@ -1908,8 +2026,9 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 		slog("%s: ctl %s %s --ref %s (pid %ld)", c->ipstr, av[0], av[1],
 		     av[sx], (long)pid);
 	else
-		slog("%s: ctl %s %s (pid %ld)", c->ipstr, av[0], ac > 1 ? av[1] : "",
-		     (long)pid);
+		slog("%s: ctl %s %s%s%s%s (pid %ld)", c->ipstr, av[0],
+		     ac > 1 ? av[1] : "", len[0] ? " (stdin " : "", len,
+		     len[0] ? ")" : "", (long)pid);
 	if (c->ctl_follow)
 		notify('F', av[1]);
 	free(av);
@@ -1979,7 +2098,10 @@ ctl_tick(struct conn *c, long long now)
 	c->ctl_again = 0;	/* cut while it waited: its 0x33 now */
 	if (!c->ctl_reaped && waitpid(c->ctl, &c->ctl_st, WNOHANG) == c->ctl)
 		c->ctl_reaped = 1;
-	if (!c->ctl_reaped && !c->ctl_why && c->ctl_end && now >= c->ctl_end)
+	ctl_feed(c);
+	if (!c->ctl_reaped && !c->ctl_why &&
+	    ((c->ctl_end && now >= c->ctl_end) ||
+	     ((c->in_need || in_held(c)) && now - c->in_at >= g_ctl_in)))
 		ctl_cut(c, "timeout");
 	if (!c->ctl_reaped && c->ctl_kill && now >= c->ctl_kill)
 	{
@@ -1995,6 +2117,11 @@ ctl_tick(struct conn *c, long long now)
 	if (c->ctl_fd[0] >= 0 || c->ctl_fd[1] >= 0)
 		return;
 	st = c->ctl_st;
+	/* a refusal of its own stands; an "ok" without all N does not */
+	if (!c->ctl_why && WIFEXITED(st) && !WEXITSTATUS(st) &&
+	    (c->in_need || in_held(c)))
+		c->ctl_why = "input";
+	ctl_in_end(c);
 	sb_s(&b, "{\"exit\":");
 	sb_ll(&b, c->ctl_why ? 2 : WIFEXITED(st) ? WEXITSTATUS(st)
 	                              : 128 + WTERMSIG(st));
@@ -2227,10 +2354,10 @@ on_frame(struct conn *c, unsigned int type, const unsigned char *p,
 	}
 	/* A ctl connection (running or warm, #118) stays one: frames are read
 	** while its ctl runs, so an attach, watch, kill or rename there would
-	** mix a pty or a request into the ctl's stream. Hello, list, 0x30 and
-	** 0x34 only; anything else is refused and closes. */
+	** mix a pty or a request into the ctl's stream. Hello, list, 0x30,
+	** 0x34 and 0x38 only; anything else is refused and closes. */
 	if (c->ctl && type != 0x08 && type != 0x03 && type != 0x30 &&
-	    type != 0x34)
+	    type != 0x34 && type != RF_STDIN)
 	{
 		out_err(c, "a ctl connection takes only ctl frames");
 		c->closing = 1;
@@ -2267,11 +2394,17 @@ on_frame(struct conn *c, unsigned int type, const unsigned char *p,
 			break;
 		case CA_BUSY:	/* the running one goes on: nothing closes */
 			out_frame(c, 0x13, BUSY_JSON, sizeof BUSY_JSON - 1);
+			if (c->in_need)	/* but its bytes were due */
+				ctl_cut(c, "input");
 			break;
 		case CA_CANCEL:
 			ctl_cut(c, "cancel");
 			break;
 		}
+		break;
+	case RF_STDIN:
+		if (ctl_take(c, p, n) < 0)
+			ctl_cut(c, "input");
 		break;
 	case 0x05:		/* resize: no reply */
 		if (c->pty >= 0 && rq_json(&jp, rq_text, p, n) == 0)
@@ -2529,7 +2662,7 @@ serve_conn(int fd, uint32_t ip)
 	g_taken = 0;	/* only the parent's SIGUSR1 to this handler */
 	c->fd = fd;
 	c->pty = -1;
-	c->ctl_fd[0] = c->ctl_fd[1] = -1;
+	c->ctl_fd[0] = c->ctl_fd[1] = c->ctl_in = -1;
 	c->ip = ip;
 	a.s_addr = htonl(ip);
 	inet_ntop(AF_INET, &a, c->ipstr, sizeof c->ipstr);
@@ -2568,7 +2701,7 @@ serve_conn(int fd, uint32_t ip)
 	c->last_frame = c->last_write = now_ms();
 	for (;;)
 	{
-		struct pollfd pf[4];
+		struct pollfd pf[5];
 		int np = 0, si, pi = -1, ci = -1, tmo = 500, k;
 		long long now = now_ms();
 
@@ -2695,6 +2828,12 @@ serve_conn(int fd, uint32_t ip)
 			pf[np].events =
 			    (short)((pending(c) <= OUT_HIGH ? POLLIN : 0) |
 			            (c->pinlen ? POLLOUT : 0));
+			pf[np++].revents = 0;
+		}
+		if (c->ctl_in >= 0 && in_held(c))	/* ctl_tick feeds it */
+		{
+			pf[np].fd = c->ctl_in;
+			pf[np].events = POLLOUT;
 			pf[np++].revents = 0;
 		}
 		if (c->ctl > 0 && !c->closing &&
@@ -3277,6 +3416,10 @@ serve_main(int argc, char **argv)
 		g_ctl_cap = (size_t)atol(e);
 	if ((e = getenv("DCH_CTL_IDLE_MS")) && atol(e) > 0)
 		g_ctl_idle = atol(e);
+	if ((e = getenv("DCH_CTL_STDIN_MS")) && atol(e) > 0)
+		g_ctl_in = atol(e);
+	unsetenv("DCH_CTL_STDIN_MS");
+	unsetenv("DCH_STDIN_LEN");	/* a ctl's own, never ours */
 	unsetenv("DCH_CTL_TIMEOUT_MS");
 	unsetenv("DCH_CTL_CAP");
 	unsetenv("DCH_CTL_IDLE_MS");
@@ -3477,8 +3620,8 @@ serve_main(int argc, char **argv)
 	nonblock(np[1]);
 	g_notify = np[1];
 	slog("listening on %s:%ld (dch %s, proto 1.1, ops: %s)", ipstr, port,
-	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, ctl-manage, watch, xray"
-	                                 : "ctl, ctl-cancel, ctl-manage, watch, xray");
+	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, ctl-manage, ctl-stdin, watch, xray"
+	                                 : "ctl, ctl-cancel, ctl-manage, ctl-stdin, watch, xray");
 	if (g_gate.self_uid >= 0)
 		slog("accepting nodes of user %lld%s", g_gate.self_uid,
 		     g_gate.nallow ? " and --allow-user" : "");

@@ -3505,6 +3505,8 @@ usage(void)
 	    "  dch --cwd <dir> --spawn ...  the spawned session's start dir\n"
 	    "  dch --spawn host:name --group <g> ...  in the host's group g\n"
 	    "                   (its dch serve 1.202.0+ --allow-create)\n"
+	    "  dch --spawn host:name --say-stdin --json <cmd> < text  a first prompt\n"
+	    "                   there (its dch serve 1.308.0+ --allow-create)\n"
 	    "  dch --scrollback <n>  with an attach: the last n lines of the\n"
 	    "                   session's scrollback first (DCH_REPLAY_SCROLLBACK)\n"
 	    "  dch --passive    with an attach: attach passive, a silent extra that\n"
@@ -3530,6 +3532,8 @@ usage(void)
 	    "  dch --spawn <name> [--size CxR] [--env K=V]... [--group <g>]\n"
 	    "              [--block <type> [--block-title <text>]\n"
 	    "              [--block-beside <session>]] [cmd...]\n"
+	    "              [--say-stdin --json < text]: type text as its first\n"
+	    "                                             prompt when it is ready\n"
 	    "                                             start headless session\n"
 	    "  dch --send <name> <text...>                type text into session\n"
 	    "  dch --run <name> <text...>                 type text, press enter\n"
@@ -14798,18 +14802,13 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 		return 1;
 	for (text[0] = '\0', k = 0; k < nwords; k++)
 		strcat(strcat(text, k ? " " : ""), words[k]);
-	if (!text[strspn(text, " \t\r\n")])
+	if ((c = say_empty(text)))
 	{
-		fprintf(stderr, "dch: --say needs text after --\n");
-		free(text);
-		return 1;
-	}
-	if ((text[0] == '!' || text[0] == '/') &&
-	    !text[1 + strspn(text + 1, " ")])
-	{
-		/* bash mode or the slash menu, opened and submitted empty */
-		fprintf(stderr, "dch: --say: a bare %c is no command\n",
-		        text[0]);
+		/* a bare one: bash mode or the slash menu, submitted empty */
+		if (c == ' ')
+			fprintf(stderr, "dch: --say needs text after --\n");
+		else
+			fprintf(stderr, "dch: --say: a bare %c is no command\n", c);
 		free(text);
 		return 1;
 	}
@@ -14926,6 +14925,102 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 	free(text);
 	slist_free(&sl);
 	return bad ? 1 : 0;
+}
+
+/* --spawn --say-stdin (#962): the first prompt, read whole and checked
+** before anything starts, or NULL with why on stderr. DCH_STDIN_LEN is how
+** many bytes dch serve was told of: another count is a cut transfer. */
+static char *
+first_read(void)
+{
+	const char *why, *len = getenv("DCH_STDIN_LEN");
+	char *b, want[32];
+	size_t n;
+
+	b = say_in_read(&n, &why);
+	if (b && len)
+	{
+		snprintf(want, sizeof want, "%zu", n);
+		if (strcmp(want, len) != 0)
+		{
+			why = "stdin was cut short or too long";
+			free(b);
+			b = NULL;
+		}
+	}
+	unsetenv("DCH_STDIN_LEN");	/* not the session's */
+	if (!b)
+		fprintf(stderr, "dch: --say-stdin: %s\n", why);
+	else
+		b[say_in_cut(b, n)] = '\0';
+	return b;
+}
+
+#define SAY_START_MS 90000	/* how long an agent may take to be ready */
+#define SAY_ROUND_MS 2000
+
+/* The new session `name` is up: say so, then --say the text to it, again
+** every SAY_ROUND_MS while its agent is not there yet, shows no composer or
+** a prompt of its own. Those three outcomes typed nothing; any other ends
+** it, so the text is never typed twice. The session is its master's pid
+** (--restart keeps it), as another may take the name. The last line is
+** --say's, as is the exit status; the session stays up. */
+static int
+first_say(char *name, char *text)
+{
+	long long end = wall_ms() + env_ms("DCH_SAY_START_MS", SAY_START_MS);
+	size_t cap = strlen(name) * 6 + 3;
+	char *q = malloc(cap);
+#ifdef HAVE_LIBGHOSTTY_VT
+	char sp[1100];
+	long pid;
+#endif
+	int c;
+
+	ty_arm();
+	/* do_spawn_verb set it for the program: --say would skip "self" */
+	unsetenv("DCH_SESSION");
+	if (q && dch_json_quote(q, cap, name) != (size_t)-1)
+		printf("{\"name\":%s,\"result\":\"started\"}\n", q);
+	fflush(stdout);
+	free(q);
+#ifdef HAVE_LIBGHOSTTY_VT
+	session_sock_path(name, sp, sizeof sp);
+	pid = sock_peer_pid(sp);
+	for (;;)
+	{
+		long long next;
+
+		/* gone, or another session of this name: not its text */
+		if (pid <= 0 || sock_peer_pid(sp) != pid)
+		{
+			c = SAY_NO_SESSION;
+			break;
+		}
+		say_last = -1;
+		say_quiet = 1;
+		(void)do_say_verb(&name, 1, &text, 1, 1);
+		say_quiet = 0;
+		c = say_last < 0 ? SAY_NOT_TYPED : say_last;
+		next = wall_ms() + SAY_ROUND_MS;
+		if ((c != SAY_NOT_CLAUDE && c != SAY_NO_SCREEN &&
+		     c != SAY_PROMPT) || next > end)
+			break;
+		while (!ty_sig && wall_ms() < next)
+			poll(NULL, 0, 50);
+		if (ty_sig)
+		{
+			c = SAY_INTERRUPTED;
+			break;
+		}
+	}
+#else
+	(void)end;
+	(void)text;
+	c = SAY_NO_SCREEN;	/* dch-lite: no mirror to gate on, ever */
+#endif
+	say_print(name, c, 1);
+	return c >= SAY_NO_SESSION;
 }
 
 /* ---- --view-agent: switch Claude Code's main view (#713) -----------
@@ -26591,7 +26686,7 @@ xf_claude(struct xf *f, const struct crec *c, const struct xr_cx *x,
 	struct stat st;
 	char dir[2048] = "", kd[2048];
 	const char *h;
-	int rc = 0, ev, r, rot, ended = 0;
+	int rc = 0, ev, r, rot, wake = 0, ended = 0;
 	long ms;
 	uint64_t size = 0;	/* the transcript's at its open */
 
@@ -26727,7 +26822,7 @@ read:
 	    (xf_watch_conn(f, r),
 	     ring_fetch_rd(r, &f->rd, DCH_RING_F_SUB, NULL, &rs, NULL,
 	                   NULL)) == -3 ||
-	    xf_drain(f) < 0)
+	    (wake = xf_drain(f)) < 0)
 	{
 		xf_cl_free(&s);
 		return 0;	/* gone already */
@@ -26750,7 +26845,7 @@ read:
 	{
 		ms = xf_min(xf_due(f), xf_side_ms(f));
 		/* the full pass runs between events; rot: the first question */
-		ev = xf_wait(f, s.d2 || rot ? 0 : ms) | rot;
+		ev = xf_wait(f, s.d2 || rot || wake ? 0 : ms) | rot;
 		rot = 0;
 		if (ev & XE_OUT)
 			break;
@@ -26761,14 +26856,21 @@ read:
 			f->mdirty = 1;
 			f->mretry = xr_now_ms() + XF_MEMRE_MS;
 		}
-		if (ev & XE_CONN)
+		if ((ev & XE_CONN) || wake)
 		{
 			/* a wake: re-armed by a header read, then the question;
-			** a hang-up is the master exiting, or a --restart */
-			if ((r = xf_drain(f)) < 0 ||
-			    (r && (ring_fetch_rd(f->conn, &f->rd, DCH_RING_F_SUB,
-			                         NULL, &rs, NULL, NULL) == -3 ||
-			           xf_drain(f) < 0)))
+			** one behind that read's reply is the next pass's (the
+			** master sends no other until a read answers it, #964).
+			** A hang-up is the master exiting, or a --restart */
+			if ((r = xf_drain(f)) >= 0 && (r |= wake))
+			{
+				wake = 0;
+				if (ring_fetch_rd(f->conn, &f->rd, DCH_RING_F_SUB,
+				                  NULL, &rs, NULL, NULL) == -3 ||
+				    (wake = xf_drain(f)) < 0)
+					r = -1;
+			}
+			if (r < 0)
 			{
 				rc = xf_lost(f);
 				ended = !rc;
@@ -31193,6 +31295,7 @@ main_run(int argc, char **argv)
 	oargv = calloc((size_t)argc + 1, sizeof *oargv);
 	cskip = calloc((size_t)argc + 1, 1);
 	int opt_block = 0;	/* --spawn --block... (#927) */
+	int opt_sayin = 0;	/* --spawn --say-stdin (#962) */
 	const char *opt_cwd = NULL;
 	const char *put_host = NULL;	/* --put-image's (#951) */
 	const char *opt_group = NULL;	/* --spawn --group, --group-set's (#714) */
@@ -31909,6 +32012,11 @@ main_run(int argc, char **argv)
 			opt_json = 1;
 			i++;
 		}
+		else if (strcmp(a, "--say-stdin") == 0)
+		{
+			opt_sayin = 1;	/* --spawn's (#962) */
+			i++;
+		}
 		else if (strcmp(a, "--ansi") == 0)
 		{
 			opt_ansi = 1;
@@ -32088,6 +32196,12 @@ main_run(int argc, char **argv)
 		fprintf(stderr, "dch: %s\n", dch_block_bad(&spawn_block));
 		return 2;
 	}
+	if (opt_sayin && (action != A_SPAWN || !opt_json))
+	{
+		fprintf(stderr, "dch: --say-stdin only works with --spawn, and "
+		        "needs --json\n");
+		return 2;
+	}
 	if (opt_cwd && action != A_SPAWN)
 	{
 		fprintf(stderr, "dch: --cwd only works with --spawn\n");
@@ -32239,10 +32353,10 @@ main_run(int argc, char **argv)
 	if (opt_json && action != A_RESTART && action != A_REVIVE &&
 	    action != A_SAY && action != A_VIEW && action != A_STOP &&
 	    action != A_PIN && action != A_UNPIN && action != A_FORGET && action != A_GROUPSET &&
-	    action != A_GROUPRENAME && action != A_PERFLOG)
+	    action != A_GROUPRENAME && action != A_PERFLOG && !opt_sayin)
 	{
 		fprintf(stderr, "dch: --json only works with --restart, --revive, "
-		        "--say, --view-agent, --stop, --pin, --unpin, --forget, --group-set, --group-rename, --perf-log\n");
+		        "--spawn --say-stdin, --say, --view-agent, --stop, --pin, --unpin, --forget, --group-set, --group-rename, --perf-log\n");
 		return 1;
 	}
 	/* clean (--forget --all) never removes a pin; a pin has no force */
@@ -32911,6 +33025,10 @@ main_run(int argc, char **argv)
 	case A_REVIVE:
 	case A_SPAWN:
 	{
+		char *first = NULL;	/* --say-stdin's text */
+
+		if (opt_sayin && !(first = first_read()))
+			return 1;
 		if (opt_cols == 0)
 		{
 			/* Headless spawn: caller's env is the best size hint. */
@@ -32942,17 +33060,22 @@ main_run(int argc, char **argv)
 				return 1;
 			}
 			if ((k = do_spawn_verb(exe, session_name, opt_cols, opt_rows,
-			                       inner_argv, inner_argc, 0)) != 0)
+			                       inner_argv, inner_argc, !!first)) != 0)
 				return k;
 			if (group_manual_put(session_name, gn) < 0)
 			{
 				fprintf(stderr, "dch: --group: %s\n", strerror(errno));
+				/* it runs, in no group: its prompt is still due */
+				if (first)
+					(void)first_say(session_name, first);
 				return 1;
 			}
-			return 0;
+			return first ? first_say(session_name, first) : 0;
 		}
-		return do_spawn_verb(exe, session_name, opt_cols, opt_rows,
-		                     inner_argv, inner_argc, 0);
+		int rc = do_spawn_verb(exe, session_name, opt_cols, opt_rows,
+		                       inner_argv, inner_argc, !!first);
+
+		return rc || !first ? rc : first_say(session_name, first);
 	}
 	case A_ATTACH:
 		/* #723: dch serve's create; ignored when the name attaches */

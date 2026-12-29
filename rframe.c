@@ -126,7 +126,7 @@ copy_str(char *dst, size_t cap, const char *src)
 /* ---- the frame parser (pure; tests/fuzz/fuzz_serve.c) ---------------- */
 
 /* The frames buffered whole: from a client, the core subset's requests and
-** 1.1's ctl (0x30, and #118's 0x34 cancel), #339's RF_VIEW; from a
+** 1.1's ctl (0x30, #118's 0x34 cancel, RF_STDIN), #339's RF_VIEW; from a
 ** server, the replies a dch client reads (hello, list, exit, error, ok, a
 ** ctl's exit 0x33).
 ** Everything else streams (a ctl's output, 0x31 and 0x32, too). */
@@ -137,7 +137,7 @@ rf_control(const struct rf_state *st, unsigned int t)
 		return t == 0x11 || t == 0x12 || t == 0x13 || t == 0x14 ||
 		       t == 0x18 || t == 0x33;
 	return (t >= 0x01 && t <= 0x09) || t == 0x2e || t == 0x30 ||
-	       t == 0x34 || t == RF_VIEW;
+	       t == 0x34 || t == RF_VIEW || t == RF_STDIN;
 }
 
 /* The next piece of a peer's byte stream b[0..n): a client's, or with
@@ -568,42 +568,47 @@ enum { CT_NONE, CT_ID, CT_GROUP,		/* one checked word after the name */
 ** --keys' keys, --spawn's command), for CT_SAY a required `--` and the
 ** text, for CT_ALIAS exactly one word, for CT_ID an agent's or shell's id,
 ** for CT_GROUP a group name or --auto. --recent takes an optional count,
-** --size COLSxROWS, --as a session name. Nothing else ever runs. */
+** --size COLSxROWS, --as a session name. in: the most bytes its "stdin" may
+** have, 0 for a verb that reads none; --spawn reads them only with
+** --say-stdin (#962). Nothing else ever runs. */
 static const struct ctl_verb
 {
 	const char *verb;
 	unsigned char names, tail;
 	int flags;
 	const char *opts;	/* " --a --b ": the flags it takes */
+	long in;
 } ctl_verbs[] = {
-	/* verb         names    tail      flags                 opts */
-	{ "--read",     CN_ONE,  CT_NONE,  0, " --ansi --recent --cursor " },
-	{ "--send",     CN_ONE,  CT_TEXT,  0, "" },
-	{ "--run",      CN_ONE,  CT_TEXT,  CTL_LONG, "" },	/* ag_type, #112 */
-	{ "--keys",     CN_ONE,  CT_TEXT,  0, "" },
-	{ "--follow",   CN_ONE,  CT_NONE,  CTL_FOREVER, "" },
-	{ "--status",   CN_ONE,  CT_NONE,  0, "" },
-	{ "-k",         CN_ONE,  CT_NONE,  0, "" },
-	{ "-m",         CN_ONE,  CT_ALIAS, 0, "" },
-	{ "-d",         CN_ONE,  CT_NONE,  0, "" },
-	{ "--spawn",    CN_ONE,  CT_TEXT,  CTL_CREATE, " --size --group " },
-	{ "--history",  CN_NONE, CT_NONE,  CTL_JSON, "" },
-	{ "--ls-json",  CN_NONE, CT_NONE,  0, "" },	/* bare, read-only (#778) */
+	/* verb         names    tail      flags                 opts, in */
+	{ "--read",     CN_ONE,  CT_NONE,  0, " --ansi --recent --cursor ", 0 },
+	{ "--send",     CN_ONE,  CT_TEXT,  0, "", 0 },
+	{ "--run",      CN_ONE,  CT_TEXT,  CTL_LONG, "", 0 },	/* ag_type, #112 */
+	{ "--keys",     CN_ONE,  CT_TEXT,  0, "", 0 },
+	{ "--follow",   CN_ONE,  CT_NONE,  CTL_FOREVER, "", 0 },
+	{ "--status",   CN_ONE,  CT_NONE,  0, "", 0 },
+	{ "-k",         CN_ONE,  CT_NONE,  0, "", 0 },
+	{ "-m",         CN_ONE,  CT_ALIAS, 0, "", 0 },
+	{ "-d",         CN_ONE,  CT_NONE,  0, "", 0 },
+	{ "--spawn",    CN_ONE,  CT_TEXT,  CTL_CREATE,
+	                " --size --group --say-stdin --json ", SAY_IN_MAX },
+	{ "--history",  CN_NONE, CT_NONE,  CTL_JSON, "", 0 },
+	{ "--ls-json",  CN_NONE, CT_NONE,  0, "", 0 },	/* bare, read-only (#778) */
 	{ "--revive",   CN_ONE,  CT_NONE,  CTL_CREATE | CTL_LONG | CTL_JSON,
 	                " --as --no-message --codex-drop-provider"
-	                " --codex-config " },
-	{ "--pin",      CN_MANY, CT_NONE,  CTL_JSON, "" },
-	{ "--unpin",    CN_MANY, CT_NONE,  CTL_JSON, "" },
-	{ "--forget",   CN_MANY, CT_NONE,  CTL_JSON | CTL_ALL, "" },
-	{ "--stop",     CN_MANY, CT_NONE,  CTL_LONG | CTL_JSON, "" },
-	{ "--say",      CN_ONE,  CT_SAY,   CTL_LONG | CTL_JSON, "" },
+	                " --codex-config ", 0 },
+	{ "--pin",      CN_MANY, CT_NONE,  CTL_JSON, "", 0 },
+	{ "--unpin",    CN_MANY, CT_NONE,  CTL_JSON, "", 0 },
+	{ "--forget",   CN_MANY, CT_NONE,  CTL_JSON | CTL_ALL, "", 0 },
+	{ "--stop",     CN_MANY, CT_NONE,  CTL_LONG | CTL_JSON, "", 0 },
+	{ "--say",      CN_ONE,  CT_SAY,   CTL_LONG | CTL_JSON, "", 0 },
 	/* #960, "ctl-manage" in ops; CTL_CREATE alone gates a row */
 	{ "--restart",  CN_ONE,  CT_NONE,  CTL_MANAGE | CTL_CREATE | CTL_LONG |
-	                CTL_FINISH | CTL_JSON | CTL_AGENTS, "" },
-	{ "--group-set", CN_ONE, CT_GROUP, CTL_MANAGE | CTL_JSON, " --auto " },
-	{ "--stop-shell", CN_ONE, CT_ID,   CTL_MANAGE | CTL_JSON, "" },
+	                CTL_FINISH | CTL_JSON | CTL_AGENTS, "", 0 },
+	{ "--group-set", CN_ONE, CT_GROUP, CTL_MANAGE | CTL_JSON, " --auto ", 0 },
+	{ "--stop-shell", CN_ONE, CT_ID,   CTL_MANAGE | CTL_JSON, "", 0 },
 	/* long: a cancelled one first puts Claude's view back */
-	{ "--view-agent", CN_ONE, CT_ID,   CTL_MANAGE | CTL_LONG | CTL_JSON, "" },
+	{ "--view-agent", CN_ONE, CT_ID,   CTL_MANAGE | CTL_LONG | CTL_JSON, "",
+	                0 },
 };
 
 static const struct ctl_verb *
@@ -992,12 +997,14 @@ ctl_xray(int argc, char *const argv[], unsigned char *kind, char *why,
 	return seen & X_FOLLOW ? CTL_FOREVER | CTL_NOCAP : 0;
 }
 
-int
-ctl_check(int argc, char *const argv[], unsigned char *kind, char *why,
-          size_t cap)
+/* ctl_check but for its N */
+static int
+ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
+         size_t cap)
 {
 	const struct ctl_verb *v;
 	int i = 1, names = 0, json = 0, all = 0, dd = 0, cxn = 0, grp = 0;
+	int sayin = 0;		/* --say-stdin */
 	int agents = 0, words = 0;	/* --include-agents; the id, group or --auto */
 
 	/* --ls-json alone is the one verb that takes nothing (#778) */
@@ -1095,6 +1102,10 @@ ctl_check(int argc, char *const argv[], unsigned char *kind, char *why,
 		}
 		else if (!strcmp(a, "--auto"))
 			words++;
+		else if (!strcmp(a, "--say-stdin"))
+			sayin = 1;
+		else if (!strcmp(a, "--json"))
+			json = 1;	/* --spawn's; CTL_JSON verbs: above */
 		else if (!strcmp(a, "--size"))
 		{
 			if (++i >= argc || !ctl_size(argv[i]))
@@ -1143,9 +1154,98 @@ ctl_check(int argc, char *const argv[], unsigned char *kind, char *why,
 		return ctl_no(why, cap, "%s needs --include-agents", v->verb);
 	if (v->flags & CTL_JSON && !json)
 		return ctl_no(why, cap, "%s needs --json", v->verb);
+	if (v->flags & CTL_MANAGE && argc > 4)	/* --json twice */
+		return ctl_no(why, cap, "%s has a word too many", v->verb);
+	if (!(v->flags & CTL_JSON) && json != sayin)
+		return ctl_no(why, cap, "%s takes --say-stdin and --json together",
+		              v->verb);
 	return (v->flags & (CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_MANAGE |
 	                    CTL_FINISH)) |
-	       (grp ? CTL_GROUP : 0);
+	       (grp ? CTL_GROUP : 0) | (sayin ? CTL_STDIN | CTL_LONG : 0);
+}
+
+int
+ctl_check(int argc, char *const argv[], long long nin, unsigned char *kind,
+          char *why, size_t cap)
+{
+	int fl = ctl_argv(argc, argv, kind, why, cap);
+	const struct ctl_verb *v = fl >= 0 && fl & CTL_STDIN ? ctl_find(argv[0])
+	                                                      : NULL;
+	long max = v ? v->in : 0;
+
+	if (fl < 0 || nin == CTL_IN_LATER)
+		return fl;
+	if (!max)
+		return nin == CTL_IN_NONE ? fl
+		       : ctl_no(why, cap, "%.60s takes no stdin", argv[0]);
+	if (nin < 1 || nin > max)
+		return ctl_no(why, cap, "%s wants \"stdin\" with 1 to %ld bytes",
+		              argv[0], max);
+	return fl;
+}
+
+/* ---- --say-stdin's text (#962) --------------------------------------- */
+
+/* --say's rule for a text that says nothing: ' ' when it is blank, '/' or
+** '!' for that alone (it would open the slash menu or bash mode), else 0. */
+int
+say_empty(const char *t)
+{
+	if (!t[strspn(t, " \t\r\n")])
+		return ' ';
+	return (t[0] == '!' || t[0] == '/') && !t[1 + strspn(t + 1, " ")]
+	       ? t[0] : 0;
+}
+
+/* b's length without one line end at its end (a shell pipe adds one). */
+size_t
+say_in_cut(const char *b, size_t n)
+{
+	if (n && b[n - 1] == '\n')
+		n -= n > 1 && b[n - 2] == '\r' ? 2 : 1;
+	return n;
+}
+
+/* Stdin to its end: its *n bytes, malloc'd with a NUL after them, or NULL
+** with why it is no text to say. */
+char *
+say_in_read(size_t *n, const char **why)
+{
+	char *b = malloc(SAY_IN_MAX + 2), c;
+	const unsigned char *p = (const unsigned char *)b;
+	unsigned cp;
+	size_t e;
+	int k;
+
+	*why = "out of memory";
+	if (!b)
+		return NULL;
+#ifdef _WIN32
+	_setmode(_fileno(stdin), _O_BINARY);
+#endif
+	*n = fread(b, 1, SAY_IN_MAX + 1, stdin);
+	b[*n] = '\0';
+	*why = ferror(stdin) ? "stdin could not be read"
+	       : *n > SAY_IN_MAX ? "the text is over 262144 bytes"
+	       : strlen(b) != *n ? "the text holds a NUL byte" : NULL;
+	for (; !*why && *p; p += k)
+		if (!(k = utf8_at(p, &cp)))
+			*why = "the text is not UTF-8";
+	if (!*why)
+	{
+		e = say_in_cut(b, *n);
+		c = b[e];
+		b[e] = '\0';
+		if ((k = say_empty(b)))
+			*why = k == ' ' ? "there is no text on stdin"
+			       : k == '/' ? "a bare / is no command"
+			                  : "a bare ! is no command";
+		b[e] = c;
+	}
+	if (!*why)
+		return b;
+	free(b);
+	return NULL;
 }
 
 /* ---- subprocesses ---------------------------------------------------- */

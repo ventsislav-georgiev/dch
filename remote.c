@@ -1478,7 +1478,8 @@ struct probe
 };
 
 static int hello_op(const char *js, const char *op);
-static void ctl_payload(struct sb *b, int argc, char **argv, const char *cwd);
+static void ctl_payload(struct sb *b, int argc, char **argv, const char *cwd,
+                        size_t nin);
 static int ctl_in(struct rf_state *rs, struct sb *tin, struct sb *out,
                   struct sb *err, int *xit, char *why, size_t wcap, char *msg,
                   size_t cap, int *code, int split);
@@ -1737,7 +1738,7 @@ hist_ask(struct probe *p, const char *js)
 		return;
 	}
 	/* a few dozen bytes into an idle socket: sent whole */
-	ctl_payload(&rq, 2, av, NULL);
+	ctl_payload(&rq, 2, av, NULL, 0);
 	if (rq.bad || send(p->fd, (const void *)rq.p, rq.n, MSG_NOSIGNAL) !=
 	    (ssize_t)rq.n)
 		pr_end(p, PR_FAIL, rq.bad ? "out of memory"
@@ -3641,9 +3642,10 @@ ctl_put(struct sb *out, struct sb *err, int esc, int last)
 	return e == -2 && !o ? -2 : o;
 }
 
-/* argv as a 0x30 request (cwd's too when set) into *b. */
+/* argv as a 0x30 request (cwd's too when set, and "stdin":nin when bytes for
+** the verb follow, #962) into *b. */
 static void
-ctl_payload(struct sb *b, int argc, char **argv, const char *cwd)
+ctl_payload(struct sb *b, int argc, char **argv, const char *cwd, size_t nin)
 {
 	struct sb j = {0};
 	int i;
@@ -3659,6 +3661,11 @@ ctl_payload(struct sb *b, int argc, char **argv, const char *cwd)
 	{
 		sb_s(&j, ",\"cwd\":");
 		sb_q(&j, cwd);
+	}
+	if (nin)
+	{
+		sb_s(&j, ",\"stdin\":");
+		sb_ll(&j, (long long)nin);
 	}
 	sb_s(&j, "}");
 	if (j.bad || j.n > RF_CTRL_MAX)
@@ -3710,18 +3717,22 @@ ctl_quiet(void)
 ** signal, or our stdout gone): a 0x34 when the host takes one (cancel_ok),
 ** its 0x33 for up to RM_CANCEL_MS; 128 + the signal, or 0 for EPIPE. esc:
 ** the output through ctl_esc, line by line. quiet: nothing from the host
-** this long (ms, 0 never) is a lost link. */
+** this long (ms, 0 never) is a lost link. body (empty: none): the
+** 0x38s that follow the request (#962), sent while the host is read, as a
+** refusal or a cut comes back mid-way; a cancel ends them after the frame
+** under way. */
 static int
 ctl_run(int fd, const char *sh, const char *verb, struct sb *rq,
-        struct sb tin, struct rf_state rs, int cancel_ok, int esc,
-        long long quiet)
+        struct sb *body, struct sb tin, struct rf_state rs, int cancel_ok,
+        int esc, long long quiet)
 {
 	static const unsigned char c34[] = { 0x34, 0, 0, 0, 0 };
 	struct sb out = {0}, err = {0};
 	unsigned char buf[RM_READ];
 	char msg[400] = "", why[100] = "", old[450];
 	size_t off = 0;
-	long long end = now_ms() + RM_ATTACH_MS, cend = 0, heard, t;
+	size_t boff = 0;
+	long long end = now_ms() + RM_ATTACH_MS, cend = 0, heard, t, sent;
 	int r = 0, xit = 1, code = 1, cx = 0, w;	/* cx: the signal, -1 EPIPE */
 	ssize_t k;
 
@@ -3750,7 +3761,7 @@ ctl_run(int fd, const char *sh, const char *verb, struct sb *rq,
 		else
 			(void)poll(&pf, 1, (int)left);
 	}
-	heard = now_ms();
+	heard = sent = now_ms();
 	while (!r)
 	{
 		struct pollfd pf;
@@ -3790,6 +3801,17 @@ ctl_run(int fd, const char *sh, const char *verb, struct sb *rq,
 			cx = g_ctl_sig;
 		if (r)
 			break;
+		if (cx && !cend && cancel_ok && boff < body->n)
+		{
+			/* the 0x38 under way whole, then the 0x34 */
+			size_t f = RF_HDR + RF_CTRL_MAX;
+
+			f = (boff + f - 1) / f * f;
+			if (f < body->n)
+				body->n = f;
+			put_frame(body, 0x34, "", 0);
+			cend = now_ms() + RM_CANCEL_MS;
+		}
 		if (cx && !cend)
 		{
 			if (!cancel_ok || send(fd, (const void *)c34, sizeof c34,
@@ -3799,6 +3821,31 @@ ctl_run(int fd, const char *sh, const char *verb, struct sb *rq,
 		}
 		if (cend && now_ms() >= cend)
 			break;
+		while (boff < body->n)
+		{
+			k = send(fd, (const void *)(body->p + boff), body->n - boff,
+			         MSG_NOSIGNAL);
+			if (k > 0)
+			{
+				boff += (size_t)k;
+				sent = now_ms();
+			}
+			else if (k == 0 || sock_err() != SE_INTR)
+			{
+				/* an error ends the sending only: why the host
+				** closed may still be on its way here */
+				if (k == 0 || sock_err() != SE_AGAIN)
+					body->n = boff;
+				break;
+			}
+		}
+		if (boff < body->n && now_ms() - sent >= ctl_quiet())
+		{
+			snprintf(msg, sizeof msg, "it took no input for %lld ms",
+			         ctl_quiet());
+			r = -1;
+			break;
+		}
 		if (quiet && !cend && now_ms() - heard >= quiet)
 		{
 			/* a host that never answers (QA 1.55.0 LOW-10) */
@@ -3809,6 +3856,8 @@ ctl_run(int fd, const char *sh, const char *verb, struct sb *rq,
 		pf.fd = fd;
 		pf.events = POLLIN;
 		pf.revents = 0;
+		if (boff < body->n)
+			pf.events |= POLLOUT;
 		/* bounded: a signal between the check and the poll (or on
 		** Windows, where it does not interrupt one) is seen soon */
 		if ((k = poll(&pf, 1, 200)) <= 0)
@@ -3912,8 +3961,12 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 	struct rhost h;
 	struct probe *p = NULL;
 	int fl, i, rc = 1, xray = argc > 0 && !strcmp(argv[0], "--xray");
+	struct sb body = {0};	/* --say-stdin's text as 0x38s (#962) */
+	size_t nin = 0, k, m;
+	const char *bad;
+	char *in;
 
-	if ((fl = ctl_check(argc, argv, kind, why, sizeof why)) < 0)
+	if ((fl = ctl_check(argc, argv, CTL_IN_LATER, kind, why, sizeof why)) < 0)
 	{
 		fprintf(stderr, "dch: can't run on a remote host: %s\n", why);
 		return 1;
@@ -3956,14 +4009,29 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 	if (!host)
 	{
 		host = hb;
-		if (ctl_check(argc, av, kind, why, sizeof why) < 0)
+		if (ctl_check(argc, av, CTL_IN_LATER, kind, why, sizeof why) < 0)
 		{
 			fprintf(stderr, "dch: can't run on a remote host: %s\n", why);
 			goto out;
 		}
 	}
 	logsafe(sh, sizeof sh, host);
-	ctl_payload(&rq, argc, av, cwd);
+	if (fl & CTL_STDIN)
+	{
+		if (!(in = say_in_read(&nin, &bad)))
+		{
+			fprintf(stderr, "dch: --say-stdin: %s\n", bad);
+			goto out;
+		}
+		for (k = 0; k < nin; k += m)
+		{
+			m = nin - k < RF_CTRL_MAX ? nin - k : RF_CTRL_MAX;
+			put_frame(&body, RF_STDIN, in + k, m);
+		}
+		free(in);
+	}
+	ctl_payload(&rq, argc, av, cwd, nin);
+	rq.bad |= body.bad;
 	if (rq.bad)
 	{
 		fprintf(stderr, "dch: the request is over %u KiB\n",
@@ -3986,6 +4054,12 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 	{
 		fprintf(stderr, "dch: %s: unreachable: %s\n", sh, p->why);
 		rc = DCH_EXIT_UNREACHABLE;
+	}
+	else if (fl & CTL_STDIN && !hello_op(p->hello_js, "ctl-stdin"))
+	{
+		fprintf(stderr, "dch: %s: does not support --say-stdin (needs "
+		        "dch serve 1.308.0+)\n", sh);
+		rc = DCH_EXIT_UNSUPPORTED;
 	}
 	else if (fl & CTL_GROUP && hello_op(p->hello_js, "create") &&
 	         !hello_op(p->hello_js, "create_group"))
@@ -4023,7 +4097,7 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 		keepalive(p->fd);
 		signal(SIGINT, ctl_sig);
 		signal(SIGTERM, ctl_sig);
-		rc = ctl_run(p->fd, sh, argv[0], &rq, p->in, p->rs,
+		rc = ctl_run(p->fd, sh, argv[0], &rq, &body, p->in, p->rs,
 		             hello_op(p->hello_js, "ctl-cancel"), xray,
 		             xray && !(fl & CTL_FOREVER) ? ctl_quiet() : 0);
 		memset(&p->in, 0, sizeof p->in);
@@ -4032,6 +4106,7 @@ out:
 	if (p)
 		probes_free(p, 1);
 	free(rq.p);
+	free(body.p);
 	free(av);
 #ifndef _WIN32
 	if (g_ctl_sig && rc == 128 + g_ctl_sig)
@@ -4148,7 +4223,7 @@ rq_check(char *name, int ac, char **av, char *msg, size_t cap)
 		return -1;
 	}
 	/* the ctl allowlist's --xray entries (4.4), less --follow */
-	if ((fl = ctl_check(ac + 2, xv, kind, why, sizeof why)) < 0)
+	if ((fl = ctl_check(ac + 2, xv, CTL_IN_NONE, kind, why, sizeof why)) < 0)
 		snprintf(msg, cap, "dch: %s%s", strncmp(why, "bad ", 4)
 		         ? "bad usage: " : "", why);
 	else if (fl & CTL_FOREVER)
@@ -4687,7 +4762,7 @@ rq_start(struct rq *q, struct sb *o, long long req, int ac, char **av)
 		return;
 	}
 	if ((xv = rq_argv(q->name, ac, av)))
-		ctl_payload(&b, ac + 2, xv, NULL);
+		ctl_payload(&b, ac + 2, xv, NULL, 0);
 	free(xv);
 	if (!xv || b.bad)
 	{

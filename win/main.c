@@ -35,6 +35,8 @@ usage(FILE *f)
 	    "                   --forget, --stop, --say, --xray with --json,\n"
 	    "                   --restart --include-agents, --group-set,\n"
 	    "                   --stop-shell, --view-agent (dch -h on the host)\n"
+	    "  dch --spawn host:name --say-stdin --json <cmd> < text  start a session\n"
+	    "                   and type a first prompt (dch serve 1.308.0+)\n"
 	    "  dch --host <h> --ls-json  what --ls-json prints on host h (its\n"
 	    "                   dch serve 1.227.0+)\n"
 	    "  dch -h, --help   this help\n"
