@@ -33,7 +33,7 @@ Run:  python3 tests/xray_claudes_test.py      (uses ./dch)
 import isolate  # noqa: F401  first (#930)
 import fcntl, json, os, pty, random, re, resource, select, shutil, signal
 import socket
-import struct, subprocess, sys, tempfile, termios, time
+import struct, subprocess, sys, tempfile, termios, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -562,6 +562,91 @@ def wide():
         dch(env, "-k", "nc-wide")
 
 
+class Relay(threading.Thread):
+    """<name>.sock in front of real's master: every frame passes, and right
+    behind the reply to the k-th subscribing ring read, for k in wakes, one
+    MSG_RING_WAKE in the same send (#964). reads: those reads so far."""
+
+    def __init__(self, env, name, real, wakes):
+        threading.Thread.__init__(self, daemon=True)
+        self.real, self.wakes, self.reads = sock_of(env, real), wakes, 0
+        self.path = sock_of(env, name)
+        self.ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.ls.bind(self.path)
+        self.ls.listen(8)
+        self.start()
+
+    def run(self):
+        try:
+            while True:
+                c = self.ls.accept()[0]
+                m = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                m.connect(self.real)
+                q = []		# per request sent: k of a subscribing read, or 0
+                for f in (self.up, self.down):
+                    threading.Thread(target=f, args=(c, m, q),
+                                     daemon=True).start()
+        except OSError:
+            pass
+
+    def up(self, c, m, q):
+        try:
+            while True:
+                h = xray_ring.recv_exact(c, 3)
+                t, n = struct.unpack("<BH", h)
+                p = xray_ring.recv_exact(c, n)
+                if t == xray_ring.MSG_RING_READ:
+                    sub = p[12] & xray_ring.F_SUB
+                    self.reads += bool(sub)
+                    q.append(self.reads if sub else 0)
+                m.sendall(h + p)
+        except (OSError, EOFError):
+            m.close()
+
+    def down(self, c, m, q):
+        try:
+            while True:
+                t, n, p = xray_ring.recv_frame(m)
+                b = struct.pack("<BH", t, n) + p
+                if t == xray_ring.MSG_READ_END and q and \
+                        q.pop(0) in self.wakes:
+                    b += struct.pack("<BH", xray_ring.MSG_RING_WAKE, 0)
+                c.sendall(b)
+        except (OSError, EOFError):
+            c.close()
+
+    def close(self):
+        self.ls.close()
+        os.unlink(self.path)
+
+
+def wakes():
+    """#964: a wake right behind the reply to a follower's ring read, its
+    first or a later one, is answered by one more read; dropped, the master
+    would send no other."""
+    env = side("wakes")
+    sess = os.path.join(env["HOME"], ".claude", "sessions")
+    dch(env, "--spawn", "nc-wk", "/bin/sh", "-c", "/bin/sleep 300 & wait")
+    try:
+        k = (until(lambda: kids(child(env, "nc-wk"), 1)) or [0])[0]
+        record(int(k), "00000001-9640-4000-8000-000000000000", sess)
+        for ws, want in (((), 1), ((1,), 2), ((1, 2), 3)):
+            r = Relay(env, "nc-rl", "nc-wk", ws)
+            fl = Pty([DCH, "--xray", "nc-rl", "--follow", "--json"], env)
+            try:
+                fl.wait(b"\n")
+                until(lambda: r.reads >= want, 5)
+                fl.pump(0.5)		# and no more than that
+                check("wakes: behind the replies %s: %d reads" % (ws, want),
+                      r.reads == want and
+                      b'00000001-9640' in fl.out, (r.reads, fl.out[:300]))
+            finally:
+                fl.close()
+                r.close()
+    finally:
+        dch(env, "-k", "nc-wk")
+
+
 def tail(path, off):
     with open(path) as f:
         f.seek(off)
@@ -875,14 +960,15 @@ def looks():
 
         # killed with no clean exit
         pr.quiet()
-        off = pr.size()
+        n, off = len(fl.out), pr.size()
         os.kill(d, signal.SIGKILL)
-        # not the follower's reset: it can lose this wake (xf_claude drops
-        # one that comes between its header read and its drain)
         check("looks: the agent is killed: searched for, the ring resumes",
               pr.next_finds(off) and
               until(lambda: "agent gone, resumed" in tail(tr, off), 5),
               tail(tr, off)[-400:])
+        check("looks: and the follower is reset (#964)",
+              until(lambda: fl.pump(0.05) or b'"reset"' in fl.out[n:], 10),
+              fl.out[n:][-400:])
 
         # held: the child is gone, its Claude outlived it
         e = new("/usr/bin/nohup /bin/sleep 300 >/dev/null 2>&1 &")
@@ -892,12 +978,14 @@ def looks():
         respawn_op(env, "nc-lk", b"h")
         os.kill(sh, signal.SIGKILL)
         until(lambda: "child reaped" in tail(tr, off), 5)
-        off = pr.size()
+        # from that line on, not from the file's end: a probe can come first
+        off += len(tail(tr, off).partition("child reaped")[0].encode())
         until(lambda: "agent gone, resumed" in tail(tr, off), 4)
         check("looks: the child is gone and held: its Claude, which outlived "
               "it, no longer pauses the ring",
+              "child reaped" in tail(tr, off) and
               "agent gone, resumed" in tail(tr, off) and
-              "same" not in pr.seen(off), tail(tr, off)[-500:])
+              "same" not in pr.seen(off), (off, tail(tr, off)[-500:]))
     finally:
         pr.fl.close()
         dch(env, "-k", "nc-lk")
@@ -917,6 +1005,7 @@ def main():
         trees()
         wide()
         looks()
+        wakes()
         sp, port = serve()
         check("dch serve listens on a loopback test port", port is not None,
               open(SLOG).read())

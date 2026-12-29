@@ -1666,6 +1666,11 @@ def test_follow_fast():
                     "echo run >> %s; sleep 0.05; cat %s\n" %
                     (mark, mark, mark, rows))
         os.chmod(sh, 0o755)
+        # a new script's first start alone takes macOS some 0.2 s, about as
+        # long as the full read: not in the follow
+        subprocess.run([sh], stdout=subprocess.DEVNULL)
+        os.unlink(mark)
+        os.unlink(mark + ".first")
         nruns = lambda: (sum(1 for _ in open(mark))
                          if os.path.exists(mark) else 0)
         cp = os.path.join(T, "config-ff")
