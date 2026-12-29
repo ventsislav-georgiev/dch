@@ -4141,6 +4141,7 @@ t_res_deny(void)
 		"secrets.yaml", "c.pfx", "terraform.tfstate", ".vault-token",
 		".htpasswd", ".zsh_history", ".bash_history", "fish_history",
 		".git/config", ".claude.json", "a/.password-store/x.gpg",
+		"run/secrets/token", ".config/sops/age/keys.txt",	/* #963 */
 		/* (c): real upper-case names */
 		"up/.ENV.production", "up/ID_ED25519", "up/SERVER.PEM",
 		"up/.SSH/config", "up/.Npmrc", NULL
@@ -4149,6 +4150,8 @@ t_res_deny(void)
 		"dp", "dp/.git", "dp/.claude", "dp/.codex", "dp/.config",
 		"dp/.config/gh", "dp/.config/gcloud", "dp/.kube", "dp/.docker",
 		"dp/a", "dp/a/.password-store", "dp/up", "dp/up/.SSH", "dp/src",
+		"dp/run", "dp/run/secrets", "dp/.config/sops",
+		"dp/.config/sops/age",
 		"dp/out", "home", "home/proj", "home2", "home2/.git", "home2/sub",
 		"x", "x/.claude", "x/.claude/p", "x/.claude/p/.git", NULL
 	};

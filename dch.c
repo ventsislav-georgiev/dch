@@ -16891,7 +16891,6 @@ hrec_load(int dfd, const char *fn, struct hrec *r)
 			r->acfg[0] = '\0';
 		r->launch = dch_json_strv(r->body, "agent", "launch",
 		                          &r->launchc);
-		hrec_strip(r, r->launch, &r->launchc, "agent", "launch");
 	}
 	else
 		r->sid[0] = '\0';
@@ -16900,6 +16899,9 @@ hrec_load(int dfd, const char *fn, struct hrec *r)
 	    dch_json_nested_string(r->body, "codex", "home", r->cxhome,
 	                           sizeof r->cxhome) < 0)
 		r->cx[0] = r->cxhome[0] = '\0';
+	/* last: a read into *r after it hides the new body from clang's
+	** analyzer, which then reports a leak */
+	hrec_strip(r, r->launch, &r->launchc, "agent", "launch");
 	hrec_strip(r, r->argv, &r->argc, NULL, "argv");
 	/* A record with an end is over even if a new session took its name;
 	** live means its own socket answers, so a record a cold start moved
