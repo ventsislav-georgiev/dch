@@ -516,6 +516,25 @@ is exit 0 at once; one on
 keeps it running. A name or another verb with it is exit 2. See
 .BR "REMOTE HOSTS" .
 .TP
+.BR "\-\-ls\-json \-\-remote " [ \-\-follow ] " \-\-with\-hosts"
+Each output line is one object,
+.BR {sessions,hosts} :
+.I sessions
+is the array as without the flag,
+.I hosts
+has each remote host, one with no sessions too, as
+.BR {host,stale,groups,groups_updated} .
+.I stale
+is true when the host did not answer this time.
+.I groups
+is the host's session groups in its order, each
+.BR {id,name,pattern,color} ,
+\fB[]\fP when it has none, absent when it did not say;
+.I color
+and
+.I groups_updated
+are absent when the host sent none. Anywhere else the flag is exit 2.
+.TP
 .B \-\-ls\-json
 List sessions as a JSON array of
 .BR {name,alias,harness,activity_epoch,state,version,agents,meta,meta_epoch,auto_allowed,claude_session_id,transcript_path,claude_foreground,cols,rows,clients,block,program_status,cwd} .

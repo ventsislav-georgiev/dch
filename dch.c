@@ -3656,7 +3656,9 @@ usage(void)
 	    "  dch --ls-json    like -lj but JSON, adds \"state\" and\n"
 	    "                   \"program_status\" (OSC 7501); --remote\n"
 	    "                   adds remote rows, each with a \"host\";\n"
-	    "                   --follow: again, one line, on each change\n"
+	    "                   --follow: again, one line, on each change;\n"
+	    "                   --remote --with-hosts: one object, the rows\n"
+	    "                   and each remote host with its groups\n"
 	    "  dch --path-use --json [--timeout <ms>] <folder>...\n"
 	    "                                             which sessions still\n"
 	    "                                             use each folder: by a\n"
@@ -30954,6 +30956,7 @@ main_run(int argc, char **argv)
 	int opt_agent_json = 0, opt_hist_json = 0, opt_json = 0;
 	int opt_remote = 0;
 	int opt_lsfollow = 0;	/* --ls-json --follow (#103) */
+	int opt_withhosts = 0;	/* --ls-json --remote --with-hosts (#954) */
 	long opt_pid = 0;	/* --passive/--active's --pid (#566) */
 	int opt_passive = 0;	/* --passive 1, --active 0 */
 	int say_at = 0, say_n = 0;
@@ -31332,6 +31335,11 @@ main_run(int argc, char **argv)
 		else if (strcmp(a, "--remote") == 0)
 		{
 			opt_remote = 1;
+			i++;
+		}
+		else if (strcmp(a, "--with-hosts") == 0)
+		{
+			opt_withhosts = 1;
 			i++;
 		}
 		else if (strcmp(a, "-lj") == 0)
@@ -32027,6 +32035,13 @@ main_run(int argc, char **argv)
 		fprintf(stderr, "dch: -a attaches; it runs no command\n");
 		return 1;
 	}
+	if (opt_withhosts && (action != A_LISTJSON2 || !opt_remote ||
+	                      inner_argc > 0))
+	{
+		fputs("dch: bad usage: dch --ls-json --remote [--follow] "
+		      "--with-hosts\n", stderr);
+		return 2;
+	}
 	if (opt_lsfollow && (action != A_LISTJSON2 || inner_argc > 0))
 	{
 		fputs("dch: bad usage: dch --ls-json [--remote] --follow\n",
@@ -32245,6 +32260,8 @@ main_run(int argc, char **argv)
 
 		/* --follow (#103): each array is printed here, in a child of
 		** the stream's, frr its remote rows */
+		if (opt_withhosts)
+			dch_remote_with_hosts();
 		if (opt_lsfollow &&
 		    (fn = dch_remote_follow(opt_remote, &frr)) < 0)
 			return fn == -1 ? 0 : 1;
@@ -32283,6 +32300,8 @@ main_run(int argc, char **argv)
 		struct pkgrps gs;	/* "group", "group_manual" (#714) */
 
 		pk_groups(&gs);
+		if (opt_withhosts)	/* #954 */
+			fputs("{\"sessions\":", stdout);
 		putchar('[');
 		ls_rows(&sl, &cr, sz, cxs, hfd, &gs);
 		k = sl.n;
@@ -32324,7 +32343,10 @@ main_run(int argc, char **argv)
 			}
 			dch_remote_rfree(rr, n);
 		}
-		puts("]");
+		if (opt_withhosts)
+			printf("],\"hosts\":%s}\n", dch_remote_hosts_json());
+		else
+			puts("]");
 		free(cr.v);
 		free(sz);
 		free(cxs);

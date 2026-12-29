@@ -4939,6 +4939,31 @@ against remote sessions. Stale rows keep these keys. `dch serve` sends no
 `harness` (it is the `alias` when there is none), `model`, `effort` or
 `activity`; Prosper does.
 
+**The hosts and their groups.** `--with-hosts` (#954), only with `--ls-json
+--remote`, with or without `--follow` (anything else is exit 2), makes each
+output line one object: `{"sessions":[...],"hosts":[...]}`. `sessions` is the
+array as it is without the flag; `hosts` has each remote host, by label, one
+with no sessions too:
+
+```json
+{"host":"mini","stale":false,"groups":[{"id":"g1","name":"Ops","pattern":"^ops-","color":"#ff8800"}],"groups_updated":1700000000000}
+```
+
+- `stale` is `true` when the host did not answer this time: one that is down,
+  that refused us or that speaks a newer protocol. A host you named is always
+  listed; one from your tailnet once it has answered as a dch host.
+- `groups` is in the host's order, `[]` when it has none, absent when the host
+  did not say (`dch serve` does not) or its last answer is over two minutes
+  old. `color` is absent when there is none. A group without a usable `id` or
+  `name` is skipped, any other value that is not a string is left out, as is
+  an `id`, `name` or `color` over 255 bytes or a `pattern` over 1024; at most
+  16 groups. `groups_updated` is the host's own number, absent without one.
+- The one-shot asks a host that lists `groups` with an empty (`{}`) `0x2f`
+  after its list, inside the same 300 ms; without an answer in time the groups
+  are the cached ones, or absent. `--follow` reads them off the watch stream,
+  so its first line can come before them; a change of only the groups makes a
+  line. dch never changes a host's groups.
+
 #### Following the list
 
 `dch --ls-json --remote --follow` prints what `dch --ls-json --remote`
