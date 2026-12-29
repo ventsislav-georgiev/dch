@@ -921,9 +921,9 @@ build_hello(void)
 	sb_q(&g_hello, host);
 	sb_s(&g_hello, g_allow_create
 	     ? ",\"ops\":[\"create\",\"create_group\",\"ctl\",\"ctl-cancel\","
-	       "\"ctl-manage\",\"ctl-stdin\",\"watch\",\"xray\"]"
-	     : ",\"ops\":[\"ctl\",\"ctl-cancel\",\"ctl-manage\",\"ctl-stdin\","
-	       "\"watch\",\"xray\"]");
+	       "\"ctl-files\",\"ctl-manage\",\"ctl-stdin\",\"watch\",\"xray\"]"
+	     : ",\"ops\":[\"ctl\",\"ctl-cancel\",\"ctl-files\",\"ctl-manage\","
+	       "\"ctl-stdin\",\"watch\",\"xray\"]");
 	sb_s(&g_hello, ",\"os\":");
 	sb_q(&g_hello, os);
 	sb_s(&g_hello, ",\"proto\":\"1.1\",\"server\":\"dch\"}");
@@ -3429,6 +3429,7 @@ serve_main(int argc, char **argv)
 	unsetenv("DCH_XRAY_CAPS");
 	unsetenv("DCH_XRAY_MEVERY");
 	unsetenv("DCH_XRAY_STDIN_MS");
+	unsetenv("DCH_TEST_READ_STOP");
 	unsetenv("DCH_BRIDGE_QUEUE_MS");	/* the bridge's, tests only too */
 	ts_ms();	/* DCH_TS_MS read before it goes, tests only too */
 	unsetenv("DCH_TS_MS");
@@ -3620,8 +3621,8 @@ serve_main(int argc, char **argv)
 	nonblock(np[1]);
 	g_notify = np[1];
 	slog("listening on %s:%ld (dch %s, proto 1.1, ops: %s)", ipstr, port,
-	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, ctl-manage, ctl-stdin, watch, xray"
-	                                 : "ctl, ctl-cancel, ctl-manage, ctl-stdin, watch, xray");
+	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, ctl-files, ctl-manage, ctl-stdin, watch, xray"
+	                                 : "ctl, ctl-cancel, ctl-files, ctl-manage, ctl-stdin, watch, xray");
 	if (g_gate.self_uid >= 0)
 		slog("accepting nodes of user %lld%s", g_gate.self_uid,
 		     g_gate.nallow ? " and --allow-user" : "");

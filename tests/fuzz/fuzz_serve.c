@@ -271,7 +271,8 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	    (!ctl_known(av[0]) && strcmp(av[0], "--xray")) ||
 	    kind[0] != CK_VERB ||
 	    (fl & ~(CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_NOCAP |
-	            CTL_GROUP | CTL_MANAGE | CTL_FINISH | CTL_STDIN)) ||
+	            CTL_GROUP | CTL_MANAGE | CTL_FINISH | CTL_STDIN |
+	            CTL_FILES)) ||
 	    (fl & CTL_STDIN && (strcmp(av[0], "--spawn") ||
 	                        !(fl & CTL_LONG))) ||
 	    (fl & CTL_NOCAP && strcmp(av[0], "--xray")) ||
@@ -293,6 +294,16 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	                            !strcmp(av[0], "--view-agent")) ||
 	    (fl & CTL_MANAGE && (ac != 4 || kind[1] != CK_NAME)))
 		abort();
+	/* #963: --read-file, a name and a path of one safe line */
+	if (!!(fl & CTL_FILES) != !strcmp(av[0], "--read-file") ||
+	    (fl & CTL_FILES && (fl != CTL_FILES || ac != 4 ||
+	                        kind[1] != CK_NAME)))
+		abort();
+	for (i = 2; fl & CTL_FILES && i < ac; i++)
+		if (kind[i] == CK_TEXT ? !av[i][0] || av[i][0] == '-' ||
+		                         !text_ok(av[i], 4096)
+		    : strcmp(av[i], "--json"))
+			abort();
 	for (i = 1; i < ac; i++)
 	{
 		const char *a = av[i];

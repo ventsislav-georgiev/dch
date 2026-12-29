@@ -1,0 +1,4 @@
+--read-file
+n1
+~/.claude/plans/a b.md
+--json

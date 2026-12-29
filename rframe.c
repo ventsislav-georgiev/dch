@@ -555,7 +555,7 @@ text_ok(const char *s, int max)
 }
 
 enum { CN_NONE, CN_ONE, CN_MANY };	/* the session names a verb takes */
-enum { CT_NONE, CT_ID, CT_GROUP,		/* one checked word after the name */
+enum { CT_NONE, CT_ID, CT_GROUP, CT_PATH,	/* one checked word after the name */
        CT_TEXT, CT_ALIAS, CT_SAY };	/* free text after them */
 #define CTL_JSON 8	/* --json, required */
 #define CTL_ALL 16	/* --all instead of the names (--forget only) */
@@ -567,8 +567,8 @@ enum { CT_NONE, CT_ID, CT_GROUP,		/* one checked word after the name */
 ** then, for CT_TEXT, an optional `--` and free text (--send's words,
 ** --keys' keys, --spawn's command), for CT_SAY a required `--` and the
 ** text, for CT_ALIAS exactly one word, for CT_ID an agent's or shell's id,
-** for CT_GROUP a group name or --auto. --recent takes an optional count,
-** --size COLSxROWS, --as a session name. in: the most bytes its "stdin" may
+** for CT_GROUP a group name or --auto, for CT_PATH a file. --recent takes
+** an optional count, --size COLSxROWS, --as a session name. in: the most bytes its "stdin" may
 ** have, 0 for a verb that reads none; --spawn reads them only with
 ** --say-stdin (#962). Nothing else ever runs. */
 static const struct ctl_verb
@@ -609,6 +609,8 @@ static const struct ctl_verb
 	/* long: a cancelled one first puts Claude's view back */
 	{ "--view-agent", CN_ONE, CT_ID,   CTL_MANAGE | CTL_LONG | CTL_JSON, "",
 	                0 },
+	/* #963, "ctl-files" in ops */
+	{ "--read-file", CN_ONE, CT_PATH, CTL_FILES | CTL_JSON, "", 0 },
 };
 
 static const struct ctl_verb *
@@ -704,6 +706,14 @@ ctl_id_ok(const char *s)
 	                     "0123456789._-");
 
 	return n >= 1 && n <= 63 && !s[n] && s[0] != '-';
+}
+
+/* --read-file's path (#963): 1 to 4096 bytes of UTF-8, no control
+** character, never a leading '-' (a file named so is ./-x). */
+static int
+ctl_path_ok(const char *s)
+{
+	return s[0] && s[0] != '-' && strlen(s) <= 4096 && text_ok(s, 4096);
 }
 
 /* A session name in a ctl: 0, or -1 with why. */
@@ -1062,6 +1072,15 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 			continue;
 		}
 		/* the group itself: the host's dch checks it by its config */
+		if (v->tail == CT_PATH && a[0] != '-')
+		{
+			if (!ctl_path_ok(a))
+				return ctl_no(why, cap, "%s wants a path of 1 to 4096 "
+				              "bytes, no control characters", v->verb);
+			words++;
+			kind[i] = CK_TEXT;
+			continue;
+		}
 		if ((v->tail == CT_ID || v->tail == CT_GROUP) && a[0] != '-')
 		{
 			if (v->tail == CT_ID ? !ctl_id_ok(a)
@@ -1150,17 +1169,20 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 		return ctl_no(why, cap, v->tail == CT_ID ? "%s takes a session "
 		              "name and one id" : "%s takes a session name and one "
 		              "group, or --auto", v->verb);
+	if (v->tail == CT_PATH && words != 1)
+		return ctl_no(why, cap, "%s takes a session name and one path",
+		              v->verb);
 	if (v->flags & CTL_AGENTS && !agents)
 		return ctl_no(why, cap, "%s needs --include-agents", v->verb);
 	if (v->flags & CTL_JSON && !json)
 		return ctl_no(why, cap, "%s needs --json", v->verb);
-	if (v->flags & CTL_MANAGE && argc > 4)	/* --json twice */
+	if (v->flags & (CTL_MANAGE | CTL_FILES) && argc > 4)	/* --json twice */
 		return ctl_no(why, cap, "%s has a word too many", v->verb);
 	if (!(v->flags & CTL_JSON) && json != sayin)
 		return ctl_no(why, cap, "%s takes --say-stdin and --json together",
 		              v->verb);
 	return (v->flags & (CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_MANAGE |
-	                    CTL_FINISH)) |
+	                    CTL_FINISH | CTL_FILES)) |
 	       (grp ? CTL_GROUP : 0) | (sayin ? CTL_STDIN | CTL_LONG : 0);
 }
 

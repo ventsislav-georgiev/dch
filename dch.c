@@ -3666,6 +3666,11 @@ usage(void)
 	    "                                             tool shell or Monitor\n"
 	    "                                             (an --ls-json shells id)\n"
 	    "                                             and its tree\n"
+	    "  dch --read-file <name> <path> --json       one text file as JSON\n"
+	    "                                             (at most 1 MiB), the path\n"
+	    "                                             as the session names it;\n"
+	    "                                             no file that may hold\n"
+	    "                                             secrets\n"
 	    "  dch --ls-json    like -lj but JSON, adds \"state\" and\n"
 	    "                   \"program_status\" (OSC 7501); --remote\n"
 	    "                   adds remote rows, each with a \"host\";\n"
@@ -27494,6 +27499,59 @@ name_routes_remote(const char *n)
 	return hit && known;
 }
 
+/* The folder X-ray resolves a relative path of the live session name
+** against: its Claude's or Codex's, else its program's; "" when not known.
+** -1 when no such session is up. */
+static int
+session_folder(const char *name, char *cwd, size_t cap)
+{
+	struct cmd_info ci;
+	struct crec c;
+	struct xr_cx xc;
+	char sp[1100];
+	int qc;
+
+	cwd[0] = '\0';
+	if (!name_live(name))
+		return -1;
+	session_sock_path(name, sp, sizeof sp);
+	if ((qc = cmd_query(sp, &ci)) != 0)
+		return qc == -4 ? -1 : 0;
+	if (ci.pid > 0)
+		(void)proc_cwd(ci.pid, cwd, cap);
+	if (xr_live_claude(&ci, &c))
+	{
+		if (c.cwd[0])
+			snprintf(cwd, cap, "%s", c.cwd);
+	}
+	else if (xr_live_codex(&ci, &xc) && xc.cwd[0])
+		snprintf(cwd, cap, "%s", xc.cwd);
+	cmd_info_free(&ci);
+	return 0;
+}
+
+/* `--read-file <session> <path> --json` (#963): one text file, the path as
+** the session's output names it. Read only; nothing in the session changes.
+** The words are ctl's own, checked by its rules here too. argv[0]: the verb. */
+static int
+read_file_main(int argc, char **argv)
+{
+	unsigned char kind[CTL_ARGV_MAX];
+	char why[300], cwd[PATH_MAX];
+
+	if (ctl_check(argc, argv, CTL_IN_NONE, kind, why, sizeof why) < 0)
+	{
+		fprintf(stderr, "dch: usage: dch --read-file <session> <path> "
+		        "--json\n");
+		return 1;
+	}
+	if (name_routes_remote(argv[1]))
+		return dch_remote_ctl(NULL, argc, argv, NULL);
+	if (session_folder(argv[1], cwd, sizeof cwd) < 0)
+		return xr_read_no(stdout, "no_session", "No such session");
+	return xr_read_file(stdout, argv[2 + !strcmp(argv[2], "--json")], cwd);
+}
+
 /* The X-ray view (#175): `dch --xray <n>`, no --json, on this terminal as
 ** the picker runs (the alternate screen, raw), restored on every way out,
 ** a signal's too (picker_sigint). stdout not a terminal: refused, exit 2. */
@@ -31162,7 +31220,7 @@ main_run(int argc, char **argv)
 	       A_REPORT, A_META, A_RESTART, A_AGENT_LIST, A_AGENT_SEND,
 	       A_RESPAWN, A_CMD, A_HISTORY, A_REVIVE, A_SAY, A_VIEW, A_STOPSHELL, A_STOP,
 	       A_PIN, A_UNPIN, A_FORGET, A_FOLLOW, A_PASSIVE, A_GROUPSET, A_GROUPRENAME,
-	       A_PERFLOG, A_PUTIMAGE }
+	       A_PERFLOG, A_PUTIMAGE, A_READFILE }
 	    action = argc == 1 ? A_LIST : A_ATTACH;	/* bare dch is dch -l (#590) */
 	char alias_arg[600] = "";
 	int opt_ansi = 0, opt_recent = -1, opt_timeout = 10000, opt_cursor = 0;
@@ -31283,6 +31341,8 @@ main_run(int argc, char **argv)
 		return xray_main(NULL, argc - 2, argv + 2);
 	if (argc >= 2 && strcmp(argv[1], "--stop-shell") == 0)
 		return stop_shell_main(argc - 2, argv + 2);
+	if (argc >= 2 && strcmp(argv[1], "--read-file") == 0)
+		return read_file_main(argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--path-use") == 0)
 		return path_use_main(argc - 2, argv + 2);
 
@@ -31807,12 +31867,14 @@ main_run(int argc, char **argv)
 			break;
 		}
 		/* argv[1]'s (above), or with --host, or right after --hosts (#960) */
-		else if (strcmp(a, "--stop-shell") == 0 &&
+		else if ((strcmp(a, "--stop-shell") == 0 ||
+		          strcmp(a, "--read-file") == 0) &&
 		         (remote_host || (i == 3 && cskip[1] && !opt_cwd)))
 		{
 			if (!remote_host)
-				return stop_shell_main(argc - i - 1, argv + i + 1);
-			action = A_STOPSHELL;
+				return a[2] == 'r' ? read_file_main(argc - i, argv + i)
+				       : stop_shell_main(argc - i - 1, argv + i + 1);
+			action = a[2] == 'r' ? A_READFILE : A_STOPSHELL;
 			break;
 		}
 		else if (strcmp(a, "--view-agent") == 0)
@@ -32232,7 +32294,8 @@ main_run(int argc, char **argv)
 	     action == A_SPAWN || action == A_HISTORY || action == A_REVIVE ||
 	     action == A_PIN || action == A_UNPIN || action == A_FORGET ||
 	     action == A_STOP || action == A_SAY || action == A_RESTART ||
-	     action == A_GROUPSET || action == A_VIEW || action == A_STOPSHELL))
+	     action == A_GROUPSET || action == A_VIEW || action == A_STOPSHELL ||
+	     action == A_READFILE))
 	{
 		int remote = remote_host != NULL, k, cn = 0;
 
@@ -32984,6 +33047,7 @@ main_run(int argc, char **argv)
 		return do_history_verb(opt_hist_json, opt_remote);
 	case A_PUTIMAGE:
 	case A_STOPSHELL:
+	case A_READFILE:
 		return 1;	/* ran above */
 	case A_PERFLOG:
 		return perf_log_verb(opt_json);
