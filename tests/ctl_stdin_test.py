@@ -277,6 +277,22 @@ def main():
             check("busy with bytes beside %s: it goes on until the cancel"
                   % what, r[0].get("code") == "busy" and
                   r2[0] == {"exit": 2, "why": "cancel"}, (r, r2))
+        # ...or never brings them: they are not the next request's
+        ask(s, None, a=["--follow", "idle"])
+        ask(s, "whole4", size=5)
+        r = end(s)
+        send(s, 0x34)
+        r2 = end(s)
+        ask(s, "whole5", size=2)
+        tx(s, b"hi")
+        try:
+            r3 = end(s)
+        except OSError as x:
+            r3 = ({"lost": str(x)}, b"", b"")
+        check("busy whose bytes never come: the next request gets its own",
+              r[0].get("code") == "busy" and r2[0].get("why") == "cancel" and
+              r3[0] == {"exit": 0} and
+              text(os.path.join(sb, "whole5.bytes")) == "hi", (r, r2, r3))
         ask(s, None, a=["--follow", "idle"])
         send(s, 0x38, b"x")
         r = end(s)
