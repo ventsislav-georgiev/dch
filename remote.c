@@ -5095,27 +5095,37 @@ fh_read(struct fhost *h, long long now, long long quiet)
 	return 1;
 }
 
+/* h's rows are its dial's list now, fresh: 0 when that is unreadable */
+static int
+fh_rows(struct fhost *h)
+{
+	struct rlist l = {0};
+	long long t = (long long)time(NULL);
+
+	if (rows_doc(h->p.list, h->p.h.label, t, &l) < 0)
+		return 0;
+	rl_free(&h->rows);
+	h->rows = l;
+	h->at = t;
+	h->ok = 1;
+	h->gone = h->fails = 0;
+	return 1;
+}
+
 /* h's dial, once it is over: its rows (then its stream, when its hello
 ** lists "watch"), else the failure, its next dial after the backoff. 1
 ** when it changed what h shows. */
 static int
 fh_settle(struct fhost *h, long long now, long long every, long long quiet)
 {
-	struct rlist l = {0};
 	struct sb b = {0};
 	char dev[64];
 
 	if (h->live || h->idle || h->p.st == PR_CONN || h->p.st == PR_WAIT)
 		return 0;
 	h->idle = 1;
-	if (h->p.st == PR_OK && rows_doc(h->p.list, h->p.h.label,
-	                                 (long long)time(NULL), &l) == 0)
+	if (h->p.st == PR_OK && fh_rows(h))
 	{
-		rl_free(&h->rows);
-		h->rows = l;
-		h->at = (long long)time(NULL);
-		h->ok = 1;
-		h->gone = h->fails = 0;
 		h->due = now + every;
 		/* unanswered, or the stream's to push: the last known stand */
 		if (h->p.ask == GQ_SAID ||
@@ -5145,7 +5155,6 @@ fh_settle(struct fhost *h, long long now, long long every, long long quiet)
 		free(b.p);
 		return 1;
 	}
-	rl_free(&l);
 	if (h->p.st == PR_OK)
 		pr_end(&h->p, PR_FAIL, "sent an unreadable list");
 	if ((h->p.st == PR_NEWER || h->p.st == PR_REFUSED) && !h->gone)
@@ -5538,6 +5547,10 @@ dch_remote_follow(int remote, struct dch_rrow **out)
 				/* its rows wait for its groups: a box, no more */
 				if (h->p.ask == GQ_SENT && h->end > now_ms() + box)
 					h->end = now_ms() + box;
+				/* but not in the first array: that one's box can
+				** end before this one (#955) */
+				if (first && h->p.ask == GQ_SENT)
+					(void)fh_rows(h);
 			}
 	}
 	fl_free(v, n);
