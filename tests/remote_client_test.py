@@ -2972,6 +2972,10 @@ def manage_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
                   else r.returncode == 3 and len(shut.bodies) == 1, r)
             shut.bodies.clear()
 
+    r = dch(cenv, "--stop-shell", "zz:gone", "b1", "--json")
+    check("#960: --stop-shell with a host nobody knows: no_session",
+          r.returncode == 1 and '"reason":"no_session"' in r.stdout, r)
+
     # end to end
     fb, fc = os.path.join(tmp, "mbin"), os.path.join(tmp, "mfc")
     menv = dict(senv, FAKE_CLAUDE_DIR=fc, DCH_AGENT_SETTLE_MS="300",

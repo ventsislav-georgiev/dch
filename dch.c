@@ -17490,11 +17490,6 @@ stop_shell_main(int argc, char **argv)
 	}
 	if (name_routes_remote(a[0]))	/* #960: argv[-1] is --stop-shell */
 		return dch_remote_ctl(NULL, argc + 1, argv - 1, NULL);
-	if (name_is_remote(a[0]))
-	{
-		fprintf(stderr, "dch: --stop-shell is local only\n");
-		return 2;
-	}
 	session_sock_path(a[0], sp, sizeof sp);
 	if ((k = cmd_query(sp, &ci)) != 0)
 		why = k == DCH_ST_UNSUP ? "old_master" : "no_session";

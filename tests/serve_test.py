@@ -122,6 +122,29 @@ def manage_checks(L, mirror):
         run("-k", n)
     stop(p)
 
+    # serve's end while the Claude is still busy with the pause: no signal, so
+    # the restart goes on
+    p, port, log = serve("--allow-create", e=dict(benv, **mine))
+    n = "mg-wstop"
+    version("1.0.0")
+    up = start(n, turn_ms=6000)
+    version("2.0.0")
+    s = conn(port)
+    send(s, 0x30, {"argv": ["--restart", n] + ask})
+    paused = wait(lambda: any(x.startswith("pause all work")
+                              for x in typed(n)))
+    rc = stop(p)
+    wait(lambda: len(events(n, "start")) > 1, 40)
+    told = wait(lambda: any(x.startswith("resume all work")
+                            for x in typed(n)), 40)
+    sid = [x.get("sid") for x in events(n, "start")]
+    check("#960: serve stops while a --restart waits for the pause: Claude "
+          "is back on its id and told to resume", up and paused and rc == 0 and
+          len(sid) == 2 and sid[0] == sid[1] and told,
+          (up, paused, rc, sid, typed(n), text(log)[-600:]))
+    s.close()
+    run("-k", n)
+
     # each cut between the /exit and the relaunch
     for how in ("cancel", "closed", "timeout", "stop"):
         n = "mg-x" + how

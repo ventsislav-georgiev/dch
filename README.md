@@ -4828,6 +4828,8 @@ Wants=tailscaled.service network-online.target
 
 [Service]
 ExecStart=/usr/local/bin/dch serve
+# a stop signals dch serve only: a --restart it runs finishes on its own
+KillMode=process
 Restart=on-failure
 RestartSec=5
 
