@@ -266,6 +266,12 @@ class Fake:
             return
 
     def close(self):
+        # on Linux a close alone leaves the accept() that waits one more
+        # connection; macOS has no shutdown of a listener (ENOTCONN)
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.sock.close()
         for c in self.conns:
             try:
