@@ -2712,6 +2712,11 @@ transcript the follow keeps, its snapshot saying
 .BR claudes :
 while a follower holds one of the master's 4 subscriber slots, the master
 looks for the agent once a second; with no follower it does not.
+With a Claude Code known, that look is a cheap one, and the whole search runs
+when its process, its record or the sessions folders changed, and every 10 s:
+a second Claude Code with its own
+.B CLAUDE_CONFIG_DIR
+is counted within 11 s.
 A Claude Code follower past the 4 slots is not told when its agent exits.
 At most 4 shell followers per master: a fifth exits 1
 .IR busy .

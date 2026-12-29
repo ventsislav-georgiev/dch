@@ -1082,7 +1082,10 @@ the plain text of the shell's output in memory, in a ring of `xray_ring` bytes
 - **Agents.** The ring pauses while an agent (Claude Code, Codex) runs in the
   shell, because the agent's own transcript (a Codex's rollout) is its record.
   The master looks for one on its record tick (once a minute), every second
-  while a `--follow` is subscribed, on a clear, and before it answers an
+  while a `--follow` is subscribed (with a Claude Code known, a cheap look:
+  the whole search runs when its process, its record or the sessions folders
+  changed, and every 10 s, so a second Claude Code with its own
+  `CLAUDE_CONFIG_DIR` is counted within 11 s), on a clear, and before it answers an
   X-ray read (when the screen changed since its last look, else at most
   every 100 ms). So an agent's screen is not read into a shell answer. Only
   what Claude Code draws before it writes its session record can be, until

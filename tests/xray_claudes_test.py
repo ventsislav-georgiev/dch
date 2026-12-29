@@ -20,7 +20,8 @@ on one Claude's transcript when a second Claude starts below a subshell
 (deeper, so the master's agent pid stays the first's and only the count
 changes): they keep the first's transcript and say "2 Claude sessions";
 when the second exits, the count goes. #957: trees() (made-up trees and
-records against the rule), wide() (over 1024 processes).
+records against the rule), wide() (over 1024 processes), looks() (a followed
+master searches for the agent when something moved, not each second).
 Each checked locally on the
 host, then from a client over a real `dch serve` on 127.0.0.1
 (DCH_SERVE_TEST_LOOPBACK=1, --port 0, a fake `tailscale` for whois), as
@@ -30,13 +31,14 @@ passes through. Each view runs on a pty this test owns.
 Run:  python3 tests/xray_claudes_test.py      (uses ./dch)
 """
 import isolate  # noqa: F401  first (#930)
-import fcntl, json, os, pty, random, re, select, shutil, signal
+import fcntl, json, os, pty, random, re, select, shutil, signal, socket
 import struct, subprocess, sys, tempfile, termios, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from remote_client_test import OWNER, WHOIS  # noqa: E402
 from serve_lib import fake_ts  # noqa: E402
+import xray_ring  # noqa: E402
 
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
 TWO = b"2 Claude sessions run here; X-ray reads one"
@@ -548,6 +550,293 @@ def wide():
         dch(env, "-k", "nc-wide")
 
 
+def tail(path, off):
+    with open(path) as f:
+        f.seek(off)
+        return f.read()
+
+
+def sock_of(env, name):
+    return os.path.join(env["XDG_RUNTIME_DIR"], "dch-%d" % os.getuid(),
+                        name + ".sock")
+
+
+def respawn_op(env, name, op):
+    """One MSG_RESPAWN (14) to name's master, its answer read."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(10)
+        s.connect(sock_of(env, name))
+        s.sendall(struct.pack("<BH", 14, len(op)) + op)
+        return xray_ring.recv_frame(s)
+
+
+class Probes:
+    """The master's agent probes in its trace: "find" a full search, "same"
+    a look that saved one (#957). fl is the follower, whose output is read
+    along: on a full pty it stands still, unsubscribed."""
+
+    def __init__(self, path, pid, fl):
+        self.path, self.pid, self.fl = path, "pid=%d " % pid, fl
+
+    def seen(self, off=0):
+        self.fl.pump(0.02)
+        out = []
+        with open(self.path) as f:
+            f.seek(off)
+            for ln in f:
+                if self.pid in ln:
+                    out += (["find"] if " claude_find " in ln else
+                            ["same"] if "unchanged, no search" in ln else [])
+        return out
+
+    def size(self):
+        return os.path.getsize(self.path)
+
+    def quiet(self, off=0):
+        """Right after a full search (past off) and two looks: the next full
+        one that is due by time alone is some 7 s off. Its trace offset."""
+        def tail():
+            return self.seen(off)[-3:] == ["find", "same", "same"]
+        return self.size() if until(tail, 30) else None
+
+    def next_finds(self, off):
+        """A change is made: one of the next two probes searches (the first
+        can have looked before it)."""
+        until(lambda: len(self.seen(off)) >= 2, 20)
+        return "find" in self.seen(off)[:2]
+
+
+def looks():
+    """#957: with a follower on, the master searches for the agent when a
+    look says something moved, not each second. Each way it can move."""
+    env = side("looks")
+    home = os.path.join(env["HOME"], ".claude")
+    sess = os.path.join(home, "sessions")
+    pdir = os.path.join(home, "projects", "-l")
+    os.makedirs(pdir)
+    os.makedirs(sess)
+    tr = os.path.join(T, "trace-looks")
+    open(tr, "w").close()
+    fifo = os.path.join(T, "looks.fifo")
+    os.mkfifo(fifo)
+    own = os.path.join(T, "own")		# a CLAUDE_CONFIG_DIR
+    sid = ["%08d-9572-4000-8000-000000000000" % i for i in range(9)]
+    for s in sid:
+        with open(os.path.join(pdir, s + ".jsonl"), "w") as f:
+            f.write(json.dumps({"type": "user", "cwd": T, "message": {
+                "role": "user", "content": "ask " + s[:8]}}) + "\n")
+    # each line of the fifo is run: a process below the shell; nohup, for
+    # the Claude that outlives it
+    dch(dict(env, DCH_DEBUG=tr), "--spawn", "nc-lk", "/bin/sh", "-c",
+        "trap '' HUP; exec 3<>%s; while read c <&3; do eval \"$c\"; done"
+        % fifo)
+    sh = until(lambda: child(env, "nc-lk"))
+    if not sh:
+        check("looks: a session", False, sh)
+        return
+    par = subprocess.run(["/bin/ps", "-o", "ppid=", "-p", str(sh)],
+                         capture_output=True, text=True).stdout.strip()
+    mine = [sh]
+
+    def new(cmd="/bin/sleep 300 &"):
+        had = set(ps_tree().get(sh, []))
+        with open(fifo, "w") as f:
+            f.write(cmd + "\n")
+        got = until(lambda: set(ps_tree().get(sh, [])) - had)
+        mine.extend(got)
+        return got.pop() if got else None
+
+    fl = Pty([DCH, "--xray", "nc-lk", "--follow", "--json"], env)
+    pr = Probes(tr, int(par), fl)
+
+    def snap(off, **kv):
+        """A snapshot past off with these keys (None: not there)."""
+        def hit():
+            fl.pump(0.05)
+            return [s for s in snapobjs(fl.out[off:])
+                    if all(s.get(k) == v for k, v in kv.items())]
+        return bool(until(hit, 20))
+
+    try:
+        fl.wait(b"\n")
+        off = pr.size()
+        until(lambda: len(pr.seen(off)) >= 4, 20)
+        check("looks: no agent: every probe searches",
+              pr.seen(off)[:4] == ["find"] * 4, pr.seen(off))
+        # an empty record is read again for up to 50 ms, but not opened
+        # when its pid is not in the session
+        a, off = new(), pr.size()
+        for p in (a, os.getpid()):
+            open(os.path.join(sess, "%d.json" % p), "w").close()
+        until(lambda: pr.seen(off).count("find") >= 3, 20)
+        os.unlink(os.path.join(sess, "%d.json" % os.getpid()))
+        tx = [ln for ln in tail(tr, off).splitlines() if pr.pid in ln]
+        check("looks: the session's empty record is read again, another "
+              "process's is not opened",
+              any("/%d.json: empty, read again" % a in ln for ln in tx) and
+              not any("/%d.json" % os.getpid() in ln for ln in tx), tx[-6:])
+        n = len(fl.out)
+        record(a, sid[0], sess)
+        check("looks: a Claude that starts under the follower is followed",
+              snap(n, corpus="claude", session_id=sid[0]), fl.out[n:][-400:])
+        off = pr.quiet()
+        check("looks: with it known and nothing moved, no search", off,
+              pr.seen()[-12:])
+
+        # /clear: a new id, in place, in the same file
+        path = os.path.join(sess, "%d.json" % a)
+        with open(path) as f:
+            o = json.load(f)
+        o["sessionId"] = sid[1]
+        n, off = len(fl.out), pr.size()
+        with open(path, "w") as f:
+            json.dump(o, f)
+        check("looks: /clear: its record's new id is searched for and "
+              "followed", pr.next_finds(off) and
+              snap(n, corpus="claude", session_id=sid[1]),
+              (pr.seen(off), fl.out[n:][-400:]))
+
+        # a change while a search runs, which can have read the record
+        # already: another one's empty record keeps it busy for 50 ms
+        b, off = new(), pr.size()
+        open(os.path.join(sess, "%d.json" % b), "w").close()
+        busy = "/%d.json: empty, read again" % b
+        end = time.time() + 5
+        while busy not in tail(tr, off) and time.time() < end:
+            time.sleep(0.001)
+        with open(path, "a") as f:
+            f.write(" ")
+        off = pr.size()
+        check("looks: a record written during a search is searched for again",
+              pr.next_finds(off), pr.seen(off))
+        off = pr.size()
+        os.unlink(os.path.join(sess, "%d.json" % b))
+        os.kill(b, signal.SIGKILL)
+
+        # a second one in the same folder, then killed: its record stays
+        pr.quiet(off)
+        n, off, b = len(fl.out), pr.size(), new()
+        off = pr.size()
+        record(b, sid[2], sess)
+        check("looks: a second Claude in the folder is searched for and "
+              "counted", pr.next_finds(off) and snap(n, claudes=2),
+              (pr.seen(off), fl.out[n:][-400:]))
+        pr.quiet()
+        n, off = len(fl.out), pr.size()
+        os.kill(b, signal.SIGKILL)
+        check("looks: it is killed and leaves its record: searched for, no "
+              "longer counted", pr.next_finds(off) and
+              snap(n, claudes=None, session_id=sid[1]),
+              (pr.seen(off), fl.out[n:][-400:]))
+
+        # a read searches whatever the looks said
+        hit = []
+        for _ in range(3):
+            off = pr.size()
+            until(lambda: "same" in pr.seen(off), 20)
+            off = pr.size()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(10)
+                s.connect(sock_of(env, "nc-lk"))
+                xray_ring.read(s)
+            hit.append(pr.seen(off)[:1] == ["find"])
+        check("looks: a ring read right after a look searches", all(hit),
+              (hit, pr.seen()[-12:]))
+
+        # #830: a folder handed over for a Claude typed into the shell
+        pr.quiet()
+        off = pr.size()
+        respawn_op(env, "nc-lk", b"m/mem\0")
+        check("looks: a memory folder for a typed Claude: searched once, "
+              "then settled", pr.next_finds(off) and pr.quiet(), pr.seen(off))
+
+        # its own config folder: no look sees it, the timed search does
+        pr.quiet()
+        n, off = len(fl.out), pr.size()
+        c = new("CLAUDE_CONFIG_DIR=%s %s -c "
+                "'import time; time.sleep(300)' &" % (own, sys.executable))
+        record(c, sid[3], os.path.join(own, "sessions"))
+        check("looks: a second Claude under a config folder of its own is "
+              "counted by the timed search", snap(n, claudes=2),
+              (pr.seen(off), fl.out[n:][-400:]))
+        # the first quits, the one with the other folder is the agent; then
+        # one more starts in ours, which is not that one's
+        n = len(fl.out)
+        os.unlink(path)
+        os.kill(a, signal.SIGTERM)
+        check("looks: the first quits, the second takes its place",
+              snap(n, session_id=None, corpus="none") or
+              snap(n, session_id=sid[3]), fl.out[n:][-400:])
+        pr.quiet()
+        # deeper, so that c stays the agent
+        d = new("/bin/sh -c '/bin/sleep 300; :' &")
+        d = int((kids(d, 1) or [0])[0])
+        mine.append(d)
+        off = pr.size()
+        record(d, sid[4], sess)
+        check("looks: one more starts in our folder, not the agent's: "
+              "searched for", pr.next_finds(off), pr.seen(off))
+        pr.quiet()
+        g = new()
+        off = pr.size()
+        record(g, sid[6], os.path.join(own, "sessions"))
+        check("looks: and one in the agent's: searched for",
+              pr.next_finds(off), pr.seen(off))
+        off = pr.size()
+        for p in (c, g):
+            os.unlink(os.path.join(own, "sessions", "%d.json" % p))
+            os.kill(p, signal.SIGTERM)
+
+        # dch --stop has left its mark
+        pr.quiet(off)
+        mark = sock_of(env, "nc-lk") + ".stopped"
+        off = pr.size()
+        with open(mark, "w") as f:
+            f.write("{}")
+        until(lambda: "agent gone, resumed" in tail(tr, off), 5)
+        check("looks: dch --stop's mark ends the pause within a probe or "
+              "two", "agent gone, resumed" in tail(tr, off) and
+              pr.seen(off).count("same") < 2, tail(tr, off)[-400:])
+        off = pr.size()
+        os.unlink(mark)
+        check("looks: the mark is taken back: searched for, paused again",
+              pr.next_finds(off) and
+              until(lambda: "paused for agent" in tail(tr, off), 5),
+              tail(tr, off)[-400:])
+
+        # killed with no clean exit
+        pr.quiet()
+        n, off = len(fl.out), pr.size()
+        os.kill(d, signal.SIGKILL)
+        check("looks: the agent is killed: the follower is reset",
+              pr.next_finds(off) and
+              until(lambda: fl.pump(0.05) or b'"reset"' in fl.out[n:], 10) and
+              "agent gone, resumed" in tail(tr, off),
+              (pr.seen(off), fl.out[n:][-400:]))
+
+        # held: the child is gone, its Claude outlived it
+        e = new("/usr/bin/nohup /bin/sleep 300 >/dev/null 2>&1 &")
+        record(e, sid[5], sess)
+        pr.quiet()
+        off = pr.size()
+        respawn_op(env, "nc-lk", b"h")
+        os.kill(sh, signal.SIGKILL)
+        until(lambda: "child reaped" in tail(tr, off), 5)
+        off = pr.size()
+        until(lambda: "agent gone, resumed" in tail(tr, off), 4)
+        check("looks: the child is gone and held: its Claude, which outlived "
+              "it, no longer pauses the ring",
+              "agent gone, resumed" in tail(tr, off) and
+              "same" not in pr.seen(off), tail(tr, off)[-500:])
+    finally:
+        fl.close()
+        dch(env, "-k", "nc-lk")
+        for p in mine:		# they ignore HUP
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+
 def main():
     sp = None
     try:
@@ -557,6 +846,7 @@ def main():
         up()
         trees()
         wide()
+        looks()
         sp, port = serve()
         check("dch serve listens on a loopback test port", port is not None,
               open(SLOG).read())

@@ -194,13 +194,18 @@ static int xclaudes;		/* the Claudes counted with it (#314) */
 ** 1.52.0): its start or exit reaches --follow in about a second, not on
 ** the record tick. No follower, no probe. */
 #define XRAY_AGENT_MS 1000L
+/* ... of which a full search only when rec_same sees a change, or this long
+** after the last one (#957: the search was 94% of a followed idle master).
+** What rec_same cannot see is at most this late. */
+#define XRAY_FULL_MS 10000L
 /* A ring or screen read probes too (QA 1.54.0 MED-2): when the mirror
-** changed since the last probe, else at most this often. A probe reads
-** every Claude session record on the machine, about 0.2 ms each, and a
+** changed since the last probe, else at most this often. A probe lists
+** the session's process tree and reads its Claudes' records, and a
 ** follower's batch is a ring read and a screen read. */
 #define XRAY_READ_MS 100L
-static struct timespec xagent_at;	/* last probe */
-static unsigned long xagent_gen;	/* the mirror's gen at the last probe */
+static struct timespec xagent_at;	/* last probe, or look (rec_same) */
+static struct timespec xfull_at;	/* last probe that searched */
+static unsigned long xagent_gen;	/* the mirror's gen at that one */
 static struct rlimit core_orig;	/* RLIMIT_CORE before core_off() */
 static int core_saved;
 static void xray_agent(pid_t agent, int n);
@@ -1129,6 +1134,7 @@ static char rec_dir[1024], rec_sdir[1024];	/* record dir, socket dir */
 static char *rec_head;		/* {"name":…,"started":N, */
 static char *rec_agent;		/* the agent object, or null */
 static struct dch_agent rec_ag;	/* last agent seen; pid 0 = none */
+static struct dch_agent_look rec_look;	/* before the search that saw it */
 static char *rec_seed;		/* --revive's agent object until one is seen */
 static int rec_claude;		/* an agent was ever seen: wrapped claude argvs cut (#141) */
 static long rec_started;
@@ -1281,15 +1287,20 @@ static int
 rec_probe(void)
 {
 	struct dch_agent a;
+	struct dch_agent_look l;
 	int stopped = rec_stopped() > 0;
 	pid_t ag;
 
+	/* before the search: what changes during it is a change to rec_same */
+	dch_agent_look(&rec_ag, &l);
+	memset(&rec_look, 0, sizeof rec_look);
 	if (!stopped && the_pty.fd >= 0 &&
 	    dch_agent_probe(the_pty.pid, &a) == 0)
 	{
 		rec_claude = 1;
 		free(rec_ag.launch);
 		rec_ag = a;
+		rec_look = l;
 		if (mem_dir[0])	/* #823: dch's own flag is never recorded */
 			dch_memdir_undo(rec_ag.launch, mem_dir);
 		if (mem_typed && a.pid != the_pty.pid)	/* #830: under a shell */
@@ -1317,10 +1328,32 @@ rec_probe(void)
 	return stopped;
 }
 
+/* 1 when a full search would find what the last one did (#957): it found an
+** agent, that is the same live process, no Claude it counted quit, and its
+** record and the sessions folders were not written since the search began.
+** After an agent's first search the look is another's (rec_probe): one more
+** search settles it. Not before mem_typed is settled, nor once dch --stop
+** left its mark. Unseen, until the next full search: a second Claude whose
+** record is in neither folder, or goes into a file that was there, and a
+** change of who is whose parent that ends no counted Claude. */
+static int
+rec_same(void)
+{
+	struct dch_agent_look l;
+
+	if (!rec_look.start || the_pty.fd < 0 ||
+	    (mem_typed == 1 && rec_ag.pid != the_pty.pid) || rec_stopped() > 0)
+		return 0;
+	dch_agent_look(&rec_ag, &l);
+	return memcmp(&l, &rec_look, sizeof l) == 0;
+}
+
 /* The agent probe, unless one ran in the last ms (with onchange: and the
-** mirror is unchanged since). A ring read and a screen read probe with
-** onchange, so the pause is current for what they answer: an agent's TUI
-** enters no shell answer, nor a follower's (it reads on its wake).
+** mirror is unchanged since). Without onchange it is a follower's, each
+** second: no search while rec_same, for XRAY_FULL_MS at most. A ring read
+** and a screen read probe with onchange, so the pause is current for what
+** they answer: an agent's TUI enters no shell answer, nor a follower's (it
+** reads on its wake).
 ** shortcut: what a Claude paints before it writes its session record is
 ** not seen as an agent's, and enters answers until the first probe after
 ** the record (XRAY_READ_MS at most); lower it if that matters. */
@@ -1331,11 +1364,19 @@ xray_probe(long ms, int onchange)
 	unsigned long g = xagent_gen;
 
 	(void)dch_vt_size(&c, &r, &g);
-	if (ms_since(&xagent_at) < ms && (!onchange || g == xagent_gen))
+	if (ms_since(onchange ? &xfull_at : &xagent_at) < ms &&
+	    (!onchange || g == xagent_gen))
 		return;
+	clock_gettime(CLOCK_MONOTONIC, &xagent_at);
+	if (!onchange && ms_since(&xfull_at) < XRAY_FULL_MS && rec_same())
+	{
+		dch_trace("xray: agent pid=%d unchanged, no search", (int)xagent);
+		return;
+	}
 	(void)rec_probe();
 	xagent_gen = g;
-	clock_gettime(CLOCK_MONOTONIC, &xagent_at);
+	clock_gettime(CLOCK_MONOTONIC, &xfull_at);
+	xagent_at = xfull_at;
 }
 
 /* Rebuild the record from the live session and write it. Once dch --stop

@@ -8942,6 +8942,7 @@ dch_dir_private(const char *dir)
 int
 dch_agent_probe(long child, struct dch_agent *a)
 {
+	struct crec_scan cs;
 	struct crec r;
 	long p, pp;
 	const char *h = getenv("HOME");
@@ -8949,9 +8950,17 @@ dch_agent_probe(long child, struct dch_agent *a)
 	int k;
 
 	memset(a, 0, sizeof *a);
+	memset(&cs, 0, sizeof cs);
+	cs.root = child;
+	cs.verify = 1;
+	if (child > 0)
+		claude_scan(&cs);
+	r = cs.best;
+	a->n = cs.n;
+	memcpy(a->pids, cs.pid, sizeof a->pids);
 	/* no sid: its record caught mid-rewrite, the caller keeps what it
 	** had (#274) */
-	if (child <= 0 || (a->n = claude_find(child, 1, &r)) == 0 || !r.sid[0])
+	if (a->n == 0 || !r.sid[0])
 		return -1;
 	for (p = r.pid; p != child && (pp = proc_ppid(p)) > 1 && pp != child;
 	     p = pp)
@@ -8973,6 +8982,42 @@ dch_agent_probe(long child, struct dch_agent *a)
 		a->cfg[0] = '\0';
 	a->launch = proc_argv(p);
 	return 0;
+}
+
+/* dtach.h has the rule. Claude Code rewrites its record in place, which
+** leaves its folder's time alone: that moves when a Claude there starts or
+** quits, or a record is written by rename. */
+void
+dch_agent_look(const struct dch_agent *a, struct dch_agent_look *l)
+{
+	char dir[1400], *s;
+	struct stat st;
+	int i;
+
+	memset(l, 0, sizeof *l);
+	if (a->pid <= 0 || (l->start = proc_clock(a->pid)) == 0)
+		return;
+	for (i = 0; i < 16 && a->pids[i] > 0; i++)
+		l->live += kill((pid_t)a->pids[i], 0) == 0;
+	for (i = 0; i < 3; i++)
+	{
+		if (i < 2)
+			snprintf(dir, sizeof dir, "%s", a->rec);
+		if (i == 1 && (s = strrchr(dir, '/')))
+			*s = '\0';
+		if ((i == 2 && claude_sessions_dir(0, dir, sizeof dir) < 0) ||
+		    stat(dir, &st) < 0)
+			continue;
+		l->f[i].dev = (long long)st.st_dev;
+		l->f[i].ino = (long long)st.st_ino;
+		l->f[i].size = i ? 0 : (long long)st.st_size;
+		l->f[i].sec = (long long)st.st_mtime;
+#ifdef __APPLE__
+		l->f[i].nsec = st.st_mtimespec.tv_nsec;
+#else
+		l->f[i].nsec = st.st_mtim.tv_nsec;
+#endif
+	}
 }
 
 /* The shallowest live Codex below (or at) `child`: the agent whose corpus
