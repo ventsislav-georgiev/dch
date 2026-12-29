@@ -481,6 +481,17 @@ def main():
             check("%s, all put back: its text" % what,
                   get(kind, i).get("ok") is True, get(kind, i))
 
+        # --- more subagents than the 64 that are listed ---------------------
+        many = ["aM%02d" % k for k in range(70)]
+        for i in many:
+            b.agent(i)
+        li = listed("subagents", "tl2")
+        codes = {i: get("agent", i, "tl2").get("code", "ok") for i in many}
+        check("of 71 subagents the 64 listed open, the others: not_found",
+              len(li) == 64 and codes == {
+                  i: "ok" if i in li else "not_found" for i in many},
+              (len(li), codes))
+
         # --- sessions without a Claude --------------------------------------
         no("no such session", "shell", "bsh1", "no_session", "gone")
         no("...for a subagent", "agent", "aRUN", "no_session", "gone")
