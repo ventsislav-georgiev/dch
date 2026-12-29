@@ -577,17 +577,19 @@ def card_text(n, text, want, secs=20.0, env=None):
                 return
             out += b
     try:
-        pump(2.0)
-        os.write(fd, b"/" + text.encode())
-        pump(0.5)
-        os.write(fd, b"\x12")
-        end = time.time() + secs
-        while time.time() < end:
-            pump(0.2)
-            plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\r", "",
-                           out.decode("utf-8", "replace"))
-            if want in plain:
-                break
+        # the footer offers o once the view holds the session's answer: a
+        # key before that finds nothing (#956); each wait its own secs
+        for key, seen in ((b"", "o open session"),
+                          (b"/" + text.encode(), text), (b"\x12", want)):
+            mark = len(out)
+            os.write(fd, key)
+            end = time.time() + secs
+            while time.time() < end:
+                pump(0.2)
+                plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\r",
+                               "", out[mark:].decode("utf-8", "replace"))
+                if seen in plain:
+                    break
     finally:
         os.close(fd)
         os.kill(pid, signal.SIGKILL)

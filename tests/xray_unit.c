@@ -4751,20 +4751,33 @@ t_res_git(void)
 		lsp.shape = XR_COMMIT;
 		snprintf(lsp.key, sizeof lsp.key, "commit:abcdef1234");
 		snprintf(lsp.full, sizeof lsp.full, "abcdef1234");
-		x = of ? xr_scan_new(of, "k", "s", "", 1, 0, 0, 300, xr_now_ms())
-		       : NULL;
-		t0 = xr_now_ms();
-		if (x)
-			xr_scan_light(x, &lsp, "abcdef1234", cwd, 1);
-		t0 = xr_now_ms() - t0;
+		/* rev-parse and show must be done inside light's shared 300 ms
+		** for merge-base to start; a busy machine that stalls them past
+		** it gives no line, not this row's subject: only then is it run
+		** again (#956), at most 20 times */
+		for (k = 0, mb = 0, x = NULL; of && k < 20 && !mb; k++)
+		{
+			xr_scan_free(x);
+			put("argv", "", 0);
+			x = xr_scan_new(of, "k", "s", "", 1, 0, 0, 300, xr_now_ms());
+			t0 = xr_now_ms();
+			if (x)
+				xr_scan_light(x, &lsp, "abcdef1234", cwd, 1);
+			t0 = xr_now_ms() - t0;
+			mb = strstr(slurp("argv"), "merge-base") != NULL;
+		}
 		if (of)
 			fflush(of);
 		/* 2 s: CI-load headroom, still under the 3 s full deadline this
 		 * guards; #UQ1's 1 s catches a 1200 ms light deadline instead */
+		ok = x && mb && t0 < 2000 && ob &&
+		     strstr(ob, "\"state\":\"ok\"") && strstr(ob, "a subject") &&
+		     !strstr(ob, "HEAD");
 		CHECK("git #UO2: a slow merge-base: light is back in under 2 s, "
-		      "the ok line, no on/not-on-HEAD label",
-		      x && t0 < 2000 && ob && strstr(ob, "\"state\":\"ok\"") &&
-		      strstr(ob, "a subject") && !strstr(ob, "HEAD"));
+		      "the ok line, no on/not-on-HEAD label", ok);
+		if (!ok)
+			printf("       merge-base %s, %lld ms, %d tries, said [%s]\n",
+			       mb ? "ran" : "never ran", t0, k, ob ? ob : "");
 		xr_scan_free(x);
 		if (of)
 			fclose(of);
@@ -5011,13 +5024,26 @@ t_res_git(void)
 	** timeout) or not (git exited 0), ends with it */
 	for (k = 0; k < 2; k++)
 	{
-		mode(k ? "kidbg" : "kidholds");
-		put("kid", "", 0);
+		int n = 0, ok;
+
+		/* a busy machine can stall the fakes past the 3 s before one
+		** has a kid: only then again (#956), at most 5 times */
+		do
+		{
+			mode(k ? "kidbg" : "kidholds");
+			put("kid", "", 0);
+			t0 = xr_now_ms();
+			ok = res("abcdef1", "proj", 1, &r) == 1 &&
+			     is(&r, "commit", k ? "ok" : "timeout");
+			t0 = xr_now_ms() - t0;
+			pid = (pid_t)atoi(slurp("kid"));
+		} while (pid <= 0 && ++n < 5);
 		CHECK(k ? "git: a kid git left behind, its pipes closed: ok" :
-		      "git: the leader exits, its kid holds the pipe: timeout",
-		      res("abcdef1", "proj", 1, &r) == 1 &&
-		      is(&r, "commit", k ? "ok" : "timeout"));
-		pid = (pid_t)atoi(slurp("kid"));
+		      "git: the leader exits, its kid holds the pipe: timeout", ok);
+		if (!ok || pid <= 0)
+			printf("       state %s, title \"%s\", kid %ld, %lld ms, "
+			       "%d without a kid\n", r.state ? r.state : "(none)",
+			       r.title, (long)pid, t0, n);
 		t0 = xr_now_ms();
 		while (pid > 0 && !(kill(pid, 0) == -1 && errno == ESRCH) &&
 		       xr_now_ms() - t0 < 2000)
