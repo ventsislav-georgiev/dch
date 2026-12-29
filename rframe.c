@@ -213,7 +213,7 @@ sb_room(struct sb *b, size_t k)
 
 	if (b->bad)
 		return -1;
-	if (k > SB_LIMIT - b->n)
+	if (k > (b->lim ? b->lim : SB_LIMIT) - b->n)
 	{
 		b->bad = 1;
 		return -1;
@@ -556,6 +556,7 @@ text_ok(const char *s, int max)
 
 enum { CN_NONE, CN_ONE, CN_MANY };	/* the session names a verb takes */
 enum { CT_NONE, CT_ID, CT_GROUP, CT_PATH,	/* one checked word after the name */
+       CT_FILE,				/* ...or with no session name */
        CT_TEXT, CT_ALIAS, CT_SAY };	/* free text after them */
 #define CTL_JSON 8	/* --json, required */
 #define CTL_ALL 16	/* --all instead of the names (--forget only) */
@@ -567,11 +568,12 @@ enum { CT_NONE, CT_ID, CT_GROUP, CT_PATH,	/* one checked word after the name */
 ** then, for CT_TEXT, an optional `--` and free text (--send's words,
 ** --keys' keys, --spawn's command), for CT_SAY a required `--` and the
 ** text, for CT_ALIAS exactly one word, for CT_ID an agent's or shell's id,
-** for CT_GROUP a group name or --auto, for CT_PATH a file. --recent takes
+** for CT_GROUP a group name or --auto, for CT_PATH a file, for CT_FILE a
+** file's name. --recent takes
 ** an optional count, --size COLSxROWS, --as a session name, --shell and
 ** --agent an id. in: the most bytes its "stdin" may have, 0 for a verb that
-** reads none; --spawn reads them only with --say-stdin (#962). Nothing else
-** ever runs. */
+** reads none; --spawn reads them only with --say-stdin (#962), a row with
+** CTL_STDIN always. Nothing else ever runs. */
 static const struct ctl_verb
 {
 	const char *verb;
@@ -615,6 +617,10 @@ static const struct ctl_verb
 	/* #969, "ctl-tail" in ops: one of the two, with its id */
 	{ "--tail",     CN_ONE,  CT_NONE,  CTL_TAIL | CTL_JSON,
 	                " --shell --agent ", 0 },
+	/* #967, "ctl-put" in ops: no session, and no host, or this host would
+	** dial it with its own identity */
+	{ "--put-file", CN_NONE, CT_FILE, CTL_PUT | CTL_STDIN | CTL_LONG |
+	                CTL_JSON, "", PUT_MAX },
 };
 
 static const struct ctl_verb *
@@ -718,6 +724,15 @@ static int
 ctl_path_ok(const char *s)
 {
 	return s[0] && s[0] != '-' && strlen(s) <= 4096 && text_ok(s, 4096);
+}
+
+/* --put-file's name (#967): a file's alone, never a path; no control or
+** text-direction character. A ':' is one of its bytes, no host's mark. */
+int
+put_name_ok(const char *s)
+{
+	return s[0] && s[0] != '-' && strcmp(s, ".") && strcmp(s, "..") &&
+	       !strchr(s, '/') && strlen(s) <= 255 && text_ok(s, 255);
 }
 
 /* A session name in a ctl: 0, or -1 with why. */
@@ -1085,6 +1100,17 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 			kind[i] = CK_TEXT;
 			continue;
 		}
+		/* whatever it is: serve logs a refusal, and no name of a file */
+		if (v->tail == CT_FILE)
+		{
+			if (!put_name_ok(a) || ++words > 1)
+				return ctl_no(why, cap, "%s wants one file name of 1 "
+				              "to 255 bytes, no '/', no control "
+				              "characters, no leading '-', and --json",
+				              v->verb);
+			kind[i] = CK_TEXT;
+			continue;
+		}
 		if ((v->tail == CT_ID || v->tail == CT_GROUP) && a[0] != '-')
 		{
 			if (v->tail == CT_ID ? !ctl_id_ok(a)
@@ -1184,6 +1210,9 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 	if (v->tail == CT_PATH && words != 1)
 		return ctl_no(why, cap, "%s takes a session name and one path",
 		              v->verb);
+	if (v->tail == CT_FILE && (words != 1 || argc != 3))
+		return ctl_no(why, cap, "%s takes one file name and one --json",
+		              v->verb);
 	if (v->flags & CTL_TAIL && words != 1)
 		return ctl_no(why, cap, "%s takes a session name and one of "
 		              "--shell <id> and --agent <id>", v->verb);
@@ -1198,7 +1227,8 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 		return ctl_no(why, cap, "%s takes --say-stdin and --json together",
 		              v->verb);
 	return (v->flags & (CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_MANAGE |
-	                    CTL_FINISH | CTL_FILES | CTL_TAIL)) |
+	                    CTL_FINISH | CTL_FILES | CTL_TAIL | CTL_PUT |
+	                    CTL_STDIN)) |
 	       (grp ? CTL_GROUP : 0) | (sayin ? CTL_STDIN | CTL_LONG : 0);
 }
 
@@ -1281,6 +1311,94 @@ say_in_read(size_t *n, const char **why)
 		b[e] = c;
 	}
 	if (!*why)
+		return b;
+	free(b);
+	return NULL;
+}
+
+/* ---- --put-image's and --put-file's stdin (#951, #967) ---------------- */
+
+/* stdin into b[cap]: the bytes read, cap when there may be more, or -1
+** with errno. */
+ssize_t
+put_stdin(unsigned char *b, size_t cap)
+{
+	size_t n = 0;
+	ssize_t k;
+
+#ifdef _WIN32
+	_setmode(0, _O_BINARY);
+#endif
+	while (n < cap)
+		if ((k = read(0, b + n, cap - n)) > 0)
+			n += (size_t)k;
+		else if (!k)
+			break;
+		else if (errno != EINTR)
+			return -1;
+	return (ssize_t)n;
+}
+
+int
+put_words(int argc, char **argv, char *av[4], const char **host)
+{
+	char *w[2] = { NULL, NULL };
+	int i, n = 0, json = 0;
+
+	for (i = 1; i < argc; i++)
+		if (!strcmp(argv[i], "--json"))
+			json++;
+		else if (n < 2)
+			w[n++] = argv[i];
+		else
+			return -1;
+	if (json != 1 || !n || !put_name_ok(w[n - 1]) ||
+	    (n == 2 && (!w[0][0] || w[0][0] == '-' || strchr(w[0], ':'))))
+		return -1;
+	*host = n == 2 ? w[0] : NULL;
+	av[0] = argv[0];
+	av[1] = w[n - 1];
+	av[2] = "--json";
+	av[3] = NULL;
+	return 0;
+}
+
+int
+put_no(const char *code, const char *msg)
+{
+	struct sb o = {0};
+
+	sb_s(&o, "{\"schema\":1,\"ok\":false,\"code\":");
+	sb_q(&o, code);
+	sb_s(&o, ",\"message\":");
+	sb_q(&o, msg);
+	sb_s(&o, "}\n");
+	if (!o.bad)
+		(void)fwrite(o.p, 1, o.n, stdout);
+	(void)fflush(stdout);
+	free(o.p);
+	return 1;
+}
+
+unsigned char *
+put_in_read(size_t *n, const char *len)
+{
+	unsigned char *b = malloc((size_t)PUT_MAX + 1);
+	ssize_t k = b ? put_stdin(b, (size_t)PUT_MAX + 1) : -1;
+	char have[32];
+
+	snprintf(have, sizeof have, "%lld", (long long)k);
+	*n = (size_t)k;
+	if (k < 0)
+		(void)put_no("error", b ? "stdin could not be read"
+		                        : "out of memory");
+	else if (len && strcmp(have, len) != 0)
+		(void)put_no("cut", "The transfer was cut short");
+	else if (!k)
+		(void)put_no("empty", "Nothing on stdin");
+	else if (k > (ssize_t)PUT_MAX)
+		(void)put_no("too_large", "Over 32 MiB");
+	else
 		return b;
 	free(b);
 	return NULL;

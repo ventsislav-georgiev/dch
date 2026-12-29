@@ -3961,7 +3961,7 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 	struct rhost h;
 	struct probe *p = NULL;
 	int fl, i, rc = 1, xray = argc > 0 && !strcmp(argv[0], "--xray");
-	struct sb body = {0};	/* --say-stdin's text as 0x38s (#962) */
+	struct sb body = {0};	/* stdin's bytes as 0x38s (#962, #967) */
 	size_t nin = 0, k, m;
 	const char *bad;
 	char *in;
@@ -4018,7 +4018,16 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 	logsafe(sh, sizeof sh, host);
 	if (fl & CTL_STDIN)
 	{
-		if (!(in = say_in_read(&nin, &bad)))
+		if (fl & CTL_PUT)
+		{
+			/* its refusal is said, as the host would say it */
+			if (!(in = (char *)put_in_read(&nin, NULL)))
+				goto out;
+			/* the frames' heads and a 0x34 too; one allocation */
+			body.lim = (size_t)PUT_MAX * 2;
+			(void)sb_room(&body, nin + (nin / RF_CTRL_MAX + 2) * RF_HDR);
+		}
+		else if (!(in = say_in_read(&nin, &bad)))
 		{
 			fprintf(stderr, "dch: --say-stdin: %s\n", bad);
 			goto out;
@@ -4054,6 +4063,12 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 	{
 		fprintf(stderr, "dch: %s: unreachable: %s\n", sh, p->why);
 		rc = DCH_EXIT_UNREACHABLE;
+	}
+	else if (fl & CTL_PUT && !hello_op(p->hello_js, "ctl-put"))
+	{
+		fprintf(stderr, "dch: %s: does not support %s (needs dch serve "
+		        "1.310.0+)\n", sh, argv[0]);
+		rc = DCH_EXIT_UNSUPPORTED;
 	}
 	else if (fl & CTL_STDIN && !hello_op(p->hello_js, "ctl-stdin"))
 	{
@@ -5713,7 +5728,6 @@ dch_remote_follow(int remote, struct dch_rrow **out)
 ** and the host never uses a frame shorter than its length. Nothing of the
 ** image, its size included, is said or traced. */
 
-#define PUT_MAX (32u << 20)	/* an image, at most */
 #define PUT_MS 30000		/* no byte taken, or no 0x14: a lost link */
 /* The kernel's send buffer: "sent" is what it took, and the bytes it holds
 ** must drain well within PUT_MS on a slow link. */
@@ -5735,24 +5749,6 @@ put_takes(const char *js)
 		r = jstr(&jp, 0, "server", s, sizeof s);
 	dch_json_free(&jp);
 	return !r || (r == 1 && !strcmp(s, "prosper"));
-}
-
-/* stdin into b[cap]: the bytes read, cap when there may be more, or -1
-** with errno. */
-static ssize_t
-put_stdin(unsigned char *b, size_t cap)
-{
-	size_t n = 0;
-	ssize_t k;
-
-	while (n < cap)
-		if ((k = read(0, b + n, cap - n)) > 0)
-			n += (size_t)k;
-		else if (!k)
-			break;
-		else if (errno != EINTR)
-			return -1;
-	return (ssize_t)n;
 }
 
 /* The frame b[0..n) out on p's connection, then its 0x14: 0, else the exit

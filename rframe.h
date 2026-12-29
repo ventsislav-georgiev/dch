@@ -62,7 +62,8 @@ struct sb
 {
 	char *p;
 	size_t n, cap;
-	int bad;		/* out of memory or past SB_LIMIT */
+	int bad;		/* out of memory or past its limit */
+	size_t lim;		/* set before the first byte; 0: SB_LIMIT */
 };
 
 int sb_room(struct sb *b, size_t k);
@@ -126,6 +127,7 @@ int rf_run(char *const argv[], char **out, size_t *outn, size_t cap,
 #define CTL_STDIN 1024		/* takes "stdin":N and 0x38 frames (#962) */
 #define CTL_FILES 2048		/* needs "ctl-files" in ops (#963) */
 #define CTL_TAIL 4096		/* needs "ctl-tail" in ops (#969) */
+#define CTL_PUT 8192		/* needs "ctl-put" in ops (#967) */
 #define CTL_ARGV_MAX 1024
 enum { CK_VERB = 1, CK_FLAG, CK_VALUE, CK_NAME, CK_TEXT };
 /* nin: the request's "stdin" N, CTL_IN_NONE without one, CTL_IN_LATER for a
@@ -140,6 +142,17 @@ int ctl_known(const char *verb);
 char *say_in_read(size_t *n, const char **why);
 size_t say_in_cut(const char *b, size_t n);
 int say_empty(const char *t);
+#define PUT_MAX (32u << 20)	/* --put-image's and --put-file's bytes, at most */
+ssize_t put_stdin(unsigned char *b, size_t cap);
+/* --put-file (#967), the client's part and the host's. put_words: the
+** command line's words as the ctl's argv (no host in it) in av, the host in
+** *host, NULL without one: 0, or -1 for bad usage. put_no: the JSON answer
+** of a failure on stdout; 1. put_in_read: stdin whole, malloc'd, 1 to
+** PUT_MAX bytes and as many as len says when set, or NULL after put_no. */
+int put_name_ok(const char *s);
+int put_words(int argc, char **argv, char *av[4], const char **host);
+int put_no(const char *code, const char *msg);
+unsigned char *put_in_read(size_t *n, const char *len);
 /* #696: s is a --codex-config K=V: K of [A-Za-z0-9_.-]+, '=', at most
 ** 1024 bytes, no control character. 1 or 0. */
 int ctl_codex_cfg_ok(const char *s);

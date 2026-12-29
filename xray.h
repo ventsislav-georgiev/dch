@@ -605,6 +605,8 @@ int xr_secret_name(const char *path);
 #define XR_READ_MAX    (1u << 20)
 int xr_read_file(FILE *f, const char *path, const char *cwd);
 int xr_read_no(FILE *f, const char *code, const char *msg);
+/* The path of what is open at fd into op[PATH_MAX]: 0 or -1. */
+int xr_fd_path(int fd, char *op);
 /* --tail (#969): the same answer for the last XR_TAIL_MAX bytes at most of
 ** the file dch itself found at path, from the start of a line; each byte
 ** that is no UTF-8, and NUL, as U+FFFD. The opened file must be the one of

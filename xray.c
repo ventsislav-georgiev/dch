@@ -14342,8 +14342,8 @@ rf_nearest(const char *p, char rp[PATH_MAX])
 }
 
 /* The path of the file open at fd */
-static int
-rf_fd_path(int fd, char op[PATH_MAX])
+int
+xr_fd_path(int fd, char *op)
 {
 #ifdef F_GETPATH
 	return fcntl(fd, F_GETPATH, op) == 0 && op[0] == '/' ? 0 : -1;
@@ -14397,7 +14397,7 @@ rf_open(const char *rp, struct stat *st, char op[PATH_MAX],
 	}
 	/* the path first: one link after it means that it was no deleted
 	** file's, which Linux writes as "<path> (deleted)" */
-	named = rf_fd_path(fd, op);
+	named = xr_fd_path(fd, op);
 	if (fstat(fd, st) == 0 && S_ISREG(st->st_mode) && st->st_nlink == 1 &&
 	    named == 0)
 		return fd;

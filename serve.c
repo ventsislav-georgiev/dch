@@ -922,10 +922,10 @@ build_hello(void)
 	sb_q(&g_hello, host);
 	sb_s(&g_hello, g_allow_create
 	     ? ",\"ops\":[\"create\",\"create_group\",\"ctl\",\"ctl-cancel\","
-	       "\"ctl-files\",\"ctl-manage\",\"ctl-stdin\",\"ctl-tail\","
-	       "\"watch\",\"xray\"]"
+	       "\"ctl-files\",\"ctl-manage\",\"ctl-put\",\"ctl-stdin\","
+	       "\"ctl-tail\",\"watch\",\"xray\"]"
 	     : ",\"ops\":[\"ctl\",\"ctl-cancel\",\"ctl-files\",\"ctl-manage\","
-	       "\"ctl-stdin\",\"ctl-tail\",\"watch\",\"xray\"]");
+	       "\"ctl-put\",\"ctl-stdin\",\"ctl-tail\",\"watch\",\"xray\"]");
 	sb_s(&g_hello, ",\"os\":");
 	sb_q(&g_hello, os);
 	sb_s(&g_hello, ",\"proto\":\"1.1\",\"server\":\"dch\"}");
@@ -1722,6 +1722,13 @@ ctl_take(struct conn *c, const unsigned char *p, size_t n)
 	/* while the verb has bytes to take, only its taking them is progress */
 	if (!in_held(c))
 		c->in_at = now_ms();
+	/* what it took goes, or up to 32 MiB (#967) would all stay */
+	if (c->in_off && c->in_off >= in_held(c))
+	{
+		c->in_hold.n = in_held(c);
+		memmove(c->in_hold.p, c->in_hold.p + c->in_off, c->in_hold.n);
+		c->in_off = 0;
+	}
 	sb_add(&c->in_hold, p, n);
 	c->in_need -= n;
 	return c->in_hold.bad ? -1 : 0;
@@ -1737,7 +1744,7 @@ busy_in(const unsigned char *p, size_t n)
 
 	if (rq_json(&jp, rq_text, p, n) < 0)
 		return 0;
-	if (jint(&jp, 0, "stdin", &v) != 1 || v < 0 || v > SAY_IN_MAX)
+	if (jint(&jp, 0, "stdin", &v) != 1 || v < 0 || v > PUT_MAX)
 		v = 0;
 	dch_json_free(&jp);
 	return (size_t)v;
@@ -1981,7 +1988,7 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 					_exit(127);
 			if (sx >= 0)	/* the child reads it: xray_main */
 				setenv("DCH_XRAY_STDIN", "1", 1);
-			if (len[0])	/* and this one first_read */
+			if (len[0])	/* and this one first_read, put_file_main */
 				setenv("DCH_STDIN_LEN", len, 1);
 			exec_prep();
 			execv(argv[0], argv);
@@ -2016,7 +2023,7 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 	{
 		nonblock(pi[1]);
 		c->ctl_in = pi[1];
-		c->in_need = (size_t)nin;
+		c->in_need = c->in_hold.lim = (size_t)nin;
 		c->in_at = now_ms();
 	}
 	c->closing = 0;
@@ -2051,7 +2058,9 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 		     av[sx], (long)pid);
 	else
 		slog("%s: ctl %s %s%s%s%s (pid %ld)", c->ipstr, av[0],
-		     ac > 1 ? av[1] : "", len[0] ? " (stdin " : "", len,
+		     /* --put-file's is a file's name: not for the log (#967) */
+		     ac > 1 && !(fl & CTL_PUT) ? av[1] : "",
+		     len[0] ? " (stdin " : "", len,
 		     len[0] ? ")" : "", (long)pid);
 	if (c->ctl_follow)
 		notify('F', av[1]);
@@ -3456,6 +3465,8 @@ serve_main(int argc, char **argv)
 	unsetenv("DCH_XRAY_MEVERY");
 	unsetenv("DCH_XRAY_STDIN_MS");
 	unsetenv("DCH_TEST_READ_STOP");
+	unsetenv("DCH_TEST_PUT_STOP");
+	unsetenv("DCH_PUT_LOCK_MS");
 	unsetenv("DCH_BRIDGE_QUEUE_MS");	/* the bridge's, tests only too */
 	ts_ms();	/* DCH_TS_MS read before it goes, tests only too */
 	unsetenv("DCH_TS_MS");
@@ -3647,8 +3658,8 @@ serve_main(int argc, char **argv)
 	nonblock(np[1]);
 	g_notify = np[1];
 	slog("listening on %s:%ld (dch %s, proto 1.1, ops: %s)", ipstr, port,
-	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, ctl-files, ctl-manage, ctl-stdin, ctl-tail, watch, xray"
-	                                 : "ctl, ctl-cancel, ctl-files, ctl-manage, ctl-stdin, ctl-tail, watch, xray");
+	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, ctl-files, ctl-manage, ctl-put, ctl-stdin, ctl-tail, watch, xray"
+	                                 : "ctl, ctl-cancel, ctl-files, ctl-manage, ctl-put, ctl-stdin, ctl-tail, watch, xray");
 	if (g_gate.self_uid >= 0)
 		slog("accepting nodes of user %lld%s", g_gate.self_uid,
 		     g_gate.nallow ? " and --allow-user" : "");

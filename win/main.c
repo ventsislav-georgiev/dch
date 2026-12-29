@@ -38,6 +38,8 @@ usage(FILE *f)
 	    "                   with --json (dch -h on the host)\n"
 	    "  dch --spawn host:name --say-stdin --json <cmd> < text  start a session\n"
 	    "                   and type a first prompt (dch serve 1.308.0+)\n"
+	    "  dch --put-file <host> <name> --json < file  a file into a new\n"
+	    "                   private folder there, its path back (1.310.0+)\n"
 	    "  dch --host <h> --ls-json  what --ls-json prints on host h (its\n"
 	    "                   dch serve 1.227.0+)\n"
 	    "  dch -h, --help   this help\n"
@@ -408,6 +410,19 @@ main(int argc, char **argv)
 	}
 	if (host && action == A_JSON)	/* the host's own list (#959) */
 		return dch_remote_ctl(host, 1, lsj, NULL);
+	if (i < argc && !strcmp(argv[i], "--put-file"))
+	{
+		char *av[4];
+		const char *to = NULL;
+
+		if (host || put_words(argc - i, argv + i, av, &to) < 0 || !to)
+		{
+			fputs("dch: usage: dch --put-file <host> <name> --json "
+			      "< file\n", stderr);
+			return 1;
+		}
+		return dch_remote_ctl(to, 3, av, NULL);
+	}
 	if (i < argc && !strcmp(argv[i], "--xray"))
 		return xray(host, argc - i, argv + i);
 	if (i < argc)
