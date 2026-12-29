@@ -528,7 +528,13 @@ Each output line is one object,
 is the array as without the flag,
 .I hosts
 has each remote host, one with no sessions too, as
-.BR {host,stale,groups,groups_updated} .
+.BR {host,addr,stale,groups,groups_updated} .
+.I addr
+(from 1.307.0) is the address dch dials for it, the host part only: a tailnet
+peer's 100.x address, or the name or address as written in
+.B \-\-hosts
+or
+.BR remote_hosts .
 .I stale
 is true when the host did not answer this time.
 .I groups
@@ -559,7 +565,10 @@ and
 .BR agent ", " harness ", " model ", " effort ", " activity ", " meta_epoch ,
 .BR agents ", " questions ", " schedules ", " shells
 (a count),
-.BR meta ", " group ", " group_manual " and " block
+.BR meta ", " group ", " group_manual ", " block ", " claude_foreground
+and
+.I state_reason
+(its first 200 characters, never null)
 only when its host sends them.
 .I prompt
 is there only while a session is blocked at a startup prompt of Claude Code
@@ -4180,7 +4189,14 @@ hello says
 .B \(dqproto\(dq:\(dq1.1\(dq
 and always lists
 .BR ctl ,
-.B ctl\-cancel
+.BR ctl\-cancel ,
+.B ctl\-manage
+(dch serve 1.307.0+: it knows
+.BR \-\-restart ,
+.BR \-\-group\-set ,
+.B \-\-stop\-shell
+and
+.BR \-\-view\-agent )
 and
 .B xray
 in
@@ -4217,9 +4233,11 @@ at a time); with no frame for 300 s it closes. A
 of its process group 2 s later; 660 s later for
 .BR \-\-say ,
 .BR \-\-stop ,
-.B \-\-revive
-and
+.BR \-\-revive ,
 .BR \-\-run ,
+.B \-\-restart
+and
+.BR \-\-view\-agent ,
 which stop at a safe point on a SIGTERM) with
 .BR {\(dqexit\(dq:2,\(dqwhy\(dq:\(dqcancel\(dq} .
 .B \-\-stop
@@ -4233,6 +4251,12 @@ typed text back out of the composer one Ctrl\-U at a time and exit 1,
 usually within seconds (up to twice the 30 s land wait when a paste is
 still painting or will not come out)
 .RB ( interrupted ", " withdrawn " or " draft_left ).
+A
+.B \-\-restart
+cut while it waits for the agent to pause does as
+.BR \-\-stop ;
+cut later, it finishes (the 660 s after a timeout too; a server stop leaves
+it running).
 The dch's own exit goes to the server's log. Until the dch is reaped the
 server keeps reading its pipes, dropping what it reads. A 0x34
 with nothing running, or after the verb was already cut, is ignored. A
@@ -4264,6 +4288,10 @@ a session name that passes the attach name check and does not start with
 \-\-pin|\-\-unpin|\-\-forget \fIn\fP... \-\-json;  \-\-forget \-\-all \-\-json
 \-\-stop \fIn\fP... \-\-json
 \-\-say \fIn\fP \-\-json \-\- \fItext\fP
+\-\-restart \fIn\fP \-\-include\-agents \-\-json    (create)
+\-\-group\-set \fIn\fP \fIgroup\fP|\-\-auto \-\-json
+\-\-stop\-shell \fIn\fP \fIid\fP \-\-json
+\-\-view\-agent \fIn\fP \fIid\fP|main \-\-json
 \-\-xray \fIn\fP \-\-json [\-\-follow|\-\-clear|\-\-chapter \fIanchor\fP]
 \-\-xray \fIn\fP \-\-ref \fIref\fP [\-\-scope \fIs\fP] [\-\-full] [\-\-budget\-ms \fIms\fP] \-\-json
 \-\-xray \fIn\fP \-\-search \fItext\fP \-\-json
@@ -4298,7 +4326,9 @@ that is no directory
 .RI ( "no such directory" ),
 and a (create) verb without
 .B \-\-allow\-create
-.RI ( "creating sessions is off on this host (dch serve \-\-allow\-create)" ).
+.RI ( "creating sessions is off on this host (dch serve \-\-allow\-create)" ;
+.BR \-\-restart :
+.IR "\-\-restart is off on this host (needs dch serve \-\-allow\-create)" ).
 For
 .BR \-\-xray ,
 the name comes right after it and the flags follow in any order, each once
@@ -4604,7 +4634,21 @@ one whose hello lacks
 .IR "(needs dch serve 1.55.0+)" ;
 for
 .BR \-\-ls\-json :
-.IR "(needs dch serve 1.227.0+)" )
+.IR "(needs dch serve 1.227.0+)" ;
+for
+.BR \-\-restart ,
+.BR \-\-group\-set ,
+.B \-\-stop\-shell
+and
+.BR \-\-view\-agent ,
+one whose hello lacks
+.BR ctl\-manage :
+.IR "(needs dch serve 1.307.0+)" ;
+for
+.B \-\-restart
+without
+.BR create :
+.IR "dch: host: \-\-restart is off there (needs dch serve \-\-allow\-create)" )
 and exits 6; one that cannot be reached, or whose connection is lost before
 the exit status, prints
 .I "dch: host: unreachable: why"

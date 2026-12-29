@@ -869,7 +869,8 @@ def main():
             r = run("--group-rename", *a, "--json")
             return r.returncode, (ndjson(r.stdout) or [None])[0], r
 
-        for args in ([], ["API"], ["API", "Core", "x"], ["", "Core"]):
+        for args in ([], ["API"], ["API", "Core", "x"],
+                     ["a", "b", "c", "d", "e"], ["", "Core"]):
             r = run("--group-rename", *args)
             check("#716: usage: dch --group-rename %s exits 2" %
                   " ".join(args), r.returncode == 2 and r.stdout == "" and

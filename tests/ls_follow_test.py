@@ -36,7 +36,7 @@ polled, its rows never stale; a watch connection's rename is refused
 (DCH_REMOTE_BOX_MS) over that, stale and dialled again under the default
 one; the 16 and the 17th followers get a box that scales with the runner.
 
-#954: --with-hosts: hosts_checks. #955: a host whose list is in is fresh in
+#954: --with-hosts: hosts_checks (#966: "addr" too). #955: a host whose list is in is fresh in
 the first array, its 0x2f unanswered or not.
 
 Run:  python3 tests/ls_follow_test.py        (uses ./dch)
@@ -48,7 +48,7 @@ import tempfile, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from serve_lib import fake_ts  # noqa
-from remote_client_test import OWNER, WHOIS, Fake, frame  # noqa
+from remote_client_test import OWNER, PEERS, WHOIS, Fake, frame  # noqa
 
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
 SLOW = bool(os.environ.get("DCH_TEST_NO_BUDGET"))	# ASan
@@ -234,7 +234,7 @@ def hosts_checks(check, follow, cenv, fakes, tmp):
 
     def ent(host, stale, n=None, *g):
         """host's entry: n None for one without groups"""
-        e = {"host": host, "stale": stale}
+        e = {"host": host, "addr": "127.0.0.1", "stale": stale}
         return e if n is None else dict(e, groups=[grp(i) for i in g],
                                         groups_updated=n)
 
@@ -402,6 +402,87 @@ def hosts_checks(check, follow, cenv, fakes, tmp):
     check("#954: a stale host's groups go two minutes after its answer",
           o is not None and first == [ent("z", True, 1, "z")], sold.lines)
     sold.stop()
+
+    # #966: addr while the hosts change, by remote_hosts and by discovery
+    a1, a2 = WFake([{"name": "a1"}]), WFake([{"name": "a2"}])
+    fakes.extend((a1, a2))
+    conf = os.path.join(tmp, "addr-config")
+
+    def write(path, text):  # whole at once: a follower reads it meanwhile
+        with open(path + ".new", "w") as c:
+            c.write(text)
+        os.replace(path + ".new", path)
+
+    def view(ln):
+        """a line's {host: addr} and its fresh remote rows [(name, addr)]"""
+        o = json.loads(ln or b'{"sessions":[],"hosts":[]}')
+        at = {h["host"]: h.get("addr") for h in o["hosts"]}
+        return at, [(r["name"], at.get(r["host"])) for r in o["sessions"]
+                    if "host" in r and not r["stale"]]
+
+    env = dict(DCH_NO_REMOTE="0", DCH_CONFIG=conf, DCH_REMOTE_EVERY_MS="300",
+               DCH_REMOTE_BOX_MS="1000" if SLOW else "300")
+    one, two = "m=127.0.0.1:%d" % a1.port, "m=localhost:%d" % a2.port
+    write(conf, "remote_hosts = %s\n" % one)
+    s = follow("--remote", "--follow", "--with-hosts",
+               XDG_STATE_HOME=st("st-addr"), **env)
+    fresh = lambda *w: lambda o: view(json.dumps(o))[1] == list(w)  # noqa: E731
+    o, _ = s.until(fresh(("a1", "127.0.0.1")), BUDGET + 2)
+    check("#966: a host's rows with the address they come from",
+          o is not None, s.lines)
+    for what, cf, addrs, rows in (
+            ("another address, while connected", two, {"m": "localhost"},
+             [("a2", "localhost")]),
+            ("only the host part, the same machine",
+             "m=127.0.0.1:%d" % a2.port, {"m": "127.0.0.1"},
+             [("a2", "127.0.0.1")]),
+            ("a host appears", "m=127.0.0.1:%d,k=localhost:%d" %
+             (a2.port, a1.port), {"m": "127.0.0.1", "k": "localhost"},
+             [("a1", "localhost"), ("a2", "127.0.0.1")]),
+            ("a host goes", "k=localhost:%d" % a1.port, {"k": "localhost"},
+             [("a1", "localhost")])):
+        n1 = len(s.lines)
+        write(conf, "remote_hosts = %s\n" % cf)
+        nx = s.line(BUDGET * 2)
+        check("#966: %s: the next line has it" % what,
+              nx is not None and view(nx)[0] == addrs, nx)
+        if sorted(view(nx)[1]) != rows:
+            s.until(lambda o: sorted(view(json.dumps(o))[1]) == rows,
+                    BUDGET * 2)
+        check("#966: %s: then its rows, no line with a fresh row at "
+              "another address" % what,
+              sorted(view(s.lines[-1])[1]) == rows and
+              all(x in rows for ln in s.lines[n1:] for x in view(ln)[1]),
+              s.lines[n1:])
+    s.stop()
+
+    # a peer in the range Tailscale never assigns (PEERS): it stays stale, so
+    # its address is all that changes
+    stat = os.path.join(tmp, "fake", "status.json")
+    peer = json.loads(json.dumps(PEERS))
+    write(stat, json.dumps(peer))
+    write(conf, "")
+    old = os.path.join(st("st-peer"), leaf)
+    os.makedirs(os.path.dirname(old), mode=0o700)
+    with open(old, "w") as c:
+        json.dump([{"at": int(time.time()), "host": "mybox", "name": "p1"}], c)
+    s = follow("--remote", "--follow", "--with-hosts",
+               XDG_STATE_HOME=st("st-peer"), **env)
+    ln = s.line(BUDGET + 4) or b""
+    peer["Peer"]["k1"]["TailscaleIPs"] = ["100.115.92.2"]
+    write(stat, json.dumps(peer))
+    nx = s.line(BUDGET * 2)
+    check("#966: a peer's address alone changed: a line, nothing else in it "
+          "changed", b'"mybox","addr":"100.115.92.1","stale":true' in ln and
+          nx == ln.replace(b"100.115.92.1", b"100.115.92.2"), (ln, nx))
+    peer["Peer"]["k1"]["Online"] = False
+    write(stat, json.dumps(peer))
+    nx = s.line(BUDGET * 2)
+    check("#966: the peer goes offline: no entry, no address", nx is not None
+          and json.loads(nx) == {"sessions": [r for r in json.loads(ln)[
+              "sessions"] if "host" not in r], "hosts": []}, nx)
+    s.stop()
+    write(stat, json.dumps(OWNER))
 
 
 def main():
@@ -913,7 +994,9 @@ def main():
                      ("meta", {"a": 1}), ("meta", {"a": 2}), ("group", None),
                      ("group", "Ops"), ("group_manual", None),
                      ("block", None), ("block", {"type": "t", "title": "",
-                                                 "beside": ""})):
+                                                 "beside": ""}),
+                     ("claude_foreground", True), ("claude_foreground", False),
+                     ("state_reason", "a"), ("state_reason", "b")):
             val[k] = v
             f6.set_rows([dict(r6, **val)])
             rows, dt = s2.until(lambda x: any(

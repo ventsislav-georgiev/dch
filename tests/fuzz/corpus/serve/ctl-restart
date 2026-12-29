@@ -1,0 +1,4 @@
+--restart
+n1
+--include-agents
+--json

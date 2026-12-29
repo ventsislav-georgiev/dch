@@ -28,7 +28,8 @@ const char *dch_remote_hosts(void);	/* --hosts, or NULL */
 int dch_remote_rows(struct dch_rrow **out, int now);
 /* --with-hosts (#954): dch_remote_rows and dch_remote_follow ask the hosts
 ** for their groups too; then dch_remote_hosts_json is the "hosts" array,
-** ready to print, every host's label, stale and groups. */
+** ready to print, every host's label, address (as dialled), stale and
+** groups. */
 void dch_remote_with_hosts(void);
 const char *dch_remote_hosts_json(void);
 /* A remote host's ended session (#115): one record of its `dch --history

@@ -271,7 +271,7 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	    (!ctl_known(av[0]) && strcmp(av[0], "--xray")) ||
 	    kind[0] != CK_VERB ||
 	    (fl & ~(CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_NOCAP |
-	            CTL_GROUP)) ||
+	            CTL_GROUP | CTL_MANAGE | CTL_FINISH)) ||
 	    (fl & CTL_NOCAP && strcmp(av[0], "--xray")) ||
 	    (fl & CTL_GROUP && strcmp(av[0], "--spawn")))
 		abort();
@@ -280,7 +280,16 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	/* the verbs that wait on an agent get the long timeout (#122: --run) */
 	if (!(fl & CTL_LONG) &&
 	    (!strcmp(av[0], "--say") || !strcmp(av[0], "--stop") ||
-	     !strcmp(av[0], "--revive") || !strcmp(av[0], "--run")))
+	     !strcmp(av[0], "--revive") || !strcmp(av[0], "--run") ||
+	     !strcmp(av[0], "--restart") || !strcmp(av[0], "--view-agent")))
+		abort();
+	/* #960: --restart alone is behind the create gate and finishes */
+	i = !strcmp(av[0], "--restart");
+	if (!!(fl & CTL_FINISH) != i || (i && !(fl & CTL_CREATE)) ||
+	    !!(fl & CTL_MANAGE) != (i || !strcmp(av[0], "--group-set") ||
+	                            !strcmp(av[0], "--stop-shell") ||
+	                            !strcmp(av[0], "--view-agent")) ||
+	    (fl & CTL_MANAGE && (ac != 4 || kind[1] != CK_NAME)))
 		abort();
 	for (i = 1; i < ac; i++)
 	{
@@ -455,7 +464,7 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 		size_t off = 0, used;
 		pid_t ctl = 0;		/* a stand-in: never signalled */
 		const char *why = NULL;
-		int r, a, ac, runs = 0, ends = 0, lg = n && d[0] & 1;
+		int r, a, ac, runs = 0, ends = 0, lg = n ? d[0] % 3 : 0;
 		char cwd[PATH_MAX], w[200], **av;
 
 		while ((r = rf_parse(&st, d + off, n - off, (size_t)-1, &f,
@@ -494,13 +503,15 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 				ctl = ++runs;
 				why = NULL;
 			}
-			if (why && (ctl_grace(lg, why, 1) != CTL_GRACE_MS ||
-			            ctl_grace(lg, why, 0) != (lg && (!strcmp(why,
-			            "cancel") || !strcmp(why, "closed"))
+			if (why && (ctl_grace(lg, why, 1) != (lg == 2
+			            ? CTL_LONG_MS : CTL_GRACE_MS) ||
+			            ctl_grace(lg, why, 0) != (lg == 2 || (lg &&
+			            (!strcmp(why, "cancel") || !strcmp(why, "closed")))
 			            ? CTL_LONG_MS : CTL_GRACE_MS) ||
 			            ctl_grace(lg, "closed", 0) != (lg ? CTL_LONG_MS
 			            : CTL_GRACE_MS) ||
-			            ctl_grace(lg, "cap", 0) != CTL_GRACE_MS))
+			            ctl_grace(lg, "cap", 0) != (lg == 2 ? CTL_LONG_MS
+			            : CTL_GRACE_MS)))
 				abort();
 		}
 		if (runs != ends + (ctl > 0))

@@ -74,8 +74,12 @@ int jint(const struct json_parser *jp, int obj, const char *key,
 int jcont(const struct json_parser *jp, int obj, const char *key,
           enum json_kind kind);
 int jnull(const struct json_parser *jp, int obj, const char *key);
+int jbool(const struct json_parser *jp, int obj, const char *key);
+void cut_scalars(char *s, size_t max);
 void sb_block(struct sb *b, const char *key, const struct json_parser *jp,
               int obj);
+void sb_reason(struct sb *b, const char *key, const struct json_parser *jp,
+               int obj);
 int jnode(const struct json_parser *jp, int obj, const char *key, char *out);
 int has_tags(const struct json_parser *jp, int obj);
 int status_self(const char *js, long long *uid, char *node, int *tagged);
@@ -110,6 +114,10 @@ int rf_run(char *const argv[], char **out, size_t *outn, size_t cap,
 #define CTL_FOREVER 4		/* no timeout (--follow) */
 #define CTL_NOCAP 32		/* no output cap (--xray --follow, 4.4) */
 #define CTL_GROUP 64		/* --spawn --group: needs "create_group" (#723) */
+#define CTL_MANAGE 128		/* needs "ctl-manage" in ops (#960) */
+#define CTL_FINISH 256		/* cut, it still ends at its own safe point: no
+				** SIGKILL 2 s after a timeout, none when serve
+				** stops (#960) */
 #define CTL_ARGV_MAX 1024
 enum { CK_VERB = 1, CK_FLAG, CK_VALUE, CK_NAME, CK_TEXT };
 int ctl_check(int argc, char *const argv[], unsigned char *kind, char *why,
