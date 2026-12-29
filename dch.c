@@ -27742,8 +27742,8 @@ pf_place(char p[PATH_MAX + 40])
 }
 
 /* Folder `name` of the parent dfd, when it has the shape dch makes: with
-** `now`, removed when it is old and holds one regular file or nothing; else
-** the size its files count for. Nothing else in it is opened or followed. */
+** `now`, removed when it is old and holds one regular file, as old, or
+** nothing; else the size its files count for. Nothing else in it is opened or followed. */
 static long long
 pf_look(int dfd, const char *name, time_t now)
 {
@@ -27773,7 +27773,8 @@ pf_look(int dfd, const char *name, time_t now)
 			continue;
 		n++;
 		if (fstatat(fd, e->d_name, &f, AT_SYMLINK_NOFOLLOW) < 0 ||
-		    !S_ISREG(f.st_mode) || strlen(e->d_name) >= sizeof one)
+		    !S_ISREG(f.st_mode) || strlen(e->d_name) >= sizeof one ||
+		    (now && f.st_mtime >= now - PF_AGE))	/* worked on */
 			odd = 1;
 		else
 		{

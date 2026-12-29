@@ -101,6 +101,8 @@ def main():
             with open(os.path.join(f, n), "wb") as h:
                 h.truncate(size)
         t = time.time() - age * DAY
+        for n, size in files:
+            os.utime(os.path.join(f, n), (t, t))
         os.utime(f, (t, t))
         return f
 
@@ -244,9 +246,15 @@ def main():
             f = os.path.join(p, n)
             os.mkdir(f, 0o700)
             open(os.path.join(f, "a"), "w").close()
+            os.utime(os.path.join(f, "a"), (old, old))
             keep.append(f)
+        # an old one whose file was written again since
+        f = folder(p, 11, [("a", 5)], 30)
+        os.utime(os.path.join(f, "a"), (old, time.time() - 6.9 * DAY))
+        keep.append(f)
         for f in keep[3:]:
             os.utime(f, (old, old))
+        was = {f: tree(f) for f in keep}
         os.utime(outside, (old, old))
         link = os.path.join(p, "%032x" % 9)
         os.symlink(outside, link)
@@ -257,8 +265,10 @@ def main():
         check("a put beside old folders", good(o, p, "f.txt", b"x"), o)
         check("the old ones with one file or none are gone",
               not [f for f in gone if os.path.lexists(f)], tree(p))
-        check("young, two files, a folder, a link, a wrong name: kept",
-              not [f for f in keep if not os.path.lexists(f)], tree(p))
+        check("young, two files, a folder, a link, a wrong name, a file "
+              "changed since: kept, with all in them",
+              was == {f: tree(f) for f in keep if os.path.lexists(f)},
+              tree(p))
         check("a link and a file named like a folder: kept, not followed",
               os.path.islink(link) and os.path.isfile(lone) and
               text(os.path.join(outside, "f")) == "mine", tree(d))
