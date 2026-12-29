@@ -456,7 +456,7 @@ def main():
             *H, "--read-file", "rf", "a.txt", "--json")).get("ok") is True)
         stop(p)
         ops = ["ctl", "ctl-cancel", "ctl-files", "ctl-manage", "ctl-stdin",
-               "watch", "xray"]
+               "ctl-tail", "watch", "xray"]
         f = Fake("ctllist", ops=ops)
         H = ["--hosts", "q=127.0.0.1:%d" % f.port]
         dch(*H, "--read-file", "q:x", "~/a b", "--json")

@@ -272,7 +272,7 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	    kind[0] != CK_VERB ||
 	    (fl & ~(CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_NOCAP |
 	            CTL_GROUP | CTL_MANAGE | CTL_FINISH | CTL_STDIN |
-	            CTL_FILES)) ||
+	            CTL_FILES | CTL_TAIL)) ||
 	    (fl & CTL_STDIN && (strcmp(av[0], "--spawn") ||
 	                        !(fl & CTL_LONG))) ||
 	    (fl & CTL_NOCAP && strcmp(av[0], "--xray")) ||
@@ -304,6 +304,21 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 		                         !text_ok(av[i], 4096)
 		    : strcmp(av[i], "--json"))
 			abort();
+	/* #969: --tail, a name and one id behind --shell or --agent */
+	if (!!(fl & CTL_TAIL) != !strcmp(av[0], "--tail") ||
+	    (fl & CTL_TAIL && (fl != CTL_TAIL || ac != 5 ||
+	                       kind[1] != CK_NAME)))
+		abort();
+	if (fl & CTL_TAIL)
+	{
+		i = 2 + !strcmp(av[2], "--json");
+		if ((strcmp(av[i], "--shell") && strcmp(av[i], "--agent")) ||
+		    kind[i + 1] != CK_TEXT || !av[i + 1][0] ||
+		    av[i + 1][0] == '-' || strlen(av[i + 1]) > 63 ||
+		    strpbrk(av[i + 1], "/: ") ||
+		    strcmp(av[i == 2 ? 4 : 2], "--json"))
+			abort();
+	}
 	for (i = 1; i < ac; i++)
 	{
 		const char *a = av[i];

@@ -568,9 +568,10 @@ enum { CT_NONE, CT_ID, CT_GROUP, CT_PATH,	/* one checked word after the name */
 ** --keys' keys, --spawn's command), for CT_SAY a required `--` and the
 ** text, for CT_ALIAS exactly one word, for CT_ID an agent's or shell's id,
 ** for CT_GROUP a group name or --auto, for CT_PATH a file. --recent takes
-** an optional count, --size COLSxROWS, --as a session name. in: the most
-** bytes its "stdin" may have, 0 for a verb that reads none; --spawn reads
-** them only with --say-stdin (#962). Nothing else ever runs. */
+** an optional count, --size COLSxROWS, --as a session name, --shell and
+** --agent an id. in: the most bytes its "stdin" may have, 0 for a verb that
+** reads none; --spawn reads them only with --say-stdin (#962). Nothing else
+** ever runs. */
 static const struct ctl_verb
 {
 	const char *verb;
@@ -611,6 +612,9 @@ static const struct ctl_verb
 	                0 },
 	/* #963, "ctl-files" in ops */
 	{ "--read-file", CN_ONE, CT_PATH, CTL_FILES | CTL_JSON, "", 0 },
+	/* #969, "ctl-tail" in ops: one of the two, with its id */
+	{ "--tail",     CN_ONE,  CT_NONE,  CTL_TAIL | CTL_JSON,
+	                " --shell --agent ", 0 },
 };
 
 static const struct ctl_verb *
@@ -1121,6 +1125,14 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 		}
 		else if (!strcmp(a, "--auto"))
 			words++;
+		else if (!strcmp(a, "--shell") || !strcmp(a, "--agent"))
+		{
+			if (++i >= argc || !ctl_id_ok(argv[i]))
+				return ctl_no(why, cap, "%s wants an id as --ls-json "
+				              "lists it", a);
+			words++;
+			kind[i] = CK_TEXT;
+		}
 		else if (!strcmp(a, "--say-stdin"))
 			sayin = 1;
 		else if (!strcmp(a, "--json"))
@@ -1172,17 +1184,21 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 	if (v->tail == CT_PATH && words != 1)
 		return ctl_no(why, cap, "%s takes a session name and one path",
 		              v->verb);
+	if (v->flags & CTL_TAIL && words != 1)
+		return ctl_no(why, cap, "%s takes a session name and one of "
+		              "--shell <id> and --agent <id>", v->verb);
 	if (v->flags & CTL_AGENTS && !agents)
 		return ctl_no(why, cap, "%s needs --include-agents", v->verb);
 	if (v->flags & CTL_JSON && !json)
 		return ctl_no(why, cap, "%s needs --json", v->verb);
-	if (v->flags & (CTL_MANAGE | CTL_FILES) && argc > 4)	/* --json twice */
+	if ((v->flags & (CTL_MANAGE | CTL_FILES) && argc > 4) ||
+	    (v->flags & CTL_TAIL && argc > 5))	/* --json twice */
 		return ctl_no(why, cap, "%s has a word too many", v->verb);
 	if (!(v->flags & CTL_JSON) && json != sayin)
 		return ctl_no(why, cap, "%s takes --say-stdin and --json together",
 		              v->verb);
 	return (v->flags & (CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_MANAGE |
-	                    CTL_FINISH | CTL_FILES)) |
+	                    CTL_FINISH | CTL_FILES | CTL_TAIL)) |
 	       (grp ? CTL_GROUP : 0) | (sayin ? CTL_STDIN | CTL_LONG : 0);
 }
 

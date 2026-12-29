@@ -4080,6 +4080,12 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 		        "1.309.0+)\n", sh, argv[0]);
 		rc = DCH_EXIT_UNSUPPORTED;
 	}
+	else if (fl & CTL_TAIL && !hello_op(p->hello_js, "ctl-tail"))
+	{
+		fprintf(stderr, "dch: %s: does not support %s (needs dch serve "
+		        "1.310.0+)\n", sh, argv[0]);
+		rc = DCH_EXIT_UNSUPPORTED;
+	}
 	else if (fl & CTL_MANAGE && fl & CTL_CREATE &&
 	         !hello_op(p->hello_js, "create"))
 	{

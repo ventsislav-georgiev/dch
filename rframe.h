@@ -125,6 +125,7 @@ int rf_run(char *const argv[], char **out, size_t *outn, size_t cap,
 				** stops (#960) */
 #define CTL_STDIN 1024		/* takes "stdin":N and 0x38 frames (#962) */
 #define CTL_FILES 2048		/* needs "ctl-files" in ops (#963) */
+#define CTL_TAIL 4096		/* needs "ctl-tail" in ops (#969) */
 #define CTL_ARGV_MAX 1024
 enum { CK_VERB = 1, CK_FLAG, CK_VALUE, CK_NAME, CK_TEXT };
 /* nin: the request's "stdin" N, CTL_IN_NONE without one, CTL_IN_LATER for a

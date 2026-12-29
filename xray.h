@@ -605,6 +605,13 @@ int xr_secret_name(const char *path);
 #define XR_READ_MAX    (1u << 20)
 int xr_read_file(FILE *f, const char *path, const char *cwd);
 int xr_read_no(FILE *f, const char *code, const char *msg);
+/* --tail (#969): the same answer for the last XR_TAIL_MAX bytes at most of
+** the file dch itself found at path, from the start of a line; each byte
+** that is no UTF-8, and NUL, as U+FFFD. The opened file must be the one of
+** id (st_dev, st_ino), or with a NULL id path must be its real path. */
+#define XR_TAIL_MAX    (64u << 10)
+int xr_tail_file(FILE *f, const char *path, const struct stat *id);
+int xr_tail_none(FILE *f);
 int xr_gitfile(const char *s, size_t n);
 /* git config -z --get-regexp's "remote.<name>.url\n<url>\0" entries: 1 when
 ** a URL's host is github.com and its path want ("<owner>/<repo>"), ASCII
