@@ -510,6 +510,14 @@ def test_requests():
 def main():
     print("xray_requests_local_test: %s" % DCH)
     try:
+        # #959: with --host never this host's reader
+        r = subprocess.run([DCH, "--host", "h", "--xray", "--requests",
+                            "--json"], env=ENV, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=30)
+        check("--host h --xray --requests with no name: a usage error, exit "
+              "2, no local reader", (r.returncode, r.stdout, r.stderr) ==
+              (2, "", "dch: bad usage: --host <h> --xray --requests takes a "
+               "session name and --json\n"), r)
         test_requests()
     finally:
         kill_all()

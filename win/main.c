@@ -32,7 +32,10 @@ usage(FILE *f)
 	    "                   run on that host (dch serve 1.41+): --read,\n"
 	    "                   --send, --run, --keys, --follow, --status, -k, -m,\n"
 	    "                   -d, --spawn, --history, --revive, --pin, --unpin,\n"
-	    "                   --forget, --stop, --say (see dch -h on the host)\n"
+	    "                   --forget, --stop, --say, --xray with --json (see\n"
+	    "                   dch -h on the host)\n"
+	    "  dch --host <h> --ls-json  what --ls-json prints on host h (its\n"
+	    "                   dch serve 1.227.0+)\n"
 	    "  dch -h, --help   this help\n"
 	    "  dch -V, --version\n"
 	    "Ctrl-\\ detaches; the session lives on. Twice, quickly: back to\n"
@@ -238,12 +241,54 @@ utf8_argv(int *argc)
 	return i == *argc ? u_argv : NULL;
 }
 
+/* --xray's one-shot --json forms and --follow (#959), av[0] "--xray": the
+** name, wherever it stands among the flags, right after it, as the ctl takes
+** it. ctl_check and the host check the rest. No view, no --requests and no
+** --answer (its text off stdin) here. */
+static int
+xray(const char *host, int ac, char **av)
+{
+	static const char *const val[] = { "--ref", "--scope", "--budget-ms",
+	                                   "--chapter", "--search", "--since",
+	                                   "--limit" };
+	char *n;
+	int k, ni = 0;
+	size_t v;
+
+	for (k = 1; k < ac; k++)
+	{
+		if (!strcmp(av[k], "--answer") || !strcmp(av[k], "--requests"))
+		{
+			fprintf(stderr, "dch: --xray %s is not on Windows yet\n",
+			        av[k]);
+			return 2;
+		}
+		for (v = 0; v < sizeof val / sizeof *val; v++)
+			if (!strcmp(av[k], val[v]))
+				break;
+		if (v < sizeof val / sizeof *val)
+			k++;	/* its value, even "-x" */
+		else if (!ni && av[k][0] != '-')
+			ni = k;
+	}
+	if (!ni || (host && strchr(av[ni], ':')))
+	{
+		fprintf(stderr, "dch: bad session%s\n", ni ? ": with --host a "
+		        "session name takes no ':'" : "");
+		return 2;
+	}
+	n = av[ni];
+	memmove(av + 2, av + 1, (size_t)(ni - 1) * sizeof *av);
+	av[1] = n;
+	return dch_remote_ctl(host, ac, av, NULL);
+}
+
 int
 main(int argc, char **argv)
 {
 	const char *aname = NULL, *host = NULL, *cwd = NULL;
-	char hbuf[512];
-	int action = A_NONE, i;
+	char hbuf[512], *lsj[] = { "--ls-json", NULL };
+	int action = A_NONE, i, more = 0;	/* more: args but --host, --hosts */
 	WSADATA wd;
 
 	if (!(argv = utf8_argv(&argc)))
@@ -257,10 +302,13 @@ main(int argc, char **argv)
 	if ((out_cp = GetConsoleOutputCP()) && out_cp != CP_UTF8 &&
 	    SetConsoleOutputCP(CP_UTF8))
 		atexit(cp_back);
+	if (dch_ls_json_host_bad(argc, argv))
+		return 2;
 	for (i = 1; i < argc; i++)
 	{
 		const char *a = argv[i];
 
+		more += strcmp(a, "--host") && strcmp(a, "--hosts");
 		if (!strcmp(a, "-h") || !strcmp(a, "--help"))
 		{
 			usage(stdout);
@@ -279,7 +327,7 @@ main(int argc, char **argv)
 			action = A_JSON;
 		else if (!strcmp(a, "--remote"))
 			;	/* implied */
-		else if (ctl_known(a))
+		else if (ctl_known(a) || !strcmp(a, "--xray"))
 			break;	/* #114: the rest is a control verb's, as typed */
 		else if (!strcmp(a, "--cwd"))
 		{
@@ -341,10 +389,12 @@ main(int argc, char **argv)
 		fprintf(stderr, "dch: --cwd only works with --spawn\n");
 		return 1;
 	}
-	if (host && action != A_ATTACH && i == argc)
+	if (host && action == A_JSON && more > 1)
+		return dch_ls_json_host_usage();
+	if (host && action != A_ATTACH && action != A_JSON && i == argc)
 	{
-		fprintf(stderr, "dch: --host only works with -a <name> and the "
-		        "control verbs\n");
+		fprintf(stderr, "dch: --host only works with -a <name>, --xray, "
+		        "--ls-json and the control verbs\n");
 		return 1;
 	}
 	if (WSAStartup(MAKEWORD(2, 2), &wd))
@@ -352,6 +402,10 @@ main(int argc, char **argv)
 		fprintf(stderr, "dch: Winsock would not start\n");
 		return 1;
 	}
+	if (host && action == A_JSON)	/* the host's own list (#959) */
+		return dch_remote_ctl(host, 1, lsj, NULL);
+	if (i < argc && !strcmp(argv[i], "--xray"))
+		return xray(host, argc - i, argv + i);
 	if (i < argc)
 		return dch_remote_ctl(host, argc - i, argv + i, cwd);
 	if (action == A_NONE)

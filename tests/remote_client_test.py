@@ -37,7 +37,8 @@ link, 4 for a coded 0x13, 1 with the reason for an uncoded one. #157: each
 without "xray", 4 and 7 as above, and Ctrl-C, SIGTERM or a closed stdout
 ending the host's --follow. #158: --xray srv:<n> --requests --json, every
 rule of spec 4.3 (requests_checks), with a relay (Proxy) that hides
-"ctl-cancel", cuts the link or holds a request.
+"ctl-cancel", cuts the link or holds a request. #959: --host srv with --xray
+and with --ls-json (host_checks).
 
 Run:  python3 tests/remote_client_test.py        (uses ./dch)
 """
@@ -123,6 +124,10 @@ LATEST_AT = {False: re.compile(r'"latest":\{[^{}]*?"at":(\d+)'),
              True: re.compile(rb'"latest":\{[^{}]*?"at":(\d+)')}
 HIT_AT = {False: re.compile(r'"at":(\d+),"who"'),
           True: re.compile(rb'"at":(\d+),"who"')}
+
+
+# what Fake's "ctllist" answers a ctl with, and an exit 3
+LIST = '[{"name":"h1","shells":1,"subagents":2}]\n'
 
 
 def frame(t, payload=b""):
@@ -224,6 +229,12 @@ class Fake:
                             "ctloldmem": frame(0x13, {
                                 "message": "--memory is not allowed with "
                                            "--xray"}),
+                            # #959: a host's --ls-json; one before a bare verb
+                            "ctllist": frame(0x31, LIST.encode())
+                            + frame(0x33, {"exit": 3}),
+                            "ctlbare": frame(0x13, {
+                                "message": "a ctl request takes a verb and "
+                                           "a session name"}),
                         }[self.mode])
                         c.shutdown(socket.SHUT_WR)
                     elif t == 0x03:
@@ -1019,9 +1030,9 @@ class Requests:
     """#158: one `dch --xray <n> --requests --json`, its stdin and stdout
     as NDJSON lines, raw bytes kept for the byte-exact checks."""
 
-    def __init__(self, env, n):
-        self.p = subprocess.Popen([DCH, "--xray", n, "--requests", "--json"],
-                                  env=env, stdin=subprocess.PIPE,
+    def __init__(self, env, n, *pre):	# pre: --host <h>, ahead of --xray
+        self.p = subprocess.Popen([DCH, *pre, "--xray", n, "--requests",
+                                   "--json"], env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE)
         self.buf = b""
@@ -1579,6 +1590,212 @@ def requests_checks(dch, check, senv, cenv, serve_at, fakes, tmp, slog):
           and json.loads(r.stdout)["exit"] == UNREACHABLE_EXIT
           and r.stderr.startswith("dch: q: unreachable: "), r)
     dch(senv, "-k", "xq1")
+
+
+def host_checks(dch, check, senv, cenv, fakes, tmp, slog):
+    """#959: `--host srv --xray <n> ...` is `--xray srv:<n> ...`, form by
+    form, but reads nothing local: its client also has a live session and a
+    History record named exactly srv:<n>. `--host srv --ls-json` is the
+    host's own list. What neither takes is refused, never run as something
+    else. The view and its o: xray_remote_view_test.py; --answer:
+    xray_answer_test.py."""
+    port = int(re.search(r"listening on 127\.0\.0\.1:(\d+)",
+                         open(slog).read()).group(1))
+    H = "srv=127.0.0.1:%d" % port
+    cfg = os.path.join(tmp, "hcfg")
+    with open(cfg, "w") as f:
+        f.write("remote_hosts = %s\n" % H)
+    plain = dict(cenv, DCH_CONFIG=cfg)
+    del plain["DCH_NO_REMOTE"]
+    d = os.path.join(tmp, "decoy")
+    os.makedirs(d)
+    denv = dict(plain, XDG_RUNTIME_DIR=d, XDG_STATE_HOME=d + "/st",
+                HOME=d + "/home")
+
+    def sessions(env):
+        sock = os.path.join(env["XDG_RUNTIME_DIR"], "dch-%d" % os.getuid())
+        return sock, os.path.join(env["XDG_STATE_HOME"], "dch", "sessions",
+                                  sock.replace("/", "-"))
+
+    def hist(env, name, sid, prompt):
+        """a History Claude record of env's, one prompt in it"""
+        sock, hdir = sessions(env)
+        cc = os.path.join(env["HOME"], ".claude")
+        pdir = os.path.join(cc, "projects", "-home-demo-hx")
+        os.makedirs(pdir, exist_ok=True)
+        os.makedirs(hdir, exist_ok=True)
+        with open(os.path.join(pdir, sid + ".jsonl"), "w") as f:
+            f.write(json.dumps({"type": "user", "cwd": "/home/demo/hx",
+                                "message": {"content": prompt}}) + "\n")
+        with open(os.path.join(hdir, name + ".json"), "w") as f:
+            f.write(json.dumps({
+                "name": name, "cwd": "/home/demo/hx", "end": "exited",
+                "argv": ["claude"], "started": 1794299400,
+                "updated": 1794300000, "ended": 1794300000,
+                "sock_dir": sock,
+                "agent": {"session_id": sid, "cwd": "/home/demo/hx",
+                          "config_dir": cc}}) + "\n")
+
+    hist(senv, "hxc", "55555555-4444-4555-8666-000000000001",
+         "the HOST's #931")
+    hist(denv, "srv:hxc", "55555555-4444-4555-8666-000000000002",
+         "a DECOY's #931")
+    for env, name, say in ((senv, "hxs", "HOST"), (denv, "srv:hxs", "DECOY")):
+        dch(dict(env, DCH_NO_REMOTE="1"), "--spawn", name, "--size", "60x6",
+            "--", "/bin/sh", "-c", "echo %s o/r#%d; exec cat"
+            % (say, len(say)))
+    time.sleep(0.8)
+    a, b = (dch(denv, "--xray", "srv:" + n, "--json") for n in ("hxc", "hxs"))
+    want = [dch(plain, "--xray", "srv:" + n, "--json").stdout
+            for n in ("hxc", "hxs")]
+    check("--host decoys: srv:<n> reads the local History record and the "
+          "local live session", "DECOY" in a.stdout and "HOST" in want[0]
+          and b.returncode == 0 and b.stdout != want[1], (a, b, want))
+
+    X = ("--host", "srv", "--xray")
+    prog = re.compile(r'"elapsed_ms":\d+')
+
+    def norm(r):
+        # progress lines and elapsed_ms are timing (xray_checks' same())
+        return r.returncode, r.stderr, [
+            prog.sub('"elapsed_ms":0', x) for x in r.stdout.splitlines()
+            if not x.startswith('{"schema":1,"progress":')]
+
+    for n, args in (("hxs", ["@", "--json"]),
+                    ("hxc", ["--json", "@"]),
+                    ("hxc", ["@", "--ref", "#931", "--scope", "session",
+                             "--json"]),
+                    ("hxc", ["--search", "#931", "@", "--json"]),
+                    ("hxc", ["@", "--search", "-", "--json"]),
+                    ("hxc", ["@", "--chapter", "s1", "--json"]),
+                    ("hxc", ["@", "--prompts", "--limit", "1", "--json"]),
+                    ("hxc", ["@", "--refs", "--json"]),
+                    ("hxc", ["@", "--tasks", "--json"]),
+                    ("hxc", ["@", "--memory", "--json"]),
+                    ("hxc", ["@", "--schedules", "--json"]),
+                    ("hxc", ["@", "--questions", "--json"]),
+                    ("hxs", ["@", "--clear", "--json"]),
+                    ("hx-none", ["@", "--json"]),
+                    ("hxc", ["@", "--tasks"])):
+        w = dch(plain, "--xray", *["srv:" + n if x == "@" else x
+                                   for x in args])
+        g = dch(denv, *X, *[n if x == "@" else x for x in args])
+        check("--host srv --xray %s: as srv:%s, no decoy read (exit %d)"
+              % (" ".join(args), n, w.returncode), norm(g) == norm(w)
+              and "DECOY" not in g.stdout, (w, g))
+    g = dch(cenv, "--host", "srv", "--hosts", H, "--xray", "hxc", "--json")
+    check("--host and --hosts, either first, then --xray",
+          g.returncode == 0 and g.stdout == want[0], g)
+
+    # --follow and its cancel
+    with open(slog) as f:
+        cut0 = f.read().count("ctl cut short: cancel")
+    lines = []
+    for env, args in ((plain, ["--xray", "srv:hxs"]), (denv, [*X, "hxs"])):
+        p = subprocess.Popen([DCH, *args, "--follow", "--json"], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             stdin=subprocess.DEVNULL)
+        end = threading.Timer(15, p.kill)
+        end.start()
+        ln = p.stdout.readline()
+        p.send_signal(signal.SIGINT)
+        err = p.communicate()[1]
+        end.cancel()
+        lines.append((ln, err, p.returncode))
+    time.sleep(0.3)
+    with open(slog) as f:
+        cut = f.read().count("ctl cut short: cancel") - cut0
+    check("--host srv --xray hxs --follow: srv:hxs's snapshot, Ctrl-C "
+          "cancels it on the host", lines[0] == lines[1] and cut == 2
+          and lines[1][0].startswith(b'{"schema":1,"snapshot":')
+          and lines[1][1:] == (b"", -signal.SIGINT), (lines, cut))
+
+    # --requests: the ready line, a request, the end
+    got = []
+    for env, n, pre in ((plain, "srv:hxc", ()), (denv, "hxc", X[:2])):
+        rq = Requests(env, n, *pre)
+        out = [rq.line()]
+        rq.send({"req": 1, "argv": ["--json"]})
+        got.append((out + rq.until(1), rq.end()))
+    check("--host srv --xray hxc --requests: srv:hxc's answers",
+          got[0] == got[1] and b"HOST" in b"".join(got[1][0][1:])
+          and got[1][1] == (0, b"", b""), got)
+
+    # --ls-json: the host's list; a fake's bytes and exit status as sent
+    r = dch(denv, "--host", "srv", "--ls-json")
+    names = [x["name"] for x in json.loads(r.stdout or "[]")]
+    check("--host srv --ls-json: the host's own rows, none of ours",
+          r.returncode == 0 and "hxs" in names and "srv:hxs" not in names, r)
+
+    def fake(mode, ops):
+        f = Fake(mode, ops=ops)
+        fakes.append(f)
+        return f, ("--hosts", "q=127.0.0.1:%d" % f.port, "--host", "q")
+
+    f, Q = fake("ctllist", ["ctl"])
+    r = dch(cenv, *Q, "--ls-json")
+    check("--host q --ls-json: the host's bytes and exit status, one "
+          "[\"--ls-json\"] asked", (r.returncode, r.stdout, r.stderr) ==
+          (3, LIST, "") and [json.loads(x) for x in f.bodies] ==
+          [{"argv": ["--ls-json"]}], (r, f.bodies))
+    old = ("dch: q: does not support --ls-json (needs dch serve "
+           "1.227.0+)\n")
+    for what, mode, ops in (("before a bare --ls-json", "ctlbare", ["ctl"]),
+                            ("without ctl", "ctllist", ["watch"])):
+        f, Q = fake(mode, ops)
+        r = dch(cenv, *Q, "--ls-json")
+        check("--host q --ls-json, a dch serve %s: said, exit 6" % what,
+              (r.returncode, r.stdout, r.stderr) == (6, "", old)
+              and len(f.bodies) == (mode == "ctlbare"), (r, f.bodies))
+
+    r = dch(denv, "--host", "srv", "--send", "hxs", "--", "--ls-json", "x")
+    check("--host srv --send hxs -- --ls-json x: --send's text, no --ls-json",
+          (r.returncode, r.stderr) == (0, ""), r)
+
+    # refused here, nothing sent
+    only ="dch: bad usage: only --host and --hosts go before --xray\n"
+    colon = "dch: bad session: with --host a session name takes no ':'\n"
+    lsj = ("dch: bad usage: dch [--hosts <l>] --host <h> --ls-json, nothing "
+           "else\n")
+    bad = "dch: bad usage: --xray cannot use this --host name\n"
+    for args, code, err in (
+            ([*X, "a:b", "--json"], 2, colon),
+            ([*X, "--requests", "--json"], 2, "dch: bad usage: --host <h> "
+             "--xray --requests takes a session name and --json\n"),
+            (["--cwd", "/", *X, "hxc", "--json"], 2, only),
+            (["--remote", *X, "hxc", "--json"], 2, only),
+            (["--host", "srv", "--ls-json", "--bogus"], 2, lsj),
+            (["--host", "srv", "--ls-json", "--remote"], 2, lsj),
+            (["--ls-json", "--follow", "--host", "srv"], 2, lsj),
+            (["--remote", "--host", "srv", "--ls-json"], 2, lsj),
+            (["--cwd", "/", "--host", "srv", "--ls-json"], 2, lsj),
+            (["--host", "nope", "--xray", "hxc", "--json"], 1,
+             "dch: nope is not a known host (known: srv)\n"),
+            (["--host", "nope", "--ls-json"], 1,
+             "dch: nope is not a known host (known: srv)\n")):
+        with open(slog) as f:
+            n0 = f.read().count(" ctl --")
+        r = dch(denv, *args)
+        with open(slog) as f:
+            sent = f.read().count(" ctl --") - n0
+        check("%s: refused, exit %d, nothing sent" % (" ".join(args), code),
+              (r.returncode, r.stdout, r.stderr, sent) == (code, "", err, 0),
+              (r, sent))
+    # a --host value no host:name can carry never becomes another request: a
+    # label may start with "-"; 64 bytes are no label
+    f = Fake("ctllist", ops=["ctl", "xray"])
+    fakes.append(f)
+    for h in ("-b", "a/b", "a" * 64):
+        for form in (["--search", "typed", "--json"], ["--requests",
+                                                       "--json"]):
+            r = dch(cenv, "--hosts", "-b=127.0.0.1:%d" % f.port, "--host", h,
+                    "--xray", "hxc", *form)
+            check("--host %.4s --xray hxc %s: no other request runs, exit 2"
+                  % (h, form[0]), (r.returncode, r.stdout, r.stderr,
+                                   f.bodies) == (2, "", bad, []),
+                  (r, f.bodies))
+    dch(senv, "-k", "hxs")
+    dch(dict(denv, DCH_NO_REMOTE="1"), "-k", "srv:hxs")
 
 
 # --- #180 (QA 1.55.0 LOW-6, LOW-8, LOW-9, LOW-10, NIT-4, NIT-8, NIT-9) -------
@@ -3334,6 +3551,7 @@ def main(part="a"):
                        hosts)
             xray_checks(dch, check, senv, cenv, port, fakes, tmp, log)
             requests_checks(dch, check, senv, cenv, serve_at, fakes, tmp, log)
+            host_checks(dch, check, senv, cenv, fakes, tmp, log)
 
             # --- precedence -----------------------------------------------
             # (--spawn srv:rs1 is remote now, #114: -n makes the local one)
@@ -3398,6 +3616,11 @@ def main(part="a"):
                 check("a discovered host, whois %s: refused before connecting"
                       % why, r.returncode == 1 and "tailscale whois" in r.stderr,
                       r.stderr)
+                for a in (["--xray", "x", "--json"], ["--ls-json"]):  # #959
+                    r = dch(denv, "--host", "mybox", *a)
+                    check("--host with a discovered host, whois %s: %s "
+                          "refused too" % (why, a[0]), r.returncode == 1
+                          and "tailscale whois" in r.stderr, r)
             put("whois.json", WHOIS)
             r = dch(dict(denv, DCH_NO_REMOTE="1"), "-a", "nope:x")
             check("DCH_NO_REMOTE=1: -a host:name stays local (#122)",

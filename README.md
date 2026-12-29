@@ -1082,7 +1082,10 @@ the plain text of the shell's output in memory, in a ring of `xray_ring` bytes
 - **Agents.** The ring pauses while an agent (Claude Code, Codex) runs in the
   shell, because the agent's own transcript (a Codex's rollout) is its record.
   The master looks for one on its record tick (once a minute), every second
-  while a `--follow` is subscribed, on a clear, and before it answers an
+  while a `--follow` is subscribed (with a Claude Code known, a cheap look:
+  the whole search runs when its process, its record or the sessions folders
+  changed, and every 10 s, so a second Claude Code with its own
+  `CLAUDE_CONFIG_DIR` is counted within 11 s), on a clear, and before it answers an
   X-ray read (when the screen changed since its last look, else at most
   every 100 ms). So an agent's screen is not read into a shell answer. Only
   what Claude Code draws before it writes its session record can be, until
@@ -1492,7 +1495,13 @@ query on the host, as for the [remote control verbs](#remote-hosts). A
 closed standard output shows at the next line the host sends. A `--follow`
 of a shell with no ring (dch-lite, `xray_ring 0`) sends nothing after its
 snapshot until an agent starts: it runs on until a signal or the session
-ends. There is no `--host` form.
+ends.
+
+`dch --host <h> --xray <n> ...` is `dch --xray <h>:<n> ...` in every form
+(the view, `--follow`, `--answer` and `--requests` included), but it never
+looks at local names: `<h>:<n>` first looks for a local session or History
+record with exactly that name. Only `--host` and `--hosts` go before
+`--xray`. `<n>` takes no `:`, and `--requests` needs a name here; else exit 2.
 
 `dch --xray host:name --requests --json` holds one warm connection to the
 host for many requests, one at a time: it is how a client such as Prosper
@@ -4892,6 +4901,8 @@ dch --host mybox --send api -- make test
 dch --cwd /srv/app --spawn mybox:build -- make   # needs dch serve --allow-create
 dch --spawn mybox:build --group Ops -- make      # in mybox's group Ops (dch serve 1.202.0+)
 dch --xray mybox:api --json       # X-ray a session on mybox (dch serve 1.55.0+)
+dch --host mybox --xray api --json   # the same, never a local session named mybox:api
+dch --host mybox --ls-json        # what --ls-json prints on mybox (dch serve 1.227.0+)
 ```
 
 **Which hosts.** `--hosts` (a comma-separated `[label=]host[:port]` list), else
@@ -5089,7 +5100,8 @@ the `0x13` `taken`) restores the terminal, prints
 | 5 | Taken: another client attached to the session. | No: it would take the session back. |
 
 **Control verbs.** The verbs in the [ctl table](#control-verbs-ctl) take
-`host:name` too: such a name is remote only when no local session or
+`host:name` too (`--ls-json` has no name, so only `--host`): such a name is
+remote only when no local session or
 History record has exactly that name and `host` is a known host (`--hosts`,
 `remote_hosts`, or a cached remote row from `dch -ls --remote` or the
 picker); never with remote hosts off (`DCH_NO_REMOTE=1`, `remote_hosts =
@@ -5109,16 +5121,21 @@ Anything off the table is refused here, before any connection (`dch: can't
 run on a remote host: <why>`, exit 1). `--cwd <dir>` is `--spawn`'s start
 directory: on the host for a remote spawn, here (it must exist) for a local
 one; it goes with no other verb. `dch --xray host:name ... --json` goes the
-same way (see [X-ray queries](#x-ray-queries---xray)): `--xray` must come first, so
-it has no `--host` form, and dch checks its values by its own rules before
-any connection (exit 2).
+same way (see [X-ray queries](#x-ray-queries---xray)), and so does `dch --host <h>
+--xray <n> ...`; dch checks its values by its own rules before any
+connection (exit 2).
+
+`dch --host <h> --ls-json` prints what `dch --ls-json` prints on that host:
+full rows, with `shells` and `subagents`, and no `host` field. It takes
+nothing else but `--hosts`; another argument exits 2. `--host` never looks at
+local names, in any of these forms.
 
 | Code | Means |
 | --- | --- |
 | 0-3 | The remote dch's own exit status. 2 with `dch: <host>: <verb> stopped by the host (cap\|timeout)` on stderr: the host cut it short. |
 | 1 | Also: the host refused the request (`dch: <host>: <why>`), an unknown host, or a request dch would not send. |
 | 4 | Refused: the host's gate sent a coded `0x13` (`dch: <host> refused: <message>`). |
-| 6 | The host lacks the op: `dch: <host>: does not support <verb> (needs dch serve 1.41+)`, or `(needs dch serve --allow-create)` for `--spawn` and `--revive`, or `(needs dch serve 1.55.0+)` for `--xray` when the hello lacks `xray`, or `dch: <host>: does not support --group (needs dch serve 1.202.0+)` for `--spawn --group` when the hello has `create` but not `create_group`; nothing is sent. |
+| 6 | The host lacks the op: `dch: <host>: does not support <verb> (needs dch serve 1.41+)`, or `(needs dch serve --allow-create)` for `--spawn` and `--revive`, or `(needs dch serve 1.55.0+)` for `--xray` when the hello lacks `xray`, or `(needs dch serve 1.227.0+)` for `--ls-json` (such a host refuses the request), or `dch: <host>: does not support --group (needs dch serve 1.202.0+)` for `--spawn --group` when the hello has `create` but not `create_group`; nothing runs there. |
 | 7 | Unreachable: `dch: <host>: unreachable: <why>` (down, `busy`, or the connection lost before the exit status). |
 | 128+N | The host's dch died of signal N: `dch: <host>: <verb> on the host ended by signal <N>`. |
 
@@ -5214,7 +5231,8 @@ connection restores the console, says why, and exits 1; a refused or taken
 one exits 4 or 5, as on macOS and Linux. The [control
 verbs](#control-verbs-ctl) work as there, every name `host:name` (or
 `--host`), with the same exit codes; `--host`, `--hosts` and `--cwd` go
-before the verb.
+before the verb. `--xray` works with `--json` only: no view, no `--requests`
+and no `--answer`. `dch --host <h> --ls-json` works too.
 
 `dch` alone is the picker, `dch -l`'s, with the remote rows only: arrows or
 `j`/`k` move, Enter attaches, `q` or Esc quits; it redraws on a resize and

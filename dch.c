@@ -1988,9 +1988,12 @@ proc_started(long pid)
 ** the record's last write (2s for the clocks' rounding): one left empty by
 ** a Claude killed mid-write stays empty, and would cost every scan 50ms,
 ** also once its pid is reused (#274). One still empty or changing after
-** the waits goes to visit() as "", len 0: a Claude there, id unknown. */
+** the waits goes to visit() as "", len 0: a Claude there, id unknown.
+** With wants, only the records of the pids it says 1 to are opened (#957):
+** a record is named <pid>.json, and crec_parse takes no other name. */
 static int
-visit_records_in(const char *dir, dch_claude_record_fn visit, void *arg)
+visit_records_in(const char *dir, int (*wants)(long pid, void *arg),
+                 dch_claude_record_fn visit, void *arg)
 {
 	DIR *d;
 	struct dirent *de;
@@ -2009,6 +2012,9 @@ visit_records_in(const char *dir, dch_claude_record_fn visit, void *arg)
 		if (n < 6 || strcmp(de->d_name + n - 5, ".json") ||
 		    snprintf(path, sizeof path, "%s/%s", dir, de->d_name) >=
 		        (int)sizeof path)
+			continue;
+		if (wants && ((rp = strtol(de->d_name, &e, 10)) <= 0 ||
+		              strcmp(e, ".json") || !wants(rp, arg)))
 			continue;
 	again:
 		len = 0;
@@ -2084,7 +2090,7 @@ dch_visit_claude_records(dch_claude_record_fn visit, void *arg)
 	char dir[1100];
 
 	return claude_sessions_dir(0, dir, sizeof dir) < 0 ? 0
-	       : visit_records_in(dir, visit, arg);
+	       : visit_records_in(dir, NULL, visit, arg);
 }
 
 /* Best-effort overlay of the Claude Code session name running inside each
@@ -3492,7 +3498,10 @@ usage(void)
 	    "                   --follow --status -k -m -d --spawn --history\n"
 	    "                   --revive --pin --unpin --forget --stop --say;\n"
 	    "                   --host <h> also works (--history needs it);\n"
+	    "                   --xray takes both forms too;\n"
 	    "                   exits 6 if the host lacks it, 7 if unreachable\n"
+	    "  dch --host <h> --ls-json  what --ls-json prints on host h (its\n"
+	    "                   dch serve 1.227.0+)\n"
 	    "  dch --cwd <dir> --spawn ...  the spawned session's start dir\n"
 	    "  dch --spawn host:name --group <g> ...  in the host's group g\n"
 	    "                   (its dch serve 1.202.0+ --allow-create)\n"
@@ -8474,6 +8483,29 @@ claude_dirs(long root, char (*dirs)[1100], int nd, int max, long *cx)
 	return nd;
 }
 
+/* visit_records_in's wants for a search of one root (#957): crec_visit joins
+** only a record whose pid is at or below it. Asked of the parents, not of
+** claude_dirs' process list: that one is cut at PROC_TREE_MAX and older than
+** the records, and a list would only save these few parent lookups. */
+static int
+crec_wants(long pid, void *arg)
+{
+	return proc_depth(pid, ((struct crec_scan *)arg)->root) >= 0;
+}
+
+/* The records of the live Claudes at or below cs->root, joined to cs (its
+** verify and want set, the rest 0). */
+static void
+claude_scan(struct crec_scan *cs)
+{
+	char dirs[8][1100];
+	int nd = claude_dirs(cs->root, dirs, 0, 8, NULL), i;
+
+	dch_trace("claude_find %ld", cs->root);
+	for (i = 0; i < nd; i++)
+		(void)visit_records_in(dirs[i], crec_wants, crec_visit, cs);
+}
+
 /* Live Claudes at or below `root`, those below another counted as it (see
 ** crec_visit); *best = the shallowest; *held: one of them runs sid. */
 static int
@@ -8481,16 +8513,12 @@ claude_find_sid(long root, int verify, const char *sid, struct crec *best,
                 int *held)
 {
 	struct crec_scan cs;
-	char dirs[8][1100];
-	int nd = claude_dirs(root, dirs, 0, 8, NULL), i;
 
-	dch_trace("claude_find %ld", root);
 	memset(&cs, 0, sizeof cs);
 	cs.root = root;
 	cs.verify = verify;
 	cs.want = sid;
-	for (i = 0; i < nd; i++)
-		(void)visit_records_in(dirs[i], crec_visit, &cs);
+	claude_scan(&cs);
 	*best = cs.best;
 	*held = cs.held;
 	return cs.n;
@@ -8917,6 +8945,7 @@ dch_dir_private(const char *dir)
 int
 dch_agent_probe(long child, struct dch_agent *a)
 {
+	struct crec_scan cs;
 	struct crec r;
 	long p, pp;
 	const char *h = getenv("HOME");
@@ -8924,9 +8953,17 @@ dch_agent_probe(long child, struct dch_agent *a)
 	int k;
 
 	memset(a, 0, sizeof *a);
+	memset(&cs, 0, sizeof cs);
+	cs.root = child;
+	cs.verify = 1;
+	if (child > 0)
+		claude_scan(&cs);
+	r = cs.best;
+	a->n = cs.n;
+	memcpy(a->pids, cs.pid, sizeof a->pids);
 	/* no sid: its record caught mid-rewrite, the caller keeps what it
 	** had (#274) */
-	if (child <= 0 || (a->n = claude_find(child, 1, &r)) == 0 || !r.sid[0])
+	if (a->n == 0 || !r.sid[0])
 		return -1;
 	for (p = r.pid; p != child && (pp = proc_ppid(p)) > 1 && pp != child;
 	     p = pp)
@@ -8948,6 +8985,47 @@ dch_agent_probe(long child, struct dch_agent *a)
 		a->cfg[0] = '\0';
 	a->launch = proc_argv(p);
 	return 0;
+}
+
+/* dtach.h has the rule. Claude Code rewrites its record in place, which
+** leaves its folder's time alone: that moves when a Claude there starts or
+** quits, or a record is written by rename. */
+void
+dch_agent_look(const struct dch_agent *a, struct dch_agent_look *l)
+{
+	char dir[1400], *s;
+	struct stat st;
+	int i;
+
+	memset(l, 0, sizeof *l);
+	if (a->pid <= 0 || (l->start = proc_clock(a->pid)) == 0)
+		return;
+	/* not a number to compare: a may be newer than the look before it */
+	for (i = 0; i < 16 && a->pids[i] > 0; i++)
+		if (kill((pid_t)a->pids[i], 0) < 0)
+		{
+			l->start = 0;
+			return;
+		}
+	for (i = 0; i < 3; i++)
+	{
+		if (i < 2)
+			snprintf(dir, sizeof dir, "%s", a->rec);
+		if (i == 1 && (s = strrchr(dir, '/')))
+			*s = '\0';
+		if ((i == 2 && claude_sessions_dir(0, dir, sizeof dir) < 0) ||
+		    stat(dir, &st) < 0)
+			continue;
+		l->f[i].dev = (long long)st.st_dev;
+		l->f[i].ino = (long long)st.st_ino;
+		l->f[i].size = i ? 0 : (long long)st.st_size;
+		l->f[i].sec = (long long)st.st_mtime;
+#ifdef __APPLE__
+		l->f[i].nsec = st.st_mtimespec.tv_nsec;
+#else
+		l->f[i].nsec = st.st_mtim.tv_nsec;
+#endif
+	}
 }
 
 /* The shallowest live Codex below (or at) `child`: the agent whose corpus
@@ -18372,7 +18450,7 @@ pk_do(struct pk *p, int fd, int c, char *out, size_t outsz)
 
 /* ---- the X-ray view's host (#175; xview.c) ------------------------- */
 
-static int xray_main(int argc, char **argv);
+static int xray_main(const char *host, int argc, char **argv);
 static int name_routes_remote(const char *n);
 /* An X-ray view of a picker row or an attach: 1 remote, -1 local, as the
 ** row is, not as its name routes (a local name may be host:name; QA 1.57.0
@@ -18442,7 +18520,7 @@ xv_spawn(int fd, int ac, char **av, int *out, int *err)
 		xr_pf_main = xr_pf_us();	/* #894: the query's own, not the view's */
 		xr_rd_bytes = 0;
 		rc = !strcmp(av[0], "--read") ? dch_remote_ctl(NULL, ac, av, NULL)
-		     : xray_main(ac, av);
+		     : xray_main(NULL, ac, av);
 		fflush(stdout);
 		_exit(rc);
 	}
@@ -19460,7 +19538,7 @@ sid_live(struct sidset *s, const struct hrec *r, int n)
 		if (r[k].acfg[0] && j == k &&
 		    snprintf(sp, sizeof sp, "%s/sessions", r[k].acfg) <
 		    (int)sizeof sp)
-			(void)visit_records_in(sp, sid_visit, s);
+			(void)visit_records_in(sp, NULL, sid_visit, s);
 	}
 }
 
@@ -21962,7 +22040,7 @@ xr_corpus(const char *self, struct xr_cand **out)
 		for (j = 0; j < cm.nd; j++)
 		{
 			cm.bit = 1u << j;
-			(void)visit_records_in(cm.dirs[j], crec_visit_mask, &cm);
+			(void)visit_records_in(cm.dirs[j], NULL, crec_visit_mask, &cm);
 		}
 		proc_depth_keep = 0;
 		for (k = 0; k < sl.n; k++)
@@ -27417,7 +27495,7 @@ attach_xray_view(void)
 #define XQ_TTL_MS 10000LL	/* XR_QS_FRESH_S's 10 s */
 #define XQ_LINE_MAX (64 << 10)
 
-static int xray_main(int argc, char **argv);
+static int xray_main(const char *host, int argc, char **argv);
 
 struct xq_buf
 {
@@ -27810,7 +27888,7 @@ xq_spawn(struct xq_buf *o, long long req, char **av, int ac, int kind,
 		signal(SIGPIPE, SIG_DFL);
 		xr_pf_main = xr_pf_us();	/* exec_ms: the fork's */
 		xr_rd_bytes = 0;
-		k = xray_main(ac, av);
+		k = xray_main(NULL, ac, av);
 		(void)fflush(NULL);
 		_exit(k);
 	}
@@ -28201,9 +28279,10 @@ xr_requests_local(void)
 ** host:name with --json (#157, spec 4.1) runs on the host over ctl once
 ** 3.1's rules pass here, whatever this dch runs locally: the host answers.
 ** --requests (#158, spec 4.3) holds a warm connection for requests read off
-** stdin. */
+** stdin. host: `dch --host <h> --xray ...` (#959): the session is that
+** host's and nothing here is read; else NULL. */
 static int
-xray_main(int argc, char **argv)
+xray_main(const char *host, int argc, char **argv)
 {
 	const char *n = NULL, *ref = NULL, *scope = NULL, *budget = NULL, *e;
 	const char *chapter = NULL, *search = NULL, *since = NULL, *qid = NULL;
@@ -28480,6 +28559,12 @@ xray_main(int argc, char **argv)
 	/* #852: no session, this host's sessions, each ask naming its own */
 	if (requests && !n)
 	{
+		if (host)
+		{
+			fputs("dch: bad usage: --host <h> --xray --requests takes a "
+			      "session name and --json\n", stderr);
+			return 2;
+		}
 		if (!json || argc != 2 || xr_pf.on)
 		{
 			fputs("dch: bad usage: --requests takes host:name and --json, "
@@ -28492,6 +28577,33 @@ xray_main(int argc, char **argv)
 	{
 		fputs("dch: bad session\n", stderr);
 		return 2;
+	}
+	if (host)
+	{
+		size_t hz = strlen(host) + strlen(n) + 2;
+		char *hn;
+
+		if (strchr(n, ':'))
+		{
+			fputs("dch: bad session: with --host a session name takes no "
+			      "':'\n", stderr);
+			return 2;
+		}
+		/* no host:name can carry it: a long one is cut, "-b" (a label may
+		** be one) reads as a flag */
+		if (strlen(host) >= DCH_RHOST_MAX || !name_ok(host))
+		{
+			fputs("dch: bad usage: --xray cannot use this --host name\n",
+			      stderr);
+			return 2;
+		}
+		if (!(hn = malloc(hz)))
+			return 3;
+		snprintf(hn, hz, "%s:%s", host, n);
+		n = argv[ni] = hn;	/* argv's, so never freed */
+		/* each name_routes_remote below, and the view's children: the
+		** host's, whatever is named host:name here */
+		xv_route = 1;
 	}
 	if (requests)
 	{
@@ -28674,6 +28786,7 @@ xray_main(int argc, char **argv)
 		if (rc != 0 || !xv_go[0])
 			return rc;
 		attach_route = route;
+		remote_host = NULL;	/* xv_go is host:name (#959) */
 		snprintf(session_name, sizeof session_name, "%s", xv_go);
 		attach_only = remote_ok = attach_drop_o = 1;	/* #331 */
 		return attach_with_switch(dch_exe, 1, 1, NULL, 0, 0);
@@ -28823,7 +28936,7 @@ ls_prep(const struct slist *sl, int k, const struct crec_rows *cr,
 					crec_rows_join(&one, &lsr[j].c, lsr[j].body,
 					               lsr[j].len);
 			else
-				(void)visit_records_in(d[i], crec_visit_rows, &one);
+				(void)visit_records_in(d[i], NULL, crec_visit_rows, &one);
 	}
 	cmd_info_free(&ci);
 }
@@ -29622,7 +29735,7 @@ pu_live(const char *name, const struct hrec *r)
 		n = claude_dirs(ci.pid, d, 0, 16, &cx);
 		for (k = 0; k < n; k++)
 		{
-			(void)visit_records_in(d[k], pu_claude_visit, &a);
+			(void)visit_records_in(d[k], NULL, pu_claude_visit, &a);
 			*strrchr(d[k], '/') = '\0';	/* <home>/sessions */
 			pu_home(d[k], 0);
 		}
@@ -31066,7 +31179,7 @@ main_run(int argc, char **argv)
 		return serve_main(argc - 2, argv + 2);
 	/* X-ray (#120): its own flag rules (spec 3.1), so first or never. */
 	if (argc >= 2 && strcmp(argv[1], "--xray") == 0)
-		return xray_main(argc - 2, argv + 2);
+		return xray_main(NULL, argc - 2, argv + 2);
 	if (argc >= 2 && strcmp(argv[1], "--stop-shell") == 0)
 		return stop_shell_main(argc - 2, argv + 2);
 	if (argc >= 2 && strcmp(argv[1], "--path-use") == 0)
@@ -31089,6 +31202,9 @@ main_run(int argc, char **argv)
 	if (!oargv || !cskip)
 		return 1;
 	memcpy(oargv, argv, (size_t)argc * sizeof *oargv);
+
+	if (dch_ls_json_host_bad(argc, argv))
+		return 2;
 
 	int i = 1;
 	while (i < argc)
@@ -31909,7 +32025,21 @@ main_run(int argc, char **argv)
 		}
 		else if (strcmp(a, "--xray") == 0)
 		{
-			/* xray_main takes it as argv[1] only (spec 3.1) */
+			/* argv[1] only (spec 3.1, above), or right after --host
+			** and --hosts (#959) */
+			int k = 1;
+
+			for (; k < i && cskip[k]; k++)
+				;
+			if (remote_host && !opt_cwd && k == i)
+				return xray_main(remote_host, argc - i - 1,
+				                 argv + i + 1);
+			if (remote_host)
+			{
+				fputs("dch: bad usage: only --host and --hosts go "
+				      "before --xray\n", stderr);
+				return 2;
+			}
 			fputs("dch: bad usage: --xray comes first: dch --xray <n> "
 			      "--json\n", stderr);
 			return 2;
@@ -31927,6 +32057,18 @@ main_run(int argc, char **argv)
 	int inner_argc = argc - i;
 	char **inner_argv = argv + i;
 
+	/* the host's own --ls-json (#959), never a local list */
+	if (remote_host && action == A_LISTJSON2)
+	{
+		char *av[] = { "--ls-json", NULL };
+		int n = 0;
+
+		for (int k = 1; k < argc; k++)
+			n += !cskip[k];
+		return n == 1 && !opt_cwd
+		       ? dch_remote_ctl(remote_host, 1, av, NULL)
+		       : dch_ls_json_host_usage();
+	}
 	if (opt_group && action != A_SPAWN && action != A_GROUPSET &&
 	    action != A_GROUPRENAME && action != A_ATTACH)
 	{
@@ -32014,8 +32156,8 @@ main_run(int argc, char **argv)
 	}
 	if (remote_host && !attach_only)
 	{
-		fprintf(stderr, "dch: --host only works with -a <name> and the "
-		        "control verbs\n");
+		fprintf(stderr, "dch: --host only works with -a <name>, --xray, "
+		        "--ls-json and the control verbs\n");
 		return 1;
 	}
 	if (opt_cwd)
@@ -32275,7 +32417,7 @@ main_run(int argc, char **argv)
 		{
 			if (stat(od, &lsr_st) < 0)
 				memset(&lsr_st, 0, sizeof lsr_st);
-			(void)visit_records_in(od, lsr_visit, &sl);
+			(void)visit_records_in(od, NULL, lsr_visit, &sl);
 		}
 		load_codex_names(&sl);
 		int k;

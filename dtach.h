@@ -451,7 +451,22 @@ struct dch_agent
 	char cfg[1400];		/* its config dir, "" = our ~/.claude (#065) */
 	char **launch;		/* malloc'd block, NULL-terminated; may be NULL */
 	int n;			/* the live Claudes under the child (#314) */
+	long pids[16];		/* the first 16 of them, 0 past the last */
 };
+/* What a cheap look at a found agent reads (#957). A look taken before a
+** search that finds agent a and one taken later are the same bytes: no
+** Claude of a's quit, a's record and the sessions folders are as the search
+** saw them. start 0: no answer (no a, or one of a->pids is gone), never the
+** same. */
+struct dch_agent_look
+{
+	long long start;	/* a->pid's, as proc_clock */
+	struct
+	{
+		long long dev, ino, size, sec, nsec;	/* size 0 for a folder */
+	} f[3];			/* its record, that one's folder, ours */
+};
+void dch_agent_look(const struct dch_agent *a, struct dch_agent_look *l);
 int dch_history_dir(char *out, size_t outsz, const char *sockdir,
                     int create);
 /* #723: the config group named g, ignoring case, into out as the config
