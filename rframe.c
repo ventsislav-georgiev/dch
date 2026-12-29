@@ -568,9 +568,9 @@ enum { CT_NONE, CT_ID, CT_GROUP, CT_PATH,	/* one checked word after the name */
 ** --keys' keys, --spawn's command), for CT_SAY a required `--` and the
 ** text, for CT_ALIAS exactly one word, for CT_ID an agent's or shell's id,
 ** for CT_GROUP a group name or --auto, for CT_PATH a file. --recent takes
-** an optional count, --size COLSxROWS, --as a session name. in: the most bytes its "stdin" may
-** have, 0 for a verb that reads none; --spawn reads them only with
-** --say-stdin (#962). Nothing else ever runs. */
+** an optional count, --size COLSxROWS, --as a session name. in: the most
+** bytes its "stdin" may have, 0 for a verb that reads none; --spawn reads
+** them only with --say-stdin (#962). Nothing else ever runs. */
 static const struct ctl_verb
 {
 	const char *verb;
