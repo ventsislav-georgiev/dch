@@ -3278,6 +3278,8 @@ def addr_checks(dch, check, cenv, fakes, put):
     def cache(*labels):
         with open(path, "w") as c:
             json.dump([{"at": int(time.time()), "host": h, "name": "old",
+                        "addr": "100.115.92.9"} for h in labels] +
+                      [{"at": int(time.time()), "host": h, "groups": [],
                         "addr": "100.115.92.9"} for h in labels], c)
 
     cache("goner", "off")

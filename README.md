@@ -4966,9 +4966,9 @@ with no sessions too:
   user, port or brackets: a tailnet peer's 100.64.0.0/10 address, or the name or
   address as written in `--hosts` or `remote_hosts` (with either set, discovery
   does not run, so a label found both ways has the written one). A host that is
-  down keeps it, `stale` rows from the cache then being of its last answer,
-  maybe at another address. `--follow` prints a line when only `addr` changes; a
-  host that moved is dialled anew, and is `stale` until the new address answers.
+  down keeps it. `--follow` prints a line when only `addr` changes: a host that
+  moved is dialled anew at once, and is `stale`, with the rows it last sent from
+  the old address, until the new one answers.
 - `stale` is `true` when the host did not answer this time: one that is down,
   that refused us or that speaks a newer protocol. A host you named is always
   listed; one from your tailnet once it has answered as a dch host.
