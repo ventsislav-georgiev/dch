@@ -26591,7 +26591,7 @@ xf_claude(struct xf *f, const struct crec *c, const struct xr_cx *x,
 	struct stat st;
 	char dir[2048] = "", kd[2048];
 	const char *h;
-	int rc = 0, ev, r, rot, ended = 0;
+	int rc = 0, ev, r, rot, wake = 0, ended = 0;
 	long ms;
 	uint64_t size = 0;	/* the transcript's at its open */
 
@@ -26727,7 +26727,7 @@ read:
 	    (xf_watch_conn(f, r),
 	     ring_fetch_rd(r, &f->rd, DCH_RING_F_SUB, NULL, &rs, NULL,
 	                   NULL)) == -3 ||
-	    xf_drain(f) < 0)
+	    (wake = xf_drain(f)) < 0)
 	{
 		xf_cl_free(&s);
 		return 0;	/* gone already */
@@ -26750,7 +26750,7 @@ read:
 	{
 		ms = xf_min(xf_due(f), xf_side_ms(f));
 		/* the full pass runs between events; rot: the first question */
-		ev = xf_wait(f, s.d2 || rot ? 0 : ms) | rot;
+		ev = xf_wait(f, s.d2 || rot || wake ? 0 : ms) | rot;
 		rot = 0;
 		if (ev & XE_OUT)
 			break;
@@ -26761,14 +26761,21 @@ read:
 			f->mdirty = 1;
 			f->mretry = xr_now_ms() + XF_MEMRE_MS;
 		}
-		if (ev & XE_CONN)
+		if ((ev & XE_CONN) || wake)
 		{
 			/* a wake: re-armed by a header read, then the question;
-			** a hang-up is the master exiting, or a --restart */
-			if ((r = xf_drain(f)) < 0 ||
-			    (r && (ring_fetch_rd(f->conn, &f->rd, DCH_RING_F_SUB,
-			                         NULL, &rs, NULL, NULL) == -3 ||
-			           xf_drain(f) < 0)))
+			** one behind that read's reply is the next pass's (the
+			** master sends no other until a read answers it, #964).
+			** A hang-up is the master exiting, or a --restart */
+			if ((r = xf_drain(f)) >= 0 && (r |= wake))
+			{
+				wake = 0;
+				if (ring_fetch_rd(f->conn, &f->rd, DCH_RING_F_SUB,
+				                  NULL, &rs, NULL, NULL) == -3 ||
+				    (wake = xf_drain(f)) < 0)
+					r = -1;
+			}
+			if (r < 0)
 			{
 				rc = xf_lost(f);
 				ended = !rc;
