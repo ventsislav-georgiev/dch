@@ -101,19 +101,18 @@ def manage_checks(L, mirror):
     for how in ("cancel", "closed"):
         n = "mg-w" + how
         version("1.0.0")
-        up = start(n, busy=True)
+        up = start(n, turn_ms=12000)	# the pause's own turn
         version("2.0.0")
         s = conn(port)
         send(s, 0x30, {"argv": ["--restart", n] + ask})
-        paused = wait(lambda: "pause all work" in run("--read", n).stdout)
+        paused = wait(lambda: any(x.startswith("pause all work")
+                                  for x in typed(n)))
         if how == "cancel":
             send(s, 0x34)
         else:
             s.close()
         cut = wait(lambda: "ctl cut short: " + how in text(log))
-        with open(os.path.join(fc, n + ".ctl"), "w") as f:
-            f.write("{}")
-        back = wait(lambda: any(x.startswith("resume all work")
+        back =wait(lambda: any(x.startswith("resume all work")
                                 for x in typed(n)), 40)
         check("#960: --restart cut by %s while its Claude is busy: the resume "
               "message, no /exit, not restarted" % how,

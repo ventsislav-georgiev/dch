@@ -45,7 +45,7 @@ Run:  python3 tests/remote_client_test.py        (uses ./dch)
 import isolate  # noqa: F401  first (#930)
 import errno, glob, json, os, re, select, shutil, signal, socket
 import struct, subprocess, sys, tempfile, threading, time
-from serve_lib import fake_ts
+from serve_lib import MANAGE_BAD, fake_ts, manage_claude
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # the 300 ms box plus a process start; ASan (DCH_TEST_NO_BUDGET) is slower
@@ -2924,13 +2924,12 @@ def manage_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
             ["--view-agent", "@", "main", "--json"]]
 
     def both(port, a):
-        """a run as `--host q` and as q:<name>: [(how, result)]"""
+        """a run as `--host q` and as q:<name>, one after the other"""
         H = ["--hosts", "q=127.0.0.1:%d" % port]
-        return [("--host", dch(cenv, *H, "--host", "q", *[
-            x.replace("@", "x") if x in ("@", "@2") else x for x in a])),
-            ("host:name", dch(cenv, *H, *[
-                x.replace("@", "q:x") if x in ("@", "@2") else x
-                for x in a]))]
+        for how, pre, at in (("--host", ["--host", "q"], "x"),
+                             ("host:name", [], "q:x")):
+            yield how, dch(cenv, *H, *pre, *[
+                x.replace("@", at) if x in ("@", "@2") else x for x in a])
 
     def fake(o):
         f = Fake("ctllist", ops=o)
@@ -2946,8 +2945,10 @@ def manage_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
                   % (" ".join(a), how), r.returncode == 3 and
                   sent == [[x.replace("@", "x") for x in a]], (r, sent))
     for a in MANAGE_BAD:
-        # a word -f or --all in a name's place names no host to go to
         for how, r in both(f.port, a):
+            if "@" not in a and how == "host:name":
+                f.bodies.clear()
+                continue	# names no host: a local command
             check("#960: %s by %s: refused here, nothing sent"
                   % (" ".join(map(repr, a)), how),
                   r.returncode in (1, 2) and r.stderr and not f.bodies,
@@ -3028,10 +3029,10 @@ def manage_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
                   for r in got) and not row().get("shells"), (ids, got))
         got = [dch(cenv, *H, *a) for a in (
             ["--host", "q", "--view-agent", "x", "a1", "--json"],
-            ["--view-agent", "q:x", "main", "--json"])]
+            ["--view-agent", "q:x", "a2", "--json"])]
         check("#960: --view-agent on a host, both ways: switched",
               all(r.returncode == 0 and jl(r).get("result") == "switched"
-                  for r in got), got)
+                  for r in got), [jl(r) for r in got])
     run("-k", "x")
     for k, (how, a) in enumerate(() if lite else (
             ("--host", ["--host", "q", "--restart", "mg-r0"]),

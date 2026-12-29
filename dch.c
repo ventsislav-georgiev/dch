@@ -31708,9 +31708,12 @@ main_run(int argc, char **argv)
 			i++;
 			break;
 		}
-		/* the local one is argv[1]'s (stop_shell_main) */
-		else if (strcmp(a, "--stop-shell") == 0 && remote_host)
+		/* argv[1]'s (above), or with --host, or right after --hosts (#960) */
+		else if (strcmp(a, "--stop-shell") == 0 &&
+		         (remote_host || (i == 3 && cskip[1] && !opt_cwd)))
 		{
+			if (!remote_host)
+				return stop_shell_main(argc - i - 1, argv + i + 1);
 			action = A_STOPSHELL;
 			break;
 		}
