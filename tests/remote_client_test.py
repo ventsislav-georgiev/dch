@@ -2815,6 +2815,7 @@ def row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
         "blkbeside": ({"block": {"type": "t", "beside": None}}, {}),
         "blkblong": ({"block": {"type": "t", "beside": "x" * 256}}, {}),
         "fgfalse": ({"claude_foreground": False}, {"claude_foreground": False}),
+        "fgstr": ({"claude_foreground": "true"}, {}),
         "why200": ({"state_reason": "\U0001f600" * 200},
                    {"state_reason": "\U0001f600" * 200}),
         "whycut": ({"state_reason": "x" * 199 + "\u00e9" * 9},
