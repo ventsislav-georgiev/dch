@@ -4583,7 +4583,7 @@ refused or busy peers wait for their close at once; past that, one is closed
 at once, and a reset may then lose its frame.
 
 **What the phone gets.** The session list (`dch --ls-json`, re-encoded: name,
-alias, state, agent count, `shells` (count of live background shells, omitted when 0, the same set `--ls-json`'s `shells` lists; #722), `agent` (`claude` or `codex`) when one runs, `cwd` when known, `group`, `group_manual` and, from 1.305.0 (#952), `block` as `--ls-json` has them, and only GitHub pull-request
+alias, state, agent count, `shells` (count of live background shells, omitted when 0, the same set `--ls-json`'s `shells` lists; #722), `agent` (`claude` or `codex`) when one runs, `cwd` when known, `group`, `group_manual` and, from 1.305.0 (#952), `block` as `--ls-json` has them, `claude_foreground` (`true` or `false`) when `--ls-json` has it and `state_reason` when it is not `null`, its first 200 characters (#961), and only GitHub pull-request
 links from `--meta`; from 1.249.0 (#825) each open pull request also carries the status keys `--ls-json` has, validated as the kit's producer does and dropped when invalid: `approvals`, `approvers` (logins only, at most 20), `autoMerge` (`true` only), `ci` (`pass`, `fail`, `pending`), `comments`, `draft` (`true` only), `mergeable` (`conflict` only), `review` (`approved`, `changes_requested`, `required`), `threads`, `threads_total`, and `prs` carries `checked` and `open_total`),
 a live list for its home screen (polled every 2 s; from 1.221.0 the watch streams share one list run per poll, not one each), attach with resize and
 redraw, kill, rename, and a screen snapshot from the terminal mirror (empty in
@@ -4941,9 +4941,11 @@ it is treated like a host that is down, its cached rows shown `[stale]`.
 `model`, `effort` (strings), `activity`, `meta_epoch` (epoch seconds),
 `agents`, `questions`, `schedules`, `shells` (counts: `shells` is a number
 here, an array in a local row), `meta` (an object), `group`, `group_manual`
-(a name or `null`) and `block` (`null` or `{"type","title","beside"}`). A key
-the host did not send is absent, never `0`, `null` or `""`, and so is a value
-of another type, a string over 255 bytes or a `meta` over 32 KB. A `null`
+(a name or `null`), `block` (`null` or `{"type","title","beside"}`),
+`claude_foreground` (`true` or `false`) and `state_reason` (a string, its
+first 200 characters, never `null`; #961). A key the host did not send is
+absent, never `0`, `null` or `""`, and so is a value of another type, any
+other string over 255 bytes or a `meta` over 32 KB. A `null`
 `group` means in no group, a `null` `group_manual` set by pattern. The group
 is the host's own answer: this machine's `group` lines are not matched
 against remote sessions. Stale rows keep these keys. `dch serve` sends no

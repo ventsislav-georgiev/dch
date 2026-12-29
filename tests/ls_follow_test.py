@@ -913,7 +913,9 @@ def main():
                      ("meta", {"a": 1}), ("meta", {"a": 2}), ("group", None),
                      ("group", "Ops"), ("group_manual", None),
                      ("block", None), ("block", {"type": "t", "title": "",
-                                                 "beside": ""})):
+                                                 "beside": ""}),
+                     ("claude_foreground", True), ("claude_foreground", False),
+                     ("state_reason", "a"), ("state_reason", "b")):
             val[k] = v
             f6.set_rows([dict(r6, **val)])
             rows, dt = s2.until(lambda x: any(

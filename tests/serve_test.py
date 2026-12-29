@@ -1292,6 +1292,62 @@ def main():
                   % what, rows.get("svc-sh", {}).get("shells") == 2, rows)
             check("#722: %s: a session with none has no shells key" % what,
                   "svc-ret" in rows and "shells" not in rows["svc-ret"], rows)
+
+        # --- #961: claude_foreground and state_reason ---------------------
+        # svc-sh's "Claude" waits, its reason over 200 characters with a
+        # 4-byte one at the cut; svc-bg's is a background job of its shell
+        bgpid = os.path.join(tmp, "bg961.pid")
+        subprocess.run([DCH, "--spawn", "svc-bg", "--size", "80x24",
+                        "/bin/sh", "-c", "set -m; sleep 60 & echo $! >%s.t; "
+                        "mv %s.t %s; wait" % ((bgpid,) * 3)], env=env,
+                       capture_output=True, timeout=30)
+        end = time.time() + 10
+        while time.time() < end and not os.path.exists(bgpid):
+            time.sleep(0.05)
+        with open(bgpid) as f:
+            bgp = int(f.read())
+
+        def rec961(pid, sid, status, **kw):
+            st = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)],
+                                capture_output=True, text=True,
+                                env={"LC_ALL": "C", "TZ": "UTC"})
+            p = os.path.join(sd, "%d.json" % pid)
+            with open(p + ".t", "w", encoding="utf-8") as f:
+                json.dump(dict({"pid": pid, "sessionId": sid, "cwd": tmp,
+                                "procStart": st.stdout.strip(),
+                                "version": "2.1.0", "kind": "interactive",
+                                "status": status, "statusUpdatedAt": 2}, **kw),
+                          f, ensure_ascii=False)
+            os.rename(p + ".t", p)
+        rec961(shpid, shsid, "waiting",
+               waitingFor="x" * 199 + "\U0001f600" * 10)
+        rec961(bgp, "96196196-1961-4961-8961-961961961961", "idle")
+        end = time.time() + 15
+        while time.time() < end:
+            rows = shrows((0x03,))
+            if "state_reason" in rows.get("svc-sh", {}) and \
+                    "claude_foreground" in rows.get("svc-bg", {}):
+                break
+            time.sleep(0.2)
+        for what, first in (("0x11 list", (0x03,)),
+                            ("0x2e watch push", (0x2e, {"device_id": "t961"}))):
+            rows = shrows(first)
+            front, back, none = (rows.get(k, {}) for k in (
+                "svc-sh", "svc-bg", "svc-ret"))
+            check("#961: %s: a blocked Claude in front: claude_foreground "
+                  "true, its reason's first 200 characters" % what,
+                  front.get("state") == "blocked" and
+                  front.get("claude_foreground") is True and
+                  front.get("state_reason") == "x" * 199 + "\U0001f600", front)
+            check("#961: %s: one in the background: false, no reason key"
+                  % what, back.get("claude_foreground") is False and
+                  "state_reason" not in back, back)
+            check("#961: %s: a shell has neither key" % what, none and
+                  not {"claude_foreground", "state_reason"} & set(none), none)
+            check("#961: %s: keys sorted" % what,
+                  all(list(x) == sorted(x) for x in rows.values()), rows)
+        subprocess.run([DCH, "-k", "svc-bg"], env=env, capture_output=True,
+                       timeout=10)
         subprocess.run([DCH, "-k", "svc-sh"], env=env, capture_output=True,
                        timeout=10)
 

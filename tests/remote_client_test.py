@@ -2752,15 +2752,17 @@ def put_image_checks(check, cenv, fakes, tmp):
 def row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
     """#952: a remote row hands on the host's other keys, by their names and
     types; absent, too long or of a wrong type: no key; null kept for group,
-    group_manual and block; the same from the cache once the host is gone."""
+    group_manual and block; #961: claude_foreground, and state_reason cut to
+    200 characters; the same from the cache once the host is gone."""
     block = {"type": "notes", "title": "T \u00e9", "beside": "s1"}
     full = {"activity": 1700000040, "agents": 0, "block": block,
-            "effort": "high", "group": "Ops", "group_manual": "Core",
+            "claude_foreground": True, "effort": "high", "group": "Ops",
+            "group_manual": "Core",
             "harness": "a \"title\" \u202e\u0085", "meta": {"prs": {"open": [
                 {"url": "https://github.com/o/r/pull/5", "title": "\u202eT"}],
                 "merged": 2}, "f": 1.5e3, "n": None},
             "meta_epoch": 1700000000, "model": "Opus 4.7", "questions": 3,
-            "schedules": 0, "shells": 2}
+            "schedules": 0, "shells": 2, "state_reason": "Run \"x\"? \u202e"}
     keys = set(full)
     nulls = {"group": None, "group_manual": None, "block": None}
     nest = lambda n: {"d": json.loads("[" * n + "]" * n)}  # noqa: E731
@@ -2772,13 +2774,13 @@ def row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
         "allnull": ({k: None for k in keys}, nulls),
         "strs": ({k: "7" for k in keys},
                  {k: "7" for k in ("harness", "model", "effort", "group",
-                                   "group_manual")}),
+                                   "group_manual", "state_reason")}),
         "nums": ({k: 7 for k in keys},
                  {k: 7 for k in ("activity", "agents", "meta_epoch",
                                  "questions", "schedules", "shells")}),
         "lists": ({k: [1] for k in keys}, {}),
         "objs": ({k: {} for k in keys}, {"meta": {}}),
-        "bools": ({k: True for k in keys}, {}),
+        "bools": ({k: True for k in keys}, {"claude_foreground": True}),
         "neg": ({k: -1 for k in keys}, {}),
         "frac": ({k: 1.5 for k in keys}, {}),
         "huge": ('"agents":%s,"shells":1e999,"questions":9223372036854775807'
@@ -2812,6 +2814,18 @@ def row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
         "blkbig": ({"block": {"type": "t", "title": "x" * 481}}, {}),
         "blkbeside": ({"block": {"type": "t", "beside": None}}, {}),
         "blkblong": ({"block": {"type": "t", "beside": "x" * 256}}, {}),
+        "fgfalse": ({"claude_foreground": False}, {"claude_foreground": False}),
+        "why200": ({"state_reason": "\U0001f600" * 200},
+                   {"state_reason": "\U0001f600" * 200}),
+        "whycut": ({"state_reason": "x" * 199 + "\u00e9" * 9},
+                   {"state_reason": "x" * 199 + "\u00e9"}),
+        "whyhuge": ({"state_reason": "\u20ac" * 100000},
+                    {"state_reason": "\u20ac" * 200}),
+        "whyesc": ('"state_reason":"%s"' % ("\\u001b" * 201),
+                   {"state_reason": "\x1b" * 200}),
+        "whyempty": ({"state_reason": ""}, {}),
+        "whysur": ('"state_reason":"\\ud800"', {}),
+        "whydup": ('"state_reason":"a","state_reason":"b"', {}),
     }
     raw = []
     for n, (sent, _) in rows.items():

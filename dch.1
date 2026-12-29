@@ -559,7 +559,10 @@ and
 .BR agent ", " harness ", " model ", " effort ", " activity ", " meta_epoch ,
 .BR agents ", " questions ", " schedules ", " shells
 (a count),
-.BR meta ", " group ", " group_manual " and " block
+.BR meta ", " group ", " group_manual ", " block ", " claude_foreground
+and
+.I state_reason
+(its first 200 characters, never null)
 only when its host sends them.
 .I prompt
 is there only while a session is blocked at a startup prompt of Claude Code
