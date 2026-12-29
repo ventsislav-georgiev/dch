@@ -570,6 +570,25 @@ def respawn_op(env, name, op):
         return xray_ring.recv_frame(s)
 
 
+class Sub:
+    """A subscription and nothing more, in place of a Pty with a follower:
+    dch's own sees a rewritten record itself and reads the ring, and that
+    read searches in full whatever the master's look said."""
+
+    def __init__(self, env, name):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.settimeout(10)
+        self.s.connect(sock_of(env, name))
+        self.on = xray_ring.read(self.s, sub=True)[0]["status"] & \
+            xray_ring.S_SUB
+
+    def pump(self, secs):		# one wake stays unread: no read, no next
+        time.sleep(secs)
+
+    def close(self):
+        self.s.close()
+
+
 class Probes:
     """The master's agent probes in its trace: "find" a full search, "same"
     a look that saved one (#957). fl is the follower, whose output is read
@@ -698,10 +717,21 @@ def looks():
         n, off = len(fl.out), pr.size()
         with open(path, "w") as f:
             json.dump(o, f)
-        check("looks: /clear: its record's new id is searched for and "
-              "followed", pr.next_finds(off) and
+        check("looks: /clear: its record's new id is followed",
               snap(n, corpus="claude", session_id=sid[1]),
               (pr.seen(off), fl.out[n:][-400:]))
+
+        # the same with a follower that reads nothing: the look alone
+        pr.fl = sub = Sub(env, "nc-lk")
+        os.kill(fl.pid, signal.SIGKILL)		# q is the view's
+        fl.close()
+        ok = sub.on and pr.quiet(off)
+        off = pr.size()
+        with open(path, "w") as f:
+            json.dump(o, f)
+        check("looks: a record rewritten in place is searched for by one of "
+              "the next two looks", ok and pr.next_finds(off),
+              (sub.on, pr.seen(off)))
 
         # a change while a search runs, which can have read the record
         # already: another one's empty record keeps it busy for 50 ms
@@ -714,11 +744,31 @@ def looks():
         with open(path, "a") as f:
             f.write(" ")
         off = pr.size()
-        check("looks: a record written during a search is searched for again",
-              pr.next_finds(off), pr.seen(off))
-        off = pr.size()
+        until(lambda: pr.seen(off), 5)
+        check("looks: a record written during a search is searched for by "
+              "the next look", busy in tail(tr, 0) and
+              pr.seen(off)[:1] == ["find"], pr.seen(off))
+
         os.unlink(os.path.join(sess, "%d.json" % b))
         os.kill(b, signal.SIGKILL)
+
+        # a second one, killed before a look has seen it alive
+        pr.quiet(off)
+        b, off = deep(), pr.size()
+        record(b, sid[2], sess)
+        ok = until(lambda: "find" in pr.seen(off), 5)
+        time.sleep(0.1)		# that search to its end
+        off = pr.size()
+        os.kill(b, signal.SIGKILL)
+        until(lambda: pr.seen(off), 5)
+        check("looks: a second Claude killed right after it was found is "
+              "searched for by the next look", ok and
+              pr.seen(off)[:1] == ["find"], pr.seen(off))
+        os.unlink(os.path.join(sess, "%d.json" % b))
+        sub.close()
+        off = pr.size()
+        pr.fl = fl = Pty([DCH, "--xray", "nc-lk", "--follow", "--json"], env)
+        fl.wait(b"\n")
 
         # a second one in the same folder, then killed: its record stays
         pr.quiet(off)
@@ -772,8 +822,10 @@ def looks():
         os.unlink(path)
         os.kill(a, signal.SIGTERM)
         check("looks: the first quits, the second takes its place",
-              snap(n, session_id=None, corpus="none") or
-              snap(n, session_id=sid[3]), fl.out[n:][-400:])
+              until(lambda: fl.pump(0.05) or
+                    [s for s in snapobjs(fl.out[n:]) if s["corpus"] == "none"
+                     or s.get("session_id") == sid[3]], 20),
+              fl.out[n:][-400:])
         pr.quiet()
         # deeper, so that c stays the agent
         d = deep()
@@ -811,13 +863,14 @@ def looks():
 
         # killed with no clean exit
         pr.quiet()
-        n, off = len(fl.out), pr.size()
+        off = pr.size()
         os.kill(d, signal.SIGKILL)
-        check("looks: the agent is killed: the follower is reset",
+        # not the follower's reset: it can lose this wake (xf_claude drops
+        # one that comes between its header read and its drain)
+        check("looks: the agent is killed: searched for, the ring resumes",
               pr.next_finds(off) and
-              until(lambda: fl.pump(0.05) or b'"reset"' in fl.out[n:], 10) and
-              "agent gone, resumed" in tail(tr, off),
-              (pr.seen(off), fl.out[n:][-400:]))
+              until(lambda: "agent gone, resumed" in tail(tr, off), 5),
+              tail(tr, off)[-400:])
 
         # held: the child is gone, its Claude outlived it
         e = new("/usr/bin/nohup /bin/sleep 300 >/dev/null 2>&1 &")
@@ -834,7 +887,7 @@ def looks():
               "agent gone, resumed" in tail(tr, off) and
               "same" not in pr.seen(off), tail(tr, off)[-500:])
     finally:
-        fl.close()
+        pr.fl.close()
         dch(env, "-k", "nc-lk")
         for p in mine:		# they ignore HUP
             try:

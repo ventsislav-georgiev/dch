@@ -456,11 +456,11 @@ struct dch_agent
 /* What a cheap look at a found agent reads (#957). A look taken before a
 ** search that finds agent a and one taken later are the same bytes: no
 ** Claude of a's quit, a's record and the sessions folders are as the search
-** saw them. start 0: no answer (a is gone, or none), never the same. */
+** saw them. start 0: no answer (no a, or one of a->pids is gone), never the
+** same. */
 struct dch_agent_look
 {
 	long long start;	/* a->pid's, as proc_clock */
-	long long live;		/* of a->pids */
 	struct
 	{
 		long long dev, ino, size, sec, nsec;	/* size 0 for a folder */

@@ -8997,8 +8997,13 @@ dch_agent_look(const struct dch_agent *a, struct dch_agent_look *l)
 	memset(l, 0, sizeof *l);
 	if (a->pid <= 0 || (l->start = proc_clock(a->pid)) == 0)
 		return;
+	/* not a number to compare: a may be newer than the look before it */
 	for (i = 0; i < 16 && a->pids[i] > 0; i++)
-		l->live += kill((pid_t)a->pids[i], 0) == 0;
+		if (kill((pid_t)a->pids[i], 0) < 0)
+		{
+			l->start = 0;
+			return;
+		}
 	for (i = 0; i < 3; i++)
 	{
 		if (i < 2)
