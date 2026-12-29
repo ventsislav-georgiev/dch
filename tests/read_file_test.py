@@ -227,6 +227,8 @@ def main():
         os.makedirs(P("q", ".config"))
         no("...and with no such folder", "q/.config//gh/x", "secret_name")
         no("...and around /./", "q/.config/./gh/x", "secret_name")
+        no("...and /./ with none of it there", "none/.config/./gh/x",
+           "secret_name")
         os.symlink(P(".ssh"), P("keys"))
         no("a folder link into .ssh", "keys/config", "secret_name")
         no("...and what is not there says the same", "keys/none",
