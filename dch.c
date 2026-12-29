@@ -27950,7 +27950,7 @@ put_file_main(int argc, char **argv)
 			rc = errno == EWOULDBLOCK || errno == EINTR
 			     ? put_no("busy", "Another file is being put here")
 			     : pf_no(errno, place);
-		else if (!pf_sig)
+		else if (rc == 0)	/* it sees a signal of just now itself */
 			rc = pf_put(dfd, av[1], b, n);
 		close(dfd);
 	}
