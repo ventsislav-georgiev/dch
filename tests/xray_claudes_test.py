@@ -646,6 +646,13 @@ def looks():
         mine.extend(got)
         return got.pop() if got else None
 
+    def deep():
+        """One below a shell of its own: of two at one depth the agent is
+        the one whose record the folder lists first."""
+        k = int((kids(new("/bin/sh -c '/bin/sleep 300; :' &"), 1) or [0])[0])
+        mine.append(k)
+        return k
+
     fl = Pty([DCH, "--xray", "nc-lk", "--follow", "--json"], env)
     pr = Probes(tr, int(par), fl)
 
@@ -698,7 +705,7 @@ def looks():
 
         # a change while a search runs, which can have read the record
         # already: another one's empty record keeps it busy for 50 ms
-        b, off = new(), pr.size()
+        b, off = deep(), pr.size()
         open(os.path.join(sess, "%d.json" % b), "w").close()
         busy = "/%d.json: empty, read again" % b
         end = time.time() + 5
@@ -715,7 +722,7 @@ def looks():
 
         # a second one in the same folder, then killed: its record stays
         pr.quiet(off)
-        n, off, b = len(fl.out), pr.size(), new()
+        n, b = len(fl.out), deep()
         off = pr.size()
         record(b, sid[2], sess)
         check("looks: a second Claude in the folder is searched for and "
@@ -769,9 +776,7 @@ def looks():
               snap(n, session_id=sid[3]), fl.out[n:][-400:])
         pr.quiet()
         # deeper, so that c stays the agent
-        d = new("/bin/sh -c '/bin/sleep 300; :' &")
-        d = int((kids(d, 1) or [0])[0])
-        mine.append(d)
+        d = deep()
         off = pr.size()
         record(d, sid[4], sess)
         check("looks: one more starts in our folder, not the agent's: "
