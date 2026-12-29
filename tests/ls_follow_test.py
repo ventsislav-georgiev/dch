@@ -36,6 +36,8 @@ polled, its rows never stale; a watch connection's rename is refused
 (DCH_REMOTE_BOX_MS) over that, stale and dialled again under the default
 one; the 16 and the 17th followers get a box that scales with the runner.
 
+#954: --with-hosts: hosts_checks.
+
 Run:  python3 tests/ls_follow_test.py        (uses ./dch)
 """
 import isolate  # noqa: F401  first (#930)
@@ -56,11 +58,14 @@ class WFake:
     """A host whose hello lists "watch": 0x2e opens a stream, its list then
     a 0x14 every `beat` s. push() sends bytes down every open stream;
     hang stops the beats and every answer (connections are still taken);
-    delay holds each hello's answer that many seconds (a slow link)."""
+    delay holds each hello's answer that many seconds (a slow link);
+    groups is what a stream says of them after its list (#954)."""
 
-    def __init__(self, rows, beat=0.3, delay=0):
+    def __init__(self, rows, beat=0.3, delay=0, ops=("ctl", "watch"),
+                 groups=None):
         self.rows, self.beat, self.hang = rows, beat, False
         self.delay = delay
+        self.ops, self.groups, self.seen = ops, groups, []  # #954
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(16)
@@ -95,16 +100,20 @@ class WFake:
                     if len(buf) < 5 + n:
                         break
                     body, buf = buf[5:5 + n], buf[5 + n:]
+                    self.seen.append(t)
                     if t == 0x08:
                         time.sleep(self.delay)
                         c.sendall(frame(0x18, {"proto": "1.1", "ops":
-                                               ["ctl", "watch"]}))
+                                               self.ops}))
                     elif t == 0x03:
                         c.sendall(frame(0x11, self.rows))
                     elif t == 0x2e:
                         self.watches.append(body)
                         with self.lock:
                             c.sendall(frame(0x11, self.rows))
+                            if self.groups is not None:
+                                c.sendall(frame(0x14,
+                                                {"groups": self.groups}))
                             self.streams.append(c)
         except OSError:
             pass
@@ -206,6 +215,164 @@ def pgroup(pgid):
                          capture_output=True, text=True).stdout
     return [ln.split()[0] for ln in out.splitlines()
             if len(ln.split()) == 2 and ln.split()[1] == str(pgid)]
+
+
+def hosts_checks(check, follow, cenv, fakes, tmp):
+    """#954: --ls-json --remote --follow --with-hosts: a watch host's groups
+    come on its stream, a polled one's with each poll; a change of only them
+    is a line, the same again is none; a host gone keeps its last ones."""
+    grp = lambda i: {"id": i, "name": i.upper(),  # noqa: E731
+                     "pattern": "^" + i}
+    wire = lambda n, *g: {"groups": [grp(i) for i in g],  # noqa: E731
+                          "updated": n}
+    push = lambda d: w.push(frame(0x14, {"groups": d}))  # noqa: E731
+
+    def ent(host, stale, n=None, *g):
+        """host's entry: n None for one without groups"""
+        e = {"host": host, "stale": stale}
+        return e if n is None else dict(e, groups=[grp(i) for i in g],
+                                        groups_updated=n)
+
+    def has(*want, names=None):
+        """a line whose hosts are want (and whose remote rows are names)"""
+        return lambda o: o["hosts"] == list(want) and (
+            names is None or [r["name"] for r in o["sessions"]
+                              if "host" in r] == names)
+
+    def st(name):  # a state folder of its own: another's cache is not read
+        return os.path.join(tmp, "cli", name)
+
+    # a host known only from the cache, its answer 117 s old: its groups go
+    # when that is 2 minutes, while the rows below run
+    leaf = os.path.relpath(glob.glob(os.path.join(
+        cenv["XDG_STATE_HOME"], "**", ".remote-cache"), recursive=True)[0],
+        cenv["XDG_STATE_HOME"])
+    old = os.path.join(st("st-old"), leaf)
+    os.makedirs(os.path.dirname(old), mode=0o700)
+    with open(old, "w") as c:
+        json.dump([dict({"at": int(time.time()) - (105 if SLOW else 117),
+                         "host": "z", "groups_updated": 1},
+                        groups=[grp("z")])], c)
+    s = socket.socket()  # bound, never listening: refused at once
+    s.bind(("127.0.0.1", 0))
+    sold = follow("--remote", "--follow", "--with-hosts", "--hosts",
+                  "z=127.0.0.1:%d" % s.getsockname()[1],
+                  XDG_STATE_HOME=st("st-old"), DCH_REMOTE_EVERY_MS="300")
+
+    w = WFake([{"name": "w1"}], ops=["watch", "groups"],
+              groups=wire(1, "a", "b"))
+    # e answers past the box, inside a dial's 2 s
+    e = WFake([], delay=0.8, ops=["watch", "groups"], groups=wire(1))
+    n = WFake([{"name": "n1"}])
+    fakes.extend((w, e, n))
+    hosts = ",".join("%s=127.0.0.1:%d" % (k, f.port)
+                     for k, f in (("w", w), ("n", n), ("e", e)))
+    E, N = ent("e", False, 1), ent("n", False)
+    s = follow("--remote", "--follow", "--with-hosts", "--hosts", hosts,
+               DCH_REMOTE_EVERY_MS="60000", DCH_REMOTE_QUIET_MS="1500")
+    plain = follow("--remote", "--follow", "--hosts", hosts,
+                   XDG_STATE_HOME=st("st-plain"), DCH_REMOTE_EVERY_MS="300")
+    o, _ = s.until(has(E, N, ent("w", False, 1, "a", "b"),
+                       names=["n1", "w1"]), BUDGET + 2)
+    check("#954: the groups a stream starts with, [] too; a host that says "
+          "none has none", o is not None, s.lines)
+    o, _ = plain.until(lambda x: rem(x, "w") == {"w1": False} and
+                       rem(x, "n") == {"n1": False}, BUDGET + 2)
+    check("#954: without the flag beside it: the array", o is not None,
+          plain.lines)
+    check("#954: a host with a stream is not sent a 0x2f",
+          0x2f not in w.seen and 0x2e in w.seen, w.seen)
+    n0, p0 = len(s.lines), len(plain.lines)
+    push(wire(1, "a", "b"))
+    push("a")
+    w.push(frame(0x14, {"groupz": {}}) + frame(0x14, b"") +
+           frame(0x14, b'{"groups":{"groups":[]}\0}'))
+    check("#954: the same groups again, and 0x14s without any: no line",
+          s.line(0.7) is None, s.lines[n0:])
+    for what, d, want in (
+            ("other groups", wire(1, "b", "c"), (1, "b", "c")),
+            ("their order", wire(1, "c", "b"), (1, "c", "b")),
+            ("groups_updated", wire(2, "c", "b"), (2, "c", "b")),
+            ("no group left", wire(2), (2,)),
+            ("groups it does not say", {}, ()),
+            ("groups again", wire(3, "a"), (3, "a"))):
+        n1 = len(s.lines)
+        push(d)
+        o, _ = s.until(has(E, N, ent("w", False, *want), names=["n1", "w1"]),
+                       BUDGET * 2)
+        check("#954: only %s changed: one line" % what, o is not None and
+              len(s.lines) == n1 + 1, s.lines[n1:])
+    check("#954: without the flag none of it makes a line",
+          plain.line(0.3) is None and len(plain.lines) == p0,
+          plain.lines[p0:])
+    plain.stop()
+    w.hang = True
+    o, _ = s.until(has(E, N, ent("w", True, 3, "a"), names=["n1", "w1"]), 6)
+    check("#954: the host goes silent: stale, its last groups", o is not None,
+          s.lines[-2:])
+    s.stop()
+    # a new one: the cache has them, of a host with no sessions too
+    e.hang = True
+    s = follow("--remote", "--follow", "--with-hosts", "--hosts", hosts,
+               DCH_REMOTE_EVERY_MS="300")
+    o, _ = s.until(has(ent("e", True, 1), N, ent("w", True, 3, "a"),
+                       names=["n1", "w1"]), BUDGET * 2)
+    check("#954: a new follower, two hosts silent: stale, their cached "
+          "groups", o is not None, s.lines)
+    w.hang = e.hang = False
+    w.groups = wire(4, "d")
+    o, _ = s.until(has(E, N, ent("w", False, 4, "d")), 15)
+    check("#954: they come back: fresh, the groups they say now",
+          o is not None, s.lines[-2:])
+    s.stop()
+
+    # a host with groups and no stream: asked at each poll
+    q = Fake("list", rows=[{"name": "q1"}], ops=["groups"])
+    q.groups = frame(0x14, wire(1, "a"))
+    fakes.append(q)
+    s = follow("--remote", "--follow", "--with-hosts", "--hosts",
+               "q=127.0.0.1:%d" % q.port, DCH_REMOTE_EVERY_MS="300",
+               DCH_REMOTE_BOX_MS="1000" if SLOW else "300")
+    for what, now, want, names in (
+            ("its groups", {}, ("q", False, 1, "a"), ["q1"]),
+            ("a change of only them", {"groups": frame(0x14, wire(2, "b"))},
+             ("q", False, 2, "b"), ["q1"]),
+            ("no answer: fresh rows, the last groups",
+             {"groups": None, "rows": [{"name": "q2"}]},
+             ("q", False, 2, "b"), ["q2"]),
+            ("other frames, never the answer: the same",
+             {"groups": [frame(0x55, b"x")] * 40, "rows": [{"name": "q4"}]},
+             ("q", False, 2, "b"), ["q4"]),
+            ("a 0x13: the same", {"groups": frame(0x13, {"message": "no"}),
+                                  "rows": [{"name": "q3"}]},
+             ("q", False, 2, "b"), ["q3"]),
+            ("an answer without groups", {"groups": frame(0x14, {})},
+             ("q", False), ["q3"]),
+            ("groups again", {"groups": frame(0x14, wire(3, "c"))},
+             ("q", False, 3, "c"), ["q3"]),
+            ("it lists the op no more", {"ops": []}, ("q", False), ["q3"]),
+            ("and again", {"ops": ["groups"]}, ("q", False, 3, "c"), ["q3"]),
+            ("it refuses us: listed, no rows, no groups", {"mode": "refuse"},
+             ("q", True), []),
+            ("it lets us in", {"mode": "list"}, ("q", False, 3, "c"),
+             ["q3"])):
+        for k, v in now.items():
+            setattr(q, k, v)
+        o, dt = s.until(has(ent(*want), names=names), 10)
+        # no 0x14: the rows wait a box for it, not a dial's 2 s
+        check("#954: polled: %s (%.2f s)" % (what, dt), o is not None and
+              (SLOW or isinstance(q.groups, bytes) or dt < 2.0),
+              s.lines[-2:])
+    asked = q.seen.count((0x2f, b"{}"))
+    check("#954: polled: one 0x2f a poll", 6 <= asked <= len(q.conns),
+          (asked, len(q.conns)))
+    check("#954: SIGTERM ends it with 0", s.stop() == 0)
+
+    o, _ = sold.until(has(ent("z", True)), 20)
+    first = json.loads(sold.lines[0])["hosts"] if sold.lines else None
+    check("#954: a stale host's groups go two minutes after its answer",
+          o is not None and first == [ent("z", True, 1, "z")], sold.lines)
+    sold.stop()
 
 
 def main():
@@ -705,6 +872,39 @@ def main():
             s.line(0.2)
         f6.set_rows([{"name": "fend"}])
         nf = len(s.lines) - n0
+        # #952: a change of any new key alone is an array; a tick of 60 s, so
+        # it is the push that makes it
+        s2 = follow("--remote", "--follow", "--hosts", fh,
+                    DCH_REMOTE_EVERY_MS="60000")
+        s2.until(lambda x: rem(x, "f") == {"fend": False}, 10)
+        r6, val = {"name": "fend"}, {}
+        for k, v in (("harness", "h"), ("model", "m"), ("effort", "low"),
+                     ("activity", 60), ("agents", 1), ("meta_epoch", 5),
+                     ("questions", 1), ("schedules", 1), ("shells", 1),
+                     ("meta", {"a": 1}), ("meta", {"a": 2}), ("group", None),
+                     ("group", "Ops"), ("group_manual", None),
+                     ("block", None), ("block", {"type": "t", "title": "",
+                                                 "beside": ""})):
+            val[k] = v
+            f6.set_rows([dict(r6, **val)])
+            rows, dt = s2.until(lambda x: any(
+                y.get("host") == "f" and
+                {i: y.get(i, "absent") for i in val} == val for y in x),
+                BUDGET * 2)
+            check("#952: a changed %s alone makes an array" % k,
+                  rows is not None, s2.lines[-1:])
+        s2.stop()
+        # a new follower, the host silent: its cached rows have them too
+        f6.hang = True
+        s2 = follow("--remote", "--follow", "--hosts", fh)
+        rows, dt = s2.until(lambda x: rem(x, "f") == {"fend": True}, 10)
+        check("#952: a follower's stale rows, from the cache, keep the keys",
+              rows is not None and
+              {i: y.get(i, "absent") for y in rows if y.get("host") == "f"
+               for i in val} == val, s2.lines[-1:])
+        s2.stop()
+        f6.hang = False
+        f6.set_rows([r6])
         # 4x limit under DCH_TEST_NO_BUDGET (ASan CI saw 1.06 s)
         rows, dt = s.until(lambda x: rem(x, "f") == {"fend": False},
                            5 if SLOW else 2)
@@ -764,6 +964,8 @@ def main():
                 rc = None
             check("stdout closed at exec (>&-), %s: exit 0 within 2 s "
                   "(%.2f s)" % (args[0], time.time() - t0), rc == 0, rc)
+
+        hosts_checks(check, follow, cenv, fakes, tmp)  # #954
 
         # --- local only: --ls-json --follow --------------------------------
         q0 = len(q.conns)

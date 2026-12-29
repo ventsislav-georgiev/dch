@@ -2120,9 +2120,9 @@ pk_open(struct pk *p, int remote, int vt)
 	{
 		/* nothing here and nothing cached: probe once, in the box */
 		struct dch_rrow *rr;
+		int n = dch_remote_rows(&rr, 1);
 
-		(void)dch_remote_rows(&rr, 1);
-		free(rr);
+		dch_remote_rfree(rr, n);
 		pk_load(p);
 	}
 	p->loaded = now_ms();

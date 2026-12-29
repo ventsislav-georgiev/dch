@@ -18,10 +18,19 @@ struct dch_rrow
 	char agent[8];		/* claude|codex, "" the host did not say (#677) */
 	long at;		/* when the host answered, epoch seconds */
 	int stale;		/* the host did not answer this time */
+	char *more;		/* its other --ls-json keys (#952), checked and
+				** ready to print, ,"key":value...; NULL none.
+				** The row owns it: dch_remote_rfree */
 };
+void dch_remote_rfree(struct dch_rrow *v, int n);
 int dch_remote_set_hosts(const char *list);
 const char *dch_remote_hosts(void);	/* --hosts, or NULL */
 int dch_remote_rows(struct dch_rrow **out, int now);
+/* --with-hosts (#954): dch_remote_rows and dch_remote_follow ask the hosts
+** for their groups too; then dch_remote_hosts_json is the "hosts" array,
+** ready to print, every host's label, stale and groups. */
+void dch_remote_with_hosts(void);
+const char *dch_remote_hosts_json(void);
 /* A remote host's ended session (#115): one record of its `dch --history
 ** --json`, the fields as the peer sent them (print them only through
 ** dch_remote_esc); json is the whole record, a JSON object with every C1,

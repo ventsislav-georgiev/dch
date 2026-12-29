@@ -87,8 +87,9 @@ list(int action)
 			put_json_str(rr[k].alias);
 			fputs(",\"host\":", stdout);
 			put_json_str(rr[k].host);
-			printf(",\"state\":\"%s\",\"stale\":%s,\"cwd\":",
-			       rr[k].state, rr[k].stale ? "true" : "false");
+			printf(",\"state\":\"%s\",\"stale\":%s%s,\"cwd\":",
+			       rr[k].state, rr[k].stale ? "true" : "false",
+			       rr[k].more ? rr[k].more : "");
 			if (rr[k].cwd[0])
 				put_json_str(rr[k].cwd);
 			else
@@ -98,7 +99,7 @@ list(int action)
 	}
 	if (action == A_JSON)
 		puts("]");
-	free(rr);
+	dch_remote_rfree(rr, n);
 	return fflush(stdout) ? 1 : 0;
 }
 
@@ -117,7 +118,7 @@ pk_load(struct pk *p)
 	if ((p->r[0] = calloc((size_t)n + 1, sizeof **p->r)))
 		for (k = 0; k < n; k++)
 			pk_rrow(&p->r[0][p->n[0]++], &rr[k]);
-	free(rr);
+	dch_remote_rfree(rr, n);
 	pk_sort(p, sel);
 }
 

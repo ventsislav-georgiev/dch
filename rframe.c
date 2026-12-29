@@ -332,6 +332,47 @@ jcont(const struct json_parser *jp, int obj, const char *key,
 	return t >= 0 && jp->tok[t].kind == kind ? t : -1;
 }
 
+/* Whether field `key` of `obj` is there and null. */
+int
+jnull(const struct json_parser *jp, int obj, const char *key)
+{
+	int t = dch_json_field(jp, obj, key);
+
+	return t >= 0 && jp->tok[t].kind == JSON_PRIMITIVE &&
+	       jp->text[jp->tok[t].start] == 'n';
+}
+
+/* Row obj's "block" (#927) onto b after key, as --ls-json has it: null, or
+** its type, title and beside, "" for one not given. Nothing when it is absent
+** or of another shape. */
+void
+sb_block(struct sb *b, const char *key, const struct json_parser *jp, int obj)
+{
+	/* struct dch_block's sizes */
+	char type[33], title[4 * 120 + 1] = "", beside[256] = "";
+	int t = jcont(jp, obj, "block", JSON_OBJECT);
+
+	if (jnull(jp, obj, "block"))
+	{
+		sb_s(b, key);
+		sb_s(b, "null");
+		return;
+	}
+	if (t < 0 || jstr(jp, t, "type", type, sizeof type) != 1 || !type[0] ||
+	    type[strspn(type, "abcdefghijklmnopqrstuvwxyz0123456789-")] ||
+	    jstr(jp, t, "title", title, sizeof title) < 0 ||
+	    jstr(jp, t, "beside", beside, sizeof beside) < 0)
+		return;
+	sb_s(b, key);
+	sb_s(b, "{\"type\":");
+	sb_q(b, type);
+	sb_s(b, ",\"title\":");
+	sb_q(b, title);
+	sb_s(b, ",\"beside\":");
+	sb_q(b, beside);
+	sb_s(b, "}");
+}
+
 /* Field `key` of `obj` as a StableNodeID (status Self.ID, whois
 ** Node.StableID) into out[NODE_ID_MAX]: a non-empty string of ASCII
 ** letters, digits, '-', '_' or '.'. 1, 0 when absent ("" in out), -1

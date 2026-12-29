@@ -516,6 +516,25 @@ is exit 0 at once; one on
 keeps it running. A name or another verb with it is exit 2. See
 .BR "REMOTE HOSTS" .
 .TP
+.BR "\-\-ls\-json \-\-remote " [ \-\-follow ] " \-\-with\-hosts"
+Each output line is one object,
+.BR {sessions,hosts} :
+.I sessions
+is the array as without the flag,
+.I hosts
+has each remote host, one with no sessions too, as
+.BR {host,stale,groups,groups_updated} .
+.I stale
+is true when the host did not answer this time.
+.I groups
+is the host's session groups in its order, each
+.BR {id,name,pattern,color} ,
+\fB[]\fP when it has none, absent when it did not say;
+.I color
+and
+.I groups_updated
+are absent when the host sent none. Anywhere else the flag is exit 2.
+.TP
 .B \-\-ls\-json
 List sessions as a JSON array of
 .BR {name,alias,harness,activity_epoch,state,version,agents,meta,meta_epoch,auto_allowed,claude_session_id,transcript_path,claude_foreground,cols,rows,clients,block,program_status,cwd} .
@@ -526,7 +545,17 @@ for an ordinary session and
 .B {type,title,beside}
 for a block (see
 .BR \-\-spawn ),
-with \(dq\(dq for what was not given; only local rows have it.
+with \(dq\(dq for what was not given.
+A
+.B \-\-remote
+row has
+.BR name ", " alias ", " host ", " state ", " stale " and " cwd ,
+and
+.BR agent ", " harness ", " model ", " effort ", " activity ", " meta_epoch ,
+.BR agents ", " questions ", " schedules ", " shells
+(a count),
+.BR meta ", " group ", " group_manual " and " block
+only when its host sends them.
 .I prompt
 is there only while a session is blocked at a startup prompt of Claude Code
 that dch knows:
@@ -643,7 +672,8 @@ remain separate fields.
 With
 .BR \-\-remote ,
 the remote hosts' sessions follow as
-.BR {name,alias,host,state,stale,cwd} :
+.BR {name,alias,host,state,stale,cwd} ,
+and what more the host said of them (above):
 .I name
 and
 .I alias

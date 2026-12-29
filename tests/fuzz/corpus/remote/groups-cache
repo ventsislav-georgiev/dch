@@ -1,0 +1,1 @@
+[{"host": "h", "at": 1700000000, "groups": [{"id": "a", "name": "A", "pattern": "^a", "color": "#ff8800"}, {"id": "b", "name": "B", "pattern": "^b", "color": ""}, {"id": "c"}], "groups_updated": 5}, {"host": "n", "name": "n1", "at": 1700000000}]

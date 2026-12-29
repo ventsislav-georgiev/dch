@@ -116,6 +116,10 @@
 #define RM_TTL_S 120		/* a silent host's cached rows, this long */
 #define RM_TS_MS 1500		/* `tailscale status --json` */
 #define RM_CACHE_MAX (8u << 20)
+#define RM_META_MAX 32768	/* a row's "meta": twice what dch --meta takes, as a
+				** host may write it anew */
+#define RM_GROUPS 16		/* a host's groups, at most (Prosper: 8) */
+#define RM_GPAT_MAX 1024	/* a group's pattern (Prosper: 512) */
 #define RM_HIST_MAX (2u << 20)	/* a host's --history --json, at most */
 #define RM_HRECS 500		/* records kept per host, at most (newest first) */
 #define RM_HIST_EVERY_MS 10000	/* the picker re-fetches history this often */
@@ -482,12 +486,38 @@ rl_new(struct rlist *l)
 	return &l->v[l->n];
 }
 
+void
+dch_remote_rfree(struct dch_rrow *v, int n)
+{
+	int i;
+
+	for (i = 0; v && i < n; i++)
+		free(v[i].more);
+	free(v);
+}
+
+static void
+rl_free(struct rlist *l)
+{
+	dch_remote_rfree(l->v, l->n);
+	memset(l, 0, sizeof *l);
+}
+
+/* A copied row's own more: NULL for none, or when out of memory. */
+static char *
+more_dup(const char *more)
+{
+	return more ? strdup(more) : NULL;
+}
+
+static char *row_more(const struct json_parser *jp, int o);
+
 /* The rows of array token arr: a listResp's (host given, every row
 ** answered at `at`), or the cache's (host NULL: each row names its host, a
 ** plain label, and when it answered, after 0 and at most a minute past
 ** `at`, the time now). A row without a usable name is skipped; the alias
-** kept only when it fits, the state only when it is one of the four. At
-** most RM_ROWS. Pure. */
+** kept only when it fits, the state only when it is one of the four, the
+** other keys as row_more takes them. At most RM_ROWS. Pure. */
 static void
 rows_from(const struct json_parser *jp, int arr, const char *host,
           long long at, struct rlist *l)
@@ -524,6 +554,7 @@ rows_from(const struct json_parser *jp, int arr, const char *host,
 		     strcmp(r->state, "blocked") && strcmp(r->state, "done")))
 			r->state[0] = '\0';
 		r->at = (long)a;
+		r->more = row_more(jp, i);
 		l->n++;
 		took++;
 	}
@@ -770,6 +801,279 @@ hist_dup(const struct json_parser *jp, int o)
 	return dup;
 }
 
+static void
+more_key(struct sb *b, const char *key)
+{
+	sb_s(b, ",\"");
+	sb_s(b, key);
+	sb_s(b, "\":");
+}
+
+/* What else row object o says (#952), ready to print and to cache: each key
+** its host sent, by its name and in this order, so equal rows are equal
+** bytes; a value of another type, too long or out of range left out, null
+** kept for the group keys and block. meta as hist_from takes a record.
+** NULL for none. Pure. */
+static char *
+row_more(const struct json_parser *jp, int o)
+{
+	static const char *const str[] = { "harness", "model", "effort" };
+	static const char *const num[] = { "activity", "agents", "meta_epoch",
+	                                   "questions", "schedules", "shells" };
+	static const char *const grp[] = { "group", "group_manual" };
+	struct sb b = {0};
+	char s[256], *m;
+	long long v;
+	size_t i;
+	int t;
+
+	for (i = 0; i < sizeof str / sizeof *str; i++)
+		if (jstr(jp, o, str[i], s, sizeof s) == 1)
+		{
+			more_key(&b, str[i]);
+			sb_q(&b, s);
+		}
+	for (i = 0; i < sizeof num / sizeof *num; i++)
+		if (jint(jp, o, num[i], &v) == 1 && v >= 0)
+		{
+			more_key(&b, num[i]);
+			sb_ll(&b, v);
+		}
+	if ((t = jcont(jp, o, "meta", JSON_OBJECT)) >= 0 && hist_strict(jp, t) &&
+	    !hist_dup(jp, t) && (m = obj_safe(jp, t)))
+	{
+		if (strlen(m) <= RM_META_MAX)
+		{
+			more_key(&b, "meta");
+			sb_s(&b, m);
+		}
+		free(m);
+	}
+	for (i = 0; i < sizeof grp / sizeof *grp; i++)
+		if (jnull(jp, o, grp[i]))
+		{
+			more_key(&b, grp[i]);
+			sb_s(&b, "null");
+		}
+		else if (jstr(jp, o, grp[i], s, sizeof s) == 1 && s[0])
+		{
+			more_key(&b, grp[i]);
+			sb_q(&b, s);
+		}
+	sb_block(&b, ",\"block\":", jp, o);
+	if (b.bad)
+	{
+		free(b.p);
+		return NULL;
+	}
+	return b.p;
+}
+
+/* ---- --with-hosts: each host with its groups (#954) ------------------- */
+
+static int g_with_hosts;	/* --with-hosts */
+static struct sb g_hosts_js;	/* the "hosts" array, once listed */
+
+struct hinfo
+{
+	char host[DCH_RHOST_MAX];
+	int stale;		/* it did not answer this time */
+	long long at;		/* when it said its groups, epoch seconds */
+	char *groups;		/* groups_text's; NULL: it did not say */
+};
+
+struct ilist
+{
+	struct hinfo v[RM_HOSTS];
+	int n;
+};
+
+void
+dch_remote_with_hosts(void)
+{
+	g_with_hosts = 1;
+}
+
+const char *
+dch_remote_hosts_json(void)
+{
+	return g_hosts_js.p && !g_hosts_js.bad ? g_hosts_js.p : "[]";
+}
+
+/* What object o says of its host's groups, ready to print and to cache, as
+** row_more: ,"groups":[{"id","name","pattern","color"}...] in its order,
+** RM_GROUPS at most, and ,"groups_updated":N, its key up. A group without a
+** usable id or name is skipped; a value of another type, twice there, too
+** long or out of range is left out, and a "" color. NULL for none. Pure. */
+static char *
+groups_text(const struct json_parser *jp, int o, const char *up)
+{
+	static const struct { const char *key; size_t cap; } f[] = {
+		{ "id", 256 }, { "name", 256 }, { "pattern", RM_GPAT_MAX + 1 },
+		{ "color", 256 } };
+	int a = jcont(jp, o, "groups", JSON_ARRAY), g, i, n = 0;
+	char s[RM_GPAT_MAX + 1];
+	struct sb b = {0};
+	long long v;
+
+	if (a >= 0)
+		sb_s(&b, ",\"groups\":[");
+	for (g = a + 1; a >= 0 && g < jp->tok[a].next && n < RM_GROUPS;
+	     g = jp->tok[g].next)
+	{
+		if (jp->tok[g].kind != JSON_OBJECT ||
+		    jstr(jp, g, "id", s, f[0].cap) != 1 || !s[0] ||
+		    jstr(jp, g, "name", s, f[1].cap) != 1 || !s[0])
+			continue;
+		sb_s(&b, n++ ? ",{" : "{");
+		for (i = 0; i < 4; i++)
+			if (jstr(jp, g, f[i].key, s, f[i].cap) == 1 &&
+			    (i < 3 || s[0]))
+			{
+				sb_s(&b, i ? ",\"" : "\"");
+				sb_s(&b, f[i].key);
+				sb_s(&b, "\":");
+				sb_q(&b, s);
+			}
+		sb_s(&b, "}");
+	}
+	if (a >= 0)
+		sb_s(&b, "]");
+	if (jint(jp, o, up, &v) == 1 && v >= 0)
+	{
+		more_key(&b, "groups_updated");
+		sb_ll(&b, v);
+	}
+	if (b.bad)
+	{
+		free(b.p);
+		return NULL;
+	}
+	return b.p;
+}
+
+/* A 0x14's groups: 0x2f's answer (key NULL), or the "groups" object of the
+** 0x2e stream's. 1 when it says them, *out groups_text's (the caller's), else
+** 0. Pure. */
+static int
+groups_in(const struct rf_frame *f, const char *key, char **out)
+{
+	struct json_parser jp;
+	char *t;
+	int o = -1;
+
+	if (memchr(f->data, 0, f->len) || !(t = malloc(f->len + 1)))
+		return 0;
+	memcpy(t, f->data, f->len);
+	t[f->len] = '\0';
+	if (dch_json_parse(&jp, t) == 0 && jp.ntok > 0 &&
+	    jp.tok[0].kind == JSON_OBJECT)
+		o = key ? jcont(&jp, 0, key, JSON_OBJECT) : 0;
+	if (o >= 0)
+		*out = groups_text(&jp, o, "updated");
+	dch_json_free(&jp);
+	free(t);
+	return o >= 0;
+}
+
+/* The hosts' groups in the row cache js: its objects with a host, an at and
+** groups, but no name, so that rows_from (an older dch's too) skips them.
+** One not a plain label, or not said in the last RM_TTL_S, is skipped. Pure. */
+static void
+hosts_doc(const char *js, long long now, struct ilist *l)
+{
+	struct json_parser jp;
+	int i;
+
+	if (dch_json_parse(&jp, js) == 0 && jp.ntok > 0 &&
+	    jp.tok[0].kind == JSON_ARRAY)
+		for (i = 1; i < jp.tok[0].next && l->n < RM_HOSTS;
+		     i = jp.tok[i].next)
+		{
+			struct hinfo *h = &l->v[l->n];
+
+			if (jp.tok[i].kind == JSON_OBJECT &&
+			    dch_json_field(&jp, i, "name") == -1 &&
+			    jstr(&jp, i, "host", h->host, sizeof h->host) == 1 &&
+			    h->host[0] && plain(h->host, strlen(h->host), "-._") &&
+			    jint(&jp, i, "at", &h->at) == 1 &&
+			    h->at >= now - RM_TTL_S && h->at <= now + 60 &&
+			    (h->groups = groups_text(&jp, i, "groups_updated")))
+				l->n++;
+		}
+	dch_json_free(&jp);
+}
+
+/* h into l, groups moved there: a host the user named always; one that
+** discovery found (any device of the user's, a phone too) only when known: it
+** has answered as a dch host. */
+static void
+hosts_add(struct ilist *l, const struct rhost *h, int known, int stale,
+          long long at, char *groups)
+{
+	struct hinfo *i = &l->v[l->n];
+
+	if (h->found && !known)
+		return;	/* never one with groups */
+	copy_str(i->host, sizeof i->host, h->label);
+	i->stale = stale;
+	i->at = at;
+	i->groups = groups;
+	l->n++;
+}
+
+/* label's groups in l, moved out: NULL for none, else *at when it said them. */
+static char *
+hosts_take(struct ilist *l, const char *label, long long *at)
+{
+	char *g = NULL;
+	int i;
+
+	for (i = 0; i < l->n && !g; i++)
+		if (!strcmp(l->v[i].host, label) && (g = l->v[i].groups))
+		{
+			*at = l->v[i].at;
+			l->v[i].groups = NULL;
+		}
+	return g;
+}
+
+static void
+hosts_free(struct ilist *l)
+{
+	while (l->n > 0)
+		free(l->v[--l->n].groups);
+}
+
+static int
+hinfo_cmp(const void *x, const void *y)
+{
+	return strcmp(((const struct hinfo *)x)->host,
+	              ((const struct hinfo *)y)->host);
+}
+
+/* l as the "hosts" array dch_remote_hosts_json gives, by label. */
+static void
+hosts_js(struct ilist *l)
+{
+	struct sb *b = &g_hosts_js;
+	int i;
+
+	qsort(l->v, (size_t)l->n, sizeof *l->v, hinfo_cmp);
+	b->n = 0;
+	sb_s(b, "[");
+	for (i = 0; i < l->n; i++)
+	{
+		sb_s(b, i ? ",{\"host\":" : "{\"host\":");
+		sb_q(b, l->v[i].host);
+		sb_s(b, l->v[i].stale ? ",\"stale\":true" : ",\"stale\":false");
+		if (l->v[i].groups)
+			sb_s(b, l->v[i].groups);
+		sb_s(b, "}");
+	}
+	sb_s(b, "]");
+}
+
 /* The records of array token arr, host's --history --json answered at at:
 ** each an object with a "name", at most RM_HRECS. One without a name, or
 ** with a "host" or "stale" key of its own (dch adds those), or one
@@ -938,14 +1242,17 @@ cache_read(const char *leaf)
 }
 
 /* The cached rows, each its host's and when that host answered (now: the
-** time, against which a row's is checked). */
+** time, against which a row's is checked); with --with-hosts the hosts'
+** groups into il (NULL: not asked). */
 static void
-cache_load(struct rlist *l, long long now)
+cache_load(struct rlist *l, long long now, struct ilist *il)
 {
 	char *text = cache_read(".remote-cache");
 
 	if (text)
 		(void)rows_doc(text, NULL, now, l);
+	if (text && il && g_with_hosts)
+		hosts_doc(text, now, il);
 	free(text);
 }
 
@@ -989,10 +1296,10 @@ dch_remote_known(const char *host)
 		hit = !strcasecmp(v[k].label, host);	/* as host_find */
 	if (!hit)
 	{
-		cache_load(&l, (long long)time(NULL));
+		cache_load(&l, (long long)time(NULL), NULL);
 		for (k = 0; k < l.n && !hit; k++)
 			hit = !strcasecmp(l.v[k].host, host);
-		free(l.v);
+		rl_free(&l);
 	}
 	if (!hit)
 	{
@@ -1042,16 +1349,17 @@ cache_write(const char *leaf, struct sb *b)
 }
 
 /* l as the cache: up to RM_CACHE_MAX less a row's worst case, so the
-** loader never refuses the file (a host past that is left out). */
+** loader never refuses the file (a host past that is left out); then il's
+** groups, as hosts_doc reads them, within the same bound. */
 static void
-cache_save(const struct rlist *l)
+cache_save(const struct rlist *l, const struct ilist *il)
 {
 	struct sb b = {0};
 	int i;
 
 	sb_s(&b, "[");
-	for (i = 0; i < l->n && b.n + 6 * (DCH_RHOST_MAX + 3 * 256 + 512) + 64 <
-	     RM_CACHE_MAX; i++)
+	for (i = 0; i < l->n && b.n + 6 * (DCH_RHOST_MAX + 3 * 256 + 512) + 64 +
+	     (l->v[i].more ? strlen(l->v[i].more) : 0) < RM_CACHE_MAX; i++)
 	{
 		const struct dch_rrow *r = &l->v[i];
 
@@ -1067,6 +1375,22 @@ cache_save(const struct rlist *l)
 		sb_q(&b, r->name);
 		sb_s(&b, ",\"state\":");
 		sb_q(&b, r->state);
+		if (r->more)
+			sb_s(&b, r->more);
+		sb_s(&b, "}");
+	}
+	for (i = 0; i < il->n; i++)
+	{
+		const struct hinfo *h = &il->v[i];
+
+		if (!h->groups || b.n + strlen(h->groups) + 6 * DCH_RHOST_MAX +
+		    64 >= RM_CACHE_MAX)
+			continue;
+		sb_s(&b, b.n > 1 ? ",\n{\"at\":" : "{\"at\":");
+		sb_ll(&b, h->at);
+		sb_s(&b, ",\"host\":");
+		sb_q(&b, h->host);
+		sb_s(&b, h->groups);
 		sb_s(&b, "}");
 	}
 	sb_s(&b, "]\n");
@@ -1115,6 +1439,10 @@ hist_save(const struct hlist *l)
 ** history probe's host has no ctl op (#115). */
 enum { PR_CONN, PR_WAIT, PR_OK, PR_FAIL, PR_NEWER, PR_REFUSED, PR_OLD };
 
+/* A probe's 0x2f (#954): not asked for; wanted; its hello lists "groups";
+** sent; answered. */
+enum { GQ_NO, GQ_WANT, GQ_CAN, GQ_SENT, GQ_SAID };
+
 struct probe
 {
 	struct rhost h;
@@ -1132,6 +1460,9 @@ struct probe
 	** its 0x31 bytes into hout (RM_HIST_MAX at most); PR_OK on exit 0 */
 	int hist;
 	struct sb hout, herr;
+	int ask;		/* GQ_* */
+	int fresh;		/* rows_now: its rows are this answer's */
+	char *groups;		/* GQ_SAID: groups_text's, or NULL */
 };
 
 static int hello_op(const char *js, const char *op);
@@ -1307,6 +1638,11 @@ resolve_all(struct probe *v, int n, long long end)
 static void
 pr_end(struct probe *p, int st, const char *why)
 {
+	if (p->ask == GQ_SENT)
+	{
+		st = PR_OK;	/* its rows are in: only its groups did not come */
+		why = NULL;
+	}
 	if (p->fd >= 0)
 		sock_close(p->fd);
 	p->fd = -1;
@@ -1423,6 +1759,8 @@ hist_in(struct probe *p)
 static void
 pr_frame(struct probe *p, const struct rf_frame *f)
 {
+	/* {}: a read, never a write */
+	static const unsigned char gq[] = { 0x2f, 0, 0, 0, 2, '{', '}' };
 	char *t, proto[32], why[400];
 	int major;
 
@@ -1436,6 +1774,13 @@ pr_frame(struct probe *p, const struct rf_frame *f)
 			memcpy(why, "says: ", 6);
 			pr_end(p, PR_FAIL, why);
 		}
+		return;
+	}
+	if (f->type == 0x14 && p->ask == GQ_SENT)
+	{
+		if (groups_in(f, NULL, &p->groups))
+			p->ask = GQ_SAID;
+		pr_end(p, PR_OK, NULL);
 		return;
 	}
 	if ((f->type != 0x18 || p->hello) && (f->type != 0x11 || p->list))
@@ -1463,6 +1808,10 @@ pr_frame(struct probe *p, const struct rf_frame *f)
 	else
 	{
 		p->hello = 1;
+		/* a follower's watch stream pushes them unasked */
+		if (p->ask && hello_op(t, "groups") &&
+		    !(p->keep && hello_op(t, "watch")))
+			p->ask = GQ_CAN;
 		if (p->hist)
 			hist_ask(p, t);
 		else if (p->hello_only || p->keep)
@@ -1475,7 +1824,11 @@ pr_frame(struct probe *p, const struct rf_frame *f)
 	if (p->st == PR_WAIT && p->hello && !p->hist &&
 	    (p->list || p->hello_only))
 	{
-		if (p->keep)
+		/* sent once the rows are in: whatever comes of it, they stand */
+		if (p->ask == GQ_CAN && send(p->fd, (const void *)gq, sizeof gq,
+		                             MSG_NOSIGNAL) == (ssize_t)sizeof gq)
+			p->ask = GQ_SENT;
+		else if (p->keep)
 			p->st = PR_OK;
 		else
 			pr_end(p, PR_OK, NULL);
@@ -1659,6 +2012,7 @@ probes_free(struct probe *v, int n)
 		free(v[i].in.p);
 		free(v[i].hout.p);
 		free(v[i].herr.p);
+		free(v[i].groups);
 	}
 	free(v);
 }
@@ -1727,6 +2081,32 @@ hist_now(const struct rhost *hv, int n, int ms, struct hlist *l, int loud)
 	hist_save(l);
 }
 
+/* The n hosts rows_now probed, l their rows, into il: one that refused us or
+** speaks a newer protocol without groups, as it has no rows; one that did
+** not answer, or not its 0x2f, with the groups cached in old. */
+static void
+hosts_now(struct ilist *il, struct ilist *old, struct probe *pv, int n,
+          const struct rlist *l, long long now)
+{
+	int i, k;
+
+	for (i = 0; i < n; i++)
+	{
+		struct probe *p = &pv[i];
+		int gone = p->st == PR_NEWER || p->st == PR_REFUSED;
+		int known = p->fresh || gone;
+		long long at = now;
+		char *g = p->groups;
+
+		p->groups = NULL;	/* moved */
+		if (!g && !gone && (!p->fresh || p->ask == GQ_SENT))
+			known |= (g = hosts_take(old, p->h.label, &at)) != NULL;
+		for (k = 0; k < l->n && !known; k++)
+			known = !strcmp(l->v[k].host, p->h.label);
+		hosts_add(il, &p->h, known, !p->fresh, at, g);
+	}
+}
+
 /* Probe every host within ms, the tailscale call and name lookups
 ** included; the rows of those that answered, then the cached rows (stale)
 ** of those that did not, for RM_TTL_S. Saves the cache, and sets the
@@ -1739,6 +2119,7 @@ rows_now(struct rlist *l, int ms, int loud, int lfd, int hist)
 	struct rhost hv[RM_HOSTS];
 	struct probe *pv;
 	struct rlist old = {0};
+	struct ilist il = {0}, iold = {0};
 	long long now = (long long)time(NULL), end = now_ms() + ms, left;
 	int n = candidates(hv, RM_HOSTS, ms < RM_TS_MS ? ms : RM_TS_MS, loud);
 	int i, k;
@@ -1754,15 +2135,21 @@ rows_now(struct rlist *l, int ms, int loud, int lfd, int hist)
 	if (n <= 0 || !(pv = calloc((size_t)n, sizeof *pv)))
 		return;
 	for (i = 0; i < n; i++)
+	{
 		pv[i].h = hv[i];
+		pv[i].ask = g_with_hosts ? GQ_WANT : GQ_NO;
+	}
 	left = end - now_ms();
 	probe_all(pv, n, left > 0 ? (int)left : 0);
-	cache_load(&old, now);
+	cache_load(&old, now, &iold);
 	for (i = 0; i < n; i++)
 	{
 		if (pv[i].st == PR_OK &&
 		    rows_doc(pv[i].list, hv[i].label, now, l) == 0)
+		{
+			pv[i].fresh = 1;
 			continue;
+		}
 		if (pv[i].st == PR_NEWER)
 		{
 			if (loud)
@@ -1787,13 +2174,21 @@ rows_now(struct rlist *l, int ms, int loud, int lfd, int hist)
 			    old.v[k].at < now - RM_TTL_S || !(r = rl_new(l)))
 				continue;
 			*r = old.v[k];
+			old.v[k].more = NULL;	/* moved */
 			r->stale = 1;
 			l->n++;
 		}
 	}
-	free(old.v);
+	rl_free(&old);
+	if (g_with_hosts)
+	{
+		hosts_now(&il, &iold, pv, n, l, now);
+		hosts_js(&il);
+	}
 	probes_free(pv, n);
-	cache_save(l);
+	cache_save(l, &il);
+	hosts_free(&il);
+	hosts_free(&iold);
 	if (hist)
 	{
 		struct hlist hl = {0};
@@ -1834,8 +2229,7 @@ bg_stop(void)
 	CloseHandle(bg_th);
 	bg_th = NULL;
 	g_stop = 0;
-	free(bg_new.v);
-	memset(&bg_new, 0, sizeof bg_new);
+	rl_free(&bg_new);
 }
 
 /* The picker's rows into l: the last probe's (a silent host's stale), re-
@@ -1852,7 +2246,7 @@ bg_rows(struct rlist *l, long long t)
 	{
 		CloseHandle(bg_th);
 		bg_th = NULL;
-		free(bg_last.v);
+		rl_free(&bg_last);
 		bg_last = bg_new;
 		memset(&bg_new, 0, sizeof bg_new);
 		bg_got = 1;
@@ -1868,16 +2262,20 @@ bg_rows(struct rlist *l, long long t)
 		{
 			memcpy(l->v, bg_last.v, (size_t)bg_last.n * sizeof *l->v);
 			l->n = l->cap = bg_last.n;
+			for (i = 0; i < l->n; i++)
+				l->v[i].more = more_dup(l->v[i].more);
 		}
 		return;
 	}
-	cache_load(l, t);
+	cache_load(l, t, NULL);
 	for (i = k = 0; i < l->n; i++)
 		if (l->v[i].at >= t - RM_TTL_S)
 		{
 			l->v[k] = l->v[i];
 			l->v[k++].stale = l->v[i].at < t - RM_FRESH_S;
 		}
+		else
+			free(l->v[i].more);
 	l->n = k;
 }
 #else
@@ -2014,13 +2412,15 @@ dch_remote_rows(struct dch_rrow **out, int now)
 			if (n >= 0)
 				labels_set(hv, n);
 		}
-		cache_load(&l, t);
+		cache_load(&l, t, NULL);
 		for (i = k = 0; i < l.n; i++)
 			if (label_in(l.v[i].host) && l.v[i].at >= t - RM_TTL_S)
 			{
 				l.v[k] = l.v[i];
 				l.v[k++].stale = l.v[i].at < t - RM_FRESH_S;
 			}
+			else
+				free(l.v[i].more);
 		l.n = k;
 	}
 #endif
@@ -2084,8 +2484,7 @@ dch_remote_stop(void)
 {
 #ifdef _WIN32
 	bg_stop();
-	free(bg_last.v);
-	memset(&bg_last, 0, sizeof bg_last);
+	rl_free(&bg_last);
 	bg_got = 0;
 #else
 	if (bg_pid > 0)
@@ -2695,7 +3094,7 @@ open_listed(const struct rhost *h, const char *name, const char *sh,
 		memset(&p->in, 0, sizeof p->in);
 		*rs = p->rs;
 	}
-	free(rows.v);
+	rl_free(&rows);
 	probes_free(p, 1);
 	return fd;
 }
@@ -4531,6 +4930,7 @@ struct fhost
 	int fails;		/* in a row */
 	long long due, end;	/* the next dial; the dial's or stream's limit */
 	struct rlist rows;
+	char *groups;		/* the last it said: groups_text's (#954) */
 	long long at;		/* when it last answered, epoch seconds */
 };
 
@@ -4555,6 +4955,7 @@ fh_close(struct fhost *h)
 	free(h->p.list);
 	free(h->p.hello_js);
 	free(h->p.in.p);
+	free(h->p.groups);
 	memset(&h->p, 0, sizeof h->p);
 	h->p.h = hh;
 	h->p.fd = -1;
@@ -4572,17 +4973,31 @@ rows_same(const struct rlist *a, const struct rlist *b)
 		    strcmp(a->v[i].alias, b->v[i].alias) ||
 		    strcmp(a->v[i].state, b->v[i].state) ||
 		    strcmp(a->v[i].cwd, b->v[i].cwd) ||
-		    strcmp(a->v[i].agent, b->v[i].agent))
+		    strcmp(a->v[i].agent, b->v[i].agent) ||
+		    strcmp(a->v[i].more ? a->v[i].more : "",
+		           b->v[i].more ? b->v[i].more : ""))
 			return 0;
 	return a->n == b->n;
 }
 
+/* h's groups are g now, h's own: 1 when that is a change. */
+static int
+fh_groups(struct fhost *h, char *g)
+{
+	int ch = strcmp(g ? g : "", h->groups ? h->groups : "") != 0;
+
+	free(h->groups);
+	h->groups = g;
+	return ch;
+}
+
 /* The frames of h's 0x2e stream in h->p.in, as far as they have come: a
-** 0x11 is its rows, a 0x14 a beat, a streamed type skipped. A 0x13, a
+** 0x11 is its rows, a 0x14 a beat, with "groups" in it its groups
+** (--with-hosts), a streamed type skipped. A 0x13, a
 ** frame over the limit or a list that is not an array ends the stream
 ** (p.st PR_REFUSED for a coded 0x13, PR_OK for another, so the host is
 ** polled, else PR_FAIL; why said). 1 when its
-** rows changed (the same rows again are a beat) or it ended. */
+** rows or groups changed (the same again are a beat) or it ended. */
 static int
 fh_frames(struct fhost *h, long long now, long long quiet)
 {
@@ -4616,7 +5031,13 @@ fh_frames(struct fhost *h, long long now, long long quiet)
 			h->end = now + quiet;
 			h->at = (long long)time(NULL);
 			if (f.type == 0x14)
+			{
+				char *g = NULL;
+
+				if (g_with_hosts && groups_in(&f, "groups", &g))
+					rc |= fh_groups(h, g);
 				continue;
+			}
 			/* the last list's bytes again: a beat, not parsed
 			** (QA 1.64.0 NIT-R7) */
 			if (h->p.list && strlen(h->p.list) == f.len &&
@@ -4632,13 +5053,13 @@ fh_frames(struct fhost *h, long long now, long long quiet)
 			h->p.list = t;	/* the last list, for the test above */
 			if (bad)
 			{
-				free(l.v);
+				rl_free(&l);
 				pr_end(&h->p, PR_FAIL, "sent an unreadable list");
 			}
 			else
 			{
 				rc |= !rows_same(&l, &h->rows);
-				free(h->rows.v);
+				rl_free(&h->rows);
 				h->rows = l;
 				continue;
 			}
@@ -4690,12 +5111,17 @@ fh_settle(struct fhost *h, long long now, long long every, long long quiet)
 	if (h->p.st == PR_OK && rows_doc(h->p.list, h->p.h.label,
 	                                 (long long)time(NULL), &l) == 0)
 	{
-		free(h->rows.v);
+		rl_free(&h->rows);
 		h->rows = l;
 		h->at = (long long)time(NULL);
 		h->ok = 1;
 		h->gone = h->fails = 0;
 		h->due = now + every;
+		/* unanswered, or the stream's to push: the last known stand */
+		if (h->p.ask == GQ_SAID ||
+		    (h->groups && !hello_op(h->p.hello_js, "groups")))
+			(void)fh_groups(h, h->p.groups);
+		h->p.groups = NULL;
 		if (!hello_op(h->p.hello_js, "watch") || h->p.fd < 0)
 		{
 			pr_end(&h->p, PR_OK, NULL);
@@ -4719,7 +5145,7 @@ fh_settle(struct fhost *h, long long now, long long every, long long quiet)
 		free(b.p);
 		return 1;
 	}
-	free(l.v);
+	rl_free(&l);
 	if (h->p.st == PR_OK)
 		pr_end(&h->p, PR_FAIL, "sent an unreadable list");
 	if ((h->p.st == PR_NEWER || h->p.st == PR_REFUSED) && !h->gone)
@@ -4728,7 +5154,8 @@ fh_settle(struct fhost *h, long long now, long long every, long long quiet)
 	if (h->p.st == PR_NEWER || h->p.st == PR_REFUSED)
 	{
 		h->gone = 1;	/* as --ls-json --remote: none of its rows */
-		h->rows.n = 0;
+		rl_free(&h->rows);
+		(void)fh_groups(h, NULL);
 	}
 	h->ok = 0;
 	h->due = now + (every << (h->fails < 4 ? h->fails : 4));
@@ -4746,6 +5173,7 @@ fh_dial(struct fhost *h, int box)
 {
 	fh_close(h);
 	h->p.keep = 1;
+	h->p.ask = g_with_hosts ? GQ_WANT : GQ_NO;
 	pr_start(&h->p, 1, now_ms() + box);
 	h->idle = 0;
 	h->end = now_ms() + FL_ANS_MS(box);
@@ -4760,7 +5188,8 @@ fl_hosts(struct fhost *v, int *n, long long now, int ms, int loud)
 {
 	struct rhost hv[RM_HOSTS];
 	struct rlist old = {0};
-	long long t = (long long)time(NULL);
+	struct ilist iold = {0};
+	long long t = (long long)time(NULL), at = 0;
 	int k = candidates(hv, RM_HOSTS, ms < RM_TS_MS ? ms : RM_TS_MS, loud);
 	int i, j, ch = 0, got = 0;
 
@@ -4776,7 +5205,8 @@ fl_hosts(struct fhost *v, int *n, long long now, int ms, int loud)
 			continue;
 		}
 		fh_close(&v[i]);
-		free(v[i].rows.v);
+		rl_free(&v[i].rows);
+		free(v[i].groups);
 		v[i] = v[--*n];
 		ch = 1;
 	}
@@ -4789,7 +5219,7 @@ fl_hosts(struct fhost *v, int *n, long long now, int ms, int loud)
 		if (i < *n)
 			continue;
 		if (!got++)
-			cache_load(&old, t);
+			cache_load(&old, t, &iold);
 		memset(h, 0, sizeof *h);
 		h->p.h = hv[j];
 		h->p.fd = -1;
@@ -4804,15 +5234,20 @@ fl_hosts(struct fhost *v, int *n, long long now, int ms, int loud)
 			    old.v[i].at < t - RM_TTL_S || !(r = rl_new(&h->rows)))
 				continue;
 			*r = old.v[i];
+			old.v[i].more = NULL;	/* moved */
 			h->rows.n++;
 			if (r->at > h->at)
 				h->at = r->at;
 		}
+		if ((h->groups = hosts_take(&iold, hv[j].label, &at)) &&
+		    at > h->at)
+			h->at = at;	/* a host with no sessions */
 		(*n)++;
 		ch = 1;
 	}
 #undef FH_SAME
-	free(old.v);
+	rl_free(&old);
+	hosts_free(&iold);
 	return ch;
 }
 
@@ -4830,11 +5265,26 @@ fl_rows(const struct fhost *v, int n, struct rlist *l)
 		     k < v[i].rows.n && (r = rl_new(l)); k++)
 		{
 			*r = v[i].rows.v[k];
+			r->more = more_dup(r->more);
 			r->stale = !v[i].ok;
 			l->n++;
 		}
 	if (l->n > 1)
 		qsort(l->v, (size_t)l->n, sizeof *l->v, row_cmp);
+}
+
+/* Every host now, its groups for as long as its rows; they stay v's (never
+** hosts_free l). */
+static void
+fl_infos(const struct fhost *v, int n, struct ilist *l)
+{
+	long long t = (long long)time(NULL);
+	int i;
+
+	for (i = 0; i < n; i++)
+		hosts_add(l, &v[i].p.h, v[i].ok || v[i].gone || v[i].at,
+		          !v[i].ok, v[i].at, v[i].ok || v[i].at >= t - RM_TTL_S
+		          ? v[i].groups : NULL);
 }
 
 static void
@@ -4845,7 +5295,8 @@ fl_free(struct fhost *v, int n)
 	for (i = 0; i < n; i++)
 	{
 		fh_close(&v[i]);
-		free(v[i].rows.v);
+		rl_free(&v[i].rows);
+		free(v[i].groups);
 	}
 	free(v);
 }
@@ -4860,18 +5311,21 @@ fl_look(const struct fhost *v, int n, struct sb *last, int save,
         struct dch_rrow **out, int *nout)
 {
 	struct rlist l = {0};
+	struct ilist il = {0};
 	struct sb b = {0};
 	long long end = now_ms() + RM_ATTACH_MS;
 	int p[2], st = 1, rc = 0;
 	pid_t pid;
 
 	fl_rows(v, n, &l);
+	if (g_with_hosts)
+		fl_infos(v, n, &il);
 	if (save)
-		cache_save(&l);
+		cache_save(&l, &il);
 	fflush(stdout);
 	if (pipe_ce(p) < 0)
 	{
-		free(l.v);
+		rl_free(&l);
 		return 0;
 	}
 	if ((pid = fork()) == 0)
@@ -4880,12 +5334,14 @@ fl_look(const struct fhost *v, int n, struct sb *last, int save,
 		dup2(p[1], 1);
 		close(p[0]);
 		close(p[1]);
+		if (g_with_hosts)
+			hosts_js(&il);
 		*out = l.v;
 		*nout = l.n;
 		return 1;
 	}
 	close(p[1]);
-	free(l.v);
+	rl_free(&l);
 	while (pid > 0)
 	{
 		unsigned char buf[RM_READ];
@@ -4911,7 +5367,8 @@ fl_look(const struct fhost *v, int n, struct sb *last, int save,
 	while (pid > 0 && waitpid(pid, &st, 0) < 0 && errno == EINTR)
 		;
 	if (pid > 0 && !b.bad && WIFEXITED(st) && !WEXITSTATUS(st) &&
-	    b.n > 2 && b.p[0] == '[' && b.p[b.n - 1] == '\n' &&
+	    b.n > 2 && b.p[0] == (g_with_hosts ? '{' : '[') &&
+	    b.p[b.n - 1] == '\n' &&
 	    (b.n != last->n || memcmp(b.p, last->p, b.n)))
 	{
 		size_t off = 0;
@@ -5074,7 +5531,14 @@ dch_remote_follow(int remote, struct dch_rrow **out)
 					dirty = save = 1;
 			}
 			else if (pf[i].revents)
-				pr_io(&v[map[i]].p);
+			{
+				struct fhost *h = &v[map[i]];
+
+				pr_io(&h->p);
+				/* its rows wait for its groups: a box, no more */
+				if (h->p.ask == GQ_SENT && h->end > now_ms() + box)
+					h->end = now_ms() + box;
+			}
 	}
 	fl_free(v, n);
 	free(last.p);
