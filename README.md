@@ -4966,8 +4966,9 @@ with no sessions too:
   each poll instead; while it lists but leaves that unanswered, a running
   `--follow` keeps its last groups with no two-minute limit. dch never changes
   a host's groups.
-- Any run without `--with-hosts` (the picker too) rewrites the cache without
-  groups, so a host that is down then has no `groups` in a new process.
+- Any run that lists remote hosts without `--with-hosts` (the picker too)
+  rewrites the cache without groups, so a host that is down then has no
+  `groups` in a new process.
 
 #### Following the list
 

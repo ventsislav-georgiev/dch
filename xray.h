@@ -49,7 +49,7 @@ struct xr_limits
 	uint64_t cwd;			/* XR_CWD_BACK */
 };
 extern struct xr_limits xr_lim;
-extern int xr_noclock;	/* tests only: DCH_XRAY_NOCLOCK, light --ref past its budget, held to --full's XR_WALL_MS */
+extern int xr_noclock;	/* tests only: DCH_XRAY_NOCLOCK, light --ref past its budget, held to --full's XR_WALL_MS, its git and gh to XR_GIT_MS (#953) */
 extern int xr_noskip;	/* tests only: light --ref decodes every window (#293) */
 extern unsigned long xr_skipped;	/* light --ref windows not decoded (a test seam) */
 
