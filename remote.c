@@ -3989,6 +3989,19 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 		        "serve 1.202.0+)\n", sh);
 		rc = DCH_EXIT_UNSUPPORTED;
 	}
+	else if (fl & CTL_MANAGE && !hello_op(p->hello_js, "ctl-manage"))
+	{
+		fprintf(stderr, "dch: %s: does not support %s (needs dch serve "
+		        "1.307.0+)\n", sh, argv[0]);
+		rc = DCH_EXIT_UNSUPPORTED;
+	}
+	else if (fl & CTL_MANAGE && fl & CTL_CREATE &&
+	         !hello_op(p->hello_js, "create"))
+	{
+		fprintf(stderr, "dch: %s: %s is off there (needs dch serve "
+		        "--allow-create)\n", sh, argv[0]);
+		rc = DCH_EXIT_UNSUPPORTED;
+	}
 	else if (!hello_op(p->hello_js, "ctl") ||
 	         (fl & CTL_CREATE && !hello_op(p->hello_js, "create")) ||
 	         (xray && !hello_op(p->hello_js, "xray")))

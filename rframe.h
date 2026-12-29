@@ -114,6 +114,10 @@ int rf_run(char *const argv[], char **out, size_t *outn, size_t cap,
 #define CTL_FOREVER 4		/* no timeout (--follow) */
 #define CTL_NOCAP 32		/* no output cap (--xray --follow, 4.4) */
 #define CTL_GROUP 64		/* --spawn --group: needs "create_group" (#723) */
+#define CTL_MANAGE 128		/* needs "ctl-manage" in ops (#960) */
+#define CTL_FINISH 256		/* cut, it still ends at its own safe point: no
+				** SIGKILL 2 s after a timeout, none when serve
+				** stops (#960) */
 #define CTL_ARGV_MAX 1024
 enum { CK_VERB = 1, CK_FLAG, CK_VALUE, CK_NAME, CK_TEXT };
 int ctl_check(int argc, char *const argv[], unsigned char *kind, char *why,

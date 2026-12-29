@@ -276,6 +276,78 @@ def setup():
     return locals()
 
 
+# #960: every refused form of the four "ctl-manage" verbs, "@" the session
+MANAGE_BAD = [
+    ["--restart", "@"], ["--restart", "@", "--json"],
+    ["--restart", "@", "--include-agents"],
+    ["--restart", "--all", "--include-agents", "--json"],
+    ["--restart", "@", "@2", "--include-agents", "--json"],
+    ["--restart", "-f", "@", "--include-agents", "--json"]] + [
+    ["--restart", "@", "--include-agents", "--json"] + x for x in (
+        ["-f"], ["--all"], ["--model", "opus"], ["--effort", "high"],
+        ["--codex-config", "a=b"], ["--codex-drop-provider"],
+        ["--no-message"], ["--env", "K=V"], ["--auto"], ["--", "x"])] + [
+    ["--group-set", "@", "ops"], ["--group-set", "@", "--auto"],
+    ["--group-set", "@", "--json"],
+    ["--group-set", "@", "ops", "ops2", "--json"],
+    ["--group-set", "@", "ops", "--auto", "--json"],
+    ["--group-set", "@", "-ops", "--json"],
+    ["--group-set", "@", "--", "-ops", "--json"],
+    ["--group-set", "@", "", "--json"],
+    ["--group-set", "@", "o\tps", "--json"],
+    ["--group-set", "@", "ops", "-f", "--json"],
+    ["--group-set", "@", "--all", "--json"],
+    ["--group-set", "--all", "ops", "--json"]] + [
+    [v] + x for v in ("--stop-shell", "--view-agent") for x in (
+        ["@", "a1"], ["@", "--json"], ["@", "a1", "a2", "--json"],
+        ["@", "-a1", "--json"], ["@", "a/1", "--json"],
+        ["@", "a 1", "--json"], ["@", "a:1", "--json"],
+        ["@", "", "--json"], ["@", "x" * 64, "--json"],
+        ["@", "a1", "-f", "--json"], ["@", "a1", "--all", "--json"],
+        ["--all", "a1", "--json"])]
+
+
+def manage_claude(run, home, fc, bindir):
+    """#960: tests/fake_claude.py as `claude` in bindir, its knobs in fc. run:
+    dch's args to a CompletedProcess, in the sessions' environment. Returns
+    (start, events, typed, wait, version)."""
+    for d in (fc, bindir, os.path.join(home, ".claude", "sessions")):
+        os.makedirs(d, exist_ok=True)
+    p = os.path.join(bindir, "claude")
+    shutil.copy(os.path.join(HERE, "fake_claude.py"), p)
+    os.chmod(p, 0o755)
+
+    def version(v):
+        with open(os.path.join(fc, "version"), "w") as f:
+            f.write(v)
+
+    def wait(fn, secs=20):
+        end = time.time() + secs
+        while time.time() < end and not fn():
+            time.sleep(0.05)
+        return fn()
+
+    def events(n, ev=None):
+        try:
+            with open(os.path.join(fc, n + ".log")) as f:
+                got = [json.loads(x) for x in f if x.endswith("\n")]
+        except OSError:
+            return []
+        return [e for e in got if ev in (None, e["ev"])]
+
+    def typed(n):
+        return [e["text"] for e in events(n, "line")]
+
+    def start(n, **ctl):
+        with open(os.path.join(fc, n + ".ctl"), "w") as f:
+            json.dump(ctl, f)
+        run("--spawn", n, "--size", "100x30", "claude")
+        return wait(lambda: "auto mode on" in run("--read", n).stdout)
+
+    version("1.0.0")
+    return start, events, typed, wait, version
+
+
 def cleanup(L):
     procs, env, tmp, sessions = (
         L[k] for k in ("procs", "env", "tmp", "sessions"))

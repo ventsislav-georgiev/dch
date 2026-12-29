@@ -17454,11 +17454,14 @@ ss_alive(long pid, time_t t)
 #endif
 }
 
+static int name_routes_remote(const char *n);
+
 /* `--stop-shell <session> <id> [--json]` (#711): SIGTERM the tree of the
 ** shell or monitor (#725) --ls-json lists as <id> (the shell and every descendant, taken
 ** before any signal), then SIGKILL what of it is left after 2 s. Each pid
 ** is signalled only while its start time is the one first read (pid
-** reuse); the Claude and the session's program never. Local only. */
+** reuse); the Claude and the session's program never. host:name goes over
+** ctl (#960). */
 static int
 stop_shell_main(int argc, char **argv)
 {
@@ -17485,6 +17488,8 @@ stop_shell_main(int argc, char **argv)
 		        "[--json]\n");
 		return 2;
 	}
+	if (name_routes_remote(a[0]))	/* #960: argv[-1] is --stop-shell */
+		return dch_remote_ctl(NULL, argc + 1, argv - 1, NULL);
 	if (name_is_remote(a[0]))
 	{
 		fprintf(stderr, "dch: --stop-shell is local only\n");
@@ -18451,7 +18456,6 @@ pk_do(struct pk *p, int fd, int c, char *out, size_t outsz)
 /* ---- the X-ray view's host (#175; xview.c) ------------------------- */
 
 static int xray_main(const char *host, int argc, char **argv);
-static int name_routes_remote(const char *n);
 /* An X-ray view of a picker row or an attach: 1 remote, -1 local, as the
 ** row is, not as its name routes (a local name may be host:name; QA 1.57.0
 ** LOW-R2). The view's children inherit it. 0: by the name. */
@@ -31059,7 +31063,7 @@ main_run(int argc, char **argv)
 	       A_RENAME, A_LISTJSON, A_LISTJSON2, A_SETALIAS,
 	       A_SPAWN, A_SEND, A_RUN, A_KEYS, A_READ, A_WAIT, A_STATUS,
 	       A_REPORT, A_META, A_RESTART, A_AGENT_LIST, A_AGENT_SEND,
-	       A_RESPAWN, A_CMD, A_HISTORY, A_REVIVE, A_SAY, A_VIEW, A_STOP,
+	       A_RESPAWN, A_CMD, A_HISTORY, A_REVIVE, A_SAY, A_VIEW, A_STOPSHELL, A_STOP,
 	       A_PIN, A_UNPIN, A_FORGET, A_FOLLOW, A_PASSIVE, A_GROUPSET, A_GROUPRENAME,
 	       A_PERFLOG, A_PUTIMAGE }
 	    action = argc == 1 ? A_LIST : A_ATTACH;	/* bare dch is dch -l (#590) */
@@ -31704,6 +31708,12 @@ main_run(int argc, char **argv)
 			i++;
 			break;
 		}
+		/* the local one is argv[1]'s (stop_shell_main) */
+		else if (strcmp(a, "--stop-shell") == 0 && remote_host)
+		{
+			action = A_STOPSHELL;
+			break;
+		}
 		else if (strcmp(a, "--view-agent") == 0)
 		{
 			/* <name> <id|main> [--json]: the rest of the line */
@@ -32109,13 +32119,15 @@ main_run(int argc, char **argv)
 	     action == A_KILL || action == A_SETALIAS || action == A_DETACH ||
 	     action == A_SPAWN || action == A_HISTORY || action == A_REVIVE ||
 	     action == A_PIN || action == A_UNPIN || action == A_FORGET ||
-	     action == A_STOP || action == A_SAY))
+	     action == A_STOP || action == A_SAY || action == A_RESTART ||
+	     action == A_GROUPSET || action == A_VIEW || action == A_STOPSHELL))
 	{
 		int remote = remote_host != NULL, k, cn = 0;
 
 		if (!remote && session_name[0])
 			remote = name_routes_remote(session_name);
-		for (k = 0; !remote && k < say_n; k++)
+		/* --view-agent's second word is an id */
+		for (k = 0; !remote && k < (action == A_VIEW ? 1 : say_n); k++)
 			remote = name_routes_remote(argv[say_at + k]);
 		/* --revive's --env/--unset never leave this host (#466) */
 		if (remote && action == A_REVIVE && (spawn_env_n || spawn_unset_n))
@@ -32125,7 +32137,8 @@ main_run(int argc, char **argv)
 			return 2;
 		}
 		/* --spawn's goes over ctl: remote.c checks create_group (#723) */
-		if (remote && opt_group && action != A_SPAWN)
+		if (remote && opt_group && action != A_SPAWN &&
+		    action != A_GROUPSET)
 		{
 			fprintf(stderr, "dch: --group is local only\n");
 			return 2;
@@ -32858,6 +32871,7 @@ main_run(int argc, char **argv)
 	case A_HISTORY:
 		return do_history_verb(opt_hist_json, opt_remote);
 	case A_PUTIMAGE:
+	case A_STOPSHELL:
 		return 1;	/* ran above */
 	case A_PERFLOG:
 		return perf_log_verb(opt_json);

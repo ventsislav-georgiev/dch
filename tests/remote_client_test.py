@@ -2909,6 +2909,147 @@ def row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
                                           "beside": "rk-ops"}}, out)
 
 
+def manage_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
+    """#960: --restart --include-agents, --group-set, --stop-shell and
+    --view-agent on a host, by --host and by host:name: end to end on a dch
+    serve with a fake Claude; the refused forms, with nothing sent; a host
+    without "ctl-manage", and one without "create"."""
+    ops = ["create", "create_group", "ctl", "ctl-cancel", "ctl-manage",
+           "watch", "xray"]
+    good = [["--restart", "@", "--include-agents", "--json"],
+            ["--group-set", "@", "Ops", "--json"],
+            ["--group-set", "@", "--auto", "--json"],
+            ["--stop-shell", "@", "bsh1", "--json"],
+            ["--view-agent", "@", "a1", "--json"],
+            ["--view-agent", "@", "main", "--json"]]
+
+    def both(port, a):
+        """a run as `--host q` and as q:<name>: [(how, result)]"""
+        H = ["--hosts", "q=127.0.0.1:%d" % port]
+        return [("--host", dch(cenv, *H, "--host", "q", *[
+            x.replace("@", "x") if x in ("@", "@2") else x for x in a])),
+            ("host:name", dch(cenv, *H, *[
+                x.replace("@", "q:x") if x in ("@", "@2") else x
+                for x in a]))]
+
+    def fake(o):
+        f = Fake("ctllist", ops=o)
+        fakes.append(f)
+        return f
+
+    f = fake(ops)
+    for a in good:
+        for how, r in both(f.port, a):
+            sent = [json.loads(b).get("argv") for b in f.bodies]
+            f.bodies.clear()
+            check("#960: %s by %s: sent as typed, the host off"
+                  % (" ".join(a), how), r.returncode == 3 and
+                  sent == [[x.replace("@", "x") for x in a]], (r, sent))
+    for a in MANAGE_BAD:
+        # a word -f or --all in a name's place names no host to go to
+        for how, r in both(f.port, a):
+            check("#960: %s by %s: refused here, nothing sent"
+                  % (" ".join(map(repr, a)), how),
+                  r.returncode in (1, 2) and r.stderr and not f.bodies,
+                  (r, f.bodies))
+            f.bodies.clear()
+    old = fake([o for o in ops if o != "ctl-manage"])
+    shut = fake([o for o in ops if not o.startswith("create")])
+    for a in good:
+        for how, r in both(old.port, a):
+            check("#960: %s by %s, a host without ctl-manage: exit 6"
+                  % (" ".join(a), how), r.returncode == UNSUPPORTED_EXIT and
+                  r.stderr == "dch: q: does not support %s (needs dch serve "
+                  "1.307.0+)\n" % a[0] and not old.bodies, r)
+        for how, r in both(shut.port, a):
+            check("#960: %s by %s, a host without --allow-create: %s"
+                  % (" ".join(a), how, "exit 6" if a[0] == "--restart"
+                     else "sent"),
+                  r.returncode == UNSUPPORTED_EXIT and not shut.bodies and
+                  r.stderr == "dch: q: --restart is off there (needs dch "
+                  "serve --allow-create)\n" if a[0] == "--restart"
+                  else r.returncode == 3 and len(shut.bodies) == 1, r)
+            shut.bodies.clear()
+
+    # end to end
+    fb, fc = os.path.join(tmp, "mbin"), os.path.join(tmp, "mfc")
+    menv = dict(senv, FAKE_CLAUDE_DIR=fc, DCH_AGENT_SETTLE_MS="300",
+                PATH="%s:%s" % (fb, senv["PATH"]))
+
+    def run(*a):
+        return dch(menv, *a)
+
+    start, events, typed, wait, version = manage_claude(
+        run, senv["HOME"], fc, fb)
+    with open(senv["DCH_CONFIG"], "a") as cf:
+        cf.write("\ngroup = Ops = ^mg-nomatch$\n")
+    port = serve_at(os.path.join(tmp, "serve-manage.log"), "--allow-create",
+                    **{k: v for k, v in menv.items() if senv.get(k) != v})
+    V = "2.1.332"
+    version(V)
+    agents = [{"id": i, "type": "general-purpose", "desc": d,
+               "state": "running", "bg": True, "shells": 1}
+              for i, d in (("a1", "Explore the parser"),
+                           ("a2", "Write the tests"))]
+    up = start("x", tasks={"version": V, "agents": agents, "rows": [
+        {"label": a["desc"], "id": a["id"], "kind": "agent"}
+        for a in agents]})
+    lite = run("--read", "x").returncode == 3
+
+    def row():
+        return ([r for r in json.loads(run("--ls-json").stdout or "[]")
+                 if r["name"] == "x"] or [{}])[0]
+
+    def jl(r):
+        try:
+            return json.loads(r.stdout.splitlines()[-1])
+        except (ValueError, IndexError):
+            return {}
+
+    got = [(jl(r), row().get("group_manual"))
+           for _, r in both(port, ["--group-set", "@", "ops", "--json"])]
+    check("#960: --group-set on a host, both ways: Ops",
+          all(j.get("result") == "ok" and j.get("group") == "Ops" and
+              g == "Ops" for j, g in got), got)
+    got = [(jl(r), row().get("group_manual"))
+           for _, r in both(port, ["--group-set", "@", "--auto", "--json"])]
+    check("#960: --group-set --auto on a host, both ways: no group",
+          all(j.get("result") == "ok" and g is None for j, g in got), got)
+    if not lite:
+        wait(lambda: len(row().get("shells") or []) == 2)
+        ids = sorted(s["id"] for s in row().get("shells") or [])
+        H = ["--hosts", "q=127.0.0.1:%d" % port]
+        got = [dch(cenv, *H, *a) for a in (
+            ["--host", "q", "--stop-shell", "x", "bsha1", "--json"],
+            ["--stop-shell", "q:x", "bsha2", "--json"])]
+        check("#960: --stop-shell on a host, both ways: ok, the shells gone",
+              up and ids == ["bsha1", "bsha2"] and
+              all(r.returncode == 0 and jl(r).get("result") == "ok"
+                  for r in got) and not row().get("shells"), (ids, got))
+        got = [dch(cenv, *H, *a) for a in (
+            ["--host", "q", "--view-agent", "x", "a1", "--json"],
+            ["--view-agent", "q:x", "main", "--json"])]
+        check("#960: --view-agent on a host, both ways: switched",
+              all(r.returncode == 0 and jl(r).get("result") == "switched"
+                  for r in got), got)
+    run("-k", "x")
+    for k, (how, a) in enumerate(() if lite else (
+            ("--host", ["--host", "q", "--restart", "mg-r0"]),
+            ("host:name", ["--restart", "q:mg-r1"]))):
+        n = "mg-r%d" % k
+        version("1.0.0")
+        up = start(n)
+        version("2.0.0")
+        r = dch(cenv, "--hosts", "q=127.0.0.1:%d" % port, *a,
+                "--include-agents", "--json", timeout=90)
+        st = events(n, "start")
+        check("#960: --restart --include-agents on a host by %s: Claude back "
+              "on its id" % how, up and r.returncode == 0 and
+              jl(r).get("result") == "ok" and len(st) == 2 and
+              st[0]["sid"] == st[1]["sid"], (r, st, typed(n)))
+        run("-k", n)
+
+
 def hosts_checks(dch, check, cenv, fakes):
     """#954: --ls-json --remote --with-hosts: {"sessions", "hosts"}, each host
     with the groups its answer to one 0x2f says. Each value is bounded and of
@@ -3358,6 +3499,7 @@ def main(part="a"):
             put_image_checks(check, cenv, fakes, tmp)
             row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp)
             hosts_checks(dch, check, cenv, fakes)
+            manage_checks(dch, check, senv, cenv, serve_at, fakes, tmp)
         else:
             # the server and its session
             log = os.path.join(tmp, "serve.log")

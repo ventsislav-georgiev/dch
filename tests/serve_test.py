@@ -43,6 +43,134 @@ from serve_lib import *
 TS_KNOB = "1500"	# DCH_TS_MS for the whois-stall rows: a stall still runs past it
 
 
+def manage_checks(L, mirror):
+    """#960: the four "ctl-manage" verbs as raw 0x30s: the refused forms,
+    the create gate on --restart alone, and a --restart --include-agents cut
+    while its Claude is busy or exits: by a 0x34, the close, serve's timeout
+    and serve's own end. The agent goes on each time."""
+    tmp, env, benv, check, serve, stop, text, conn, send, frame, ctl1 = (
+        L[k] for k in ("tmp", "env", "benv", "check", "serve", "stop", "text",
+                       "conn", "send", "frame", "ctl1"))
+    fb, fc = os.path.join(tmp, "mbin"), os.path.join(tmp, "mfc")
+    cenv = dict(env, FAKE_CLAUDE_DIR=fc, DCH_AGENT_SETTLE_MS="300",
+                PATH="%s:%s" % (fb, env["PATH"]))
+    mine = {k: v for k, v in cenv.items() if env.get(k) != v}
+
+    def run(*a):
+        return subprocess.run([DCH] + list(a), env=cenv, text=True,
+                              capture_output=True, timeout=30)
+
+    start, events, typed, wait, version = lib.manage_claude(
+        run, env["HOME"], fc, fb)
+    p, port, log = serve("--allow-create", e=dict(benv, **mine))
+    run("--spawn", "mg-sh", "--size", "20x2", "--", "sleep", "600")
+    for a in lib.MANAGE_BAD:
+        a = [{"@": "mg-sh", "@2": "mg-sh2"}.get(x, x) for x in a]
+        got = ctl1(port, a)
+        check("#960: serve refuses %s" % " ".join(map(repr, a)),
+              got[0] == "refused" and got[1] != a[0] + " is not allowed", got)
+    check("#960: ...and none of them ran", not re.search(
+        r" ctl --(restart|group-set|stop-shell|view-agent) \S* \(pid",
+        text(log)), text(log)[-600:])
+    stop(p)
+
+    # without --allow-create: --restart is off, in words of its own, and the
+    # other three run
+    p, port, log = serve(e=dict(benv, **mine))
+    got = ctl1(port, ["--restart", "mg-sh", "--include-agents", "--json"])
+    check("#960: --restart without --allow-create: refused, says so",
+          got == ("refused", "--restart is off on this host (needs dch serve "
+                  "--allow-create)"), got)
+    for a, why in ((["--group-set", "mg-sh", "--auto"], ""),
+                   (["--stop-shell", "mg-sh", "b1"], "not_claude"),
+                   (["--view-agent", "mg-sh", "main"], "not_claude")):
+        got = ctl1(port, a + ["--json"])
+        check("#960: %s runs without --allow-create" % a[0],
+              got[0] == "ran" and got[2] is None and
+              got[1] == (1 if why else 0) and
+              json.loads(got[3] or b"{}").get("reason") == why, got)
+    stop(p)
+    run("-k", "mg-sh")
+    if not mirror:
+        return
+
+    # 0x34 and the close while the Claude is still busy: it hears the resume
+    # message and never an /exit
+    p, port, log = serve("--allow-create", e=dict(benv, **mine))
+    ask = ["--include-agents", "--json"]
+    for how in ("cancel", "closed"):
+        n = "mg-w" + how
+        version("1.0.0")
+        up = start(n, busy=True)
+        version("2.0.0")
+        s = conn(port)
+        send(s, 0x30, {"argv": ["--restart", n] + ask})
+        paused = wait(lambda: "pause all work" in run("--read", n).stdout)
+        if how == "cancel":
+            send(s, 0x34)
+        else:
+            s.close()
+        cut = wait(lambda: "ctl cut short: " + how in text(log))
+        with open(os.path.join(fc, n + ".ctl"), "w") as f:
+            f.write("{}")
+        back = wait(lambda: any(x.startswith("resume all work")
+                                for x in typed(n)), 40)
+        check("#960: --restart cut by %s while its Claude is busy: the resume "
+              "message, no /exit, not restarted" % how,
+              up and paused and cut and back and "/exit" not in typed(n) and
+              len(events(n, "start")) == 1, (up, paused, cut, typed(n)))
+        s.close()
+        run("-k", n)
+    stop(p)
+
+    # each cut between the /exit and the relaunch
+    for how in ("cancel", "closed", "timeout", "stop"):
+        n = "mg-x" + how
+        e = dict(benv, **mine)
+        if how == "timeout":
+            e["DCH_CTL_TIMEOUT_MS"] = "10000"
+        p, port, log = serve("--allow-create", e=e)
+        version("1.0.0")
+        up = start(n, exit_ms=14000 if how == "timeout" else 5000)
+        version("2.0.0")
+        s = conn(port)
+        s.settimeout(60)
+        send(s, 0x30, {"argv": ["--restart", n] + ask})
+        quits = wait(lambda: "/exit" in typed(n), 30)
+        first = len(events(n, "start"))
+        if how == "cancel":
+            send(s, 0x34)
+        elif how == "closed":
+            s.close()
+        elif how == "stop":
+            t0 = time.time()
+            rc = stop(p)
+            check("#960: serve stops at once with a --restart running",
+                  rc == 0 and time.time() - t0 < 3 and
+                  "left to finish" in text(log), (rc, text(log)[-400:]))
+        if how in ("cancel", "timeout"):
+            try:
+                t = frame(s)
+                while t[0] in (0x31, 0x32):
+                    t = frame(s)
+            except (EOFError, OSError) as x:
+                t = (None, str(x))
+            check("#960: --restart cut by %s: its 0x33 says so" % how,
+                  t[0] == 0x33 and json.loads(t[1]) == {
+                      "exit": 2, "why": how}, t)
+        again = wait(lambda: len(events(n, "start")) > 1, 40)
+        sid = [x.get("sid") for x in events(n, "start")]
+        told = wait(lambda: any(x.startswith("resume all work")
+                                for x in typed(n)), 40)
+        check("#960: --restart cut by %s in mid-/exit: Claude is back on its "
+              "id and told to resume" % how, up and quits and first == 1 and
+              again and len(sid) == 2 and sid[0] == sid[1] and told,
+              (up, quits, first, sid, typed(n), text(log)[-600:]))
+        s.close()
+        stop(p)
+        run("-k", n)
+
+
 def main():
     L = lib.setup()
     (tmp, fake, home, env, benv, procs, fails, whois_fail_ok, slow_whois,
@@ -809,8 +937,8 @@ def main():
               and re.fullmatch(r"[0-9a-f]{64}", info.get("device_id", "")))
         check("ops lists create, create_group (and ctl, ctl-cancel, xray) "
               "with --allow-create", info.get("ops")
-              == ["create", "create_group", "ctl", "ctl-cancel", "watch",
-                  "xray"])
+              == ["create", "create_group", "ctl", "ctl-cancel",
+                  "ctl-manage", "watch", "xray"])
         send(s, 0x08, {"proto": "2.0"})
         t, pl = frame(s)
         check("a newer proto major gets 0x13",
@@ -977,6 +1105,8 @@ def main():
                 subprocess.run([DCH, "-k", n], env=cenv, capture_output=True,
                                timeout=15)
             stop(p)
+
+        manage_checks(L, mirror)
 
         # --- #118: a warm ctl connection takes no attach, watch or kill --
         for t0, body in ((0x01, {"name": "svc-x", "cols": 20, "rows": 2}),
@@ -1609,7 +1739,8 @@ def main():
         info = json.loads(frame(s)[1])
         check("no create, create_group in ops without --allow-create "
               "(ctl, xray are)",
-              info.get("ops") == ["ctl", "ctl-cancel", "watch", "xray"])
+              info.get("ops") == ["ctl", "ctl-cancel", "ctl-manage", "watch",
+                                  "xray"])
         check("device_id is stable across runs", info["device_id"] == dev1)
         send(s, 0x02, {"name": "svc-nope"})
         t, pl = frame(s)
