@@ -14572,9 +14572,10 @@ xr_tail_file(FILE *f, const char *path, const struct stat *id)
 		return !strcmp(code, "not_found") ? xr_tail_none(f)
 		       : xr_read_no(f, code, msg);
 	}
-	/* another file under that name, or a folder of it that is a link */
+	/* another file under that name, or a folder of it that is a link, or
+	** made by another user, who can own /tmp/claude-<uid> on a shared host */
 	if (id ? st.st_dev != id->st_dev || st.st_ino != id->st_ino
-	       : strcmp(op, path) != 0)
+	       : strcmp(op, path) != 0 || st.st_uid != getuid())
 	{
 		close(fd);
 		return xr_read_no(f, "not_regular", rf_notreg);
