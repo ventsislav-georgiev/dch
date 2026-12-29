@@ -209,6 +209,12 @@ def main():
             no("%s as given" % x, x, "secret_name")
             os.symlink(P(x), P("plain%d" % k))
             no("%s behind a plain link" % x, "plain%d" % k, "secret_name")
+        # the name says no before the open would say anything else
+        put(P(".ssh", "shut"))
+        os.chmod(P(".ssh", "shut"), 0)
+        os.symlink(P(".ssh", "shut"), P("plainshut"))
+        no("a plain link to a denied file one may not read", "plainshut",
+           "secret_name")
         no("a rule of two parts around //", ".config//gh/none", "secret_name")
         no("...and around /./", ".config/./gh/none", "secret_name")
         os.symlink(P(".ssh"), P("keys"))
