@@ -23,7 +23,7 @@ BAD = [["@"], ["@", "a.txt"], ["@", "--json"], ["@", "", "--json"],
        ["@", "a.txt", "-f", "--json"], ["@", "a.txt", "--all", "--json"],
        ["@", "--", "a.txt", "--json"], ["@", "a\tb", "--json"],
        ["@", "a\u0085b", "--json"], ["@", "a\u202eb", "--json"],
-       ["@", "x" * 4097, "--json"], ["--json", "@", "a.txt"]]
+       ["@", "x" * 4097, "--json"], ["@", "\u20ac" * 1366, "--json"], ["--json", "@", "a.txt"]]
 
 
 def main():
@@ -123,7 +123,7 @@ def main():
         no("a file as a folder", "a.txt/x", "not_found")
         os.symlink("loop", P("loop"))
         no("a symlink loop", "loop", "not_found")
-        no("a path over PATH_MAX", "x/" * 2040 + "x", "not_found")
+        no("a path over PATH_MAX", "x/" * 2048, "not_found")
         no("a name over NAME_MAX", "x" * 300, "not_found")
         no("no such session", "a.txt", "no_session", "gone")
         no("no such session, a secret name", ".env", "no_session", "gone")
@@ -143,6 +143,14 @@ def main():
         t = time.time()
         no("a fifo", "fifo", "not_regular")
         check("...without a wait", time.time() - t < 10)
+        w = subprocess.Popen([sys.executable, "-c", "import sys; "
+                              "open(sys.argv[1], \"wb\")", P("fifo")])
+        time.sleep(1)
+        no("a fifo with a writer", "fifo", "not_regular")
+        time.sleep(0.5)
+        check("...which does not notice", w.poll() is None)
+        w.kill()
+        w.wait()
         no("a folder", ".", "not_regular")
         no("/", "/", "not_regular")
         no("a device", "/dev/null", "not_regular")
@@ -216,7 +224,9 @@ def main():
         no("a plain link to a denied file one may not read", "plainshut",
            "secret_name")
         no("a rule of two parts around //", ".config//gh/none", "secret_name")
-        no("...and around /./", ".config/./gh/none", "secret_name")
+        os.makedirs(P("q", ".config"))
+        no("...and with no such folder", "q/.config//gh/x", "secret_name")
+        no("...and around /./", "q/.config/./gh/x", "secret_name")
         os.symlink(P(".ssh"), P("keys"))
         no("a folder link into .ssh", "keys/config", "secret_name")
         no("...and what is not there says the same", "keys/none",
