@@ -4632,7 +4632,6 @@ not know the type ignores it too, so it needed no new protocol version.
 
 #### Control verbs (ctl)
 
-
 Remote frames 1.1 adds one op, `ctl`: a client runs one of dch's own verbs
 on the host and gets its output and exit status, exactly as if it had run
 there. `0x18` says `"proto":"1.1"` and always lists `ctl`, `ctl-cancel`,

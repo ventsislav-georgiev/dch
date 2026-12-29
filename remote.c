@@ -3761,7 +3761,7 @@ ctl_run(int fd, const char *sh, const char *verb, struct sb *rq,
 		else
 			(void)poll(&pf, 1, (int)left);
 	}
-	heard = now_ms();
+	heard = sent = now_ms();
 	while (!r)
 	{
 		struct pollfd pf;
@@ -3821,8 +3821,6 @@ ctl_run(int fd, const char *sh, const char *verb, struct sb *rq,
 		}
 		if (cend && now_ms() >= cend)
 			break;
-		if (!boff)
-			sent = now_ms();
 		while (boff < body->n)
 		{
 			k = send(fd, (const void *)(body->p + boff), body->n - boff,

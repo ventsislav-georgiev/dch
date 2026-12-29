@@ -92,7 +92,7 @@ def main():
                 ("-1", argv(n), -1), ("-2", argv(n), -2),
                 ("over the most", argv(n), MAX + 1),
                 ("a string", argv(n), "5"), ("a fraction", argv(n), 1.5),
-                ("null", argv(n), None if 0 else [5]),
+                ("a list", argv(n), [5]),
                 ("--status with N", ["--status", n], 5),
                 ("--status with 0", ["--status", n], 0),
                 ("--spawn without --say-stdin",
@@ -223,27 +223,25 @@ def main():
         r = end(s)
         check("a verb that ends before it took them: its own exit and stderr",
               r[0] == {"exit": 3} and r[2] == b"dch: its own no\n", r)
-        again_ok = True
         ask(s, "whole2", size=1)
         tx(s, b"z")
         r = end(s)
         check("...and the next request gets only its own bytes",
-              again_ok and r[0] == {"exit": 0} and r[1] == b"len=1\n" and
+              r[0] == {"exit": 0} and r[1] == b"len=1\n" and
               text(os.path.join(sb, "whole2.bytes")) == "z", r)
         ask(s, "part", size=MAX)
         tx(s, big)
         r = end(s)
         check("a verb that says 0 without having taken them: input",
               r[0] == {"exit": 2, "why": "input"}, r)
-        for what, a, size, data in (
-                ("reads nothing, a cancel", None, MAX, big),):
-            ask(s, "idle", size=size, a=a)
-            tx(s, data)
-            t = time.time()
-            send(s, 0x34)
-            r = end(s)
-            check("a verb that %s: ended at once" % what, r[0] == {
-                "exit": 2, "why": "cancel"} and time.time() - t < 10, r)
+        ask(s, "idle", size=MAX)
+        tx(s, big)
+        t = time.time()
+        send(s, 0x34)
+        r = end(s)
+        check("a verb that reads nothing, a cancel: ended at once",
+              r[0] == {"exit": 2, "why": "cancel"} and
+              time.time() - t < 10, r)
         ask(s, None, a=["--follow", "idle"])
         send(s, 0x38, b"x")
         r = end(s)
