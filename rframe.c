@@ -342,6 +342,33 @@ jnull(const struct json_parser *jp, int obj, const char *key)
 	       jp->text[jp->tok[t].start] == 'n';
 }
 
+/* Field `key` of `obj` as a JSON boolean: 1, 0, or -1 when it is absent, of
+** another type or duplicated. */
+int
+jbool(const struct json_parser *jp, int obj, const char *key)
+{
+	int t = dch_json_field(jp, obj, key);
+
+	if (t < 0 || jp->tok[t].kind != JSON_PRIMITIVE)
+		return -1;
+	return jp->text[jp->tok[t].start] == 't' ? 1 :
+	       jp->text[jp->tok[t].start] == 'f' ? 0 : -1;
+}
+
+/* s cut to its first `max` code points. */
+void
+cut_scalars(char *s, size_t max)
+{
+	size_t k = 0;
+
+	for (; *s; s++)
+		if (((unsigned char)*s & 0xc0) != 0x80 && k++ == max)
+		{
+			*s = '\0';
+			return;
+		}
+}
+
 /* Row obj's "block" (#927) onto b after key, as --ls-json has it: null, or
 ** its type, title and beside, "" for one not given. Nothing when it is absent
 ** or of another shape. */
@@ -371,6 +398,29 @@ sb_block(struct sb *b, const char *key, const struct json_parser *jp, int obj)
 	sb_s(b, ",\"beside\":");
 	sb_q(b, beside);
 	sb_s(b, "}");
+}
+
+/* Row obj's "state_reason" (#961) onto b after key, cut to its first 200
+** code points. Nothing when it is absent, null, "" or of another type. */
+void
+sb_reason(struct sb *b, const char *key, const struct json_parser *jp, int obj)
+{
+	int t = dch_json_field(jp, obj, "state_reason");
+	size_t cap;
+	char *s;
+
+	if (t < 0 || jp->tok[t].kind != JSON_STRING)
+		return;
+	/* decoded it is no longer than as written: jstr would refuse a text
+	** past a fixed buffer, not cut it */
+	cap = (size_t)(jp->tok[t].end - jp->tok[t].start) + 1;
+	if ((s = malloc(cap)) && dch_json_decode(jp, t, s, cap) == 0 && *s)
+	{
+		cut_scalars(s, 200);
+		sb_s(b, key);
+		sb_q(b, s);
+	}
+	free(s);
 }
 
 /* Field `key` of `obj` as a StableNodeID (status Self.ID, whois

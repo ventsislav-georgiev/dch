@@ -812,7 +812,8 @@ more_key(struct sb *b, const char *key)
 /* What else row object o says (#952), ready to print and to cache: each key
 ** its host sent, by its name and in this order, so equal rows are equal
 ** bytes; a value of another type, too long or out of range left out, null
-** kept for the group keys and block. meta as hist_from takes a record.
+** kept for the group keys and block; state_reason cut, not left out, when
+** too long (#961). meta as hist_from takes a record.
 ** NULL for none. Pure. */
 static char *
 row_more(const struct json_parser *jp, int o)
@@ -861,6 +862,12 @@ row_more(const struct json_parser *jp, int o)
 			sb_q(&b, s);
 		}
 	sb_block(&b, ",\"block\":", jp, o);
+	if ((t = jbool(jp, o, "claude_foreground")) >= 0)
+	{
+		more_key(&b, "claude_foreground");
+		sb_s(&b, t ? "true" : "false");
+	}
+	sb_reason(&b, ",\"state_reason\":", jp, o);
 	if (b.bad)
 	{
 		free(b.p);

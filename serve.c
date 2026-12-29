@@ -241,20 +241,6 @@ gh_pull(const char *url, char *repo, size_t rcap, long long *num)
 	return 0;
 }
 
-/* s cut to its first `max` code points. */
-static void
-cut_scalars(char *s, size_t max)
-{
-	size_t k = 0;
-
-	for (; *s; s++)
-		if (((unsigned char)*s & 0xc0) != 0x80 && k++ == max)
-		{
-			*s = '\0';
-			return;
-		}
-}
-
 /* `"key":` into an object being written from b->p[base] on, after a comma
 ** when a key is already there. */
 static void
@@ -269,11 +255,7 @@ sb_key(struct sb *b, size_t base, const char *key)
 static int
 jtrue(const struct json_parser *jp, int obj, const char *key)
 {
-	int t = dch_json_field(jp, obj, key);
-
-	return t >= 0 && jp->tok[t].kind == JSON_PRIMITIVE &&
-	       jp->tok[t].end - jp->tok[t].start == 4 &&
-	       !strncmp(jp->text + jp->tok[t].start, "true", 4);
+	return jbool(jp, obj, key) == 1;
 }
 
 /* A GitHub login as the kit's statusOf takes it: ^[A-Za-z0-9-]{1,39}$. */
@@ -444,7 +426,9 @@ meta_wire(struct sb *b, size_t base, const struct json_parser *jp, int meta,
 ** background shells' count) when > 0 (#722); agent
 ** when claude or codex (#677); meta; group and group_manual, each a
 ** string or null (#714); block, as --ls-json has it (#952); questions and
-** schedules when present (#755, #766); cwd
+** schedules when present (#755, #766); claude_foreground when it is a
+** boolean, state_reason when it is a non-empty string, its first 200 code
+** points (#961); cwd
 ** when known (#115, a dch client's --ls-json --remote shows it). Keys
 ** sorted, so equal rows are equal bytes (the watch stream compares). Rows
 ** that would take the payload past the send limit are left out. 0, or -1
@@ -468,7 +452,7 @@ rows_wire(const char *ls, struct sb *b)
 		static const char *const gk[2] = { "group", "group_manual" };
 		int g;
 		long long agents = 0, ep = 0, qn = -1, sn = -1;
-		int sh, shells = 0;
+		int sh, shells = 0, fg;
 		struct sb r = {0};
 		size_t base;
 
@@ -522,6 +506,11 @@ rows_wire(const char *ls, struct sb *b)
 			sb_q(&r, alias);
 		}
 		sb_block(&r, r.n > base ? ",\"block\":" : "\"block\":", &jp, i);
+		if ((fg = jbool(&jp, i, "claude_foreground")) >= 0)
+		{
+			sb_key(&r, base, "claude_foreground");
+			sb_s(&r, fg ? "true" : "false");
+		}
 		if (cwd[0])
 		{
 			sb_key(&r, base, "cwd");
@@ -558,6 +547,7 @@ rows_wire(const char *ls, struct sb *b)
 			sb_key(&r, base, "state");
 			sb_q(&r, state);
 		}
+		sb_reason(&r, ",\"state_reason\":", &jp, i);
 		sb_s(&r, "}");
 		if (!r.bad && b->n + r.n + 1 <= RF_SEND_MAX)
 			sb_add(b, r.p, r.n);
