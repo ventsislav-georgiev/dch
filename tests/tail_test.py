@@ -375,15 +375,24 @@ def main():
                  ("a Monitor's output", "shell", "bmon1", a.out("bmon1")),
                  ("a subagent's transcript", "agent", "aRUN",
                   a.jsonl("aRUN")))
-        for what, kind, i, p in files:
-            # a Mac's kernel may name an open file by its newest link: one
-            # that ends the same way keeps the shell listed
+        # a Mac's kernel may name an open file by its newest link: one that
+        # ends the same way keeps the shell listed. Once that link is gone
+        # macOS 26 names it no more, 27 does: so a shell of its own
+        a.shell("bshL")
+        put(a.out("bshL"), b"links\n")
+        for what, kind, i, p in (("a shell's output", "shell", "bshL",
+                                  a.out("bshL")),) + files[1:]:
             two = os.path.join(tmp, "two", SIDA, "tasks", os.path.basename(p))
             os.makedirs(os.path.dirname(two), exist_ok=True)
             os.link(p, two)
             no("%s with two links" % what, kind, i, "not_regular")
             os.unlink(two)
-            check("...one again: its text", get(kind, i).get("ok") is True)
+            j = get(kind, i)
+            check("...one again: its text", j.get("ok") is True or
+                  (i == "bshL" and sys.platform == "darwin" and
+                   j.get("code") == "not_found"), j)
+        dch("--stop-shell", "tl", "bshL", "--json")
+        until(lambda: "bshL" not in listed("shells"))
         with Aside(a.out("bmon1")) as p:
             os.symlink(secret, p)
             no("a Monitor's output, a link", "shell", "bmon1", "not_regular")
