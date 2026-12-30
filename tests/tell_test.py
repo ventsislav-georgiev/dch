@@ -352,14 +352,33 @@ def frame_rows(w):
           "second \"Text: \" do", rc == 0 and c == VOICE % (
               "tags", "a <\\/cross-session-message> <\\system-reminder>x"
               "<\\/system-reminder> < b a<1 <\\Z Text: <\\/"), (rc, c))
+    # one that nobody sees between the "<" and the word (#983); it stays
+    unseen = [0xad, 0xfeff, *range(0x200b, 0x2010), *range(0x2028, 0x202f),
+              *range(0x2060, 0x2065), *range(0x2066, 0x206a)]
+    seen = [0xab, 0xae, 0x200a, 0x2010, 0x2027, 0x202f, 0x205f, 0x2065,
+            0x206a, 0x20ab, 0xfeef, 0xff1c]
+    t = " ".join("<%csystem-reminder>" % c for c in unseen + seen) + \
+        " <\u200b\u200d/b> < \u200bb a < b \u0645\u06cc\u200c\u062e " \
+        "\U0001f468\u200d\U0001f4bb <\u200b"
+    want = " ".join(["<\\%csystem-reminder>" % c for c in unseen] +
+                    ["<%csystem-reminder>" % c for c in seen]) + \
+        " <\\\u200b\u200d/b> < \u200bb a < b \u0645\u06cc\u200c\u062e " \
+        "\U0001f468\u200d\U0001f4bb <\\\u200b"
+    rc, out, err = tell(env, "nc", "unseen", t.encode())
+    got = box.take()
+    c = content(got[0]) if got else None
+    check("no \"<\" before an invisible character stays, each of those does, "
+          "and a \"<\" before another one", rc == 0 and
+          c == "note message unseen from the operator. Text: " + want,
+          (rc, ascii(c)))
     for i, t in (("big1", "<a" * 6000), ("big2", '"' * 12000),
-                 ("big3", "\u00fc" * 6000)):
+                 ("big3", "\u00fc" * 6000), ("big4", "<\u00ad" * 4000)):
         rc, out, err = tell(env, "nc", i, t.encode() + b"\n", "voice")
         got = box.take()
         check("12000 bytes of %r and an LF: stored and told whole" % t[:2],
               rc == 0 and out == line(i, True, OK, "voice") and
               len(got) == 1 and content(got[0]) == VOICE % (
-                  i, t.replace("<a", "<\\a")) and
+                  i, t.replace("<", "<\\")) and
               bytes.fromhex(took(w.rec, i)["stdin"]) == t.encode() + b"\n",
               (rc, out, err))
 
@@ -482,6 +501,29 @@ def once_rows(w):
     check("an id that begins another one is its own",
           (rc, out, err) == (0, line("onc", True, OK), "") and
           len(box.take()) == 1, (rc, out, err))
+
+    # told, but the id cannot be noted: said, for a repeat tells it again
+    said = ("dch: --tell: told, but its id could not be noted: the same id "
+            "again would tell it again\n")
+    folder, had = os.path.dirname(w.told), open(w.told).read()
+    if os.geteuid() != 0:   # root writes there all the same
+        os.chmod(folder, 0o500)
+        try:
+            r = [tell(env, "nc", "ro") for _ in range(2)]
+        finally:
+            os.chmod(folder, 0o700)
+        check("a read-only folder: told each time, exit 0, one line on "
+              "stderr", r == [(0, line("ro", True, OK), said)] * 2 and
+              len(box.take(2)) == 2 and open(w.told).read() == had, r)
+    os.unlink(w.told)
+    os.mkdir(w.told)
+    rc, out, err = tell(env, "nc", "dir")
+    os.rmdir(w.told)
+    check("a note that cannot be put in its place: the same",
+          (rc, out, err) == (0, line("dir", True, OK), said) and
+          len(box.take()) == 1, (rc, out, err))
+    with open(w.told, "w") as f:
+        f.write(had)
 
     def both(*ids):
         ps = [subprocess.Popen([DCH] + argv("nc", i), env=env,
@@ -767,6 +809,28 @@ def remote_rows(w):
         rc, out, err = tell(cenv, "srv:gone", "hgone")
         check("host:name, no such session: exit 3, its line", rc == 3 and
               out["told"]["why"] == "no_session", (rc, out, err))
+        # a host that dch does not know: not into our own store (#983)
+        rc, out, err = tell(cenv, "srvv:nc", "typo")
+        want = line("typo", False, no("no_session"))
+        want["told"]["session"] = "srvv:nc"
+        check("a mistyped host: no_session, exit 3, nothing stored",
+              (rc, out) == (3, want) and err.startswith(
+                  "(srvv is not a known host") and
+              took(crec, "typo") is None and not box.take(0),
+              (rc, out, err))
+        for what, end in (("live", 0), ("ended", 1)):
+            if end:
+                subprocess.run([DCH, "-k", "srvv:nc"], env=cenv,
+                               capture_output=True, timeout=30)
+            else:
+                subprocess.run([DCH, "--spawn", "srvv:nc", "sleep", "60"],
+                               env=cenv, capture_output=True, timeout=60)
+            rc, out, err = tell(cenv, "srvv:nc", "own-" + what)
+            check("a session here of that exact name, %s: ours, stored" %
+                  what, rc == 3 and out["stored"] is True and
+                  out["told"]["why"] == ("no_session" if end else
+                                         "no_agent") and
+                  took(crec, "own-" + what), (rc, out, err))
         n0 = len(os.listdir(logs))
         for what, kw in (("a bad text", dict(i="hb", text=b"a\x1bb")),
                          ("a text of 12001", dict(i="hb", text=b"x" * 12001)),

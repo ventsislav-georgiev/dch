@@ -23700,8 +23700,8 @@ static int xr_us_codex;
 static int xr_sc_fresh(const struct stat *st, const char *cwd, int live,
                        char *k, size_t cap);
 static void xr_sc_store(size_t n, const char *k, long long until);
-static void xr_side_put(const char *sock, const char *suf, const char *b,
-                        int len);
+static int xr_side_put(const char *sock, const char *suf, const char *b,
+                       int len);
 
 /* #850: a live Claude session's socket: its schedules decode is saved in
 ** <sock>.schedules.state and the next read resumes it; NULL none */
@@ -24210,8 +24210,8 @@ static const char *xr_qs_name;
 ** --questions it reads --schedules quietly, its pending count to
 ** <sock>.schedules */
 
-/* b, len bytes, as <sock><suf>, replaced whole */
-static void
+/* b, len bytes, as <sock><suf>, replaced whole; -1 when it was not */
+static int
 xr_side_put(const char *sock, const char *suf, const char *b, int len)
 {
 	char p[1100], tmp[1200];
@@ -24222,15 +24222,19 @@ xr_side_put(const char *sock, const char *suf, const char *b, int len)
 	    snprintf(p, sizeof p, "%s%s", sock, suf) >= (int)sizeof p ||
 	    snprintf(tmp, sizeof tmp, "%s.%ld", p, (long)getpid()) >=
 	    (int)sizeof tmp)
-		return;
+		return -1;
 	unlink(tmp);
 	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) < 0)
-		return;
+		return -1;
 	if (write(fd, b, (size_t)len) != len || close(fd) != 0 ||
 	    /* gone meanwhile: no sidecar outlives its session */
 	    stat(sock, &st) != 0 || !S_ISSOCK(st.st_mode) ||
 	    rename(tmp, p) != 0)
+	{
 		unlink(tmp);
+		return -1;
+	}
+	return 0;
 }
 
 static void
@@ -28586,6 +28590,22 @@ name_routes_remote(const char *n)
 	return hit && known;
 }
 
+/* After name_routes_remote said no: n is host:name all the same, no local
+** session's or History record's, so its host is none dch knows. */
+static int
+name_host_unknown(const char *n)
+{
+	struct hrec *r;
+	int nr, hit;
+
+	if (!name_is_remote(n))
+		return 0;
+	nr = history_load(&r);
+	hit = !xr_local(n, r, nr);
+	hrec_free(r, nr);
+	return hit;
+}
+
 /* The folder X-ray resolves a relative path of the live session name
 ** against: its Claude's or Codex's, else its program's; "" when not known.
 ** -1 when no such session is up. */
@@ -29015,10 +29035,34 @@ struct tell
 {
 	const char *name, *id, *kind, *text;
 	int done, again;	/* tell_it ran; told before */
+	int unnoted;		/* told, its id not written */
 	const char *why;	/* not told */
 };
 
-/* What Claude reads: the text last, all on one line. malloc'd, or NULL. */
+/* s begins with a character nobody sees: U+00AD, U+200B-200F, U+2028-202E,
+** U+2060-2064, U+2066-2069 or U+FEFF. s ends in a NUL. */
+static int
+tell_unseen(const char *s)
+{
+	const unsigned char *u = (const unsigned char *)s;
+
+	if (u[0] == 0xc2)
+		return u[1] == 0xad;
+	if (u[0] == 0xef)
+		return u[1] == 0xbb && u[2] == 0xbf;
+	if (u[0] != 0xe2)
+		return 0;
+	if (u[1] == 0x80)
+		return (u[2] >= 0x8b && u[2] <= 0x8f) ||
+		       (u[2] >= 0xa8 && u[2] <= 0xae);
+	return u[1] == 0x81 && u[2] >= 0xa0 && u[2] <= 0xa9 && u[2] != 0xa5;
+}
+
+/* What Claude reads: the text last, all on one line. A "<" before an unseen
+** character gets a backslash, as dch_bridge_notify gives one before a letter
+** or "/": a model may read past the character and see a tag (#983). The
+** character stays: Persian, Indic text and emoji need it. malloc'd, or
+** NULL. */
 static char *
 tell_notice(const struct tell *t)
 {
@@ -29030,13 +29074,23 @@ tell_notice(const struct tell *t)
 		"message reached you. If you then work on, make the first "
 		"paragraph of your last answer a short spoken summary too";
 	size_t n = sizeof voice + strlen(t->text) + 120;
-	char *s = malloc(n);
+	/* one backslash per 3 bytes at most: "<" and U+00AD */
+	size_t room = strlen(t->text) / 3;
+	char *s = malloc(room + n), *p, *o = s;
 
 	if (!s)
 		return NULL;
-	snprintf(s, n, "%s message %s from the operator%s. Text: %s", t->kind,
+	p = s + room;
+	snprintf(p, n, "%s message %s from the operator%s. Text: %s", t->kind,
 	         t->id, strcmp(t->kind, "voice") ? "" : voice, t->text);
-	xr_one_line(s);
+	xr_one_line(p);
+	for (; *p; p++)
+	{
+		*o++ = *p;
+		if (*p == '<' && tell_unseen(p + 1))
+			*o++ = '\\';
+	}
+	*o = '\0';
 	return s;
 }
 
@@ -29084,7 +29138,8 @@ tell_once(struct tell *t, const char *sock, const struct crec *r)
 		if (n)
 			memcpy(b, old + at, n);
 		memcpy(b + n, line, strlen(line));
-		xr_side_put(sock, ".told", b, (int)(n + strlen(line)));
+		t->unnoted = xr_side_put(sock, ".told", b,
+		                         (int)(n + strlen(line))) < 0;
 	}
 	free(old);
 }
@@ -29242,7 +29297,14 @@ tell_main(const char *host, int argc, char **argv)
 	}
 	unsetenv("DCH_STDIN_LEN");	/* not tell_command's */
 	unsetenv("DCH_XRAY_STDIN_MS");
-	stored = tell_store(&t, &res, &why);
+	if (name_host_unknown(t.name))
+	{
+		/* a mistyped host: its text is not for our own store */
+		stored = 0, why = NULL;
+		t.done = 1, t.why = "no_session";
+	}
+	else
+		stored = tell_store(&t, &res, &why);
 	if (!t.done && why && !strcmp(why, "id_taken"))
 		t.why = why;
 	else if (!t.done)
@@ -29265,6 +29327,9 @@ tell_main(const char *host, int argc, char **argv)
 	puts(t.again ? ",\"again\":true}}" : "}}");
 	if (fflush(stdout) != 0 || ferror(stdout))
 		fputs("dch: --tell: the answer could not be written\n", stderr);
+	if (t.unnoted)
+		fputs("dch: --tell: told, but its id could not be noted: the "
+		      "same id again would tell it again\n", stderr);
 	return t.why ? 3 : 0;
 }
 

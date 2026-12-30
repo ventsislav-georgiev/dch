@@ -3259,27 +3259,32 @@ printf 'Ship it after lunch.' | dch --tell api --id m1 --kind voice - --json
   `<kind> message <id> from the operator. Text: <text>`, on one line (each LF
   and tab a space, runs of spaces one). The kind `voice` adds that the text is
   transcribed speech, and asks for a first answer of one or two sentences to be
-  read aloud. A `<` before a letter or a `/` gets a backslash after it, so
-  the text cannot end the message or look like one of Claude Code's own
-  tags. Claude queues the message into a running turn.
+  read aloud. A `<` before a letter, a `/` or an invisible character (a zero
+  width space, a direction mark) gets a backslash after it, so the text cannot
+  end the message or look like one of Claude Code's own tags. Claude queues the message into a running turn.
 - **Once per id.** dch keeps the last 64 ids it told a session, each with a
   hash of its text, in a file next to the session's socket that goes with the
   session. The same id and text again sends nothing: `"ok":true,"again":true`.
   The same id with another text: `"ok":false,"why":"id_taken"`. An id whose
-  telling failed can be sent again.
+  telling failed can be sent again. When dch cannot write that file (a full
+  disk, a read-only folder), the session is told all the same and one line on
+  stderr says that the same id again would tell it again.
 - **The result** is one line, `told` as in the example above, or with
   `"ok":false` and a `why`: `not_claude` (a Codex), `no_agent` (a shell),
   `no_session`, `no_inbox` (that Claude publishes no peer record), `failed`
   (the message was not written) or `id_taken`. The text is stored in all of
-  these but the last. Claude sends no receipt, so `ok` means the message was
-  written. Exit 0 told, 3 not told, 2 usage.
+  these but the last, and but for a host dch does not know (below). Claude
+  sends no receipt, so `ok` means the message was written. Exit 0 told, 3 not
+  told, 2 usage.
 - **The operator's only.** From inside a session (`DCH_SESSION` set) it is
   refused, exit 2, as `--answer` is. Another user you let in with
   `dch serve --allow-user` can use it too, and is `operator (dch tell)` to
   Claude as well.
 - **Another host.** On `host:name` (or with `--host`) that host's `dch serve`
   checks all of it again, runs its own `tell_command` and tells its own
-  session (no opt-in). A host whose dch does not know it: exit 6.
+  session (no opt-in). A host whose dch does not know it: exit 6. A
+  `host:name` whose host your dch does not know is `no_session`, and its text
+  is not stored, unless a session here has that exact name.
 
 ##### Stopping a working Claude (`--interrupt`)
 

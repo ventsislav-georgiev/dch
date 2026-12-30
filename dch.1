@@ -3703,11 +3703,17 @@ The same id and text again sends nothing and is
 .B ok
 with
 .BR again .
+When the id cannot be noted (a full disk, a read\-only folder), the session is
+told all the same and one line on stderr says that the same id again would
+tell it again.
 Refused from inside a session. Exits 0 when told, now or before, 3 when not,
 2 on a usage error.
 .IR host : name
 goes over ctl (dch serve 1.315.0+), with that host's
-.BR tell_command .
+.BR tell_command ;
+one whose host dch does not know is
+.BR no_session ,
+and its text is not stored, unless a session here has that exact name.
 .TP
 .BI \-\-interrupt " name " \-\-json
 Type one Escape to the session's working Claude Code, never into an open
