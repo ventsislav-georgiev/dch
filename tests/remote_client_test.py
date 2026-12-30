@@ -3144,6 +3144,10 @@ def groups_checks(dch, check, cenv, fakes):
               r.returncode in (1, 2) and r.stderr.startswith("dch: ") and
               r.stdout == "" and not f.conns, (r, f.conns))
         f.conns.clear()
+    r = dch(cenv, *Q, "--host", "q", R, "a", "--json")
+    check("#977: with --host the usage has --json without brackets",
+          r.stderr == "dch: usage: dch --host <h> --group-rename <old> <new> "
+          "--json\n", r)
     r = dch(cenv, *Q, "--host", "q", "--cwd", "/", E, "a", "--add", "--json")
     check("#975: --cwd does not go with it", r.returncode == 1 and
           "--cwd only works with --spawn" in r.stderr and not f.conns, r)

@@ -12321,6 +12321,35 @@ screen_faint(const char *path, char **dimp, int *err)
 	return txt;
 }
 
+/* Claude Code's tip over its empty composer (2.1.355: "Teach auto mode
+** about your environment?", #977), a menu that takes the keys: det_foot's
+** hints right above the composer's rule, its options below another rule at
+** column 0. A conversation's text is indented and has a blank row under it. */
+static int
+det_tip(char *fold)
+{
+	char *end, *comp = composer_find(fold, &end), *r, *p, c;
+	int hit;
+
+	if (!comp)
+		return 0;
+	for (r = comp - 1; r > fold && r[-1] != '\n'; r--)
+		;
+	for (p = r > fold ? r - 1 : r; p > fold && p[-1] == ' '; p--)
+		;
+	if (p == fold || p[-1] == '\n')
+		return 0;	/* a blank row, or none */
+	do
+		for (p--; p > fold && p[-1] != '\n'; p--)
+			;
+	while (p > fold && strncmp(p, "\xe2\x94\x80", 3));
+	c = *r;
+	*r = '\0';
+	hit = !strncmp(p, "\xe2\x94\x80", 3) && det_foot(p);
+	*r = c;
+	return hit;
+}
+
 /* A prompt or form (CG_DIALOG) or a queued message (CG_QUEUED) on the
 ** bottom lines of txt, else CG_UNKNOWN. */
 static int
@@ -12331,7 +12360,7 @@ screen_modal(const char *txt)
 
 	if (fold && (det_match(det_suppress, sizeof(det_suppress) /
 	                       sizeof(det_suppress[0]), fold) ||
-	             det_blocker(fold)))
+	             det_blocker(fold) || det_tip(fold)))
 		res = CG_DIALOG;
 	else if (fold && (strstr(fold, "press up to edit queued messages") ||
 	                  strstr(fold, "ctrl+enter to send now") ||
@@ -12410,31 +12439,70 @@ claude_gate(const char *path)
 	return claude_gate_q(path, 0);
 }
 
+/* no cell of its own on a screen; cp_ctl: the bidi controls, one to pk_cwx */
+static int
+no_cell(unsigned u)
+{
+	int st = 0;
+
+	return cp_ctl(u) || !pk_cwx(u, &st);
+}
+
+/* A mark that can make one character with the one before it: an accent, a
+** Hangul vowel or final, a kana's voicing. */
+static int
+is_mark(unsigned u)
+{
+	return (u >= 0x300 && u <= 0x36f) || (u >= 0x1161 && u <= 0x1175) ||
+	       (u >= 0x11a8 && u <= 0x11c2) || u == 0x3099 || u == 0x309a;
+}
+
+/* a symbol or emoji, a skin tone, half a flag */
+static int
+is_pict(unsigned u)
+{
+	return (u >= 0x2190 && u <= 0x2bff) || (u >= 0x1f000 && u <= 0x1faff);
+}
+
 /* s (NUL-terminated past n) without spaces, NBSPs and line breaks (wrapping
 ** moves them) and characters of no width (a screen loses some of them, #976);
 ** it ends with the character that reaches cap bytes. Those of no width stay
-** when there is nothing else: such a text is compared by them. */
+** when there is nothing else: such a text is compared by them. Of emoji in a
+** row only the first stays: of a joined one, a flag or one with a skin tone
+** the screen has only the first part (#977). marks (our text): what is_mark
+** stays behind its character, not counted, for typed_same. */
 static char *
-squeeze(const char *s, size_t n, size_t cap)
+squeeze(const char *s, size_t n, size_t cap, int marks)
 {
 	char *o = malloc(n + 1);
-	size_t i, k = 0;
+	size_t i, k = 0, len = 0;
 	unsigned u;
-	int l, st, all = 0;
+	int l, blank, all = 0, base = 0, pict = 0;
 
 	if (!o)
 		return NULL;
 again:
-	for (i = 0; i < n && s[i] && k < cap; i += (size_t)l)
+	for (i = 0; i < n && s[i]; i += (size_t)l)
 	{
 		l = utf8_at((const unsigned char *)s + i, &u);
 		if (l < 1 || (size_t)l > n - i)
 			l = 1, u = '?';		/* a broken byte stays */
-		st = 0;
-		/* cp_ctl: the bidi controls, one cell to pk_cwx */
-		if (u == ' ' || u == '\n' || u == '\t' || u == 0xa0 ||
-		    (!all && (cp_ctl(u) || !pk_cwx(u, &st))))
-			continue;
+		if (!(marks && base && is_mark(u)))
+		{
+			if (len >= cap)
+				break;
+			blank = u == ' ' || u == '\n' || u == '\t' || u == 0xa0;
+			if (blank || (!all && no_cell(u)))
+			{
+				base = 0;
+				continue;
+			}
+			base = !all;
+			if (is_pict(u) && pict++)
+				continue;
+			pict = is_pict(u);
+			len += (size_t)l;
+		}
 		memcpy(o + k, s + i, (size_t)l);
 		k += (size_t)l;
 	}
@@ -12442,6 +12510,63 @@ again:
 		goto again;
 	o[k] = '\0';
 	return o;
+}
+
+/* The character at *s, stepping past it and its marks: the first two in m,
+** 0 for none. A broken byte is like no character. */
+static unsigned
+typed_ch(const char **s, unsigned m[2])
+{
+	unsigned u, k;
+	int l = utf8_at((const unsigned char *)*s, &u), n = 0;
+
+	if (l < 1)
+		l = 1, u = 0x110000u + (unsigned char)**s;
+	*s += l;
+	for (m[0] = m[1] = 0; (l = utf8_at((const unsigned char *)*s, &k)) > 0 &&
+	     is_mark(k); *s += l)
+		if (n < 2)
+			m[n++] = k;
+	return u;
+}
+
+/* The one character Unicode composes of the Hangul or kana u and its marks
+** m; u when there is none, or it takes a table (an accent). */
+static unsigned
+composed(unsigned u, const unsigned m[2])
+{
+	if (u >= 0x1100 && u <= 0x1112 && m[0] >= 0x1161 && m[0] <= 0x1175)
+		return 0xac00 + ((u - 0x1100) * 21 + m[0] - 0x1161) * 28 +
+		       (m[1] >= 0x11a8 && m[1] <= 0x11c2 ? m[1] - 0x11a7 : 0);
+	if (u < 0x3041 || u > 0x30ff || m[0] < 0x3099)
+		return u;
+	return u + (m[0] == 0x309a ? 2 : u == 0x3046 || u == 0x30a6 ? 0x4e
+	            : u >= 0x30ef && u <= 0x30f2 ? 8 : 1);
+}
+
+/* Our text and the box's, both squeezed, side by side to the end of the
+** shorter: 0 they differ, else 1 want ended | 2 have did. The box may show
+** a decomposed character composed (#977): Hangul and kana are worked out, an
+** accented one is any of U+00C0-1EFF, so that alone proves nothing: one
+** character at least must be the very same. */
+static int
+typed_same(const char *want, const char *have)
+{
+	unsigned w, h, m[2], x[2];
+	int loose = 0, same = 0;
+
+	while (*want && *have)
+	{
+		w = typed_ch(&want, m);
+		h = typed_ch(&have, x);
+		if (h == w || h == composed(w, m))
+			same = 1;
+		else if (m[0] >= 0x300 && m[0] <= 0x36f && h >= 0xc0 && h <= 0x1eff)
+			loose = 1;
+		else
+			return 0;
+	}
+	return loose && !same ? 0 : (*want ? 0 : 1) | (*have ? 0 : 2);
 }
 
 /* Where the composer row's text starts: past the "❯", at a bash mode's "!"
@@ -12459,7 +12584,7 @@ composer_squeeze(char *comp, const char *end)
 {
 	char *t = composer_text(comp);
 
-	return squeeze(t, end > t ? (size_t)(end - t) : 0, (size_t)-1);
+	return squeeze(t, end > t ? (size_t)(end - t) : 0, (size_t)-1, 0);
 }
 
 /* Did `text` land in the composer? Evidence counts only inside the composer
@@ -12484,8 +12609,8 @@ composer_holds_at(const char *path, const char *text)
 	                           : composer_find(txt, &end)))
 		ok = -1;
 	else if ((have = composer_squeeze(comp, end)) &&
-	         (want = squeeze(text, strlen(text), 32)))
-		ok = *want && (strncmp(have, want, strlen(want)) == 0 ||
+	         (want = squeeze(text, strlen(text), 32, 1)))
+		ok = *want && ((typed_same(want, have) & 1) ||
 		               strncmp(have, "[Pastedtext#", 12) == 0 ||
 		               /* Codex's past 1000 chars (spec A4) */
 		               strncmp(have, "[PastedContent", 14) == 0);
@@ -12514,6 +12639,7 @@ composer_left(const char *path, const char *text)
 {
 	char *txt, *dim, *comp, *end, *have = NULL, *want = NULL;
 	int err, res = -1, g;
+	unsigned u;
 
 	if (!(txt = screen_faint(path, &dim, &err)))
 		return -1;
@@ -12522,8 +12648,10 @@ composer_left(const char *path, const char *text)
 	else if (g == CG_DRAFT && (comp = ty_codex ? codex_composer_find(txt, &end)
 	                                           : composer_find(txt, &end)) &&
 	         (have = composer_squeeze(comp, end)) &&
-	         (want = squeeze(text, strlen(text), (size_t)-1)) &&
-	         (strncmp(want, have, strlen(have)) == 0 ||
+	         (want = squeeze(text, strlen(text), (size_t)-1, 1)) &&
+	         /* only characters of no width left: a start of ours */
+	         ((utf8_at((unsigned char *)have, &u), no_cell(u)) ||
+	          (typed_same(want, have) & 2) ||
 	          strncmp(have, "[Pastedtext#", 12) == 0 ||
 	          strncmp(have, "[PastedContent", 14) == 0))
 		res = *comp == '!' && strcmp(have, "!") == 0 ? 2 : 1;
@@ -24527,7 +24655,7 @@ xr_sc_fresh(const struct stat *st, const char *cwd, int live, char *k,
 **   e					the end
 */
 enum { US_SLOT = 600, US_SLOTS = 86400 / US_SLOT + 1, US_MODELS = 16,
-       US_OLD = 600, US_QUIET = 1800, US_LINE = 64 << 20 };
+       US_OLD = 600, US_LINE = 64 << 20 };
 enum { US_IN, US_OUT, US_READ, US_W5, US_W1, US_W, US_N };
 #define US_MAX 1000000000000ULL	/* a count, at most: sums stay exact in JSON */
 #define US_SUM (US_MAX * US_SLOTS)
@@ -24551,7 +24679,7 @@ struct usage
 	int codex, part, nm, nf, had, dirty;
 	long long left;
 	long long s0;		/* the window's first slot */
-	char path[2048], old[2048], model[US_MODELS][65];
+	char path[2048], model[US_MODELS][65];
 	struct us_file *f;
 	us_n sum[US_MODELS][US_N];	/* as in the file */
 	us_n v[US_MODELS][US_SLOTS][US_N];	/* last: us_clear */
@@ -24650,8 +24778,6 @@ us_load(char *b, size_t n, struct usage *u)
 				return -1;
 			break;
 		case 'o':
-			if (us_text(s + 2, u->old, sizeof u->old))
-				return -1;
 			break;
 		case 'm':
 			if (us_mline(u, s + 2))
@@ -25024,10 +25150,10 @@ us_cid(const char *path)
 	return b ? us_hash(b, strlen(b)) : 0;
 }
 
-/* the files of the subagents of the Claude conversation at path; *mt: when
-** the newest was written. As us_one, but not -1. */
+/* the files of the subagents of the Claude conversation at path. As us_one,
+** but not -1. */
 static int
-us_agents(struct usage *u, const char *path, time_t *mt)
+us_agents(struct usage *u, const char *path)
 {
 	char p[PATH_MAX], nm[80];	/* struct sfile's id and "agent-" */
 	size_t l = strlen(path);
@@ -25035,7 +25161,6 @@ us_agents(struct usage *u, const char *path, time_t *mt)
 	struct sdir *d;
 	int i, r = 0;
 
-	*mt = 0;
 	if (l < 7 || snprintf(p, sizeof p, "%.*s/subagents", (int)(l - 6),
 	                      path) >= (int)sizeof p || !(d = sd_scan(p)))
 		return 0;
@@ -25043,8 +25168,6 @@ us_agents(struct usage *u, const char *path, time_t *mt)
 	{
 		struct sfile *x = &d->f[i];
 
-		if (x->reg && x->mt > *mt)
-			*mt = x->mt;
 		if (!x->reg || (long long)x->mt < u->s0 * US_SLOT)
 			continue;
 		snprintf(nm, sizeof nm, "agent-%s", x->id);
@@ -25063,34 +25186,13 @@ us_conv(struct usage *u, const char *path)
 {
 	const char *b = strrchr(path, '/');
 	struct stat st;
-	time_t mt;
 	int r;
 
 	if (!b || stat(path, &st))
 		return -1;
 	r = us_one(u, path, b + 1, u->codex ? 0 : us_cid(path),
 	           (us_n)st.st_ino, (us_n)st.st_size, (long long)st.st_mtime);
-	return r || u->codex ? r : us_agents(u, path, &mt);
-}
-
-/* whether the main transcript at path has a whole line more than at the last
-** look; with no entry its last write was before the window */
-static int
-us_grew(const struct usage *u, const char *path)
-{
-	const char *b = strrchr(path, '/');
-	struct stat st;
-	int i, fd, r = 0;
-
-	if (!b || (fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)) < 0)
-		return 0;
-	for (i = 0; i < u->nf && strcmp(u->f[i].name, b + 1); i++)
-		;
-	if (fstat(fd, &st) == 0)
-		r = i == u->nf ? (long long)st.st_mtime >= u->s0 * US_SLOT
-		    : us_eol(fd, st.st_size) > (off_t)u->f[i].off;
-	close(fd);
-	return r;
+	return r || u->codex ? r : us_agents(u, path);
 }
 
 /* u, summed, as <sock>.usage: what is in the window, no unused model */
@@ -25119,8 +25221,6 @@ us_store(const struct usage *u)
 	}
 	if (*u->path)
 		fprintf(o, "p %s\n", u->path);
-	if (*u->old)
-		fprintf(o, "o %s\n", u->old);
 	for (k = 0; k < US_SLOTS; k++)
 		for (i = 0; i < u->nm; i++)
 		{
@@ -25155,7 +25255,6 @@ us_pass(void)
 	char p[1100], *b;
 	size_t n = 0;
 	int r, i, again = 0, any = 0;
-	time_t mt;
 
 	if (!xr_qs_sock || snprintf(p, sizeof p, "%s.usage", xr_qs_sock) >=
 	    (int)sizeof p)
@@ -25175,17 +25274,7 @@ us_pass(void)
 		/* /clear, or the agent left: what the last look's one wrote since */
 		if (*u.path && strcmp(u.path, xr_us_path) &&
 		    (r = us_conv(&u, u.path)) <= 0 && r != -2)
-		{
-			memcpy(u.old, u.path, sizeof u.old);
 			*u.path = '\0', u.dirty = 1, r = 0;
-		}
-		/* a background subagent goes on over a /clear: its files are
-		** looked at until none changed for US_QUIET (#973), or its main
-		** transcript grew: another session has resumed it (#976) */
-		if (r == 0 && *u.old && (!strcmp(u.old, xr_us_path) ||
-		    us_grew(&u, u.old) || ((r = us_agents(&u, u.old, &mt)) == 0 &&
-		     mt < time(NULL) - US_QUIET)))
-			*u.old = '\0', u.dirty = 1;
 		if (r == 0 && *xr_us_path && (r = us_conv(&u, xr_us_path)) >= 0 &&
 		    !*u.path)
 			snprintf(u.path, sizeof u.path, "%s", xr_us_path), u.dirty = 1;
@@ -32830,8 +32919,9 @@ main_run(int argc, char **argv)
 					w[nw++] = argv[i];
 			if (nw != 2 || !w[0][0])
 			{
-				fprintf(stderr, "dch: usage: dch --group-rename <old> "
-				        "<new> [--json]\n");
+				fprintf(stderr, "dch: usage: dch %s\n", remote_host
+				        ? "--host <h> --group-rename <old> <new> --json"
+				        : "--group-rename <old> <new> [--json]");
 				return 2;
 			}
 			snprintf(session_name, sizeof session_name, "%s", w[0]);

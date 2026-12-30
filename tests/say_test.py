@@ -17,7 +17,7 @@ Run:  python3 tests/say_test.py        (uses ./dch)
 """
 import isolate  # noqa: F401  first (#930)
 import json, os, shutil, socket, stat, subprocess, sys, tempfile
-import threading, time
+import threading, time, unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
@@ -407,6 +407,90 @@ def main():
             check("cleaned, %s: sent, one message, no shell command" % what,
                   r.returncode == 0 and typed(cl) == [want] and
                   "bash" not in ev and ev.count("paste") == (not keys))
+            run("-k", cl)
+            os.unlink(os.path.join(fc, cl + ".log"))
+            names.remove(cl)
+        # --- the box shows our text another way (#977): composed as the
+        # real Claude Code does, a joined emoji as its first part; typed as
+        # it is. Another text there is not ours, however alike
+        def nfd(s):
+            return unicodedata.normalize("NFD", s)
+
+        fam = "\U0001f468\u200d\U0001f469\u200d\U0001f467"
+        for what, text, shows, ok in (
+                ("an accent", nfd("caf\u00e9 au lait"), 0, 1),
+                ("Cyrillic", nfd("\u041c\u043e\u0439 \u0444\u0430\u0439\u043b"),
+                 0, 1),
+                ("two accents on one", nfd("Ti\u1ebfng Vi\u1ec7t"), 0, 1),
+                ("an accent at the 32nd byte", "x" * 31 + "e\u0301y", 0, 1),
+                ("Korean, an accent on one",
+                 nfd("\ud55c\uad6d\uc5b4 \ud14d\uc2a4\uac00\u0301"), 0, 1),
+                ("kana", nfd("\u304c\u30d1\u30f4\u3094\u30f7\u30fa"), 0, 1),
+                ("a joined emoji", "a " + fam + " b", "a \U0001f468 b", 1),
+                ("a skin tone", "\U0001f44d\U0001f3fd b", "\U0001f44d b", 1),
+                ("a skin tone, joined",
+                 "\U0001f469\U0001f3fd\u200d\U0001f4bb b",
+                 "\U0001f469 b", 1),
+                ("a heart on fire", "\u2764\ufe0f\u200d\U0001f525 b",
+                 "\u2764\ufe0f b", 1),
+                ("flags", "\U0001f1e7\U0001f1ec\U0001f1e9\U0001f1ea b",
+                 "\U0001f1e7\U0001f1e9 b", 1),
+                ("a joined emoji before another",
+                 "\U0001f9d4\u200d\u2642\ufe0f\U0001f937 b",
+                 "\U0001f9d4\u200d\U0001f937 b", 1),
+                ("another emoji", "\U0001f468 b", "\U0001f469 b", 0),
+                ("another word after an accent", nfd("caf\u00e9 au"),
+                 "caf\u00e9 ou", 0),
+                ("an accent we did not type", "cafe au", "caf\u00e9 au", 0),
+                ("an accent alone", nfd("\u00e9"), "\u0436", 0),
+                ("another letter after ten accents", nfd("\u00e9" * 10) +
+                 "abc", "\u00e9" * 10 + "abd", 0),
+                ("an accent after a blank", "ae \u0301x", "a\u00e9x", 0),
+                ("a kana mark on a letter", "a\u3099x", "bx", 0),
+                ("other Korean", nfd("\ud55c\uad6d\uc5b4"),
+                 "\uc911\uad6d\uc5b4", 0),
+                ("other kana", nfd("\u304c\u304e"), "\u3060\u3062", 0),
+                ("no emoji before U+200D", "a\u200d\U0001f389b", "ab", 0),
+                ("a letter after it", "\U0001f468\u200dab", "\U0001f468b",
+                 0)):
+            cl = sess("scl", "claude", shows=shows or "composed")
+            up(cl)
+            r = say(cl, "--json", "--", text,
+                    env=land if ok else dict(land, DCH_AGENT_LAND_MS="1500"))
+            time.sleep(0.3)
+            check("shown another way, %s: %s" % (
+                      what, "sent as typed" if ok else "not_typed"),
+                  json.loads(r.stdout or "{}").get("reason") ==
+                  ("" if ok else "not_typed") and
+                  typed(cl) == ([text] if ok else []))
+            run("-k", cl)
+            os.unlink(os.path.join(fc, cl + ".log"))
+            names.remove(cl)
+
+        # --- a tip over the empty composer takes the keys (#977) ----------
+        rule = "\u2500" * 60
+        tip = ["  Teach auto mode about your environment?",
+               "  Auto mode works better when it knows your environment. "
+               "Takes about a minute.",
+               "  \u276f 1. Yes", "    2. Not now", "    3. Don't show again",
+               "  enter to confirm \u00b7 esc to cancel"]
+        for what, above, ok in (
+                ("up", ["\u23fa ok", rule] + tip, 0),
+                ("quoted, a blank row under it", ["\u23fa ok", rule] + tip +
+                 [""], 1),
+                ("quoted, its rule indented", ["\u23fa so:", "  " + rule] +
+                 tip, 1),
+                ("quoted, prose under it", ["\u23fa ok", rule] + tip +
+                 ["  That is the tip."], 1)):
+            cl = sess("scl", "claude", above=above)
+            up(cl)
+            r = say(cl, "--json", "--", "hi", env=land)
+            check("a tip %s: %s" % (what, "sent" if ok else
+                                    "prompt, nothing typed"),
+                  json.loads(r.stdout or "{}").get("reason") ==
+                  ("" if ok else "prompt") and
+                  typed(cl) == (["hi"] if ok else []) and
+                  any(e["ev"] == "paste" for e in events(cl)) == bool(ok))
             run("-k", cl)
             os.unlink(os.path.join(fc, cl + ".log"))
             names.remove(cl)
