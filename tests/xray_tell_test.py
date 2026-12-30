@@ -153,6 +153,8 @@ def row(what, recs, want, env=None):
     ch, tp = chapters(recs, env)
     ok = told(ch) == want
     for c in ch:
+        if "tell" not in c:     # no other chapter has a key of these
+            ok = ok and not [k for k in KEYS if k in c]
         if "reply" in c and "reply_cut" not in c:
             ok = ok and any(b.get("text", "").strip() == c["reply"] for b in
                             line_of(tp, c["reply_offset"])["message"]
@@ -242,6 +244,15 @@ def test_rows():
     row("a local command between (it starts no model turn): the reply stays",
         start + step(v("a")) + run("a2") + LOCAL + say("Still yours."),
         [("a", "voice", H, "Still yours.")])
+    row("an image alone starts a turn first: no reply",
+        idle(v("a")) + run("a2") + ask([{"type": "image", "source": {
+            "type": "base64", "data": "aa"}}]) + say("for the image"),
+        [("a", "voice", H, None)])
+    row("queued past an end_turn where turn_duration marks ends (a Stop "
+        "hook's): the turn goes on",
+        ask("s") + say("x", "end_turn") + DUR + start + step(v("a")) +
+        run("a2") + think("x", "end_turn") + queued("go on") + say("On it."),
+        [("a", "voice", H, "On it.")])
     row("/clear between: no reply",
         idle(v("a")) + run("a2") + ask("<command-name>/clear</command-name>") +
         say("fresh"), [("a", "voice", H, None)])
@@ -363,15 +374,19 @@ def test_reads():
               str(got[0][0]).endswith(":%d" % (at * 4096)), (at * 4096, got))
     # --search's windows are 1 MiB and 2 bytes from the file's end: the last
     # one's first line is 256 lines before it
-    L = (ask("start") + say("pad") * 342 + ask("typed") + [step(ref)[1]] +
-         say("pad") * 255)
-    plant([fill(o) for o in L])
-    r = dch("--xray", "xt", "--search", "4711", "--json")
-    hs = json.loads(r.stdout or "{}").get("hits", [])
-    check("--search, the message first in a window after a typed prompt: its "
-          "own chapter", len(hs) == 1 and
-          str(hs[0]["chapter"]).endswith(":%d" % (344 * 4096)),
-          (344 * 4096, r.stdout, r.stderr))
+    for what, older, mid in (
+            ("first in a window after a typed prompt", ask("typed"), []),
+            ("after a result whose call is in the older window", call("a8"),
+             result("a8"))):
+        L = ask("start") + say("pad") * 342 + older + mid + [step(ref)[1]]
+        L += say("pad") * (600 - len(L))
+        plant([fill(o) for o in L])
+        r = dch("--xray", "xt", "--search", "4711", "--json")
+        hs = json.loads(r.stdout or "{}").get("hits", [])
+        at = (344 + len(mid)) * 4096
+        check("--search, the message %s: its own chapter" % what,
+              len(hs) == 1 and str(hs[0]["chapter"]).endswith(":%d" % at),
+              (at, r.stdout, r.stderr))
 
 
 def test_live():
