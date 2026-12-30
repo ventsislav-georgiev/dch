@@ -258,6 +258,9 @@ def test_rows():
     ch = row("another kind: its title, the text's first line",
              idle("note message n.1 from the operator. Text: one\ntwo") +
              say("ok"), [("n.1", "note", "one", "ok")])
+    row("a blank text: the title is the notice's own line",
+        idle("note message n.2 from the operator. Text:  \n ") + say("ok"),
+        [("n.2", "note", "note message n.2 from the operator. Text:", "ok")])
     big = "h" + "\U0001f600" * 700 + "t"
     ch, _ = chapters(idle(v("a")) + say(big, "end_turn"))
     c = ch[0] if ch else {}

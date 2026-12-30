@@ -11902,6 +11902,7 @@ xr_print(FILE *f, const struct xr_answer *a)
 	size_t nr = a->refs ? a->refs->n : 0, keep, *ord = NULL, *rat = NULL;
 	size_t *drop = NULL, rl, j;
 	uint64_t dropped = a->refs ? a->refs->dropped : 0;
+	const struct xr_chapter *c;
 	long long others = a->other_projects;
 	char *gone = NULL;
 
@@ -11976,8 +11977,9 @@ xr_print(FILE *f, const struct xr_answer *a)
 	** (#619: response_from stays), then the oldest chapters' own responses
 	** (#296: the offset and the tool line stay; a source goes only once
 	** every copy of it has), a chapter's reply with its response (#978: so
-	** a copy beside a reply waits for its chapter's turn), then refs, in drop's order (each a dropped
-	** key; the first kept one has no comma), then the oldest chapters */
+	** a copy beside a reply waits for its chapter's turn), then refs, in
+	** drop's order (each a dropped key; the first kept one has no comma),
+	** then the oldest chapters */
 	slack = 4096 + 6 * (strlen(a->session) + strlen(a->session_id) +
 	                    (a->project ? strlen(a->project) : 0) +
 	                    (a->project_label ? strlen(a->project_label) : 0));
@@ -11985,7 +11987,7 @@ xr_print(FILE *f, const struct xr_answer *a)
 	for (r = 0; r < 2; r++)	/* r 0: the sharers' copies, 1: the sources' */
 		for (k = 0; k < n && bl + rl + slack > xr_lim.out; k++)
 			if (rs[k] && (resp_at(a->ch, k) == k ||
-			              xr_chapter_at(a->ch, k)->reply) == r)
+			              ((c = xr_chapter_at(a->ch, k)) && c->reply)) == r)
 			{
 				bl -= rs[k];
 				rs[k] = SIZE_MAX;
