@@ -97,9 +97,10 @@ def test_pick():
     pick("every chapter auto: the newest 10", "xt", last(12), refs=False)
     now = time.time()
     plant(flat([turn(0), told("m11", now - 660), turn(2),
-                told("m9", now - 540)] + [turn(i) for i in range(4, 20)]))
-    a, b = pick("told 9 minutes ago: there; 11 minutes ago: not", "xt",
-                [3] + last(20))
+                told("m9", now - 540), turn(4, now - 530)] +
+               [turn(i) for i in range(5, 20)]))
+    a, b = pick("told 9 minutes ago: there; 11 minutes ago, or not told: not",
+                "xt", [3] + last(20))
     c = (b.get("chapters") or [{}])[0]
     check("...with its reply", c.get("tell") == {"id": "m9", "kind": "voice"}
           and c.get("reply") == "reply to m9, #77", c)
@@ -114,6 +115,20 @@ def test_pick():
     plant(flat([told("m8", now - 480)] + [auto(i) for i in range(5)] +
                [told("m1", now - 60)]))
     pick("told ones within the ten: each once", "xt", list(range(7)))
+
+
+def test_from():
+    """response_from a chapter that is not among those shown"""
+    t = time.time() - 540
+    plant(flat([turn(0), at(t, idle(v("m9")) + run("z1") + queued("more") +
+                            run("z2") + say("one answer", "end_turn") + DUR)] +
+               [turn(i) for i in range(3, 15)]))
+    _, b = pick("told lately, its response another chapter's", "xt",
+                [1] + list(range(5, 15)))
+    ch = b.get("chapters") or [{}]
+    check("...which is not in it, the text is", ch[0].get("response_from") and
+          ch[0]["response_from"] not in [c["anchor"] for c in ch] and
+          ch[0].get("response") == "one answer", ch[0])
 
 
 def test_ended():
@@ -416,8 +431,8 @@ def main():
     print("xray_recent_test: %s" % DCH)
     only = os.environ.get("ROWS", "").split()
     try:
-        for t in (test_pick, test_ended, test_live, test_shell, test_usage,
-                  test_remote):
+        for t in (test_pick, test_from, test_ended, test_live, test_shell,
+                  test_usage, test_remote):
             if not only or t.__name__ in only:
                 t()
     finally:
