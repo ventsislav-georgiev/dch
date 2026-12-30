@@ -211,10 +211,12 @@ def claude(c):
            user([{"type": "tool_result", "content": msg("m6", a)}]) +
            user("t", toolUseResult={"type": "assistant", "usage": {
                "input_tokens": 9, "output_tokens": 9}, "message": json.loads(
-                   msg("m7", a))["message"]}) + big)
+                   msg("m7", a))["message"]}) +
+           msg("m9", a).replace('"type":"assistant"', '"type":"other"', 1) +
+           big)
     r = got(n)
-    check("no usage, a broken line, wrong numbers, usage in a tool result: "
-          "not counted; at the end of a 200 KB line: counted",
+    check("no usage, a broken line, wrong numbers, usage in a tool result "
+          "or another type of line: not counted; at the end of a 200 KB line: counted",
           big.index('"usage"') > 65536 and r == models((M1, b)), r)
 
     line = msg("m1", a)
