@@ -274,18 +274,19 @@ def main():
         h = "tt-sh"
         ctl = os.path.join(tmp, "shctl")
         os.mkdir(ctl)
-        hp = spawn(h, sys.executable, "-c",
-                   "import json,os,subprocess as sp,sys,time\n"
-                   "c,seen=sys.argv[1],set()\n"
-                   "while True:\n"
-                   "    for f in sorted(os.listdir(c)):\n"
-                   "        if f.endswith('.json') and f not in seen:\n"
-                   "            seen.add(f); j=json.load(open(c+'/'+f))\n"
-                   "            p=sp.Popen(j['argv'],stdout=open(j['out'],'ab'),"
-                   "stdin=sp.DEVNULL,stderr=sp.DEVNULL,"
-                   "start_new_session=bool(j.get('new')))\n"
-                   "            open(c+'/'+f[:-5]+'.pid','w').write(str(p.pid))\n"
-                   "    time.sleep(0.05)\n", ctl)
+        loop = ("import json,os,subprocess as sp,sys,time\n"
+                "c,seen=sys.argv[1],set()\n"
+                "while True:\n"
+                "    for f in sorted(os.listdir(c)):\n"
+                "        if f.endswith('.json') and f not in seen:\n"
+                "            seen.add(f); j=json.load(open(c+'/'+f))\n"
+                "            p=sp.Popen(j['argv'],stdout=j['out'] and "
+                "open(j['out'],'ab'),stdin=sp.DEVNULL,"
+                "stderr=open(j.get('err') or os.devnull,'ab'),"
+                "start_new_session=bool(j.get('new')))\n"
+                "            open(c+'/'+f[:-5]+'.pid','w').write(str(p.pid))\n"
+                "    time.sleep(0.05)\n")
+        hp = spawn(h, sys.executable, "-c", loop, ctl)
         sh_sid = "48148148-1481-4814-8148-148148148148"
         record(hp, sh_sid)
         shpids = []
@@ -1143,6 +1144,181 @@ def main():
                         os.kill(q, signal.SIGKILL)
                     except OSError:
                         pass
+
+        # --- #988: a Claude that switched its conversation (/resume) ------
+        # Started as A, now B by its record and transcript: its tasks files
+        # stay in A's folder, here of another project than B's transcript.
+        # N: a nested Claude's folder, O: that of a Claude around it
+        w = "tt-sw"
+        sA, sB, sN, sO = ("98898898-8988-4988-8988-98898898898%d" % k
+                          for k in range(4))
+        wctl = os.path.join(tmp, "swctl")
+        os.mkdir(wctl)
+        wp = spawn(w, sys.executable, "-c", loop, wctl)
+        record(wp, sB)
+        wtp = transcript(sB)
+        wsub = os.path.join(os.path.dirname(wtp), sB, "subagents")
+        os.makedirs(wsub)
+        wpids = []
+
+        def tout(sid, key):
+            d = os.path.join(tmp, "claude-%d" % os.getuid(), "-tmp-start",
+                             sid, "tasks")
+            os.makedirs(d, exist_ok=True)
+            return os.path.join(d, key + ".output")
+
+        def sw(key, cmd, out, err=None, box=wctl):
+            p = os.path.join(box, key)
+            with open(p + ".tmp", "w") as f:
+                json.dump({"out": out, "err": err, "argv": [
+                    "/bin/sh", "-c", "true && eval " + shlex.quote(cmd) +
+                    " < /dev/null && pwd -P >| /dev/null"]}, f)
+            os.rename(p + ".tmp", p + ".json")
+            pid = int(until(lambda: os.path.exists(p + ".pid") and
+                            open(p + ".pid").read()))
+            wpids.append(pid)
+            until(lambda: subprocess.run(["/usr/bin/pgrep", "-P", str(pid)],
+                                         capture_output=True).stdout)
+            return pid
+
+        def wsh(s=w):
+            return {x.get("id"): x for x in field(s, "shells") or []}
+
+        def wago(aid, lines):
+            mp = os.path.join(wsub, "agent-%s.meta.json" % aid)
+            with open(mp, "w") as f:
+                json.dump({"agentType": "Explore", "description": aid,
+                           "finished": True, "toolUseId": "toolu_" + aid}, f)
+            os.utime(mp, (now9 - 1800, now9 - 1800))
+            with open(os.path.join(wsub, "agent-%s.jsonl" % aid), "w") as f:
+                f.write("".join(lines))
+        now9 = int(time.time())
+        try:
+            # a Bash shell with a nested Claude in it, which starts a shell
+            # of its own
+            nest = os.path.join(tmp, "nest.py")
+            with open(nest, "w") as f:
+                f.write("import subprocess as sp,time\n"
+                        "sp.Popen(['/bin/sh','-c','sleep 120; true'],"
+                        "stdin=sp.DEVNULL,stdout=open(%r,'ab'))\n"
+                        "time.sleep(120)\n" % tout(sN, "bnest"))
+            cmA, csA = "sleep 120.0988; echo m", "sleep 120.0988; echo s"
+            pn = sw("bswmain", "%s %s" % (sys.executable, nest),
+                    tout(sA, "bswmain"))
+            ps9 = sw("bswsub", "sleep 120", tout(sA, "bswsub"))
+            pmm = sw("mm", cmA, mlog)
+            pms = sw("ms", csA, mlog)
+            for k in ("bmonm", "bmons"):
+                open(tout(sA, k), "w").close()
+            # no tasks folders of a conversation: an id that is none, and a
+            # folder of another user's name; a child on each, too
+            odd = tout("x" * 36, "bmonm")
+            open(odd, "w").close()
+            sw("odd", "sleep 120", odd)
+            far = tout(sO, "bfar").replace("claude-%d" % os.getuid(),
+                                           "claude-x")
+            os.makedirs(os.path.dirname(far))
+            sw("far", "sleep 120", far)
+            tn9, ts9, tmm, tms = (started(p) for p in (pn, ps9, pmm, pms))
+            with open(wtp, "w") as f:
+                f.write(call("toolu_w1", tn9, "Nested"))
+                f.write(result("toolu_w1", "bswmain", tn9))
+                f.write(mcall("toolu_w2", tmm, cmA, "Watch m"))
+                f.write(mres("toolu_w2", tmm, "bmonm"))
+            wago("aSWSH", [call("toolu_w3", ts9, "sub", "aSWSH"),
+                           result("toolu_w3", "bswsub", ts9, "aSWSH")])
+            wago("aSWMON", [side(mcall("toolu_w4", tms, csA, "Watch s"),
+                                 "aSWMON"),
+                            side(mres("toolu_w4", tms, "bmons"), "aSWMON")])
+            until(lambda: os.path.exists(tout(sN, "bnest")))
+            four = ["bmonm", "bmons", "bswmain", "bswsub"]
+
+            def outs(g):
+                return {k: x.get("output") for k, x in g.items()}
+            g = wsh()
+            check("#988: a switched Claude: its shells and monitors in the "
+                  "folder of its start, the nested Claude's shell not (%s)"
+                  % outs(g), outs(g) == {k: tout(sA, k) for k in four})
+            check("#988: their owners and pids (%s)" % g, [
+                (g.get(k, {}).get("pid"), g.get(k, {}).get("agent", MISSING))
+                for k in four] == [(pmm, MISSING), (pms, "aSWMON"),
+                                   (pn, None), (ps9, "aSWSH")] and
+                g["bswmain"].get("background") is True)
+            st = {x["id"]: x.get("state") for x in field(w, "subagents")}
+            check("#988: its ended subagents with a live shell or monitor: "
+                  "background, both in agents (%s, %s)"
+                  % (st, field(w, "agents")),
+                  st == {"aSWSH": "background", "aSWMON": "background"} and
+                  field(w, "agents") == 2)
+            record(wp, sA)	# and back
+            g = wsh()
+            check("#988: switched back to its first: its shells, the nested "
+                  "one not (%s)" % sorted(g), {"bswmain", "bswsub"} <= set(g)
+                  and "bnest" not in g)
+            record(wp, sB)
+            # a shell whose fd 1 is moved to a nested Claude's file for the
+            # while, fd 2 still its own
+            pmv = sw("bswmv", "sleep 120", tout(sN, "bother"),
+                     err=tout(sA, "bswmv"))
+            g = wsh()
+            check("#988: a child with fd 1 on a nested Claude's file and fd "
+                  "2 on its own: no other folder taken (%s)" % sorted(g),
+                  sorted(g) == four)
+            r = run("--stop-shell", w, "bnest", "--json")
+            check("#988: --stop-shell of the nested one: no_shell (%r)"
+                  % r.stdout, json.loads(r.stdout or "{}").get("reason") ==
+                  "no_shell")
+            for k, p in (("bswsub", ps9), ("bswmain", pn)):
+                r = run("--stop-shell", w, k, "--json")
+                check("#988: --stop-shell %s: ok, gone (%r)" % (k, r.stdout),
+                      json.loads(r.stdout or "{}").get("result") == "ok" and
+                      until(lambda: not alive(p), 5) and alive(wp))
+            os.kill(pmv, signal.SIGKILL)
+            until(lambda: not alive(pmv))
+            # monitors alone: no child shows the folder
+            g = wsh()
+            check("#988: only monitors left: their output still (%s)"
+                  % outs(g), outs(g) == {k: tout(sA, k) for k in four[:2]})
+            open(tout(sO, "bmonm"), "w").close()
+            open(tout(sO, "bmons"), "w").close()
+            g = wsh()
+            check("#988: a file of that id in two folders: no output (%s)"
+                  % outs(g), outs(g) == {"bmonm": None, "bmons": None})
+            sw("btwo1", "sleep 120", tout(sA, "btwo1"))
+            g = wsh()
+            check("#988: then a shell in one of them: that one's (%s)"
+                  % outs(g), outs(g) == {k: tout(sA, k) for k in
+                                         four[:2] + ["btwo1"]})
+            # two children on two folders: neither is told to be its own
+            sw("btwo2", "sleep 120", tout(sO, "btwo2"))
+            g = wsh()
+            check("#988: two children, two folders: neither (%s)" % outs(g),
+                  outs(g) == {"bmonm": None, "bmons": None})
+            # a Claude in a shell of Claude O: its own fd 1 is O's file, and
+            # a child that inherits it is no shell
+            v = "tt-swo"
+            vctl = os.path.join(tmp, "swoctl")
+            os.mkdir(vctl)
+            vp = spawn(v, "/bin/sh", "-c", 'exec "$0" -c "$1" "$2" >>"$3"',
+                       sys.executable, loop, vctl, tout(sO, "bout"))
+            record(vp, sB)
+            sw("inh", "sleep 120", None, box=vctl)
+            check("#988: a child on the Claude's own stdout, an outer "
+                  "Claude's file: not listed", wsh(v) == {})
+            sw("bswin", "sleep 120", tout(sA, "bswin"), box=vctl)
+            check("#988: and its real shell is (%s)" % sorted(wsh(v)),
+                  outs(wsh(v)) == {"bswin": tout(sA, "bswin")})
+        finally:
+            for q in wpids:
+                for k in subprocess.run(
+                        ["/usr/bin/pgrep", "-P", str(q)], capture_output=True,
+                        text=True).stdout.split() + [q]:
+                    try:
+                        os.kill(int(k), signal.SIGKILL)
+                    except OSError:
+                        pass
+            run("-k", w)
+            run("-k", "tt-swo")
 
         # --- "subagents" (#712): from <sid>/subagents/ and the main ------
         # transcript; "row" off a fake agent panel in Claude Code's format,

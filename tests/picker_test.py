@@ -549,8 +549,10 @@ def footshells():
     # transcript's result line is what marks a shell background (#557)
     # mon: commands run as Monitor tasks (#725), the transcript naming each;
     # fg: the same wrapper with no Monitor call (a foreground Bash call)
-    def fake_claude(name, sid, shs, bg, mon=(), fg=()):
-        d = os.path.join(ROOT, "claude-%d" % os.getuid(), "-p", sid, "tasks")
+    # start: the conversation it was started as, whose folder it keeps (#988)
+    def fake_claude(name, sid, shs, bg, mon=(), fg=(), start=None):
+        d = os.path.join(ROOT, "claude-%d" % os.getuid(), "-p", start or sid,
+                         "tasks")
         os.makedirs(d)
         pd = os.path.join(ENV["CLAUDE_CONFIG_DIR"], "projects", "-p")
         os.makedirs(pd, exist_ok=True)
@@ -639,6 +641,13 @@ def footshells():
           "foreground-style child: 2 (%s)" % shells(s)[1],
           shells(s)[1].get("pkmon") == "2", s)
     dch("-k", "pkmon")
+    fake_claude("pksw", "53353353-3533-4533-8533-533533533537", ("s1", "s2"),
+                ("s1", "s2"), start="53353353-3533-4533-8533-533533533538")
+    s = wait_screen("pkf3", lambda s: shells(s)[1].get("pksw") == "2")
+    check("#988: SHELLS counts those of a Claude that switched its "
+          "conversation: 2 (%s)" % shells(s)[1],
+          shells(s)[1].get("pksw") == "2", s)
+    dch("-k", "pksw")
     dch("-k", "pkrl")
     dch("-k", "pkshell")
     dch("-k", "pkfg")
