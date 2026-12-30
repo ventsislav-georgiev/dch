@@ -190,7 +190,8 @@ def claude(c):
         c.agent("a01", msg("s1", b))
         time.sleep(3.2)
         onepass(n)
-        r.append((c.path[:-6], open(fl).read()))
+        r.append((c.path[:-6],
+                  open(fl).read() if os.path.exists(fl) else ""))
     check("the pass keeps the folder list, other folders in it stay",
           r[0][0] in r[0][1] and r[0][0] in r[1][1] and r[1][0] in r[1][1], r)
 
