@@ -151,7 +151,7 @@ def main():
                           (["x", "--", "/"], "a bare /"),
                           (["x", "--", "!", " "], "a bare ! and a blank"),
                           # what is left once cleaned counts (#970)
-                          (["x", "--", "\x1b\x07", "\u009b"], "ESC only"),
+                          (["x", "--", "\x1b\x07\x7f", "\u009b"], "ESC only"),
                           (["x", "--", "\x1b/"], "ESC and a bare /"),
                           (["x", "--", "!\x1b"], "a bare ! and ESC")):
             r = say(*args)

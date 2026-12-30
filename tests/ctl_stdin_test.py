@@ -431,6 +431,13 @@ def main():
               json.loads(f.bodies[-1])["argv"] ==
               ["--say", "x", "--json", "--", "/x", "a\nb"],
               (f.bodies, f.seen))
+        subprocess.run([DCH, "--hosts", "q=127.0.0.1:%d" % f.port, "--send",
+                        "q:x", "\x1b[A\r"], env=cenv, capture_output=True,
+                       timeout=30)
+        wait(lambda: len(f.bodies) >= 3)
+        check("--send to a host goes as given", len(f.bodies) == 3 and
+              json.loads(f.bodies[-1])["argv"][-1] == "\x1b[A\r",
+              f.bodies)
         f.close()
         rc, out, err = client(port, ["--spawn", "q:cl-pre"], big)
         check("a name in use: the host dch's own message and exit",
