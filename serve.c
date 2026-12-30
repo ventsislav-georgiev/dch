@@ -54,9 +54,10 @@
 ** than N, a 0x38 for a verb that takes none, or an exit 0 before the verb took
 ** all N, is the why "input"; a client that sends nothing or a verb that takes
 ** nothing for CTL_IN_MS is "timeout". A 0x30 while bytes are still due is
-** "busy", and the running one is cut ("input"). A 0x38 with no ctl running, or
-** after its cut, is dropped: those on their way when the 0x33 went out do the
-** next 0x30 no harm. Nothing of the bytes is logged.
+** "busy", and the running one is cut ("input"); when none are due, the busy
+** 0x30's own N bytes are dropped and the running one goes on (#968). A 0x38
+** with no ctl running, or after its cut, is dropped: those on their way when
+** the 0x33 went out do the next 0x30 no harm. Nothing of the bytes is logged.
 */
 #include "dtach.h"
 #include "rframe.h"
@@ -921,9 +922,9 @@ build_hello(void)
 	sb_q(&g_hello, host);
 	sb_s(&g_hello, g_allow_create
 	     ? ",\"ops\":[\"create\",\"create_group\",\"ctl\",\"ctl-cancel\","
-	       "\"ctl-manage\",\"ctl-stdin\",\"watch\",\"xray\"]"
-	     : ",\"ops\":[\"ctl\",\"ctl-cancel\",\"ctl-manage\",\"ctl-stdin\","
-	       "\"watch\",\"xray\"]");
+	       "\"ctl-files\",\"ctl-manage\",\"ctl-stdin\",\"watch\",\"xray\"]"
+	     : ",\"ops\":[\"ctl\",\"ctl-cancel\",\"ctl-files\",\"ctl-manage\","
+	       "\"ctl-stdin\",\"watch\",\"xray\"]");
 	sb_s(&g_hello, ",\"os\":");
 	sb_q(&g_hello, os);
 	sb_s(&g_hello, ",\"proto\":\"1.1\",\"server\":\"dch\"}");
@@ -976,9 +977,10 @@ struct conn
 	long long ctl_again;
 	/* its stdin (0x38, #962): the pipe's end (-1 closed, or none), the
 	** bytes the client still owes, those here that the verb has not taken
-	** (in_hold from in_off on), and when either last moved */
+	** (in_hold from in_off on), and when either last moved; in_skip: of a
+	** 0x30 refused as busy, to drop (#968) */
 	int ctl_in;
-	size_t in_need, in_off;
+	size_t in_need, in_off, in_skip;
 	struct sb in_hold;
 	long long in_at;
 };
@@ -1695,20 +1697,25 @@ ctl_in_end(struct conn *c)
 	if (c->ctl_in >= 0)
 		close(c->ctl_in);
 	c->ctl_in = -1;
-	c->in_need = c->in_off = 0;
+	c->in_need = c->in_off = c->in_skip = 0;
 	free(c->in_hold.p);
 	memset(&c->in_hold, 0, sizeof c->in_hold);
 }
 
 /* A 0x38's bytes for the running ctl: held for ctl_feed. 0, or -1 when they
 ** are more than its N (0 for a verb that takes none): the caller cuts it.
-** With no ctl running, or once it is cut, they are dropped. Pure, for
-** fuzz_serve, but for the clock. */
+** With no ctl running, or once it is cut, they are dropped, and so are those
+** of a 0x30 refused as busy. Pure, for fuzz_serve, but for the clock. */
 static int
 ctl_take(struct conn *c, const unsigned char *p, size_t n)
 {
 	if (c->ctl <= 0 || c->ctl_why || !n)
 		return 0;
+	if (n <= c->in_skip)
+	{
+		c->in_skip -= n;
+		return 0;
+	}
 	if (n > c->in_need)
 		return -1;
 	/* while the verb has bytes to take, only its taking them is progress */
@@ -1717,6 +1724,22 @@ ctl_take(struct conn *c, const unsigned char *p, size_t n)
 	sb_add(&c->in_hold, p, n);
 	c->in_need -= n;
 	return c->in_hold.bad ? -1 : 0;
+}
+
+/* The bytes that follow a 0x30 refused as busy: its N, 0 for none or for
+** more than any verb takes. Pure. */
+static size_t
+busy_in(const unsigned char *p, size_t n)
+{
+	struct json_parser jp;
+	long long v = 0;
+
+	if (rq_json(&jp, rq_text, p, n) < 0)
+		return 0;
+	if (jint(&jp, 0, "stdin", &v) != 1 || v < 0 || v > SAY_IN_MAX)
+		v = 0;
+	dch_json_free(&jp);
+	return (size_t)v;
 }
 
 /* What is held, into the ctl's stdin as far as it takes it now; closed after
@@ -2396,6 +2419,8 @@ on_frame(struct conn *c, unsigned int type, const unsigned char *p,
 			out_frame(c, 0x13, BUSY_JSON, sizeof BUSY_JSON - 1);
 			if (c->in_need)	/* but its bytes were due */
 				ctl_cut(c, "input");
+			else
+				c->in_skip = busy_in(p, n);
 			break;
 		case CA_CANCEL:
 			ctl_cut(c, "cancel");
@@ -3429,6 +3454,7 @@ serve_main(int argc, char **argv)
 	unsetenv("DCH_XRAY_CAPS");
 	unsetenv("DCH_XRAY_MEVERY");
 	unsetenv("DCH_XRAY_STDIN_MS");
+	unsetenv("DCH_TEST_READ_STOP");
 	unsetenv("DCH_BRIDGE_QUEUE_MS");	/* the bridge's, tests only too */
 	ts_ms();	/* DCH_TS_MS read before it goes, tests only too */
 	unsetenv("DCH_TS_MS");
@@ -3620,8 +3646,8 @@ serve_main(int argc, char **argv)
 	nonblock(np[1]);
 	g_notify = np[1];
 	slog("listening on %s:%ld (dch %s, proto 1.1, ops: %s)", ipstr, port,
-	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, ctl-manage, ctl-stdin, watch, xray"
-	                                 : "ctl, ctl-cancel, ctl-manage, ctl-stdin, watch, xray");
+	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, ctl-files, ctl-manage, ctl-stdin, watch, xray"
+	                                 : "ctl, ctl-cancel, ctl-files, ctl-manage, ctl-stdin, watch, xray");
 	if (g_gate.self_uid >= 0)
 		slog("accepting nodes of user %lld%s", g_gate.self_uid,
 		     g_gate.nallow ? " and --allow-user" : "");

@@ -259,6 +259,40 @@ def main():
                 break
         check("a cancel right behind the request: ended at once, each of ten",
               not slow, slow)
+        # one refused as busy brings its bytes: not the running verb's (#968)
+        for what, first in (("one that takes no bytes",
+                             lambda: ask(s, None, a=["--follow", "idle"])),
+                            ("one that has all its bytes",
+                             lambda: (ask(s, "idle", size=2), tx(s, b"hi")))):
+            first()
+            for k in range(2):
+                ask(s, "whole3", size=5)
+                tx(s, b"abcde")
+                r = end(s)
+                if r[0].get("code") != "busy":
+                    break
+            time.sleep(0.5)
+            send(s, 0x34)
+            r2 = end(s)
+            check("busy with bytes beside %s: it goes on until the cancel"
+                  % what, r[0].get("code") == "busy" and
+                  r2[0] == {"exit": 2, "why": "cancel"}, (r, r2))
+        # ...or never brings them: they are not the next request's
+        ask(s, None, a=["--follow", "idle"])
+        ask(s, "whole4", size=5)
+        r = end(s)
+        send(s, 0x34)
+        r2 = end(s)
+        ask(s, "whole5", size=2)
+        tx(s, b"hi")
+        try:
+            r3 = end(s)
+        except OSError as x:
+            r3 = ({"lost": str(x)}, b"", b"")
+        check("busy whose bytes never come: the next request gets its own",
+              r[0].get("code") == "busy" and r2[0].get("why") == "cancel" and
+              r3[0] == {"exit": 0} and
+              text(os.path.join(sb, "whole5.bytes")) == "hi", (r, r2, r3))
         ask(s, None, a=["--follow", "idle"])
         send(s, 0x38, b"x")
         r = end(s)
@@ -347,6 +381,8 @@ def main():
         for n, at, data in (("cl-host", ["--host", "q", "--spawn", "cl-host"],
                              b"hello host\r\n"),
                             ("cl-pre", ["--spawn", "q:cl-pre"], b"hi"),
+                            ("cl-utf", ["--spawn", "q:cl-utf"],
+                             "caf\u00e9, \u0437\u0434\u0440\u0430\u0432\u0435\u0439".encode()),
                             ("cl-max", ["--spawn", "q:cl-max"], big)):
             with open(os.path.join(fc, n + ".ctl"), "w") as f:
                 f.write("{}")
@@ -378,8 +414,8 @@ def main():
             check("SIGTERM: the client ends by it, the session stays up",
                   pr.returncode == -signal.SIGTERM and
                   "cl-wait" in sessions(), (pr.returncode, out, err))
-        ops = ["create", "create_group", "ctl", "ctl-cancel", "ctl-manage",
-               "ctl-stdin", "watch", "xray"]
+        ops = ["create", "create_group", "ctl", "ctl-cancel", "ctl-files",
+               "ctl-manage", "ctl-stdin", "watch", "xray"]
         f = Fake("ctldrop", ops=ops)
         for what, data in (("empty", b""), ("blank", b" \n"),
                            ("a bare /", b"/\n"), ("a NUL", b"a\0b"),

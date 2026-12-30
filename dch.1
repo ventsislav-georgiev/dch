@@ -55,6 +55,10 @@ dch \- detachable terminal sessions with a headless agent API
 .B \-\-
 .I text...
 .br
+.B dch \-\-read\-file
+.I name path
+.B \-\-json
+.br
 .B dch \-\-stop
 .RI [ name... ]
 .RB [ \-\-all ]
@@ -3471,6 +3475,56 @@ skips every Claude session
 .RB ( no_screen ).
 Exits 0 when nothing failed, 1 on a usage error or when any session failed.
 .TP
+.BI \-\-read\-file " name path " \-\-json
+Print one text file that the session names, as one JSON object:
+.BR schema ,
+.BR ok ,
+.B path
+(the real one),
+.BR size ,
+.B mtime
+(seconds),
+.B cut
+and
+.BR text .
+.I path
+is absolute, starts with
+.BR ~/ ,
+or is relative to the folder of the session's Claude or Codex, else of its
+program: 1 to 4096 bytes, no control character, no leading
+.B \-
+(write
+.BR ./\-x ).
+At most 1 MiB is read: of a larger file
+.B text
+ends at its last line end there (without one, at its last whole character)
+and
+.B cut
+is true. Otherwise
+.B ok
+is false, with a
+.B message
+and a
+.BR code :
+.BR not_found ,
+.B not_regular
+(a folder, a pipe, a device, a file with a second hard link, anything under
+/proc, /sys or /dev),
+.B not_text
+(not UTF\-8, or a NUL byte),
+.B secret_name
+(a name that often holds secrets, as .env, .ssh, *.pem or credentials: the
+list X\-ray uses, for the path as given, the real path and the file once it is
+open; files ending in .md in a .claude folder are shown),
+.B no_permission
+or
+.BR no_session .
+It is a guard for well\-known names, no guarantee: a secret in a file with
+another name is shown, also in ~/.config and ~/Library.
+Exits 0 with a text, 1 otherwise and on a usage error.
+.IR host : name
+goes over ctl (dch serve 1.309.0+).
+.TP
 .BI \-\-stop " name..." " " [ \-\-json ]
 .TQ
 .BR "\-\-stop \-\-all " [ \-\-json ]
@@ -4211,6 +4265,9 @@ hello says
 and always lists
 .BR ctl ,
 .BR ctl\-cancel ,
+.B ctl\-files
+(dch serve 1.309.0+: it knows
+.BR \-\-read\-file ),
 .B ctl\-manage
 (dch serve 1.307.0+: it knows
 .BR \-\-restart ,
@@ -4314,6 +4371,7 @@ a session name that passes the attach name check and does not start with
 \-\-group\-set \fIn\fP \fIgroup\fP|\-\-auto \-\-json
 \-\-stop\-shell \fIn\fP \fIid\fP \-\-json
 \-\-view\-agent \fIn\fP \fIid\fP|main \-\-json
+\-\-read\-file \fIn\fP \fIpath\fP \-\-json
 \-\-xray \fIn\fP \-\-json [\-\-follow|\-\-clear|\-\-chapter \fIanchor\fP]
 \-\-xray \fIn\fP \-\-ref \fIref\fP [\-\-scope \fIs\fP] [\-\-full] [\-\-budget\-ms \fIms\fP] \-\-json
 \-\-xray \fIn\fP \-\-search \fItext\fP \-\-json
@@ -4666,6 +4724,11 @@ and
 one whose hello lacks
 .BR ctl\-manage :
 .IR "(needs dch serve 1.307.0+)" ;
+for
+.BR \-\-read\-file ,
+one whose hello lacks
+.BR ctl\-files :
+.IR "(needs dch serve 1.309.0+)" ;
 for
 .B \-\-restart
 without

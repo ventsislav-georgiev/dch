@@ -271,7 +271,8 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	    (!ctl_known(av[0]) && strcmp(av[0], "--xray")) ||
 	    kind[0] != CK_VERB ||
 	    (fl & ~(CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_NOCAP |
-	            CTL_GROUP | CTL_MANAGE | CTL_FINISH | CTL_STDIN)) ||
+	            CTL_GROUP | CTL_MANAGE | CTL_FINISH | CTL_STDIN |
+	            CTL_FILES)) ||
 	    (fl & CTL_STDIN && (strcmp(av[0], "--spawn") ||
 	                        !(fl & CTL_LONG))) ||
 	    (fl & CTL_NOCAP && strcmp(av[0], "--xray")) ||
@@ -293,6 +294,16 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	                            !strcmp(av[0], "--view-agent")) ||
 	    (fl & CTL_MANAGE && (ac != 4 || kind[1] != CK_NAME)))
 		abort();
+	/* #963: --read-file, a name and a path of one safe line */
+	if (!!(fl & CTL_FILES) != !strcmp(av[0], "--read-file") ||
+	    (fl & CTL_FILES && (fl != CTL_FILES || ac != 4 ||
+	                        kind[1] != CK_NAME)))
+		abort();
+	for (i = 2; fl & CTL_FILES && i < ac; i++)
+		if (kind[i] == CK_TEXT ? !av[i][0] || av[i][0] == '-' ||
+		                         !text_ok(av[i], 4096)
+		    : strcmp(av[i], "--json"))
+			abort();
 	for (i = 1; i < ac; i++)
 	{
 		const char *a = av[i];
@@ -474,7 +485,7 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 		int r, a, ac, runs = 0, ends = 0, lg = n ? d[0] % 3 : 0;
 		char cwd[PATH_MAX], w[200], **av;
 		struct conn k;		/* the ctl's stdin (#962): never written */
-		size_t most = 0, was;	/* its N */
+		size_t most = 0, was, skip;	/* its N */
 		long long nin;
 
 		memset(&k, 0, sizeof k);
@@ -501,11 +512,13 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 				/* never over N held, none for a verb without
 				** stdin; refused only past N; dropped once cut */
 				was = k.in_need;
+				skip = k.in_skip;
 				k.ctl = ctl;
 				k.ctl_why = why;
 				if (ctl_take(&k, f.data, f.len) < 0)
 				{
-					if (f.len <= was || ctl <= 0 || why)
+					if (f.len <= was || f.len <= skip ||
+					    ctl <= 0 || why)
 						abort();
 					why = "input";
 					ctl_in_end(&k);
@@ -527,6 +540,14 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 				abort();
 			if (a == CA_CANCEL)
 				why = "cancel";
+			else if (a == CA_BUSY && k.in_need)
+			{
+				if (!why)
+					why = "input";
+				ctl_in_end(&k);
+			}
+			else if (a == CA_BUSY)
+				k.in_skip = busy_in(f.data, f.len);
 			else if (a == CA_RUN)
 			{
 				if (ctl_request(f.data, f.len, &av, &ac, cwd, &nin, w,

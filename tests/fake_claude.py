@@ -797,7 +797,9 @@ def paint(c):
         rows += [rule, " Bash command", "", " Do you want to proceed?",
                  " ❯ 1. Yes", "   2. No", "", " Esc to cancel"]
     else:
-        d = draft or c.get("draft", "")
+        # the typed bytes, one a character (latin-1), shown as the text
+        d = draft.encode("latin-1", "replace").decode("utf-8", "replace") \
+            or c.get("draft", "")
         g = "!" if bash or c.get("bash") else "❯"
         if g == "!" and not d:
             comp = "!\u00a0"     # Claude Code shows no placeholder there

@@ -13783,6 +13783,8 @@ static const struct { char how; const char *s; } xr_deny[] = {
 	/* QA 1.57.0 LOW-D3: zsh sessions, Copilot's GitHub token, composer */
 	{ 'd', ".zsh_sessions" }, { 'd', ".config/github-copilot" },
 	{ 'd', ".composer/auth.json" },
+	/* #963: containers' mounted tokens, age's private keys */
+	{ 'd', "run/secrets" }, { 'd', "sops/age" },
 	/* single token and password files */
 	{ 'n', ".claude.json" }, { 'n', ".pgpass" }, { 'n', ".my.cnf" },
 	{ 'n', ".vault-token" }, { 'n', ".htpasswd" }, { 'n', ".s3cfg" },
@@ -13986,12 +13988,20 @@ res_lift(const char *root, const char *rr, uint64_t *lr)
 	return lt;
 }
 
+/* c, a part of a path, is the folder ".claude" */
+static int
+rf_claude_at(const char *c)
+{
+	return !strncasecmp(c, ".claude/", 8);
+}
+
 /* path in a denied directory of the home (~/.claude, ~/.config/gh, ...),
 ** whatever the project root: HOME and the passwd entry's home, each as
 ** given and as its real path, without regard to case (#184), then any
-** spelling of it by inode (LOW-D2) */
+** spelling of it by inode (LOW-D2). md: but for ~/.claude (--read-file's
+** exception, #963); X-ray has none. */
 static int
-res_home_deny(const char *path)
+res_home_deny(const char *path, int md)
 {
 	const char *h[2] = { getenv("HOME"), res_pw_home() }, *c;
 	char hr[PATH_MAX];
@@ -14006,11 +14016,13 @@ res_home_deny(const char *path)
 		for (l = strlen(c); l && c[l - 1] == '/'; l--)
 			;
 		if (!strncasecmp(path, c, l) && path[l] == '/' &&
+		    !(md && rf_claude_at(path + l + 1)) &&
 		    xr_deny_dir(path + l + 1))
 			return 1;
 	}
 	for (c = path; (c = strchr(c, '/')); c++)
-		if (xr_deny_dir(c + 1) && res_home_ino(path, (size_t)(c - path)))
+		if (!(md && rf_claude_at(c + 1)) && xr_deny_dir(c + 1) &&
+		    res_home_ino(path, (size_t)(c - path)))
 			return 1;
 	return 0;
 }
@@ -14096,7 +14108,7 @@ res_file(const char *key, const char *text, const char *cwd, int light,
 		rr[0] = '\0';
 	else if (git)
 		lt = res_lift(root, rr, &lr);
-	if (xr_secret_at(p, lt) || res_home_deny(p))
+	if (xr_secret_at(p, lt) || res_home_deny(p, 0))
 	{
 		res_set(r, "secret_name", "Not previewed: may hold secrets");
 		return 1;
@@ -14138,7 +14150,7 @@ res_file(const char *key, const char *text, const char *cwd, int light,
 		res_set(r, "outside_project", "Outside this session's project");
 		return 1;
 	}
-	if (xr_secret_at(rp, lr) || res_home_deny(rp))
+	if (xr_secret_at(rp, lr) || res_home_deny(rp, 0))
 	{
 		res_set(r, "secret_name", "Not previewed: may hold secrets");
 		return 1;
@@ -14203,6 +14215,323 @@ res_file(const char *key, const char *text, const char *cwd, int light,
 	}
 	free(buf);
 	return 1;
+}
+
+/* ---- --read-file (#963) ---- */
+
+/* A person clicks a path that an agent's output named: X-ray's deny rules
+** hold on the path as given, on the real one and on the opened file's, but
+** no project does. The session's root is here for res_lift only. */
+struct rf_root
+{
+	char root[PATH_MAX], rr[PATH_MAX];
+	uint64_t lt, lr;
+};
+
+/* xr_secret_at's bits for the folders ".claude" of path (never its name) */
+static uint64_t
+rf_claude(const char *path)
+{
+	uint64_t lift = 0;
+	const char *c = path;
+	int i;
+
+	for (i = 0; i < 64 && (path = strchr(c, '/')); i++, c = path + 1)
+		if (rf_claude_at(c))
+			lift |= (uint64_t)1 << i;
+	return lift;
+}
+
+/* One of v[0..n) (the given path, the real one, the opened one, as far as
+** they are known) is on X-ray's deny list. The one exception, for ".md"
+** files in a .claude folder, holds only while all of them end in ".md":
+** a notes.md that leads to settings.json has none. */
+static int
+rf_denied(const struct rf_root *w, const char *const v[], int n)
+{
+	int k, md = 1;
+	uint64_t lift;
+	size_t l;
+
+	for (k = 0; k < n; k++)
+		if ((l = strlen(v[k])) < 3 || strcmp(v[k] + l - 3, ".md"))
+			md = 0;
+	for (k = 0; k < n; k++)
+	{
+		/* the bits count the root's own parts: only a path in it has them */
+		lift = !res_under(v[k], k ? w->rr : w->root) ? 0
+		       : k ? w->lr : w->lt;
+		if (md)
+			lift |= rf_claude(v[k]);
+		if (xr_secret_at(v[k], lift) || res_home_deny(v[k], md))
+			return 1;
+	}
+	return 0;
+}
+
+/* Linux's /proc/self/environ says it is a regular file. No other system
+** keeps a file one would read here, so no #ifdef. */
+static int
+rf_sys(const char *p)
+{
+	return res_under(p, "/proc") || res_under(p, "/sys") ||
+	       res_under(p, "/dev");
+}
+
+/* given as an absolute path in p, its "//", "/./" and last '/' gone, so
+** that a rule of two parts (".config/gh") meets it as one writes it. A ".."
+** stays: only the real path tells where it leads. 0, or -1 with errno. */
+static int
+rf_path(const char *given, const char *cwd, char p[PATH_MAX])
+{
+	char b[2 * PATH_MAX];
+	const char *h = getenv("HOME"), *s;
+	size_t n = 0, l;
+
+	errno = ENOENT;
+	if (given[0] == '~')	/* "~name" is nobody's home here */
+		cwd = given[1] == '/' ? h : NULL;
+	if (given[0] != '/' && (!cwd || cwd[0] != '/'))
+		return -1;
+	if (snprintf(b, sizeof b, "%s/%s", given[0] == '/' ? "" : cwd,
+	             given + (given[0] == '~')) >= (int)sizeof b)
+	{
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	for (s = b; *s; s += l)
+	{
+		s += strspn(s, "/");
+		l = strcspn(s, "/");
+		if (!l || (l == 1 && *s == '.'))
+			continue;
+		if (n + 1 + l >= PATH_MAX)
+		{
+			errno = ENAMETOOLONG;
+			return -1;
+		}
+		p[n++] = '/';
+		memcpy(p + n, s, l);
+		n += l;
+	}
+	if (!n)
+		p[n++] = '/';
+	p[n] = '\0';
+	return 0;
+}
+
+/* p has no real path: that of its nearest folder that has one, with the
+** rest of p behind it. */
+static int
+rf_nearest(const char *p, char rp[PATH_MAX])
+{
+	char d[PATH_MAX], *sl;
+	size_t l;
+
+	strcpy(d, p);
+	while ((sl = strrchr(d, '/')) && sl > d)
+	{
+		*sl = '\0';
+		if (!realpath(d, rp))
+			continue;
+		l = strlen(rp);
+		return snprintf(rp + l, PATH_MAX - l, "%s", p + (sl - d))
+		       < (int)(PATH_MAX - l) ? 0 : -1;
+	}
+	return -1;
+}
+
+/* The path of the file open at fd */
+static int
+rf_fd_path(int fd, char op[PATH_MAX])
+{
+#ifdef F_GETPATH
+	return fcntl(fd, F_GETPATH, op) == 0 && op[0] == '/' ? 0 : -1;
+#else
+	char l[40];
+	ssize_t n;
+
+	snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
+	n = readlink(l, op, PATH_MAX - 1);
+	if (n <= 0 || op[0] != '/')
+		return -1;
+	op[n] = '\0';
+	return 0;
+#endif
+}
+
+/* {"ok":false}'s code for an errno */
+static const char *
+rf_code(int e)
+{
+	return e == ENOENT || e == ENOTDIR || e == ELOOP || e == ENAMETOOLONG
+	       ? "not_found" : "no_permission";
+}
+
+static const char rf_notreg[] = "Not a regular file with one name";
+
+/* Open rp (a real path) to read: a regular file with one link, never
+** through a symlink, never waiting. The fd with *st and its own path in op;
+** or -1 with *code and *msg. What the path's names say is the caller's. */
+static int
+rf_open(const char *rp, struct stat *st, char op[PATH_MAX],
+        const char **code, const char **msg)
+{
+	int fd, named;
+
+	/* a FIFO's writer or a device would notice even an open */
+	if (lstat(rp, st) == 0 && !S_ISREG(st->st_mode) && !S_ISLNK(st->st_mode))
+	{
+		*code = "not_regular";
+		*msg = rf_notreg;
+		return -1;
+	}
+	if (getenv("DCH_TEST_READ_STOP"))	/* tests: swap the file here */
+		(void)raise(SIGSTOP);
+	fd = open(rp, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+	if (fd < 0)
+	{
+		*code = rf_code(errno);
+		*msg = strerror(errno);
+		return -1;
+	}
+	/* the path first: one link after it means that it was no deleted
+	** file's, which Linux writes as "<path> (deleted)" */
+	named = rf_fd_path(fd, op);
+	if (fstat(fd, st) == 0 && S_ISREG(st->st_mode) && st->st_nlink == 1 &&
+	    named == 0)
+		return fd;
+	*code = "not_regular";
+	*msg = rf_notreg;
+	close(fd);
+	return -1;
+}
+
+/* fd's first XR_READ_MAX bytes at most into b (that size), *st afresh; *n
+** of them are the text, *cut when that is not the whole file: then up to
+** the last line end, or without one to the last whole character. 1, 0 when
+** it is no text, -1 with errno. */
+static int
+rf_text(int fd, struct stat *st, char *b, size_t *n, int *cut)
+{
+	size_t k = 0, e;
+	ssize_t got = 0;
+
+	while (k < XR_READ_MAX &&
+	       ((got = read(fd, b + k, XR_READ_MAX - k)) > 0 ||
+	        (got < 0 && errno == EINTR)))
+		k += got > 0 ? (size_t)got : 0;
+	if (k < XR_READ_MAX && got < 0)
+		return -1;
+	/* it may have grown since the open */
+	if (fstat(fd, st) < 0)
+		return -1;
+	*cut = (uint64_t)st->st_size > k;
+	if (*cut && k)
+	{
+		/* a character cut in two is none of the file's faults */
+		for (e = k - 1; e && k - e < 4 &&
+		     ((unsigned char)b[e] & 0xc0) == 0x80; e--)
+			;
+		if ((unsigned char)b[e] >= 0xc0 &&
+		    k - e < ((unsigned char)b[e] >= 0xf0 ? 4u
+		             : (unsigned char)b[e] >= 0xe0 ? 3u : 2u))
+			k = e;
+	}
+	if (!dch_utf8_ok((const unsigned char *)b, k))	/* nor with a NUL */
+		return 0;
+	for (e = k; *cut && e; e--)
+		if (b[e - 1] == '\n')
+		{
+			k = e;
+			break;
+		}
+	*n = k;
+	return 1;
+}
+
+int
+xr_read_no(FILE *f, const char *code, const char *msg)
+{
+	fprintf(f, "{\"schema\":1,\"ok\":false,\"code\":\"%s\",\"message\":",
+	        code);
+	xr_put_str(f, msg);
+	fputs("}\n", f);
+	return 1;
+}
+
+/* The rules on v[n - 1], the newest known path, with those before it: 1
+** when they refuse it, the answer written. */
+static int
+rf_refused(FILE *f, const struct rf_root *w, const char *const v[], int n)
+{
+	if (rf_denied(w, v, n))
+		return xr_read_no(f, "secret_name", "Not shown: may hold secrets");
+	return rf_sys(v[n - 1]) ? xr_read_no(f, "not_regular", rf_notreg) : 0;
+}
+
+int
+xr_read_file(FILE *f, const char *given, const char *cwd)
+{
+	static struct rf_root w;
+	char p[PATH_MAX], rp[PATH_MAX], op[PATH_MAX], *b, *q = NULL;
+	const char *const v[3] = { p, rp, op };
+	const char *code, *msg;
+	struct stat st;
+	size_t n = 0;
+	int fd, e, r, cut = 0;
+
+	if (rf_path(given, cwd, p) < 0)
+		return xr_read_no(f, rf_code(errno), strerror(errno));
+	memset(&w, 0, sizeof w);
+	if (res_root(cwd, w.root, sizeof w.root) && realpath(w.root, w.rr))
+		w.lt = res_lift(w.root, w.rr, &w.lr);
+	/* by its name alone first: the answer does not tell whether a file one
+	** may not see is there */
+	if (rf_refused(f, &w, v, 1))
+		return 1;
+	if (!realpath(p, rp))
+	{
+		e = errno;
+		return (rf_nearest(p, rp) == 0 && rf_refused(f, &w, v, 2)) ||
+		       xr_read_no(f, rf_code(e), strerror(e));
+	}
+	if (rf_refused(f, &w, v, 2))
+		return 1;
+	if ((fd = rf_open(rp, &st, op, &code, &msg)) < 0)
+		return xr_read_no(f, code, msg);
+	/* a folder of rp swapped for a link since then leads elsewhere */
+	if (rf_refused(f, &w, v, 3))
+	{
+		close(fd);
+		return 1;
+	}
+	errno = ENOMEM;
+	r = (b = malloc(XR_READ_MAX + 1)) ? rf_text(fd, &st, b, &n, &cut) : -1;
+	if (r > 0)
+	{
+		b[n] = '\0';
+		if (!(q = malloc(6 * n + 3)) ||
+		    dch_json_quote(q, 6 * n + 3, b) == SIZE_MAX)
+			r = -1;
+	}
+	e = errno;
+	close(fd);
+	if (r > 0)
+	{
+		fputs("{\"schema\":1,\"ok\":true,\"path\":", f);
+		xr_put_str(f, op);
+		fprintf(f, ",\"size\":%lld,\"mtime\":%lld,\"cut\":%s,\"text\":%s}\n",
+		        (long long)st.st_size, (long long)st.st_mtime,
+		        cut ? "true" : "false", q);
+	}
+	else if (r < 0)
+		(void)xr_read_no(f, rf_code(e), strerror(e));
+	else
+		(void)xr_read_no(f, "not_text", "Not UTF-8 text");
+	free(q);
+	free(b);
+	return r <= 0;
 }
 
 static int

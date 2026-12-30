@@ -598,6 +598,13 @@ void xr_file_lines(const char *s, size_t n, long line,
                    struct xr_resolved *r);
 long xr_ref_line(const char *text);
 int xr_secret_name(const char *path);
+/* --read-file (#963): the JSON answer for path, as a person names it, on f,
+** relative to cwd, the folder of the session; X-ray's deny rules hold. 0 for
+** a text, 1 for a refusal; xr_read_no writes one. At most XR_READ_MAX bytes
+** are read; as JSON they are under 6 times that, below a ctl's output cap. */
+#define XR_READ_MAX    (1u << 20)
+int xr_read_file(FILE *f, const char *path, const char *cwd);
+int xr_read_no(FILE *f, const char *code, const char *msg);
 int xr_gitfile(const char *s, size_t n);
 /* git config -z --get-regexp's "remote.<name>.url\n<url>\0" entries: 1 when
 ** a URL's host is github.com and its path want ("<owner>/<repo>"), ASCII
