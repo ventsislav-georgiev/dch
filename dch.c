@@ -10725,6 +10725,52 @@ mon_path(char f[PATH_MAX], const char *root, const char *tp, const char *sid,
 	             < PATH_MAX ? 0 : -1;
 }
 
+/* mon_path's file, or where it is when this Claude switched its
+** conversation (#988: the folder stays the one of its start): in alt, the
+** folder its shells write to (bash_shells, "" none), else in the only
+** folder of any project and conversation that has a file of that id (ids
+** are random), kept in alt. In none: mon_path's, which is not there. */
+static int
+mon_file(char f[PATH_MAX], const char *root, const char *tp, const char *sid,
+         const char *id, char alt[PATH_MAX])
+{
+	char g[PATH_MAX], top[PATH_MAX], pd[PATH_MAX];
+	struct dirent *de;
+	struct stat st;
+	int hits = 0;
+	DIR *d, *e;
+
+	if (mon_path(f, root, tp, sid, id) < 0)
+		return -1;
+	if (!*id || lstat(f, &st) == 0)
+		return 0;
+	if (!*alt && snprintf(top, sizeof top, "%s/claude-%ld", root,
+	                      (long)getuid()) < (int)sizeof top &&
+	    (d = opendir(top)))
+	{
+		while ((de = readdir(d)))
+		{
+			if (de->d_name[0] == '.' || snprintf(pd, sizeof pd, "%s/%s",
+			    top, de->d_name) >= (int)sizeof pd || !(e = opendir(pd)))
+				continue;
+			while ((de = readdir(e)))
+				if (uuid_shaped(de->d_name) && snprintf(g, sizeof g,
+				    "%s/%s/tasks/%s.output", pd, de->d_name, id)
+				    < (int)sizeof g && lstat(g, &st) == 0 && hits++ == 0)
+					snprintf(alt, PATH_MAX, "%.*s",
+					         (int)(strrchr(g, '/') + 1 - g), g);
+			closedir(e);
+		}
+		closedir(d);
+		if (hits > 1)
+			*alt = '\0';
+	}
+	if (*alt && snprintf(g, sizeof g, "%s%s.output", alt, id)
+	    < (int)sizeof g && lstat(g, &st) == 0)
+		memcpy(f, g, sizeof g);
+	return 0;
+}
+
 /* Add the Monitor tasks among the direct children of the Claude at `pid`
 ** (tree[n] its proc_tree) to sh[*ns] (newest first; transcript tp, NULL
 ** none). A child in the Bash tool's wrapper (an `eval '…'` after `-c`)
@@ -10736,13 +10782,14 @@ mon_path(char f[PATH_MAX], const char *root, const char *tp, const char *sid,
 ** child start then pid) when those children and the tool_uses they could
 ** be are as many and each k-th fits the k-th; else a child that fits only
 ** one tool_use no other child fits gets its id, the rest "" (null).
+** alt: bash_shells' folder, for mon_file.
 ** A child no main call fits may be a subagent's (#759): the subagent
 ** files written since 10 s before its start are searched the same way,
 ** their reads charged to SUB_BUDGET, and every child is paired over the
 ** calls of all; a subagent's call sets the row's agent. */
 static void
 mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
-           struct shl *sh, int *ns, int show)
+           struct shl *sh, int *ns, int show, char alt[PATH_MAX])
 {
 	static struct shl x;
 	struct mtu mv[64];
@@ -10898,7 +10945,7 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 					(void)sub_meta(dir, x.agent, x.adesc, sizeof x.adesc,
 					               NULL, NULL, NULL, NULL);
 				}
-				if (show && mon_path(f, root, tp, sid, x.id) == 0 &&
+				if (show && mon_file(f, root, tp, sid, x.id, alt) == 0 &&
 				    realpath(f, rp))
 					snprintf(x.out, sizeof x.out, "%s", rp);
 			}
@@ -10915,46 +10962,117 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 		free(mv[k].cmd);
 }
 
+/* The path of the file pid has open as fd: 0, or -1. dev and ino are set
+** on a Mac only, where they come with it. */
+static int
+fd_path(long pid, int fd, char path[PATH_MAX], dev_t *dev, ino_t *ino)
+{
+#ifdef __APPLE__
+	struct vnode_fdinfowithpath vi;
+
+	if (proc_pidfdinfo((int)pid, fd, PROC_PIDFDVNODEPATHINFO, &vi,
+	                   sizeof vi) != (int)sizeof vi)
+		return -1;
+	snprintf(path, PATH_MAX, "%s", vi.pvip.vip_path);
+	*dev = (dev_t)vi.pvip.vip_vi.vi_stat.vst_dev;
+	*ino = (ino_t)vi.pvip.vip_vi.vi_stat.vst_ino;
+#else
+	char fp[64];
+	ssize_t r;
+
+	(void)dev, (void)ino;
+	snprintf(fp, sizeof fp, "/proc/%ld/fd/%d", pid, fd);
+	if ((r = readlink(fp, path, PATH_MAX - 1)) <= 0)
+		return -1;
+	path[r] = '\0';
+#endif
+	return 0;
+}
+
+/* The length of <tmp>/claude-<uid>/<project>/<id>/tasks/ in path, a file
+** <task>.output there; 0 for any other path */
+static size_t
+tasks_dir(const char *path)
+{
+	const char *b = strrchr(path, '/'), *p;
+	size_t l = strlen(path), k;
+	char id[37], me[40];
+
+	if (!b || l < 8 || strcmp(path + l - 7, ".output") || b - path < 44 ||
+	    memcmp(b - 6, "/tasks", 6) || b[-43] != '/')
+		return 0;
+	snprintf(id, sizeof id, "%.36s", b - 42);
+	for (p = b - 43; p > path && p[-1] != '/'; p--)
+		;
+	k = (size_t)snprintf(me, sizeof me, "/claude-%ld/", (long)getuid());
+	return uuid_shaped(id) && p < b - 43 && (size_t)(p - path) >= k &&
+	       !memcmp(p - k, me, k) ? (size_t)(b + 1 - path) : 0;
+}
+
+/* #988: the tasks folder that child, a direct child of the Claude at pid
+** with fd 1 on path, shows to be the Claude's own, into alt ("" none yet,
+** "/" when two children show two: neither is taken). Not one the Claude
+** itself writes to: it runs in a shell of another Claude then, and a child
+** can inherit that file. Nor one when the child's fd 2 is on a file of
+** another: Claude Code gives a shell one file for both, so fd 1 was moved
+** (`{ ...; } > f`, f perhaps a nested Claude's). */
+static void
+own_tasks(long pid, long child, const char *path, char alt[PATH_MAX])
+{
+	size_t k = tasks_dir(path), q;
+	char f[PATH_MAX];
+	dev_t dev;
+	ino_t ino;
+
+	if (!k || !strncmp(alt, path, k))
+		return;
+	if (fd_path(pid, 1, f, &dev, &ino) == 0 && tasks_dir(f) == k &&
+	    !memcmp(f, path, k))
+		return;
+	if (fd_path(child, 2, f, &dev, &ino) == 0 && (q = tasks_dir(f)) &&
+	    (q != k || memcmp(f, path, k)))
+		return;
+	snprintf(alt, PATH_MAX, "%.*s", *alt ? 1 : (int)k, *alt ? "/" : path);
+}
+
 /* claude_shells' Bash tool shells, from the kernel alone; tree[n] is the
-** Claude's proc_tree */
+** Claude's proc_tree. A Claude that switched its conversation (/resume)
+** writes on to the folder of its start (#988): with no shell in the current
+** id's, a second walk takes the folder its direct children write to, which
+** a nested Claude's shells do not. alt: that folder, else "". */
 static int
 bash_shells(long pid, const char *sid, const long *tree, int n,
-            struct shl *sh, int show)
+            struct shl *sh, int show, char alt[PATH_MAX])
 {
 	struct shl x;
 	long pp;
-	char tail[128], path[PATH_MAX], **v;
+	char tail[PATH_MAX], path[PATH_MAX], **v;
 	const char *b;
-	int ns = 0, i, j;
+	int ns = 0, i, j, again = 0;
 	size_t tl = (size_t)snprintf(tail, sizeof tail, "/%s/tasks/", sid), pl;
 
+	*alt = '\0';
+walk:
 	for (i = 1; i < n && ns < 64; i++)
 	{
-#ifdef __APPLE__
-		struct vnode_fdinfowithpath vi;
-
-		if (proc_pidfdinfo((int)tree[i], 1, PROC_PIDFDVNODEPATHINFO, &vi,
-		                   sizeof vi) != (int)sizeof vi)
-			continue;
-		snprintf(path, sizeof path, "%s", vi.pvip.vip_path);
-		x.dev = (dev_t)vi.pvip.vip_vi.vi_stat.vst_dev;
-		x.ino = (ino_t)vi.pvip.vip_vi.vi_stat.vst_ino;
-#else
+#ifndef __APPLE__
 		char fp[64];
 		struct stat st;
-		ssize_t r;
-
-		snprintf(fp, sizeof fp, "/proc/%ld/fd/1", tree[i]);
-		if ((r = readlink(fp, path, sizeof path - 1)) <= 0)
-			continue;
-		path[r] = '\0';
 #endif
+
+		if (fd_path(tree[i], 1, path, &x.dev, &x.ino) < 0)
+			continue;
 		pl = strlen(path);
 		if (!(b = strrchr(path, '/')) || !*++b || pl < tl + 8 || strcmp(path + pl - 7, ".output") ||
 		    (size_t)(b - path) < tl || memcmp(b - tl, tail, tl) ||
 		    pl - (size_t)(b - path) - 7 < 1 ||
 		    pl - (size_t)(b - path) - 7 >= sizeof x.id)
+		{
+			if (!again && !ns && tasks_dir(path) &&
+			    proc_ppid(tree[i]) == pid)
+				own_tasks(pid, tree[i], path, alt);
 			continue;
+		}
 		snprintf(x.id, sizeof x.id, "%.*s",
 		         (int)(pl - (size_t)(b - path) - 7), b);
 		/* the shell is the Claude's child: one running `cmd > f` has fd 1
@@ -10968,6 +11086,7 @@ bash_shells(long pid, const char *sid, const long *tree, int n,
 		if (j < ns || (x.t = proc_started(x.pid)) < 0)
 			continue;	/* a shell's child, or gone */
 #ifndef __APPLE__
+		snprintf(fp, sizeof fp, "/proc/%ld/fd/1", tree[i]);
 		if (stat(fp, &st) < 0)
 			continue;	/* gone */
 		x.dev = st.st_dev;
@@ -10988,6 +11107,14 @@ bash_shells(long pid, const char *sid, const long *tree, int n,
 			sh[j] = sh[j - 1];
 		sh[j] = x;
 	}
+	if (!again && (ns || !alt[0] || !alt[1]))
+		*alt = '\0';	/* the current id's folder is its own; or none is */
+	else if (!again)
+	{
+		tl = (size_t)snprintf(tail, sizeof tail, "%s", alt);
+		again = 1;
+		goto walk;
+	}
 	return ns;
 }
 
@@ -10997,9 +11124,10 @@ claude_shells(long pid, const char *sid, const char *tp, struct shl *sh,
 {
 	long tree[PROC_TREE_MAX];
 	int n = proc_tree(pid, tree, PROC_TREE_MAX);
-	int ns = bash_shells(pid, sid, tree, n, sh, show);
+	char alt[PATH_MAX];
+	int ns = bash_shells(pid, sid, tree, n, sh, show, alt);
 
-	mon_shells(pid, sid, tp, tree, n, sh, &ns, show);
+	mon_shells(pid, sid, tp, tree, n, sh, &ns, show, alt);
 	return ns;
 }
 
@@ -28973,10 +29101,10 @@ tail_shell(const struct crec *c, const char *tp, const char *id)
 {
 	static struct shl sh[64];
 	long tree[PROC_TREE_MAX];
-	char root[PATH_MAX], rr[PATH_MAX], f[PATH_MAX];
+	char root[PATH_MAX], rr[PATH_MAX], f[PATH_MAX], alt[PATH_MAX];
 	struct stat st;
 	int n = proc_tree(c->pid, tree, PROC_TREE_MAX), i;
-	int ns = bash_shells(c->pid, c->sid, tree, n, sh, 0);
+	int ns = bash_shells(c->pid, c->sid, tree, n, sh, 0, alt);
 
 	for (i = 0; i < ns; i++)
 		if (!strcmp(sh[i].id, id))
@@ -28986,13 +29114,13 @@ tail_shell(const struct crec *c, const char *tp, const char *id)
 			st.st_ino = sh[i].ino;
 			return xr_tail_file(stdout, sh[i].out, &st);
 		}
-	mon_shells(c->pid, c->sid, tp, tree, n, sh, &ns, 0);
+	mon_shells(c->pid, c->sid, tp, tree, n, sh, &ns, 0, alt);
 	for (i = 0; i < ns && strcmp(sh[i].id, id); i++)
 		;
 	if (i == ns)
 		return xr_tail_none(stdout);
 	mon_root(c->pid, root);
-	return realpath(root, rr) && mon_path(f, rr, tp, c->sid, id) == 0
+	return realpath(root, rr) && mon_file(f, rr, tp, c->sid, id, alt) == 0
 	       ? xr_tail_file(stdout, f, NULL) : xr_tail_none(stdout);
 }
 
