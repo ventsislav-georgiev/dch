@@ -1252,7 +1252,37 @@ ctl_check(int argc, char *const argv[], long long nin, unsigned char *kind,
 	return fl;
 }
 
-/* ---- --say-stdin's text (#962) --------------------------------------- */
+/* ---- a text dch types: --say's, --say-stdin's (#962) and others' ------ */
+
+/* A text as dch types it, cleaned in place, never longer (#970): CR LF and a
+** lone CR become LF, every other control character but LF and tab goes, so
+** no ESC[201~ in it ends the paste early. C1 goes as UTF-8 and as a raw byte
+** outside a good character, which an 8-bit terminal reads as CSI; so what is
+** left on both sides of a removed one never makes a C1 either. The rest
+** stays byte for byte, broken UTF-8 too. Returns the length. */
+size_t
+say_clean(char *t)
+{
+	const unsigned char *p = (const unsigned char *)t;
+	char *o = t;
+	unsigned cp;
+	int k;
+
+	for (; *p; p += k)
+	{
+		if (!(k = utf8_at(p, &cp)))
+			cp = *p, k = 1;
+		if (cp == '\r' && p[1] == '\n')
+			continue;	/* its LF comes next */
+		if (cp == '\r')
+			*o++ = '\n';
+		else if (cp == '\n' || cp == '\t' ||
+		         (cp >= 0x20 && (cp < 0x7f || cp >= 0xa0)))
+			memmove(o, p, (size_t)k), o += k;
+	}
+	*o = '\0';
+	return (size_t)(o - t);
+}
 
 /* --say's rule for a text that says nothing: ' ' when it is blank, '/' or
 ** '!' for that alone (it would open the slash menu or bash mode), else 0. */
@@ -1265,19 +1295,18 @@ say_empty(const char *t)
 	       ? t[0] : 0;
 }
 
-/* b's length without one line end at its end (a shell pipe adds one). */
+/* The cleaned b's length without one LF at its end (a shell pipe adds one). */
 size_t
 say_in_cut(const char *b, size_t n)
 {
-	if (n && b[n - 1] == '\n')
-		n -= n > 1 && b[n - 2] == '\r' ? 2 : 1;
-	return n;
+	return n && b[n - 1] == '\n' ? n - 1 : n;
 }
 
-/* Stdin to its end: its *n bytes, malloc'd with a NUL after them, or NULL
-** with why it is no text to say. */
+/* Stdin to its end, cleaned: its *n bytes, malloc'd with a NUL after them,
+** or NULL with why it is no text to say. *raw: how many bytes came in, when
+** asked. */
 char *
-say_in_read(size_t *n, const char **why)
+say_in_read(size_t *n, size_t *raw, const char **why)
 {
 	char *b = malloc(SAY_IN_MAX + 2), c;
 	const unsigned char *p = (const unsigned char *)b;
@@ -1301,6 +1330,9 @@ say_in_read(size_t *n, const char **why)
 			*why = "the text is not UTF-8";
 	if (!*why)
 	{
+		if (raw)
+			*raw = *n;
+		*n = say_clean(b);
 		e = say_in_cut(b, *n);
 		c = b[e];
 		b[e] = '\0';

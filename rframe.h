@@ -137,9 +137,11 @@ enum { CK_VERB = 1, CK_FLAG, CK_VALUE, CK_NAME, CK_TEXT };
 int ctl_check(int argc, char *const argv[], long long nin,
               unsigned char *kind, char *why, size_t cap);
 int ctl_known(const char *verb);
-/* --say-stdin's text (#962), at most SAY_IN_MAX bytes of stdin */
+/* --say-stdin's text (#962), at most SAY_IN_MAX bytes of stdin;
+** say_clean: any text dch types, cleaned in place (#970) */
 #define SAY_IN_MAX 262144
-char *say_in_read(size_t *n, const char **why);
+size_t say_clean(char *t);
+char *say_in_read(size_t *n, size_t *raw, const char **why);
 size_t say_in_cut(const char *b, size_t n);
 int say_empty(const char *t);
 #define PUT_MAX (32u << 20)	/* --put-image's and --put-file's bytes, at most */

@@ -4015,6 +4015,10 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 			goto out;
 		}
 	}
+	/* cleaned here too, for a host whose dch does not (#970) */
+	for (i = 0; !strcmp(av[0], "--say") && i < argc; i++)
+		if (kind[i] == CK_TEXT)
+			(void)say_clean(av[i]);
 	logsafe(sh, sizeof sh, host);
 	if (fl & CTL_STDIN)
 	{
@@ -4027,7 +4031,7 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 			body.lim = (size_t)PUT_MAX * 2;
 			(void)sb_room(&body, nin + (nin / RF_CTRL_MAX + 2) * RF_HDR);
 		}
-		else if (!(in = say_in_read(&nin, &bad)))
+		else if (!(in = say_in_read(&nin, NULL, &bad)))
 		{
 			fprintf(stderr, "dch: --say-stdin: %s\n", bad);
 			goto out;

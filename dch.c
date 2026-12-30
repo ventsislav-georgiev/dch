@@ -6452,27 +6452,37 @@ dch_pty_gate(const char *path)
 	return res;
 }
 
-/* Type `text` into the session at socket `path` as one bracketed paste, or
-** press Enter when text is NULL. Codex folds a CR that arrives in the same
-** burst as pasted text into the paste, so Enter is a separate, later call. */
+/* Type `text`, cleaned (say_clean, #970), into the session at socket `path`
+** as one bracketed paste, or press Enter when text is NULL. Codex folds a CR
+** that arrives in the same burst as pasted text into the paste, so Enter is a
+** separate, later call. */
 int
 dch_pty_push(const char *path, const char *text)
 {
-	int s = control_connect_path(path);
-	size_t l, off;
+	char *t = NULL;
+	size_t l = 0, off;
+	int s;
 
-	if (s < 0)
+	if (text && !(t = strdup(text)))
 		return -1;
+	if (t)
+		l = say_clean(t);
+	if ((s = control_connect_path(path)) < 0)
+	{
+		free(t);
+		return -1;
+	}
 	if (!text)
 		send_ctl(s, MSG_PUSH, "\r", 1);
 	else
 	{
 		send_ctl(s, MSG_PUSH, "\033[200~", 6);
-		for (l = strlen(text), off = 0; off < l; off += PKT_MAX)
-			send_ctl(s, MSG_PUSH, text + off,
+		for (off = 0; off < l; off += PKT_MAX)
+			send_ctl(s, MSG_PUSH, t + off,
 			         l - off > PKT_MAX ? PKT_MAX : l - off);
 		send_ctl(s, MSG_PUSH, "\033[201~", 6);
 	}
+	free(t);
 	close(s);
 	return 0;
 }
@@ -12561,7 +12571,7 @@ ty_push(const char *path, const char *text, int paste)
 static long long ag_cap;
 
 static int
-ag_type(const char *path, const char *text, int paste)
+ag_type_clean(const char *path, const char *text, int paste)
 {
 	/* How long typed text may take to show in the composer: a Claude that
 	** has just resumed a long conversation took over a second to paint a
@@ -12644,6 +12654,22 @@ ag_type(const char *path, const char *text, int paste)
 		if (n == AG_REENTER || h != 1)
 			return -3;
 	}
+}
+
+/* The text cleaned first (#970), so what is typed and what the composer is
+** compared with are the same. */
+static int
+ag_type(const char *path, const char *text, int paste)
+{
+	char *t = strdup(text);
+	int r;
+
+	if (!t)
+		return -1;
+	(void)say_clean(t);
+	r = ag_type_clean(path, t, paste);
+	free(t);
+	return r;
 }
 
 /* Claude Code's prompt when /exit finds background work still running
@@ -14761,20 +14787,13 @@ say_print(const char *name, int c, int json)
 	fflush(stdout);
 }
 
-/* A '/' or '!' text with no control byte is typed as keys (the slash menu
-** and bash mode open only on typed keys); a \r, ESC or Ctrl-C in it would
-** be a live key, so any control byte keeps the paste. */
+/* A cleaned one-line '/' or '!' text is typed as keys (the slash menu and
+** bash mode open only on typed keys); an LF or a tab, the only controls
+** say_clean leaves, would be a live key there, so either keeps the paste. */
 static int
 say_raw(const char *t)
 {
-	if (t[0] != '/' && t[0] != '!')
-		return 0;
-	for (; *t; t++)
-		if ((unsigned char)*t < 0x20 || *t == 0x7f ||
-		    ((unsigned char)t[0] == 0xc2 && (unsigned char)t[1] >= 0x80 &&
-		     (unsigned char)t[1] <= 0x9f)) /* UTF-8 C1 (CSI is U+009B) */
-			return 0;
-	return 1;
+	return (t[0] == '/' || t[0] == '!') && !strpbrk(t, "\n\t");
 }
 
 #ifdef HAVE_LIBGHOSTTY_VT
@@ -14858,6 +14877,7 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 		return 1;
 	for (text[0] = '\0', k = 0; k < nwords; k++)
 		strcat(strcat(text, k ? " " : ""), words[k]);
+	(void)say_clean(text);
 	if ((c = say_empty(text)))
 	{
 		/* a bare one: bash mode or the slash menu, submitted empty */
@@ -14985,18 +15005,18 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 
 /* --spawn --say-stdin (#962): the first prompt, read whole and checked
 ** before anything starts, or NULL with why on stderr. DCH_STDIN_LEN is how
-** many bytes dch serve was told of: another count is a cut transfer. */
+** many bytes dch serve was told of: another raw count is a cut transfer. */
 static char *
 first_read(void)
 {
 	const char *why, *len = getenv("DCH_STDIN_LEN");
 	char *b, want[32];
-	size_t n;
+	size_t n, raw;
 
-	b = say_in_read(&n, &why);
+	b = say_in_read(&n, &raw, &why);
 	if (b && len)
 	{
-		snprintf(want, sizeof want, "%zu", n);
+		snprintf(want, sizeof want, "%zu", raw);
 		if (strcmp(want, len) != 0)
 		{
 			why = "stdin was cut short or too long";
@@ -16490,8 +16510,9 @@ do_run_verb(const char *name, char **words, int nwords)
 		return 1;
 	for (text[0] = '\0', k = 0; k < nwords; k++)
 		strcat(strcat(text, k ? " " : ""), words[k]);
+	(void)say_clean(text);
 	ty_arm();
-	c = say_type(path, text, text[0] != '/');
+	c = say_type(path, text, text[0] != '/' || !say_raw(text));
 	free(text);
 	if (c == SAY_OK)
 		return 0;
