@@ -29187,6 +29187,8 @@ tell_main(const char *host, int argc, char **argv)
 			t.id = argv[++k];
 		else if (!strcmp(argv[k], "--kind"))
 			t.kind = argv[++k];
+	if (!t.id || !t.kind)
+		return 2;	/* never: ctl_check wants both */
 	t.text = tell_read(b, &raw, (int)env_ms("DCH_XRAY_STDIN_MS", TELL_IN_MS));
 	if (!t.text)
 	{

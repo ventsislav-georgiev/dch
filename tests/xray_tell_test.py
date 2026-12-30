@@ -218,6 +218,21 @@ def test_rows():
     row("a turn that ends with no text: none, a later text is not it",
         start + step(v("a")) + run("a2") + think("x", "end_turn") + DUR +
         say("woken by a timer", "end_turn"), [("a", "voice", H, None)])
+    # a silent turn has no step at all: its thinking's text is left out
+    for what, c in (("an empty thinking", [{"type": "thinking",
+                                            "thinking": "",
+                                            "signature": "c2ln"}]),
+                    ("empty content", [])):
+        row("a turn that ends with %s: none, the next one's is its own" % what,
+            idle(v("a")) + [{"type": "assistant", "message": {
+                "stop_reason": "end_turn", "content": c}}] + DUR +
+            idle(v("b", "second")) + say("Mine.", "end_turn") + DUR,
+            [("a", "voice", H, None), ("b", "voice", "second", "Mine.")])
+    row("Claude killed in its turn, resumed, compacted: the next one's reply "
+        "is its own",
+        start + step(v("a")) + run("a2") + COMPACT + idle(v("b", "second")) +
+        say("Mine.", "end_turn") + DUR,
+        [("a", "voice", H, None), ("b", "voice", "second", "Mine.")])
     row("queued past an end_turn with no turn_duration ever: none",
         start + step(v("a")) + run("a2") + think("x", "end_turn") +
         queued("next") + say("for next", "end_turn"),
