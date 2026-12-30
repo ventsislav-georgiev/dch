@@ -272,7 +272,7 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	    kind[0] != CK_VERB ||
 	    (fl & ~(CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_NOCAP |
 	            CTL_GROUP | CTL_MANAGE | CTL_FINISH | CTL_STDIN |
-	            CTL_FILES | CTL_TAIL | CTL_PUT)) ||
+	            CTL_FILES | CTL_TAIL | CTL_PUT | CTL_GROUPS)) ||
 	    (fl & CTL_STDIN && ((strcmp(av[0], "--spawn") &&
 	                         strcmp(av[0], "--put-file")) ||
 	                        !(fl & CTL_LONG))) ||
@@ -331,6 +331,24 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 		    !av[i][0] || av[i][0] == '-' || strlen(av[i]) > 255 ||
 		    strchr(av[i], '/') || !strcmp(av[i], ".") ||
 		    !strcmp(av[i], "..") || !text_ok(av[i], 255))
+			abort();
+	}
+	/* #975: a group's verbs, no session in them, --json last */
+	if (!!(fl & CTL_GROUPS) != (!strcmp(av[0], "--group-rename") ||
+	                            !strcmp(av[0], "--group-edit")) ||
+	    (fl & CTL_GROUPS && (fl != CTL_GROUPS || ac < 4 || ac > 5 ||
+	                         strcmp(av[ac - 1], "--json"))))
+		abort();
+	for (i = 1; fl & CTL_GROUPS && i < ac - 1; i++)
+	{
+		int name = i == 1 || !strcmp(av[0], "--group-rename");
+
+		if ((kind[i] == CK_FLAG) != (i == 2 && !name) ||
+		    (kind[i] != CK_FLAG && kind[i] != CK_TEXT) ||
+		    !text_ok(av[i], name ? 32 : 512) ||
+		    (name && (!av[i][0] || av[i][0] == '-' ||
+		              strlen(av[i]) > 32 || strchr(av[i], '='))) ||
+		    strlen(av[i]) > 512)
 			abort();
 	}
 	for (i = 1; i < ac; i++)
@@ -490,6 +508,8 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 		                               (fl & CTL_PUT ? PUT_MAX : SAY_IN_MAX)
 		                             : nin != CTL_IN_NONE))
 			abort();
+		if (fl >= 0 && fl & CTL_GROUPS)
+			abort();	/* #975: serve never runs these */
 		if (fl >= 0)
 			ctl_inv(ac, av, kind, fl);
 		/* #157: an --xray --ref that serve runs has 3.1's text */

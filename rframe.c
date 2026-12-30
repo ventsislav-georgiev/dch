@@ -676,6 +676,10 @@ static const struct ctl_verb
 	** dial it with its own identity */
 	{ "--put-file", CN_NONE, CT_FILE, CTL_PUT | CTL_STDIN | CTL_LONG |
 	                CTL_JSON, "", PUT_MAX },
+	/* #975, "ctl-groups" in ops: a client sends them, ctl_groups has
+	** their forms; dch serve refuses both (ctl_request) */
+	{ "--group-rename", CN_NONE, CT_NONE, CTL_GROUPS | CTL_JSON, "", 0 },
+	{ "--group-edit", CN_NONE, CT_NONE, CTL_GROUPS | CTL_JSON, "", 0 },
 };
 
 static const struct ctl_verb *
@@ -1081,6 +1085,49 @@ ctl_xray(int argc, char *const argv[], unsigned char *kind, char *why,
 	return seen & X_FOLLOW ? CTL_FOREVER | CTL_NOCAP : 0;
 }
 
+/* --group-rename <old> <new> --json; --group-edit <name> and --add, --delete,
+** --pattern <regex> or --color <c>, then --json (#975): these forms exactly.
+** A group is no session, so nothing here is a CK_NAME; the regex is as it
+** is, "" and "-qa" too. */
+static int
+ctl_groups(int argc, char *const argv[], unsigned char *kind, char *why,
+           size_t cap)
+{
+	int edit = !strcmp(argv[0], "--group-edit"), i;
+	const char *op = edit && argc > 2 ? argv[2] : "";
+	int pat = !strcmp(op, "--pattern"), col = !strcmp(op, "--color");
+
+	if (argc != 4 + (pat || col) || strcmp(argv[argc - 1], "--json") ||
+	    (edit && !pat && !col && strcmp(op, "--add") &&
+	     strcmp(op, "--delete")))
+		return ctl_no(why, cap, "%s takes %s, and --json last", argv[0],
+		              edit ? "a group name and one of --add, --delete, "
+		              "--pattern <regex> and --color <#rrggbb|none>"
+		              : "a group's name and its new one");
+	for (i = 1; i <= 2 - edit; i++)
+	{
+		if (!argv[i][0] || argv[i][0] == '-' || strlen(argv[i]) > 32 ||
+		    strchr(argv[i], '=') || !text_ok(argv[i], 32))
+			return ctl_no(why, cap, "a group name is 1 to 32 bytes of "
+			              "UTF-8, no '=', no control characters, no "
+			              "leading '-'");
+		kind[i] = CK_TEXT;
+	}
+	if (pat && (strlen(argv[3]) > 512 || !text_ok(argv[3], 512)))
+		return ctl_no(why, cap, "--pattern wants at most 512 bytes of "
+		              "UTF-8, no control characters");
+	if (col && strcmp(argv[3], "none") &&
+	    (argv[3][0] != '#' || strlen(argv[3]) != 7 ||
+	     strspn(argv[3] + 1, "0123456789abcdefABCDEF") != 6))
+		return ctl_no(why, cap, "--color wants #rrggbb or none");
+	if (edit)
+		kind[2] = CK_FLAG;
+	if (pat || col)
+		kind[3] = CK_TEXT;
+	kind[argc - 1] = CK_FLAG;
+	return CTL_GROUPS;
+}
+
 /* ctl_check but for its N */
 static int
 ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
@@ -1103,6 +1150,8 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 	if (!(v = ctl_find(argv[0])))
 		return ctl_no(why, cap, "%.60s is not allowed", argv[0]);
 	kind[0] = CK_VERB;
+	if (v->flags & CTL_GROUPS)
+		return ctl_groups(argc, argv, kind, why, cap);
 	if (v->names == CN_ONE && v->tail != CT_SAY)
 	{
 		if (ctl_name(argv[1], why, cap) < 0)

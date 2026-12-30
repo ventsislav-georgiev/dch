@@ -429,6 +429,30 @@ def main():
                   % " ".join(args), r.returncode == 2 and r.out == ""
                   and err in r.err and len(cl.bodies) == n0, r)
 
+        # --- a group's verbs (#975) -----------------------------------
+        gr = Fake("ctllist", ops=["ctl", "ctl-groups"])
+        fakes.append(gr)
+        GH = ["--hosts", "g=127.0.0.1:%d" % gr.port]
+        for a in (["--group-rename", "a:b", "c d", "--json"],
+                  ["--group-edit", "Ops", "--pattern", "-qa", "--json"]):
+            gr.bodies.clear()
+            r = dch(*GH, "--host", "g", *a)
+            check("--host g %s: sent as typed" % " ".join(a),
+                  r.returncode == 3 and r.out == LIST and
+                  [json.loads(x) for x in gr.bodies] == [{"argv": a}],
+                  (r, gr.bodies))
+            n0 = len(cl.bodies)
+            r = dch(*CH, *a)
+            check("--host c %s: no ctl-groups there: exit 6, nothing sent"
+                  % a[0], r.returncode == 6 and "does not support " + a[0]
+                  in r.err and len(cl.bodies) == n0, r)
+        gr.bodies.clear()
+        r = dch(*GH, "--group-edit", "Ops", "--add", "--json")
+        check("--group-edit without a host: refused, says what it needs",
+              r.returncode == (1 if WIN else 2) and r.out == "" and
+              "--group-edit needs --host <h> before it" in r.err and
+              not gr.bodies, r)
+
         # --- attach: the checks before the console --------------------
         r = dch("--hosts", qh, "-a", "nope:x")
         check("an unknown host: a clear error, exit 1", r.returncode == 1

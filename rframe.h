@@ -130,6 +130,8 @@ int rf_run(char *const argv[], char **out, size_t *outn, size_t cap,
 #define CTL_FILES 2048		/* needs "ctl-files" in ops (#963) */
 #define CTL_TAIL 4096		/* needs "ctl-tail" in ops (#969) */
 #define CTL_PUT 8192		/* needs "ctl-put" in ops (#967) */
+#define CTL_GROUPS 16384	/* needs "ctl-groups" in ops, a Prosper's; dch
+				** serve has it never (#975) */
 #define CTL_ARGV_MAX 1024
 enum { CK_VERB = 1, CK_FLAG, CK_VALUE, CK_NAME, CK_TEXT };
 /* nin: the request's "stdin" N, CTL_IN_NONE without one, CTL_IN_LATER for a

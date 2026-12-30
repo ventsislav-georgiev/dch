@@ -3607,6 +3607,12 @@ usage(void)
 	    "                                             rename a group in the\n"
 	    "                                             config and every manual\n"
 	    "                                             assignment\n"
+	    "  dch --host <h> --group-rename <old> <new> --json\n"
+	    "  dch --host <h> --group-edit <name> --add|--delete|--pattern <re>|\n"
+	    "      --color <#rrggbb|none> --json          change a group of the\n"
+	    "                                             Prosper on host h (its\n"
+	    "                                             ctl-groups; no dch serve\n"
+	    "                                             has it)\n"
 	    "  dch --forget <name>... [-f] [--json]       delete ended sessions'\n"
 	    "                                             records; never a live\n"
 	    "                                             one, a pinned one only\n"
@@ -12404,22 +12410,36 @@ claude_gate(const char *path)
 	return claude_gate_q(path, 0);
 }
 
-/* s without spaces, NBSPs and line breaks (wrapping moves them), at most
-** cap bytes. */
+/* s (NUL-terminated past n) without spaces, NBSPs and line breaks (wrapping
+** moves them) and characters of no width (a screen loses some of them, #976);
+** it ends with the character that reaches cap bytes. Those of no width stay
+** when there is nothing else: such a text is compared by them. */
 static char *
 squeeze(const char *s, size_t n, size_t cap)
 {
 	char *o = malloc(n + 1);
 	size_t i, k = 0;
+	unsigned u;
+	int l, st, all = 0;
 
 	if (!o)
 		return NULL;
-	for (i = 0; i < n && s[i] && k < cap; i++)	/* a NUL ends it too */
-		if (i + 1 < n && (unsigned char)s[i] == 0xc2 &&
-		    (unsigned char)s[i + 1] == 0xa0)
-			i++;	/* an NBSP, never read past n */
-		else if (s[i] != ' ' && s[i] != '\n' && s[i] != '\t')
-			o[k++] = s[i];
+again:
+	for (i = 0; i < n && s[i] && k < cap; i += (size_t)l)
+	{
+		l = utf8_at((const unsigned char *)s + i, &u);
+		if (l < 1 || (size_t)l > n - i)
+			l = 1, u = '?';		/* a broken byte stays */
+		st = 0;
+		/* cp_ctl: the bidi controls, one cell to pk_cwx */
+		if (u == ' ' || u == '\n' || u == '\t' || u == 0xa0 ||
+		    (!all && (cp_ctl(u) || !pk_cwx(u, &st))))
+			continue;
+		memcpy(o + k, s + i, (size_t)l);
+		k += (size_t)l;
+	}
+	if (!k && !all++)
+		goto again;
 	o[k] = '\0';
 	return o;
 }
@@ -24929,7 +24949,9 @@ us_eol(int fd, off_t at)
 /* file path, as `name` of conversation conv (0: a rollout), last seen as st
 ** says (its size, inode, mtime): what it grew by. 0, 1 more is left, -1 not
 ** readable, -2 replaced, or cut and grown past the last look. One only cut
-** goes on from its new end: what was cut off had been used (#973). */
+** keeps its counts, what was cut off had been used (#973): it is read again
+** for lines stamped after the last write seen before the cut (#976). A
+** rollout, whose total goes on, is read on from its new end. */
 static int
 us_one(struct usage *u, const char *path, const char *name, us_n conv,
        us_n ino, us_n size, long long mt)
@@ -24971,9 +24993,13 @@ us_one(struct usage *u, const char *path, const char *name, us_n conv,
 	if (r == 0 && i < u->nf)
 	{
 		f = &u->f[i];
-		f->mt = (us_n)st.st_mtime;
 		if (f->dev != (us_n)st.st_dev || f->ino != (us_n)st.st_ino)
 			r = -2;
+		else if (f->off > (us_n)st.st_size && !u->codex)
+		{
+			f->bt = f->mt + 1;
+			f->off = 0, u->dirty = 1;
+		}
 		else if (f->off > (us_n)st.st_size)
 		{
 			if ((e = us_eol(fd, st.st_size)) < 0)
@@ -24981,6 +25007,7 @@ us_one(struct usage *u, const char *path, const char *name, us_n conv,
 			else
 				f->off = (us_n)e, u->dirty = 1;
 		}
+		f->mt = (us_n)st.st_mtime;
 		if (r == 0)
 			r = us_read(u, f, fd, fresh);
 	}
@@ -25044,6 +25071,26 @@ us_conv(struct usage *u, const char *path)
 	r = us_one(u, path, b + 1, u->codex ? 0 : us_cid(path),
 	           (us_n)st.st_ino, (us_n)st.st_size, (long long)st.st_mtime);
 	return r || u->codex ? r : us_agents(u, path, &mt);
+}
+
+/* whether the main transcript at path has a whole line more than at the last
+** look; with no entry its last write was before the window */
+static int
+us_grew(const struct usage *u, const char *path)
+{
+	const char *b = strrchr(path, '/');
+	struct stat st;
+	int i, fd, r = 0;
+
+	if (!b || (fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)) < 0)
+		return 0;
+	for (i = 0; i < u->nf && strcmp(u->f[i].name, b + 1); i++)
+		;
+	if (fstat(fd, &st) == 0)
+		r = i == u->nf ? (long long)st.st_mtime >= u->s0 * US_SLOT
+		    : us_eol(fd, st.st_size) > (off_t)u->f[i].off;
+	close(fd);
+	return r;
 }
 
 /* u, summed, as <sock>.usage: what is in the window, no unused model */
@@ -25133,9 +25180,10 @@ us_pass(void)
 			*u.path = '\0', u.dirty = 1, r = 0;
 		}
 		/* a background subagent goes on over a /clear: its files are
-		** looked at until none changed for US_QUIET (#973) */
+		** looked at until none changed for US_QUIET (#973), or its main
+		** transcript grew: another session has resumed it (#976) */
 		if (r == 0 && *u.old && (!strcmp(u.old, xr_us_path) ||
-		    ((r = us_agents(&u, u.old, &mt)) == 0 &&
+		    us_grew(&u, u.old) || ((r = us_agents(&u, u.old, &mt)) == 0 &&
 		     mt < time(NULL) - US_QUIET)))
 			*u.old = '\0', u.dirty = 1;
 		if (r == 0 && *xr_us_path && (r = us_conv(&u, xr_us_path)) >= 0 &&
@@ -32456,7 +32504,7 @@ main_run(int argc, char **argv)
 	       A_REPORT, A_META, A_RESTART, A_AGENT_LIST, A_AGENT_SEND,
 	       A_RESPAWN, A_CMD, A_HISTORY, A_REVIVE, A_SAY, A_VIEW, A_STOPSHELL, A_STOP,
 	       A_PIN, A_UNPIN, A_FORGET, A_FOLLOW, A_PASSIVE, A_GROUPSET, A_GROUPRENAME,
-	       A_PERFLOG, A_PUTIMAGE, A_READFILE, A_TAIL }
+	       A_PERFLOG, A_PUTIMAGE, A_READFILE, A_TAIL, A_GROUPEDIT }
 	    action = argc == 1 ? A_LIST : A_ATTACH;	/* bare dch is dch -l (#590) */
 	char alias_arg[600] = "";
 	int opt_ansi = 0, opt_recent = -1, opt_timeout = 10000, opt_cursor = 0;
@@ -32788,6 +32836,19 @@ main_run(int argc, char **argv)
 			}
 			snprintf(session_name, sizeof session_name, "%s", w[0]);
 			opt_group = w[1];
+			break;
+		}
+		else if (strcmp(a, "--group-edit") == 0)
+		{
+			/* a host's (#975): ctl_check has its forms */
+			if (!remote_host)
+			{
+				fprintf(stderr, "dch: --group-edit needs --host <h> "
+				        "before it: the groups here are the "
+				        "config's `group` lines\n");
+				return 2;
+			}
+			action = A_GROUPEDIT;
 			break;
 		}
 		else if (strcmp(a, "--cwd") == 0)
@@ -33543,7 +33604,10 @@ main_run(int argc, char **argv)
 	     action == A_PIN || action == A_UNPIN || action == A_FORGET ||
 	     action == A_STOP || action == A_SAY || action == A_RESTART ||
 	     action == A_GROUPSET || action == A_VIEW || action == A_STOPSHELL ||
-	     action == A_READFILE || action == A_TAIL))
+	     action == A_READFILE || action == A_TAIL ||
+	     /* a group, no session (#975): only --host names its host */
+	     (remote_host && (action == A_GROUPRENAME ||
+	                      action == A_GROUPEDIT))))
 	{
 		int remote = remote_host != NULL, k, cn = 0;
 
@@ -33561,7 +33625,7 @@ main_run(int argc, char **argv)
 		}
 		/* --spawn's goes over ctl: remote.c checks create_group (#723) */
 		if (remote && opt_group && action != A_SPAWN &&
-		    action != A_GROUPSET)
+		    action != A_GROUPSET && action != A_GROUPRENAME)
 		{
 			fprintf(stderr, "dch: --group is local only\n");
 			return 2;
@@ -34297,6 +34361,7 @@ main_run(int argc, char **argv)
 	case A_STOPSHELL:
 	case A_READFILE:
 	case A_TAIL:
+	case A_GROUPEDIT:
 		return 1;	/* ran above */
 	case A_PERFLOG:
 		return perf_log_verb(opt_json);

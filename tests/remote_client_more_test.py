@@ -1,4 +1,4 @@
-"""Remote client, second half: the #180, #951, #952 and #954 checks of
+"""Remote client, second half: the #180, #951, #952, #954 and #975 checks of
 remote_client_test.py (split for run time; that file holds the helpers).
 
 Run:  python3 tests/remote_client_more_test.py        (uses ./dch)
