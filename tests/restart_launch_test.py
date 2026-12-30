@@ -461,30 +461,31 @@ def main():
             with open(known) as f:
                 return [l.split()[-1] for l in f]
 
-        with open(other) as f:       # this inode, not a line of an older one
-            ino = " %d " % os.fstat(f.fileno()).st_ino
+        # against the record as it was: an older line of the same path can
+        # hold the new file's inode number, which Linux hands out again
+        def record():
+            with open(known) as f:
+                return f.read()
+
         fs = grab([known + ".lock"])
+        was = record()
         os.unlink(os.path.join(fc, "version_hold"))
         until(lambda: not alive(runs()[v0]))
         time.sleep(0.5)
-        with open(known) as f:
-            early = ino in f.read()
+        early = record() != was
         let_go(fs)
         rc, out, objs = finish(p)
-        with open(known) as f:
-            late = ino in f.read()
+        late = record() != was and recorded()[0] == other
         check("I: the record waits for its lock and keeps the other's line "
               "(%s, %s, %r)" % (early, late, recorded()),
               fs and not early and late and exe in recorded() and
               result(objs, last) == ("ok", ""))
         install(other)
         fs = grab([known + ".lock"])
+        was = record()
         rc, out, objs = finish(restart(last, "-f", "--json"))
+        late = record() != was
         let_go(fs)
-        with open(other) as f:
-            ino = " %d " % os.fstat(f.fileno()).st_ino
-        with open(known) as f:
-            late = ino in f.read()
         check("I: the record's lock never had: restarted, not recorded (rc "
               "%s, %r)" % (rc, result(objs, last)), fs and not late and
               result(objs, last) == ("ok", ""))
