@@ -12410,31 +12410,76 @@ claude_gate(const char *path)
 	return claude_gate_q(path, 0);
 }
 
+/* no cell of its own on a screen; cp_ctl: the bidi controls, one to pk_cwx */
+static int
+no_cell(unsigned u)
+{
+	int st = 0;
+
+	return cp_ctl(u) || !pk_cwx(u, &st);
+}
+
+/* A mark that can make one character with the one before it: an accent, a
+** Hangul vowel or final, a kana's voicing. */
+static int
+is_mark(unsigned u)
+{
+	return (u >= 0x300 && u <= 0x36f) || (u >= 0x1161 && u <= 0x1175) ||
+	       (u >= 0x11a8 && u <= 0x11c2) || u == 0x3099 || u == 0x309a;
+}
+
+/* a symbol or emoji: what U+200D joins into one picture */
+static int
+is_pict(unsigned u)
+{
+	return (u >= 0x2190 && u <= 0x2bff) || (u >= 0x1f000 && u <= 0x1faff);
+}
+
 /* s (NUL-terminated past n) without spaces, NBSPs and line breaks (wrapping
 ** moves them) and characters of no width (a screen loses some of them, #976);
 ** it ends with the character that reaches cap bytes. Those of no width stay
-** when there is nothing else: such a text is compared by them. */
+** when there is nothing else: such a text is compared by them. Of a joined
+** emoji only the first part stays, all a screen may show (#977). marks (our
+** text): what is_mark stays behind its character, not counted, for
+** typed_same. */
 static char *
-squeeze(const char *s, size_t n, size_t cap)
+squeeze(const char *s, size_t n, size_t cap, int marks)
 {
 	char *o = malloc(n + 1);
-	size_t i, k = 0;
+	size_t i, k = 0, len = 0;
 	unsigned u;
-	int l, st, all = 0;
+	int l, blank, all = 0, base = 0, pict = 0, join = 0;
 
 	if (!o)
 		return NULL;
 again:
-	for (i = 0; i < n && s[i] && k < cap; i += (size_t)l)
+	for (i = 0; i < n && s[i]; i += (size_t)l)
 	{
 		l = utf8_at((const unsigned char *)s + i, &u);
 		if (l < 1 || (size_t)l > n - i)
 			l = 1, u = '?';		/* a broken byte stays */
-		st = 0;
-		/* cp_ctl: the bidi controls, one cell to pk_cwx */
-		if (u == ' ' || u == '\n' || u == '\t' || u == 0xa0 ||
-		    (!all && (cp_ctl(u) || !pk_cwx(u, &st))))
-			continue;
+		if (!(marks && base && is_mark(u)))
+		{
+			if (len >= cap)
+				break;
+			blank = u == ' ' || u == '\n' || u == '\t' || u == 0xa0;
+			if (blank || (!all && no_cell(u)))
+			{
+				join = pict && u == 0x200d;
+				pict &= !blank;
+				base = 0;
+				continue;
+			}
+			if (join && is_pict(u))
+			{
+				join = 0;
+				continue;
+			}
+			pict = is_pict(u);
+			join = 0;
+			base = !all;
+			len += (size_t)l;
+		}
 		memcpy(o + k, s + i, (size_t)l);
 		k += (size_t)l;
 	}
@@ -12443,6 +12488,64 @@ again:
 	o[k] = '\0';
 	return o;
 }
+
+/* The character at *s, stepping past it and its marks: the first two in m,
+** 0 for none. A broken byte is like no character. */
+static unsigned
+typed_ch(const char **s, unsigned m[2])
+{
+	unsigned u, k;
+	int l = utf8_at((const unsigned char *)*s, &u), n = 0;
+
+	if (l < 1)
+		l = 1, u = 0x110000u + (unsigned char)**s;
+	*s += l;
+	for (m[0] = m[1] = 0; (l = utf8_at((const unsigned char *)*s, &k)) > 0 &&
+	     is_mark(k); *s += l)
+		if (n < 2)
+			m[n++] = k;
+	return u;
+}
+
+/* The one character Unicode composes of the Hangul or kana u and its marks
+** m; u when there is none, or it takes a table (an accent). */
+static unsigned
+composed(unsigned u, const unsigned m[2])
+{
+	if (u >= 0x1100 && u <= 0x1112 && m[0] >= 0x1161 && m[0] <= 0x1175)
+		return 0xac00 + ((u - 0x1100) * 21 + m[0] - 0x1161) * 28 +
+		       (m[1] >= 0x11a8 && m[1] <= 0x11c2 ? m[1] - 0x11a7 : 0);
+	if (u < 0x3041 || u > 0x30ff || m[0] < 0x3099)
+		return u;
+	return u + (m[0] == 0x309a ? 2 : u == 0x3046 || u == 0x30a6 ? 0x4e
+	            : u >= 0x30ef && u <= 0x30f2 ? 8 : 1);
+}
+
+/* Our text and the box's, both squeezed, side by side to the end of the
+** shorter: 0 they differ, else 1 want ended | 2 have did. The box may show
+** a decomposed character composed (#977): Hangul and kana are worked out, an
+** accented one is any of U+00C0-1EFF, so that alone proves nothing: one
+** character at least must be the very same. */
+static int
+typed_same(const char *want, const char *have)
+{
+	unsigned w, h, m[2], x[2];
+	int loose = 0, same = 0;
+
+	while (*want && *have)
+	{
+		w = typed_ch(&want, m);
+		h = typed_ch(&have, x);
+		if (h == w || h == composed(w, m))
+			same = 1;
+		else if (m[0] >= 0x300 && m[0] <= 0x36f && h >= 0xc0 && h <= 0x1eff)
+			loose = 1;
+		else
+			return 0;
+	}
+	return loose && !same ? 0 : (*want ? 0 : 1) | (*have ? 0 : 2);
+}
+
 
 /* Where the composer row's text starts: past the "❯", at a bash mode's "!"
 ** (the text typed there starts with it). */
@@ -12459,7 +12562,7 @@ composer_squeeze(char *comp, const char *end)
 {
 	char *t = composer_text(comp);
 
-	return squeeze(t, end > t ? (size_t)(end - t) : 0, (size_t)-1);
+	return squeeze(t, end > t ? (size_t)(end - t) : 0, (size_t)-1, 0);
 }
 
 /* Did `text` land in the composer? Evidence counts only inside the composer
@@ -12484,8 +12587,8 @@ composer_holds_at(const char *path, const char *text)
 	                           : composer_find(txt, &end)))
 		ok = -1;
 	else if ((have = composer_squeeze(comp, end)) &&
-	         (want = squeeze(text, strlen(text), 32)))
-		ok = *want && (strncmp(have, want, strlen(want)) == 0 ||
+	         (want = squeeze(text, strlen(text), 32, 1)))
+		ok = *want && ((typed_same(want, have) & 1) ||
 		               strncmp(have, "[Pastedtext#", 12) == 0 ||
 		               /* Codex's past 1000 chars (spec A4) */
 		               strncmp(have, "[PastedContent", 14) == 0);
@@ -12514,6 +12617,7 @@ composer_left(const char *path, const char *text)
 {
 	char *txt, *dim, *comp, *end, *have = NULL, *want = NULL;
 	int err, res = -1, g;
+	unsigned u;
 
 	if (!(txt = screen_faint(path, &dim, &err)))
 		return -1;
@@ -12522,8 +12626,10 @@ composer_left(const char *path, const char *text)
 	else if (g == CG_DRAFT && (comp = ty_codex ? codex_composer_find(txt, &end)
 	                                           : composer_find(txt, &end)) &&
 	         (have = composer_squeeze(comp, end)) &&
-	         (want = squeeze(text, strlen(text), (size_t)-1)) &&
-	         (strncmp(want, have, strlen(have)) == 0 ||
+	         (want = squeeze(text, strlen(text), (size_t)-1, 1)) &&
+	         /* only characters of no width left: a start of ours */
+	         ((utf8_at((unsigned char *)have, &u), no_cell(u)) ||
+	          (typed_same(want, have) & 2) ||
 	          strncmp(have, "[Pastedtext#", 12) == 0 ||
 	          strncmp(have, "[PastedContent", 14) == 0))
 		res = *comp == '!' && strcmp(have, "!") == 0 ? 2 : 1;

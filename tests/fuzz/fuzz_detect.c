@@ -45,8 +45,14 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 			if ((comp = composer_find(txt, &end)) &&
 			    (sq = squeeze(composer_text(comp),
 			                  (size_t)(end - composer_text(comp)),
-			                  (size_t)-1)))
+			                  (size_t)-1, 0)))
+			{
+				/* the screen as our own text too: its marks */
+				if ((z = squeeze(txt, k, 32, 1)))
+					(void)typed_same(z, sq);
+				free(z);
 				free(sq);
+			}
 		}
 		free(txt);
 		free(dim);

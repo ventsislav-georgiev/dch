@@ -295,6 +295,20 @@ def main():
               lambda: ev(rc, out, err, secs, held=held, typed=typed(b),
                          screen=screen(b)[-200:]))
 
+        # --- --say: a first line of only characters of no width (#977):
+        # the box looks empty with it, and it is ours
+        pr = start("--say", b, "--json", "--", "\u200b\nabc def")
+        held = until(lambda: "abc def" in screen(b))
+        pr.send_signal(signal.SIGTERM)
+        rc, out, err, secs = finish_p(pr)
+        lines = [json.loads(l) for l in out.splitlines() if l.strip()]
+        check("--say with a first line of only U+200B SIGTERMed: `withdrawn`"
+              " (%.1f s)" % secs,
+              held and rc == 1 and len(lines) == 1 and
+              lines[0].get("reason") == "withdrawn" and
+              until(lambda: empty(b), 3) and typed(b) == [],
+              lambda: ev(rc, out, err, secs, held=held, typed=typed(b)))
+
         # --- --say of a !command (typed: bash mode). The take-back leaves
         # no bash mode: Ctrl-U kills the query, a Backspace the bare "!"
         pr = start("--say", b, "--json", "--", "!", "echo", "hi")

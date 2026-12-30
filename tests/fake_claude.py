@@ -22,6 +22,8 @@ State lives in $FAKE_CLAUDE_DIR:
                     holds this text does not answer
   <session>.ctl     JSON knobs the test flips while the fake runs:
                     shell, subagents, busy (queued: messages queued),
+                    shows (what the box shows in place of the typed text;
+                    "composed": that in NFC, as 2.1.355 does),
                     dialog, draft, noexit, crash,
                     mangle, decoy, quote, turn_ms, dialog_on_paste (a prompt comes
                     up as a paste ends; "known": one dch detects),
@@ -800,6 +802,9 @@ def paint(c):
         # the typed bytes, one a character (latin-1), shown as the text
         d = draft.encode("latin-1", "replace").decode("utf-8", "replace") \
             or c.get("draft", "")
+        if draft and c.get("shows"):
+            d = c["shows"] if c["shows"] != "composed" else \
+                unicodedata.normalize("NFC", d)
         g = "!" if bash or c.get("bash") else "❯"
         if g == "!" and not d:
             comp = "!\u00a0"     # Claude Code shows no placeholder there
