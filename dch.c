@@ -28917,7 +28917,7 @@ list_dirs_main(const char *host, int argc, char **argv)
 	struct pollfd pf;
 	long long end, left;
 	ssize_t r = -1;
-	pid_t pid;
+	pid_t pid = 0;
 	int i;
 
 	if (ctl_check(argc, argv, CTL_IN_NONE, kind, why, sizeof why) < 0)
@@ -28952,7 +28952,7 @@ list_dirs_main(const char *host, int argc, char **argv)
 		    (r = read(pf.fd, b, sizeof b)) > 0)
 			sb_add(&in, b, (size_t)r);
 	/* never waited for: a dead mount may keep even a killed one */
-	if (r)
+	if (r && pid > 0)
 		kill(pid, SIGKILL);
 	i = ld_answer(&in, !r);
 	free(in.p);
