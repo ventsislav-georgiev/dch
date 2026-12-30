@@ -1466,6 +1466,8 @@ pyrun "the --xray view repaints after a stop and fg, direct and chord (#255)" xr
 skiprows(){ grep '^  skip ' "$1"; }
 pyrun "the chord's query child exit()s: the client's terminal and marker stay" \
     chord_fork_exit_test.py skiprows
+pyrun "a signal to a child the master forked leaves the session alone (#984)" \
+    master_fork_sig_test.py skiprows
 pyrun "the chord's view over dch -a host:name: the host answers the start-up queries, 0x35 on the wire (#339)" remote_view_query_test.py
 pyrun "the --xray view's o: a local host:name that has ended, a host that answers another name (#232)" xray_view_o_test.py
 pyrun "the --xray answer's claudes and the view's line for it, local and over a loopback dch serve (#256)" xray_claudes_test.py
