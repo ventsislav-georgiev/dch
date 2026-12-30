@@ -1528,7 +1528,7 @@ time. It takes `host:name` and `--json` only; a local name exits 2 (see
 standard input is a request, as NDJSON:
 - `{"req":N,"argv":["--ref","#831","--full","--json"]}`: the flags after
   `--xray <name>`, `N` from 1 to 2147483647. Only the request forms are
-  taken: `--json` (with `--recent`), `--ref` (with its `--scope`, `--full`, `--budget-ms`, `--no-github`),
+  taken: `--json` (with `--recent` when `ready` lists `xray-recent`), `--ref` (with its `--scope`, `--full`, `--budget-ms`, `--no-github`),
   `--search` (with `--scope`; `["--search","push retry","--scope","project",
   "--json"]`, one answer per request, the bytes `dch --xray <n> --search
   ... --json` writes on the host), `--since` (#516), `--chapter`,
