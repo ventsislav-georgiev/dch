@@ -3227,7 +3227,9 @@ printf 'Ship it after lunch.' | dch --tell api --id m1 --kind voice - --json
   these but the last. Claude sends no receipt, so `ok` means the message was
   written. Exit 0 told, 3 not told, 2 usage.
 - **The operator's only.** From inside a session (`DCH_SESSION` set) it is
-  refused, exit 2, as `--answer` is.
+  refused, exit 2, as `--answer` is. Another user you let in with
+  `dch serve --allow-user` can use it too, and is `operator (dch tell)` to
+  Claude as well.
 - **Another host.** On `host:name` (or with `--host`) that host's `dch serve`
   checks all of it again, runs its own `tell_command` and tells its own
   session (no opt-in). A host whose dch does not know it: exit 6.
