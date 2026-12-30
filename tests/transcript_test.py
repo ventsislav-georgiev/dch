@@ -1213,7 +1213,8 @@ def main():
             # no tasks folders of a conversation: an id that is none, and a
             # folder of another user's name; a child on each, too
             odd = tout("x" * 36, "bmonm")
-            open(odd, "w").close()
+            for k in ("bmonm", "bmons"):	# whichever is looked for first
+                open(tout("x" * 36, k), "w").close()
             sw("odd", "sleep 120", odd)
             far = tout(sO, "bfar").replace("claude-%d" % os.getuid(),
                                            "claude-x")
