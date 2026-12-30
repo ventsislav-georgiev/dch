@@ -354,6 +354,9 @@ const struct dch_conf config_keys[] = {
 	/* #691: records an answer to an open question (--answer, #692) */
 	{ "answer_command", 0, "", NULL,
 	  "X-ray's answer to an open question, by a command; empty: none" },
+	/* #979: keeps a text before a session is told it (--tell) */
+	{ "tell_command", 0, "", NULL,
+	  "Stores a text told to a session (--tell), by a command; empty: none" },
 	/* #856: the files questions_command reads; unchanged, no rerun */
 	{ "questions_watch", 0, "", NULL,
 	  "Files whose change reruns questions_command; empty: none" },
@@ -3428,7 +3431,7 @@ end_session(const char *name, const char *mark)
 	                                    ".memdir", ".questions.refresh",
 	                                    ".schedules.state", ".xray.state",
 	                                    ".xray.mem", ".perf", ".block",
-	                                    ".usage" };
+	                                    ".usage", ".told", ".told.lock" };
 	for (size_t mi = 0; mi < sizeof more / sizeof more[0]; mi++)
 		if (snprintf(side, sizeof side, "%s/%s.sock%s", sock_dir, name,
 		             more[mi]) > 0)
@@ -3692,6 +3695,11 @@ usage(void)
 	    "                                             folder, print its path\n"
 	    "                                             as JSON; folders older\n"
 	    "                                             than 7 days go then\n"
+	    "  dch --tell <name> --id <id> --kind <kind> - --json < text\n"
+	    "                                             a text of yours into a\n"
+	    "                                             live Claude's own inbox,\n"
+	    "                                             once per id, stored by\n"
+	    "                                             tell_command first\n"
 	    "  dch --ls-json    like -lj but JSON, adds \"state\" and\n"
 	    "                   \"program_status\" (OSC 7501); --remote\n"
 	    "                   adds remote rows, each with a \"host\";\n"
@@ -23879,6 +23887,20 @@ xr_tkc_row(const char *line, void *arg)
 ** --notify's session (#693) */
 static const char *xr_ans_qid, *xr_ans_text, *xr_ans_notify;
 
+/* t on one line, in place: each LF and tab a space, runs of spaces one, none
+** at its end. It starts with a word. */
+static void
+xr_one_line(char *t)
+{
+	const char *s;
+	char *o = t;
+
+	for (s = t; *s; s++)
+		if ((*s != ' ' && *s != '\n' && *s != '\t') || o[-1] != ' ')
+			*o++ = *s == '\n' || *s == '\t' ? ' ' : *s;
+	o[-(o[-1] == ' ')] = '\0';
+}
+
 /* --notify (#693), once the ruling is recorded: "<qid> answered: <ruling>"
 ** (each LF and tab a space, runs of spaces one) to the session in this
 ** socket dir: its Claude through Claude's native inbox, its Codex by one
@@ -23889,8 +23911,8 @@ xr_tell(char *out, size_t cap)
 {
 	struct cmd_info ci;
 	struct crec r;
-	char path[1100], *t, *o;
-	const char *s, *via = NULL, *why = NULL;
+	char path[1100], *t;
+	const char *via = NULL, *why = NULL;
 	size_t n = strlen(xr_ans_qid) + strlen(xr_ans_text) + 12;
 	long cx = 0;
 	int ag = 0;
@@ -23900,10 +23922,7 @@ xr_tell(char *out, size_t cap)
 	else
 	{
 		snprintf(t, n, "%s answered: %s", xr_ans_qid, xr_ans_text);
-		for (o = t, s = t; *s; s++)
-			if ((*s != ' ' && *s != '\n' && *s != '\t') || o[-1] != ' ')
-				*o++ = *s == '\n' || *s == '\t' ? ' ' : *s;
-		o[-(o[-1] == ' ')] = '\0';	/* the qid leads: never empty */
+		xr_one_line(t);
 		session_sock_path(xr_ans_notify, path, sizeof path);
 		if (cmd_query(path, &ci) != 0)
 			why = "no_session";
@@ -23918,7 +23937,7 @@ xr_tell(char *out, size_t cap)
 	else if (ag > 0)	/* Claude's own queue (OQ-214) */
 	{
 		via = "native";
-		ag = dch_bridge_notify(r.pid, r.sid, t);
+		ag = dch_bridge_notify(r.pid, r.sid, "operator (dch xray)", t, 0);
 		why = ag == 0 ? NULL : ag == -1 ? "no_inbox" : "failed";
 	}
 	else if (ag < 0)
@@ -28886,6 +28905,269 @@ put_file_main(int argc, char **argv)
 	return rc;
 }
 
+/* ---- --tell (#979) --------------------------------------------------- */
+
+#define TELL_SEEN 64		/* ids kept per session */
+#define TELL_LOCK_MS 15000	/* another --tell to it, past its connect */
+#define TELL_STORE_MS 1000	/* tell_command's start before the telling */
+
+struct tell
+{
+	const char *name, *id, *kind, *text;
+	int done, again;	/* tell_it ran; told before */
+	const char *why;	/* not told */
+};
+
+/* What Claude reads: the text last, all on one line. malloc'd, or NULL. */
+static char *
+tell_notice(const struct tell *t)
+{
+	static const char voice[] = ", transcribed from speech, words may be "
+		"misheard: go by the meaning, and ask back when a name or an "
+		"action is unclear or cannot be undone. Before anything else, "
+		"answer in one or two sentences to be read aloud, in the language "
+		"of the message, with no code, paths or ids. Do not say how the "
+		"message reached you. If you then work on, make the first "
+		"paragraph of your last answer a short spoken summary too";
+	size_t n = sizeof voice + strlen(t->text) + 120;
+	char *s = malloc(n);
+
+	if (!s)
+		return NULL;
+	snprintf(s, n, "%s message %s from the operator%s. Text: %s", t->kind,
+	         t->id, strcmp(t->kind, "voice") ? "" : voice, t->text);
+	xr_one_line(s);
+	return s;
+}
+
+/* Under the lock: the text goes to the Claude of r, once per id. The
+** session's <sock>.told has a line "<id> <the text's sha256>" for each of the
+** last TELL_SEEN told, the new one written only after its frame. */
+static void
+tell_once(struct tell *t, const char *sock, const struct crec *r)
+{
+	char hash[65], line[100], b[TELL_SEEN * sizeof line], *old, *s;
+	size_t n = 0, l, at;
+	const char *nl;
+	int k, lines = 0;
+
+	dch_sha256_hex(t->text, strlen(t->text), hash);
+	k = snprintf(line, sizeof line, "%s %s\n", t->id, hash);
+	l = strlen(t->id) + 1;
+	old = xr_side_slurp(sock, ".told", &n);
+	for (at = 0; old && at < n && (nl = memchr(old + at, '\n', n - at));
+	     at = (size_t)(nl - old) + 1, lines++)
+		if ((size_t)(nl - old) - at >= l && !memcmp(old + at, line, l))
+		{
+			t->again = (size_t)(nl - old) - at + 1 == (size_t)k &&
+			           !memcmp(old + at, line, (size_t)k);
+			t->why = t->again ? NULL : "id_taken";
+			free(old);
+			return;
+		}
+	if (!(s = tell_notice(t)))
+		t->why = "failed";
+	else
+	{
+		k = dch_bridge_notify(r->pid, r->sid, "operator (dch tell)", s, 1);
+		t->why = k == 0 ? NULL : k == -1 ? "no_inbox" : "failed";
+	}
+	free(s);
+	if (!t->why)
+	{
+		/* the oldest go; a line of no dch's length goes with them */
+		for (at = 0; old && at < n && (lines >= TELL_SEEN ||
+		     n - at + strlen(line) > sizeof b); lines--)
+			at = (nl = memchr(old + at, '\n', n - at))
+			     ? (size_t)(nl - old) + 1 : n;
+		n = old ? n - at : 0;
+		if (n)
+			memcpy(b, old + at, n);
+		memcpy(b + n, line, strlen(line));
+		xr_side_put(sock, ".told", b, (int)(n + strlen(line)));
+	}
+	free(old);
+}
+
+/* The telling: t->why, or told. */
+static void
+tell_it(void *arg)
+{
+	struct tell *t = arg;
+	struct cmd_info ci;
+	struct crec r;
+	char path[1100], lock[1200];
+	sigset_t set, old;
+	long long end;
+	long cx = 0;
+	int ag, fd;
+
+	t->done = 1;
+	session_sock_path(t->name, path, sizeof path);
+	if (cmd_query(path, &ci) != 0)
+	{
+		/* a master too busy to answer is a session all the same */
+		t->why = name_live(t->name) ? "failed" : "no_session";
+		return;
+	}
+	ag = ci.pid > 0 ? agent_front(ci.pid, &r, &cx) : 0;
+	cmd_info_free(&ci);
+	if (ag <= 0)
+	{
+		t->why = ag ? "not_claude" : "no_agent";
+		return;
+	}
+	t->why = "failed";
+	snprintf(lock, sizeof lock, "%s.told.lock", path);
+	if ((fd = open(lock, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK |
+	               O_CLOEXEC, 0600)) < 0)
+		return;
+	/* no end between the frame and its note: a second try would tell it
+	** twice */
+	sigemptyset(&set);
+	sigaddset(&set, SIGTERM);
+	sigaddset(&set, SIGINT);
+	sigaddset(&set, SIGHUP);
+	for (end = now_ms() + TELL_LOCK_MS; (ag = flock(fd, LOCK_EX | LOCK_NB)) <
+	     0 && (errno == EWOULDBLOCK || errno == EINTR) && now_ms() < end;)
+		usleep(20000);
+	if (ag == 0)
+	{
+		sigprocmask(SIG_BLOCK, &set, &old);
+		tell_once(t, path, &r);
+		sigprocmask(SIG_SETMASK, &old, NULL);
+	}
+	close(fd);
+}
+
+/* tell_command with the kind and the id as its last words, the text on its
+** stdin, as answer_command is run; the told session's values, not ours. One
+** that has not ended after TELL_STORE_MS does not hold the telling back.
+** 1 stored; else 0, why, and the command's word on it in res->err. */
+static int
+tell_store(struct tell *t, struct xcmd_result *res, const char **why)
+{
+	char cmd[1024], cwd[PATH_MAX], hn[600], an[600], cb[256];
+	char *args[] = { (char *)(uintptr_t)t->kind, (char *)(uintptr_t)t->id,
+	                 NULL };	/* never written */
+	const char *n = canon_name(t->name, cb, sizeof cb);
+	struct xcmd_ctx c = { cmd, n, cwd, "", "", NULL, NULL, NULL, hn, an,
+	                      t->text, args };
+	int set = dch_config_get("tell_command", cmd, sizeof cmd);
+	struct stat st;
+
+	memset(res, 0, sizeof *res);
+	*why = "no_command";
+	if (set == 0 || (set > 0 && !cmd[0]))
+		return 0;
+	*why = "failed";
+	if (set < 0)
+	{
+		snprintf(res->err, sizeof res->err, "tell_command: not a command "
+		         "line (the config line is over 1023 bytes)");
+		return 0;
+	}
+	if (session_folder(t->name, cwd, sizeof cwd) < 0 ||
+	    stat(cwd, &st) != 0 || !S_ISDIR(st.st_mode))
+		c.cwd = getenv("HOME");
+	xr_names(n, hn, an, sizeof hn);
+	xcmd_late(TELL_STORE_MS, tell_it, t);
+	(void)xcmd_rows(XCMD_TELL, &c, NULL, NULL, res);
+	xcmd_late(0, NULL, NULL);
+	if (res->stopped)
+		snprintf(res->err, sizeof res->err, "timeout");
+	else if (res->ran && (res->code == 0 || res->code == 5))
+	{
+		*why = NULL;
+		return 1;
+	}
+	else if (res->ran && res->code == 4)
+		*why = "id_taken";
+	else if (res->ran && res->code == 2)
+		*why = "refused";
+	return 0;
+}
+
+/* `--tell <session> --id <id> --kind <kind> - --json` (#979): the operator's
+** text on stdin, stored by tell_command, then told to the session's Claude
+** through its own inbox. host: --host's, else NULL. argv[0]: the verb.
+** 0 told (now or before), 3 not told, 2 usage. The text goes in no message. */
+static int
+tell_main(const char *host, int argc, char **argv)
+{
+	static char b[TELL_MAX + 2];
+	unsigned char kind[CTL_ARGV_MAX];
+	const char *len = getenv("DCH_STDIN_LEN"), *why;
+	struct tell t = { .name = NULL };
+	struct xcmd_result res;
+	char no[300], have[32];
+	size_t raw;
+	int k, stored;
+
+	if (ctl_check(argc, argv, CTL_IN_LATER, kind, no, sizeof no) < 0)
+	{
+		fprintf(stderr, "dch: %s\ndch: usage: dch --tell <session> "
+		        "--id <id> --kind <kind> - --json < text\n", no);
+		return 2;
+	}
+	/* as --answer's: a speed bump for an agent's shell, not a wall */
+	if (getenv("DCH_SESSION"))
+	{
+		fputs("dch: --tell is the operator's: not from inside a "
+		      "session\n", stderr);
+		return 2;
+	}
+	if (host || name_routes_remote(argv[1]))
+		return dch_remote_ctl(host, argc, argv, NULL);
+	t.name = argv[1];
+	for (k = 2; k < argc; k++)
+		if (!strcmp(argv[k], "--id"))
+			t.id = argv[++k];
+		else if (!strcmp(argv[k], "--kind"))
+			t.kind = argv[++k];
+	if (!t.id || !t.kind)
+		return 2;	/* never: ctl_check wants both */
+	t.text = tell_read(b, &raw, (int)env_ms("DCH_XRAY_STDIN_MS", TELL_IN_MS));
+	if (!t.text)
+	{
+		fputs("dch: " TELL_BAD "\n", stderr);
+		return 2;
+	}
+	/* dch serve's count of what was sent */
+	snprintf(have, sizeof have, "%zu", raw);
+	if (len && strcmp(have, len) != 0)
+	{
+		fputs("dch: --tell: stdin was cut short or too long\n", stderr);
+		return 2;
+	}
+	unsetenv("DCH_STDIN_LEN");	/* not tell_command's */
+	unsetenv("DCH_XRAY_STDIN_MS");
+	stored = tell_store(&t, &res, &why);
+	if (!t.done && why && !strcmp(why, "id_taken"))
+		t.why = why;
+	else if (!t.done)
+		tell_it(&t);
+	printf("{\"id\":\"%s\",\"kind\":\"%s\",\"stored\":%s", t.id, t.kind,
+	       stored ? "true" : "false");
+	if (why)
+		printf(",\"why\":\"%s\"", why);
+	if (why && strcmp(why, "no_command") != 0)
+	{
+		fputs(",\"detail\":", stdout);
+		xr_put_str(stdout, res.err[0] || strcmp(why, "failed") != 0
+		                   ? res.err : res.warn);
+	}
+	fputs(",\"told\":{\"session\":", stdout);
+	xr_put_str(stdout, t.name);
+	printf(",\"via\":\"native\",\"ok\":%s", t.why ? "false" : "true");
+	if (t.why)
+		printf(",\"why\":\"%s\"", t.why);
+	puts(t.again ? ",\"again\":true}}" : "}}");
+	if (fflush(stdout) != 0 || ferror(stdout))
+		fputs("dch: --tell: the answer could not be written\n", stderr);
+	return t.why ? 3 : 0;
+}
+
 /* `--tail <session> --shell <id> | --agent <id> --json` (#969): the end of
 ** what a shell wrote or of a subagent's transcript, one that --ls-json lists
 ** for the session now. The peer names no path. Read only. */
@@ -32720,6 +33002,8 @@ main_run(int argc, char **argv)
 		return tail_main(argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--put-file") == 0)
 		return put_file_main(argc - 1, argv + 1);
+	if (argc >= 2 && strcmp(argv[1], "--tell") == 0)
+		return tell_main(NULL, argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--path-use") == 0)
 		return path_use_main(argc - 2, argv + 2);
 
@@ -33276,6 +33560,11 @@ main_run(int argc, char **argv)
 			return remote_host || i != 3 || !cskip[1] || opt_cwd
 			       ? put_file_main(1, argv + i)	/* its usage */
 			       : put_file_main(argc - i, argv + i);
+		/* the same, or with --host; else its usage */
+		else if (strcmp(a, "--tell") == 0)
+			return !opt_cwd && (remote_host || (i == 3 && cskip[1]))
+			       ? tell_main(remote_host, argc - i, argv + i)
+			       : tell_main(NULL, 1, argv + i);
 		else if (strcmp(a, "--view-agent") == 0)
 		{
 			/* <name> <id|main> [--json]: the rest of the line */

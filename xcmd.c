@@ -714,6 +714,36 @@ xcmd_watch(int fd)
 	xc_watch = fd;
 }
 
+static void (*xc_late_fn)(void *);	/* xcmd_late's, NULL none or done */
+static void *xc_late_arg;
+static long long xc_late_at;
+
+void
+xcmd_late(int ms, void (*fn)(void *), void *arg)
+{
+	xc_late_fn = fn;
+	xc_late_arg = arg;
+	xc_late_at = ms;	/* from the fork on: a time */
+}
+
+/* Runs xcmd_late's fn when it is due and moves *until by what it took; the
+** ms to wait now, at most left. */
+static int
+xc_late(long long *until, long long left)
+{
+	void (*fn)(void *) = xc_late_fn;
+	long long now = xr_now_ms();
+
+	if (!fn)
+		return (int)left;
+	if (now < xc_late_at)
+		return (int)(left < xc_late_at - now ? left : xc_late_at - now);
+	xc_late_fn = NULL;
+	fn(xc_late_arg);
+	*until += xr_now_ms() - now;
+	return 0;
+}
+
 /* The querying process is ending: the command's group goes with it. */
 static void
 xc_sig(int sig)
@@ -1041,8 +1071,9 @@ xc_warn(struct xcmd_result *res, const char *what, const char *fmt, ...)
 }
 
 /* XCMD_ANSWER's stdin: a pipe's read end holding s and a "\n", its write
-** end closed (EOF after them); -1 on a failure. s is at most 4 KB, which an
-** empty pipe takes whole, so the write never waits for a reader. */
+** end closed (EOF after them); -1 on a failure. s is at most 12 KB
+** (--tell's), which an empty pipe takes whole, so the write never waits for
+** a reader; one short of memory takes less: a failure, no wait. */
 static int
 xc_input(const char *s)
 {
@@ -1051,6 +1082,8 @@ xc_input(const char *s)
 
 	if (pipe(p) != 0)
 		return -1;
+	errno = EAGAIN;		/* a short write sets none */
+	fcntl(p[1], F_SETFL, O_NONBLOCK);
 	if (write(p[1], s, n) != (ssize_t)n || write(p[1], "\n", 1) != 1)
 	{
 		close(p[0]);
@@ -1068,6 +1101,7 @@ xcmd_rows(enum xcmd_kind kind, const struct xcmd_ctx *ctx, xcmd_row_fn fn,
 	                   XCMD_MEMORY ? "memory_command" : kind ==
 	                   XCMD_QUESTION ? "questions_command" : kind ==
 	                   XCMD_ANSWER ? "answer_command" : kind ==
+	                   XCMD_TELL ? "tell_command" : kind ==
 	                   XCMD_MEMDIR ? "memory_dir_command" : "define_command";
 	int wall = kind == XCMD_DEFINE ? XCMD_DEF_WALL_MS : XCMD_WALL_MS;
 	size_t omax = kind == XCMD_DEFINE ? XCMD_DEF_OUT_MAX : XCMD_OUT_MAX;
@@ -1178,6 +1212,13 @@ xcmd_rows(enum xcmd_kind kind, const struct xcmd_ctx *ctx, xcmd_row_fn fn,
 		xc_warn(res, what, "cannot run %s: %s", prog, strerror(e));
 		goto out;
 	}
+	until = 0;
+	if (xc_late_fn)
+		xc_late_at += xr_now_ms();
+	p[0].fd = ep[0];	/* a first exec can wait seconds (xcmd.h) */
+	p[0].events = POLLIN;
+	while (xc_late_fn && poll(p, 1, xc_late(&until, 60000)) <= 0)
+		;
 	/* the exec closes ep; an errno on it is a chdir or exec that failed */
 	while ((n = read(ep[0], &e, sizeof e)) < 0 && errno == EINTR)
 		;
@@ -1204,7 +1245,7 @@ xcmd_rows(enum xcmd_kind kind, const struct xcmd_ctx *ctx, xcmd_row_fn fn,
 			r.stop = XC_CLOCK;
 			break;
 		}
-		if (poll(p, 3, (int)left) < 0)
+		if (poll(p, 3, xc_late(&until, left)) < 0)
 		{
 			if (errno == EINTR)
 				continue;
@@ -1232,7 +1273,7 @@ xcmd_rows(enum xcmd_kind kind, const struct xcmd_ctx *ctx, xcmd_row_fn fn,
 				              ? (size_t)n : omax - total;
 
 				total += take;
-				if (kind != XCMD_ANSWER)	/* its stdout: ignored */
+				if (kind != XCMD_ANSWER && kind != XCMD_TELL)
 					xc_feed(&r, chunk, take);
 				if (r.stop == XC_RUN && take < (size_t)n)
 					r.stop = XC_BYTES;
@@ -1261,6 +1302,7 @@ xcmd_rows(enum xcmd_kind kind, const struct xcmd_ctx *ctx, xcmd_row_fn fn,
 	if (r.stop == XC_RUN)
 		while (!(k = xc_done(pid)) && xr_now_ms() < until)
 		{
+			(void)xc_late(&until, 0);
 			/* the watch too: a follow gone ends the run at once */
 			if (poll(p + 2, 1, 5) > 0 && p[2].revents)
 			{
@@ -1311,6 +1353,7 @@ xcmd_rows(enum xcmd_kind kind, const struct xcmd_ctx *ctx, xcmd_row_fn fn,
 				break;
 restore:
 	(void)st;
+	xc_late_fn = NULL;	/* ended in time: nothing left to call */
 	sigprocmask(SIG_BLOCK, &set, &omask);
 	for (k = 0; k < 3; k++)
 		if (old[k].sa_handler != SIG_IGN)

@@ -4037,6 +4037,20 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 			body.lim = (size_t)PUT_MAX * 2;
 			(void)sb_room(&body, nin + (nin / RF_CTRL_MAX + 2) * RF_HDR);
 		}
+		else if (fl & CTL_TELL)
+		{
+			if (!(in = malloc(TELL_MAX + 2)) ||
+			    !tell_read(in, &nin, TELL_IN_MS))
+			{
+				fputs("dch: " TELL_BAD "\n", stderr);
+				free(in);
+				rc = 2;
+				goto out;
+			}
+			/* the host trims one LF again */
+			nin = strlen(in);
+			in[nin++] = '\n';
+		}
 		else if (!(in = say_in_read(&nin, NULL, &bad)))
 		{
 			fprintf(stderr, "dch: --say-stdin: %s\n", bad);
@@ -4078,6 +4092,12 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 	{
 		fprintf(stderr, "dch: %s: does not support %s (needs dch serve "
 		        "1.310.0+)\n", sh, argv[0]);
+		rc = DCH_EXIT_UNSUPPORTED;
+	}
+	else if (fl & CTL_TELL && !hello_op(p->hello_js, "ctl-tell"))
+	{
+		fprintf(stderr, "dch: %s: does not support %s (needs dch serve "
+		        "1.315.0+)\n", sh, argv[0]);
 		rc = DCH_EXIT_UNSUPPORTED;
 	}
 	else if (fl & CTL_STDIN && !hello_op(p->hello_js, "ctl-stdin"))

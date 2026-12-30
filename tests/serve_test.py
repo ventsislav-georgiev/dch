@@ -977,7 +977,7 @@ def main():
         check("ops lists create, create_group (and ctl, ctl-cancel, xray) "
               "with --allow-create", info.get("ops")
               == ["create", "create_group", "ctl", "ctl-cancel",
-                  "ctl-files", "ctl-manage", "ctl-put", "ctl-stdin", "ctl-tail",
+                  "ctl-files", "ctl-manage", "ctl-put", "ctl-stdin", "ctl-tail", "ctl-tell",
                   "watch", "xray"])
         send(s, 0x08, {"proto": "2.0"})
         t, pl = frame(s)
@@ -1839,7 +1839,7 @@ def main():
               "(ctl, xray are)",
               info.get("ops") == ["ctl", "ctl-cancel", "ctl-files",
                                       "ctl-manage", "ctl-put", "ctl-stdin",
-                                      "ctl-tail", "watch",
+                                      "ctl-tail", "ctl-tell", "watch",
                                   "xray"])
         check("device_id is stable across runs", info["device_id"] == dev1)
         send(s, 0x02, {"name": "svc-nope"})

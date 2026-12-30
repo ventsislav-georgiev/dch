@@ -670,6 +670,100 @@ def xray_checks(dch, check, senv, cenv, port, fakes, tmp, slog):
           [c.get("response") for c in o.get("chapters", [])] ==
           ["done", "done"], o)
     same("--json, the chapters' responses", "@", "--json", n="xrs0")
+
+    # #978: a message told to a live Claude there, and the reply Claude
+    # gives in the running turn: srv:<n> as the host's own answer, its
+    # --follow the same deltas
+    bindir = os.path.join(tmp, "tellbin")
+    tproj = os.path.join(tmp, "tellproj")
+    for d in (bindir, tproj, os.path.join(tmp, "tellfake")):
+        os.makedirs(d)
+    shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "fake_claude.py"), os.path.join(bindir, "claude"))
+    os.chmod(os.path.join(bindir, "claude"), 0o755)
+    sdir = os.path.join(cfg, "sessions")
+    old = set(os.listdir(sdir)) if os.path.isdir(sdir) else set()
+    dch(dict(senv, FAKE_CLAUDE_DIR=os.path.join(tmp, "tellfake"),
+             PATH=bindir + ":" + senv["PATH"]),
+        "--spawn", "xrt", "--size", "80x24", "--cwd", tproj, "claude")
+    rec, end = [], time.time() + 10
+    while not rec and time.time() < end:
+        time.sleep(0.1)
+        rec = [f for f in (os.listdir(sdir) if os.path.isdir(sdir) else [])
+               if f.endswith(".json") and f not in old]
+    check("xray tell setup: a live fake Claude on the host", rec, rec)
+    if rec:
+        with open(os.path.join(sdir, rec[0])) as f:
+            sid = json.load(f)["sessionId"]
+        pdir = os.path.join(cfg, "projects", "".join(
+            c if c.isascii() and c.isalnum() else "-" for c in tproj))
+        os.makedirs(pdir, exist_ok=True)
+
+        def add(*recs):
+            with open(os.path.join(pdir, sid + ".jsonl"), "a") as f:
+                f.write("".join(json.dumps(r) + "\n" for r in recs))
+
+        def step(i, *blocks):
+            return [{"type": "assistant", "message": {
+                "stop_reason": "tool_use", "content": [*blocks, {
+                    "type": "tool_use", "id": i, "name": "Bash",
+                    "input": {"command": "true"}}]}},
+                    {"type": "user", "message": {"content": [{
+                        "type": "tool_result", "tool_use_id": i,
+                        "content": "ok"}]}}]
+
+        body = "note message r1 from the operator. Text: how is it going"
+        add({"type": "user", "cwd": tproj, "message": {"content": "go"}},
+            *step("t1"))
+        got = {}
+        ps = [subprocess.Popen([DCH, "--xray", n, "--follow", "--json"],
+                               env=e, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE,
+                               stdin=subprocess.DEVNULL)
+              for n, e in (("xrt", senv), ("srv:xrt", xenv))]
+
+        def drain(k):
+            for x in ps[k].stdout:
+                got.setdefault(k, []).append(x)
+
+        ths = [threading.Thread(target=drain, args=(k,), daemon=True)
+               for k in (0, 1)]
+        for th in ths:
+            th.start()
+
+        def both(what):
+            end = time.time() + 10
+            while time.time() < end and not all(
+                    any(what in x for x in got.get(k, [])) for k in (0, 1)):
+                time.sleep(0.05)
+
+        both(b'"snapshot":')
+        add({"type": "attachment", "attachment": {
+            "type": "queued_command", "commandMode": "prompt", "prompt": body,
+            "origin": {"kind": "peer", "from": "uds:/x", "msg_id": "m",
+                       "name": "operator (dch tell)", "body": body}}})
+        both(b'"tell":')
+        add(*step("t2", {"type": "text", "text": "Halfway there."}))
+        both(b'"reply":')
+        for p, th in zip(ps, ths):
+            p.terminate()
+            p.wait(10)
+            th.join(5)
+        told = [[(c["tell"], c["title"], c.get("reply")) for c in (
+                 json.loads(x).get("chapter", {}) for x in got.get(k, []))
+                 if "tell" in c] for k in (0, 1)]
+        m = ({"id": "r1", "kind": "note"}, "how is it going")
+        check("xray --follow, a told message and its reply in a running "
+              "turn: the host's own chapters",
+              all(t and t[0] == m + (None,) and
+                  t[-1] == m + ("Halfway there.",) for t in told), (told, got))
+        same("--json, a told message and its reply", "@", "--json", n="xrt")
+        r = dch(xenv, "--xray", "srv:xrt", "--json")
+        check("xray srv:<n> --json: tell and reply on the message's chapter",
+              [(c["tell"]["id"], c.get("reply")) for c in
+               json.loads(r.stdout or "{}").get("chapters", [])
+               if "tell" in c] == [("r1", "Halfway there.")], r.stdout)
+    dch(senv, "-k", "xrt")
     n0 = ctls()
     for a in anchors:
         loc = dch(senv, "--xray", "xrs0", "--chapter", a, "--json")
@@ -1138,7 +1232,7 @@ def requests_checks(dch, check, senv, cenv, serve_at, fakes, tmp, slog):
     ready = rq.line()
     check("requests: the ready line carries the host's ops",
           ready == b'{"schema":1,"ready":{"ops":["ctl","ctl-cancel",'
-          b'"ctl-files","ctl-manage","ctl-put","ctl-stdin","ctl-tail","watch",'
+          b'"ctl-files","ctl-manage","ctl-put","ctl-stdin","ctl-tail","ctl-tell","watch",'
           b'"xray"]}}', ready)
     c0 = conns()
 

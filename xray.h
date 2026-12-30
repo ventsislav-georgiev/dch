@@ -89,6 +89,14 @@ struct xr_chapter
 	char *peer;			/* #359: another agent sent the prompt:
 					** its name as a title ("" for none),
 					** else NULL */
+	/* #978: the prompt is the operator's, told with dch --tell: "<id>
+	** <kind>", else NULL; and the first main-thread assistant text after
+	** it, cut as response is (reply_cut: the scalars left out), from the
+	** record at reply_offset (0: none); reply is NULL too once given up
+	** past XR_RESPONSES held */
+	char *tell, *reply;
+	uint64_t reply_offset;
+	size_t reply_cut;
 };
 
 /* The newest XR_CHAPTERS, oldest first from `start` (a ring). `total`
@@ -101,7 +109,8 @@ struct xr_chapters
 	size_t sumheld;			/* summary bytes held, <= XR_SUMMARIES:
 					** past it the oldest give theirs up */
 	uint64_t sumord;		/* no chapter before this ord has one */
-	size_t resheld;			/* response bytes held, <= XR_RESPONSES */
+	size_t resheld;			/* response and reply bytes held, <=
+					** XR_RESPONSES */
 	uint64_t resord;		/* no chapter before this ord holds one */
 };
 void xr_chapters_free(struct xr_chapters *c);

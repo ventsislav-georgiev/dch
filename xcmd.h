@@ -40,7 +40,7 @@
 ** stdout's first line raw in res->line (no rows); DCH_MEMDIR_WALL_MS
 ** (test-only) replaces its wall */
 enum xcmd_kind { XCMD_TASK, XCMD_MEMORY, XCMD_DEFINE, XCMD_QUESTION,
-                 XCMD_ANSWER, XCMD_MEMDIR };
+                 XCMD_ANSWER, XCMD_MEMDIR, XCMD_TELL };
 
 /* What the query knows about the session; NULL reads as "". command is the
 ** config value (dch_config_get("tasks_command", ...)), unsplit. XCMD_DEFINE:
@@ -49,7 +49,8 @@ enum xcmd_kind { XCMD_TASK, XCMD_MEMORY, XCMD_DEFINE, XCMD_QUESTION,
 ** with '-' (an option to the user's program). XCMD_ANSWER (#692): ref is
 ** the qid, the last word too (no DCH_REF*); input, its stdin (a pipe that
 ** holds it and a "\n", then EOF; 4 KB fits the pipe before the fork); its
-** stdout is read and dropped, res->code its verdict. */
+** stdout is read and dropped, res->code its verdict. XCMD_TELL (#979): the
+** same with no ref, args the kind and the id. */
 struct xcmd_ctx
 {
 	const char *command;
@@ -57,8 +58,8 @@ struct xcmd_ctx
 	const char *ref, *shape, *key;
 	const char *harness, *alias;	/* DCH_SESSION_HARNESS / _ALIAS: the
 				** --ls-json values; NULL reads as "" */
-	const char *input;		/* XCMD_ANSWER: stdin's text; else NULL */
-	char *const *args;		/* XCMD_MEMDIR: words after the command's,
+	const char *input;		/* XCMD_ANSWER, _TELL: stdin's text; else NULL */
+	char *const *args;		/* XCMD_MEMDIR, _TELL: words after its own,
 				** NULL-terminated; else NULL */
 };
 
@@ -97,6 +98,11 @@ int xcmd_rows(enum xcmd_kind kind, const struct xcmd_ctx *ctx, xcmd_row_fn fn,
 ** (the peer of a socket nobody writes to has ended), the run ends as a
 ** callback's stop would. The follow's job child sets it (#468). */
 void xcmd_watch(int fd);
+
+/* The next run calls fn(arg) once, between two reads of its command, when
+** that has not ended ms after its start (--tell's: the session is told
+** before a slow tell_command ends, #979). The clock stands still meanwhile. */
+void xcmd_late(int ms, void (*fn)(void *), void *arg);
 
 /* Pure parts, for the units and the fuzz target. */
 
