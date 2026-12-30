@@ -149,7 +149,11 @@ def main():
                           (["x", "-q", "--", "hi"], "unknown flag"),
                           (["x", "--", "!"], "a bare !"),
                           (["x", "--", "/"], "a bare /"),
-                          (["x", "--", "!", " "], "a bare ! and a blank")):
+                          (["x", "--", "!", " "], "a bare ! and a blank"),
+                          # what is left once cleaned counts (#970)
+                          (["x", "--", "\x1b\x07", "\u009b"], "ESC only"),
+                          (["x", "--", "\x1b/"], "ESC and a bare /"),
+                          (["x", "--", "!\x1b"], "a bare ! and ESC")):
             r = say(*args)
             check("usage error (%s): exit 1, stdout empty" % why,
                   r.returncode == 1 and r.stdout == "" and r.stderr)
@@ -333,39 +337,62 @@ def main():
               r.returncode == 0 and
               any(e["ev"] == "paste" for e in events(b)[nb:]))
         idle(b)
-        nb = len(events(b))
         # the text never shows as typed: the say waits out DCH_AGENT_LAND_MS,
         # 3 s here, not its 30 s; an early submit is a line at the paste
         land = dict(os.environ, DCH_AGENT_LAND_MS="3000")
-        r = say(b, "--", "/x\rhello", env=land)
-        # a CR in a paste is never a submit: the fake sees the paste
-        # start and no line (the gate then reports not_typed, as for any
-        # text it cannot match in the composer)
-        check("/x<CR>hello pastes, no bare CR submits early",
-              until(lambda: any(e["ev"] == "paste"
-                                for e in events(b)[nb:]), 5) and
-              not any(e["ev"] in ("line", "turn") for e in events(b)[nb:]))
-        idle(b)
-        # a UTF-8 C1 control (U+0085, CSI is U+009B) keeps the paste too;
-        # each row gets a fresh fake: the CR row's draft blocks b and a
-        c1, c2 = sess("c1", "claude"), sess("c2", "claude")
-        up(c1)
-        up(c2)
-        idle(c1)
-        idle(c2)
-        n1, n2 = len(events(c1)), len(events(c2))
-        r = say(c1, "--", "/x\u0085y", env=land)
-        check("/x<U+0085>y pastes, no line typed",
-              until(lambda: any(e["ev"] == "paste"
-                                for e in events(c1)[n1:]), 5) and
-              not any(e["ev"] in ("line", "turn") for e in events(c1)[n1:]))
-        run("-k", c1)
-        r = say("--all", "--", "/x\u0085", env=land)
-        check("--all /x<U+0085> is not refused as a /command",
-              "a /command is not sent" not in r.stderr and
-              until(lambda: any(e["ev"] == "paste"
-                                for e in events(c2)[n2:]), 5))
-        idle(c2)
+        # --- cleaned before it is typed (#970): one message, no key -------
+        # the ESC[201~ ends the fake's paste, as it does Claude Code's; each
+        # row a fresh fake, so one that goes wrong spoils no other
+        end = "\x1b[201~"
+        for what, verb, text, want, keys in (
+                ("an end of paste, then a !command", "--say",
+                 end + "!run echo X\r", "[201~!run echo X\n", 0),
+                ("an end of paste, then a CR", "--say",
+                 "look at this " + end + "\rsecond message\r",
+                 "look at this [201~\nsecond message\n", 0),
+                ("the first with U+009B", "--say",
+                 "\u009b201~!run echo X\r", "201~!run echo X\n", 0),
+                ("the second with U+009B", "--say",
+                 "look at this \u009b201~\rsecond message\r",
+                 "look at this 201~\nsecond message\n", 0),
+                ("a raw 0x9b byte", "--say", "a\udc9b201~b", "a201~b", 0),
+                ("c2, ESC, 9b: no U+009B is made", "--say",
+                 # past the 32 bytes the composer is compared by
+                 "x" * 40 + "\udcc2\x1b\udc9b201~b",
+                 "x" * 40 + "\ufffd201~b", 0),
+                ("/x<CR>hello stays a paste", "--say", "/x\rhello",
+                 "/x\nhello", 0),
+                ("CR LF line ends", "--say", "one\r\ntwo\r\n", "one\ntwo\n",
+                 0),
+                ("a coloured log", "--say",
+                 "\x1b[31merror\x1b[0m: no file", "[31merror[0m: no file", 0),
+                ("umlauts, an emoji, U+00A0: as they are", "--say",
+                 "gr\u00fc\u00dfe \U0001f389 a\u00a0b",
+                 "gr\u00fc\u00dfe \U0001f389 a\u00a0b", 0),
+                ("/x<U+0085>y is the command /xy", "--say", "/x\u0085y",
+                 "/xy", 1),
+                ("--run, an end of paste", "--run", end + "!run echo X\r",
+                 "[201~!run echo X\n", 0),
+                ("--run, ESC before a /command", "--run", "\x1b/x", "/x", 1),
+                ("--run, /x<CR>hello", "--run", "/x\rhello", "/x\nhello",
+                 0)):
+            cl = sess("scl", "claude")
+            up(cl)
+            r = run(verb, cl, *(["--"] if verb == "--say" else []), text,
+                    env=land)
+            time.sleep(0.3)
+            ev = [e["ev"] for e in events(cl)]
+            check("cleaned, %s: sent, one message, no shell command" % what,
+                  r.returncode == 0 and typed(cl) == [want] and
+                  "bash" not in ev and ev.count("paste") == (not keys))
+            run("-k", cl)
+            os.unlink(os.path.join(fc, cl + ".log"))
+            names.remove(cl)
+        nb = len(events(b))
+        r = say("--all", "--", "\x1b/clear", env=land)
+        check("--all ESC/clear: refused as a /command, nothing typed",
+              r.returncode == 1 and r.stdout == "" and
+              "a /command" in r.stderr and len(events(b)) == nb)
 
         # --- a one-line !command is typed as keys: bash mode --------------
         bs = sess("sbash", "claude")

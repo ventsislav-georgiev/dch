@@ -148,6 +148,17 @@ def main():
               "\x1b[200~/status\x1b[201~" in "".join(k3) and k3[-1:] == ["\r"] and
               "\t" not in "".join(k3), (j, k3))
 
+        # an end of paste in the text goes (#970), an LF and a tab stay
+        n, d = sess("clean", "idle")
+        r = subprocess.run([DCH, "--say", n, "--json", "--", "log\tline "
+                            "\x1b[201~\rsecond\r"], capture_output=True,
+                           text=True, timeout=60,
+                           env=dict(os.environ, DCH_AGENT_LAND_MS="3000"))
+        check("an end of paste in the text: one paste, whole, sent",
+              r.returncode == 0 and '"result":"ok"' in r.stdout and
+              "".join(keys(d)) == "\x1b[200~log\tline [201~\nsecond\n"
+              "\x1b[201~\t", (r.stdout, keys(d)))
+
         # streaming: the busy row hidden, the plain composer, fresh output
         # (spec A2): still Tab, so the message queues instead of steering
         n, d = sess("stream", "stream")

@@ -386,9 +386,21 @@ def main(part):
                   "landed", r.returncode == 0 and up(a, 3) and
                   "%s: claude 2.0.0 -> 2.0.0" % a in r.stdout and
                   longp.strip() in [t.strip() for t in typed(a)])
+            # a hidden end of paste in both messages (#970): the composer is
+            # compared with the cleaned text, so both count as landed
+            esc = "\x1b[201~%s\rand more"
+            r = restart_all("-f", env=dict(
+                os.environ, DCH_PAUSE_MSG=esc % "hold",
+                DCH_RESUME_MSG=esc % "go on", DCH_AGENT_LAND_MS="5000"))
+            check("an end of paste in the pause and resume messages: each "
+                  "one message, landed", r.returncode == 0 and up(a, 4) and
+                  "[201~hold\nand more" in typed(a) and
+                  "resume message typed" not in r.stderr and
+                  until(lambda: "[201~go on\nand more" in
+                        typed(a, up(a, 4)["pid"])))
 
             # --- dch -k after an agent restart leaves no claude alive ---------
-            a3 = up(a, 3) or {"pid": 0}
+            a3 = up(a, 4) or {"pid": 0}
             wrapper = (cmd(a) or {}).get("pid")
             run("-k", a)
             names.remove(a)

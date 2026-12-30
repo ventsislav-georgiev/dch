@@ -173,6 +173,11 @@ def main():
                 ("white space", b" \t\r\n \n", "no text"),
                 ("a bare /", b"/", "a bare /"),
                 ("a bare ! and a line end", b"!  \r\n", "a bare !"),
+                # what is left once cleaned counts (#970)
+                ("ESC only", b"\x1b\x1b\n", "no text"),
+                ("U+009B only", b"\xc2\x9b", "no text"),
+                ("ESC and a bare /", b"\x1b/", "a bare /"),
+                ("ESC and a bare !", b"\x1b!\r\n", "a bare !"),
                 ("a NUL", b"a\0b", "NUL"),
                 ("a NUL at the end", b"ab\0", "NUL"),
                 ("not UTF-8", b"a\xff", "UTF-8"),
@@ -238,6 +243,33 @@ def main():
               o[1] == dict(outcome(n, "ok", ""), detail=""), (rc, o, err))
         check("typed once, without its line end", typed(n) == ["hello there"],
               typed(n))
+        # cleaned before it is typed (#970); DCH_STDIN_LEN is the raw count
+        for k, (what, text, want) in enumerate((
+                ("an end of paste, then a !command",
+                 "\x1b[201~!run echo X\r", "[201~!run echo X"),
+                ("an end of paste, then a CR",
+                 "look at this \x1b[201~\rsecond message\r",
+                 "look at this [201~\nsecond message"),
+                ("the first with U+009B", "\u009b201~!run echo X\r",
+                 "201~!run echo X"),
+                ("the second with U+009B",
+                 "look at this \u009b201~\rsecond message\r",
+                 "look at this 201~\nsecond message"),
+                ("/x<CR>hello", "/x\rhello", "/x\nhello"),
+                ("CR LF line ends", "one\r\ntwo\r\n", "one\ntwo"),
+                ("a coloured log", "\x1b[31merror\x1b[0m: no file",
+                 "[31merror[0m: no file"),
+                ("umlauts, an emoji, U+00A0",
+                 "gr\u00fc\u00dfe \U0001f389 a\u00a0b",
+                 "gr\u00fc\u00dfe \U0001f389 a\u00a0b"))):
+            n = name("clean%d" % k)
+            rc, o, err = first(n, text, env={
+                "DCH_STDIN_LEN": str(len(text.encode())),
+                "DCH_AGENT_LAND_MS": "3000"})
+            check("cleaned, %s: ok, one message, one paste, no shell command"
+                  % what, rc == 0 and got(o[-1]) == outcome(n, "ok", "") and
+                  typed(n) == [want] and not events(n, "bash") and
+                  len(events(n, "paste")) == 1, (rc, o, err, events(n)))
         n = name("grp")
         setctl(n)
         r = run("--spawn", n, "--group", "ops", "--cwd", home, "--env", "K=V",
