@@ -661,18 +661,23 @@ def remote(c):
         check("watch: only the usage moved: no push", now != here and
               r is None, r)
         dch("-m", n, "news")
-        r = frame(10)
+        r = last = frame(10)
         check("watch: other news brings the usage along",
               r and r.get(n, {}).get("alias") == "news" and
               r[n].get("usage") == now, r)
+        while r := frame(5):
+            last = r
         time.sleep(1.1)
         onepass(n)
         now = usage(n)
         t0 = time.time()
-        while (r := frame(40)) and r.get(n, {}).get("usage") != now:
-            pass
-        check("watch: the usage alone goes after a while (%d s)" %
-              (time.time() - t0), r is not None, (r, now))
+        while not (r := frame(40)) and time.time() - t0 < 60:
+            pass            # {}: a heartbeat
+        r, t0 = r or {}, time.time() - t0
+        check("watch: the usage alone goes after a while (%d s)" % t0,
+              r.get(n, {}).get("usage") == now and t0 > 5 and
+              r == {k: dict(v, usage=now) if k == n else v
+                    for k, v in last.items()}, (r, now, last))
         s.close()
     finally:
         sp.terminate()
