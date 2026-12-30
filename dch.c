@@ -24957,7 +24957,7 @@ static void
 us_store(const struct usage *u)
 {
 	const us_n *v;
-	int at[US_MODELS], i, k, n = 0;
+	int at[US_MODELS] = { 0 }, i, k, n = 0;
 	size_t len = 0;
 	char *b = NULL;
 	FILE *o = open_memstream(&b, &len);
