@@ -3448,7 +3448,8 @@ and then holding no line feed or tab is typed as keys, not pasted, so Claude Cod
 .B dch \-\-say \fIname\fP \-\-json \-\- /model \fImodel\fP
 switches a live Claude's model. With
 .B \-\-all
-a text starting with / or ! is a usage error (exit 1, nothing typed).
+a text starting with / or !, blanks before it or not, is a usage error
+(exit 1, nothing typed).
 One line per session as it finishes:
 .IB name ": sent" ,
 .IB name ": skipped \(em " why

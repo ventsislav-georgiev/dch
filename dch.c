@@ -6453,6 +6453,21 @@ dch_pty_gate(const char *path)
 	return res;
 }
 
+/* t (malloc'd) as it is typed: cleaned (#970), and a byte that is no UTF-8
+** as U+FFFD, which is what the screen shows for it: with the byte itself
+** the composer would never read as holding the text (#973). */
+static char *
+ty_text(char *t)
+{
+	char *fx;
+
+	(void)say_clean(t);
+	if (!(fx = dch_utf8_fix(t)))
+		return t;
+	free(t);
+	return fx;
+}
+
 /* Type `text`, cleaned (say_clean, #970), into the session at socket `path`
 ** as one bracketed paste, or press Enter when text is NULL. Codex folds a CR
 ** that arrives in the same burst as pasted text into the paste, so Enter is a
@@ -12657,7 +12672,7 @@ ag_type_clean(const char *path, const char *text, int paste)
 	}
 }
 
-/* The text cleaned first (#970), so what is typed and what the composer is
+/* The text cleaned first, so what is typed and what the composer is
 ** compared with are the same. */
 static int
 ag_type(const char *path, const char *text, int paste)
@@ -12667,7 +12682,7 @@ ag_type(const char *path, const char *text, int paste)
 
 	if (!t)
 		return -1;
-	(void)say_clean(t);
+	t = ty_text(t);
 	r = ag_type_clean(path, t, paste);
 	free(t);
 	return r;
@@ -14878,7 +14893,7 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 		return 1;
 	for (text[0] = '\0', k = 0; k < nwords; k++)
 		strcat(strcat(text, k ? " " : ""), words[k]);
-	(void)say_clean(text);
+	text = ty_text(text);
 	if ((c = say_empty(text)))
 	{
 		/* a bare one: bash mode or the slash menu, submitted empty */
@@ -14889,10 +14904,11 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 		free(text);
 		return 1;
 	}
-	if (!names && (text[0] == '/' || text[0] == '!'))
+	if (!names && *say_lead(text) && strchr("/!", *say_lead(text)))
 	{
 		/* a /clear to every agent is one typo away; pasted too, with an
-		** LF or a tab after it: a pasted "/cmd" still runs as one */
+		** LF or a tab after it: a pasted "/cmd" still runs as one, and
+		** blanks before it may be stripped */
 		fprintf(stderr, "dch: --say --all: a /command or !command is not "
 		        "sent to every session; name them\n");
 		free(text);

@@ -1339,12 +1339,26 @@ say_clean(char *t)
 	return (size_t)(o - t);
 }
 
+/* t past the blanks it starts with, U+00A0 too: the composer shows none of
+** them as text, and an agent may strip them from what is submitted (#973) */
+const char *
+say_lead(const char *t)
+{
+	for (;;)
+		if (*t && strchr(" \t\r\n", *t))
+			t++;
+		else if (!strncmp(t, "\xc2\xa0", 2))
+			t += 2;
+		else
+			return t;
+}
+
 /* --say's rule for a text that says nothing: ' ' when it is blank, '/' or
 ** '!' for that alone (it would open the slash menu or bash mode), else 0. */
 int
 say_empty(const char *t)
 {
-	if (!t[strspn(t, " \t\r\n")])
+	if (!*say_lead(t))
 		return ' ';
 	return (t[0] == '!' || t[0] == '/') && !t[1 + strspn(t + 1, " ")]
 	       ? t[0] : 0;
