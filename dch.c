@@ -14889,9 +14889,10 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 		free(text);
 		return 1;
 	}
-	if (!names && say_raw(text))
+	if (!names && (text[0] == '/' || text[0] == '!'))
 	{
-		/* a /clear to every agent is one typo away */
+		/* a /clear to every agent is one typo away; pasted too, with an
+		** LF or a tab after it: a pasted "/cmd" still runs as one */
 		fprintf(stderr, "dch: --say --all: a /command or !command is not "
 		        "sent to every session; name them\n");
 		free(text);

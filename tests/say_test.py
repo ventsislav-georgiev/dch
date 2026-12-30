@@ -389,10 +389,11 @@ def main():
             os.unlink(os.path.join(fc, cl + ".log"))
             names.remove(cl)
         nb = len(events(b))
-        r = say("--all", "--", "\x1b/clear", env=land)
-        check("--all ESC/clear: refused as a /command, nothing typed",
-              r.returncode == 1 and r.stdout == "" and
-              "a /command" in r.stderr and len(events(b)) == nb)
+        for t in ("\x1b/clear", "/clear\n", "/clear\t", "!ls\nx"):
+            r = say("--all", "--", t, env=land)
+            check("--all %r: refused as a command, nothing typed" % t,
+                  r.returncode == 1 and r.stdout == "" and
+                  "a /command" in r.stderr and len(events(b)) == nb)
 
         # --- a one-line !command is typed as keys: bash mode --------------
         bs = sess("sbash", "claude")
