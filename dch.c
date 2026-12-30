@@ -12321,6 +12321,35 @@ screen_faint(const char *path, char **dimp, int *err)
 	return txt;
 }
 
+/* Claude Code's tip over its empty composer (2.1.355: "Teach auto mode
+** about your environment?", #977), a menu that takes the keys: det_foot's
+** hints right above the composer's rule, its options below another rule at
+** column 0. A conversation's text is indented and has a blank row under it. */
+static int
+det_tip(char *fold)
+{
+	char *end, *comp = composer_find(fold, &end), *r, *p, c;
+	int hit;
+
+	if (!comp)
+		return 0;
+	for (r = comp - 1; r > fold && r[-1] != '\n'; r--)
+		;
+	for (p = r > fold ? r - 1 : r; p > fold && p[-1] == ' '; p--)
+		;
+	if (p == fold || p[-1] == '\n')
+		return 0;	/* a blank row, or none */
+	do
+		for (p--; p > fold && p[-1] != '\n'; p--)
+			;
+	while (p > fold && strncmp(p, "\xe2\x94\x80", 3));
+	c = *r;
+	*r = '\0';
+	hit = !strncmp(p, "\xe2\x94\x80", 3) && det_foot(p);
+	*r = c;
+	return hit;
+}
+
 /* A prompt or form (CG_DIALOG) or a queued message (CG_QUEUED) on the
 ** bottom lines of txt, else CG_UNKNOWN. */
 static int
@@ -12331,7 +12360,7 @@ screen_modal(const char *txt)
 
 	if (fold && (det_match(det_suppress, sizeof(det_suppress) /
 	                       sizeof(det_suppress[0]), fold) ||
-	             det_blocker(fold)))
+	             det_blocker(fold) || det_tip(fold)))
 		res = CG_DIALOG;
 	else if (fold && (strstr(fold, "press up to edit queued messages") ||
 	                  strstr(fold, "ctrl+enter to send now") ||

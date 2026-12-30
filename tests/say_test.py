@@ -461,6 +461,33 @@ def main():
             os.unlink(os.path.join(fc, cl + ".log"))
             names.remove(cl)
 
+        # --- a tip over the empty composer takes the keys (#977) ----------
+        rule = "\u2500" * 60
+        tip = ["  Teach auto mode about your environment?",
+               "  Auto mode works better when it knows your environment. "
+               "Takes about a minute.",
+               "  \u276f 1. Yes", "    2. Not now", "    3. Don't show again",
+               "  enter to confirm \u00b7 esc to cancel"]
+        for what, above, ok in (
+                ("up", ["\u23fa ok", rule] + tip, 0),
+                ("quoted, a blank row under it", ["\u23fa ok", rule] + tip +
+                 [""], 1),
+                ("quoted, its rule indented", ["\u23fa so:", "  " + rule] +
+                 tip, 1),
+                ("quoted, prose under it", ["\u23fa ok", rule] + tip +
+                 ["  That is the tip."], 1)):
+            cl = sess("scl", "claude", above=above)
+            up(cl)
+            r = say(cl, "--json", "--", "hi", env=land)
+            check("a tip %s: %s" % (what, "sent" if ok else
+                                    "prompt, nothing typed"),
+                  json.loads(r.stdout or "{}").get("reason") ==
+                  ("" if ok else "prompt") and
+                  typed(cl) == (["hi"] if ok else []) and
+                  any(e["ev"] == "paste" for e in events(cl)) == bool(ok))
+            run("-k", cl)
+            os.unlink(os.path.join(fc, cl + ".log"))
+            names.remove(cl)
         nb = len(events(b))
         for t in ("\x1b/clear", "/clear\n", "/clear\t", "!ls\nx",
                   " /clear", "\t/clear", "\n\r /clear", " !ls",
