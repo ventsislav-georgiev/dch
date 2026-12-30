@@ -637,7 +637,8 @@ def main():
             spawn_traced("tp", os.ttyname(sfd), keep=True)
             n = "tp%s" % TAG
             ps = subprocess.run(["ps", "-axo", "pid=,tty=,command="],
-                                capture_output=True, text=True).stdout
+                                capture_output=True, text=True,
+                                errors="replace").stdout
             rows = [l.split(None, 2) for l in ps.splitlines()
                     if "--master-of" in l and n in l]
             try:

@@ -304,7 +304,7 @@ def main():
         until(lambda: events(n, "start"))
         time.sleep(2.5)		# at least one round on the late screen
         ps = subprocess.run(["ps", "-axwwo", "command"], capture_output=True,
-                            text=True).stdout
+                            text=True, errors="replace").stdout
         check("waiting: still running, nothing typed, the text in no argv",
               pr.poll() is None and typed(n) == [] and
               not events(n, "key") and n in ps and secret not in ps,
