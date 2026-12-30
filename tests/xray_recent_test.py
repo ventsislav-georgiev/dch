@@ -352,6 +352,10 @@ def test_remote():
         with open(cenv["DCH_CONFIG"], "w") as f:
             f.write("remote_hosts = %s\n" % s)
 
+    def sent():
+        """the asks serve logged, taken or refused; not their ends"""
+        return len(re.findall(r": ctl (?!done)", open(log).read()))
+
     plant(flat([told("m1", time.time() - 60)] + [turn(i) for i in range(20)]))
     log = os.path.join(tmp, "serve.log")
     with open(log, "w") as lf:
@@ -378,14 +382,14 @@ def test_remote():
                       r.returncode == 0 and r.stdout == here.stdout and
                       '"recent":true' in r.stdout and
                       r.stdout.count('"anchor"') == 11, r)
-        n0 = open(log).read().count(": ctl ")
+        n0 = sent()
         for a in BAD:
             r = dch("--xray", "srv:xt", "--recent", *a, "--json", env=cenv)
             if r.returncode != 2 or r.stdout:
                 check("another host, --recent %s: exit 2" % " ".join(a),
                       False, r)
         check("another host: a bad combination sends nothing",
-              open(log).read().count(": ctl ") == n0, open(log).read())
+              sent() == n0, open(log).read())
         # rframe.c's own check: serve's of a request, --requests' before it
         # sends one
         p = subprocess.Popen(
@@ -400,7 +404,7 @@ def test_remote():
         p.wait(20)
         check("--requests to another host: --recent is answered, each bad "
               "combination refused, nothing sent",
-              open(log).read().count(": ctl ") == n0 + 1 and got[0][1] == 0 and
+              sent() == n0 + 1 and got[0][1] == 0 and
               got[0][2]["line"].get("recent") is True and
               [g[1] for g in got[1:]] == [2] * 12 and
               all("stderr" in g[2] for g in got[1:]) and
