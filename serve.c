@@ -1627,6 +1627,15 @@ ctl_request(const unsigned char *p, size_t n, char ***av, int *ac, char *cwd,
 		snprintf(why, cap, "no such directory");
 		t = -1;
 	}
+	/* #975: only a client's here, answered as an unknown verb: with a
+	** Prosper on this host the config is its to write */
+	if (*ac > 1 && *ac <= CTL_ARGV_MAX &&
+	    (!strcmp((*av)[0], "--group-rename") ||
+	     !strcmp((*av)[0], "--group-edit")))
+	{
+		snprintf(why, cap, "%s is not allowed", (*av)[0]);
+		t = -1;
+	}
 	/* --xray --ref's text: 3.1's byte and grammar rules, xray.c's (the
 	** ones dch --xray applies), before any child runs (4.4) */
 	for (int i = 2; t >= 0 && *av && i + 1 < *ac &&
