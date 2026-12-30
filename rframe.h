@@ -135,6 +135,8 @@ int rf_run(char *const argv[], char **out, size_t *outn, size_t cap,
 #define CTL_TELL 32768		/* needs "ctl-tell" in ops (#979) */
 #define CTL_RECENT 65536	/* needs "xray-recent" in ops (#982) */
 #define CTL_INTERRUPT 131072	/* needs "ctl-interrupt" in ops (#981) */
+#define CTL_DIRS 262144		/* needs "ctl-dirs" in ops, there only with
+				** --allow-create (#987) */
 #define CTL_ARGV_MAX 1024
 enum { CK_VERB = 1, CK_FLAG, CK_VALUE, CK_NAME, CK_TEXT };
 /* nin: the request's "stdin" N, CTL_IN_NONE without one, CTL_IN_LATER for a

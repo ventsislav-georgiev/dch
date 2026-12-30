@@ -636,6 +636,7 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
     pyrun "--spawn --say-stdin: a first prompt from stdin (#962)" spawn_say_test.py
     pyrun "--spawn --say-stdin on another host: ctl bytes (#962)" ctl_stdin_test.py
     pyrun "--read-file: one text file of a session, here and on another host (#963)" read_file_test.py
+    pyrun "--list-dirs: the folders in one folder, here and on another host (#987)" list_dirs_test.py
     pyrun "--tail: the end of a shell's output or a subagent's transcript (#969)" tail_test.py
     pyrun "--put-file: a file into a private folder, here and on another host (#967)" put_file_test.py
     pyrun "--say types into Codex: Enter idle, Tab busy, never a dialog (#658)" say_codex_test.py
