@@ -147,6 +147,16 @@ def test_ended():
           b.get("corpus") == "none", b)
 
 
+def asked(p, argv):
+    """what --requests answers to one ask, its end line last"""
+    p.stdin.write(json.dumps({"req": 1, "argv": argv}) + "\n")
+    p.stdin.flush()
+    o = []
+    while not o or "exit" not in o[-1]:
+        o.append(json.loads(p.stdout.readline() or '{"exit":-1}'))
+    return o
+
+
 def no_refs(fl):
     """no ref line, and refs [] in each snapshot"""
     return "ref" not in fl.kinds() and all(
@@ -222,20 +232,18 @@ def test_live():
         fl.stop()
         whole.stop()
     # the resident reader keeps a live session's plain snapshot
-    r = subprocess.run([DCH, "--xray", "--requests", "--json"], env=ENV,
-                       input="".join(json.dumps({"req": q, "argv": av}) + "\n"
-                                     for q, av in (
-                           (1, [n, "--json"]), (2, [n, "--json"]),
-                           (3, [n, "--recent", "--json"]))),
-                       capture_output=True, text=True, timeout=30)
-    got = {}
-    for s in r.stdout.splitlines():
-        o = json.loads(s)
-        if "line" in o:
-            got[o["req"]] = o["line"]
-    check("--requests: --recent is its own answer, not the kept snapshot",
-          got.get(3) == both(n)[1] and got.get(1) == got.get(2) and
-          "recent" not in got.get(1, {"recent": 0}), r)
+    p = subprocess.Popen([DCH, "--xray", "--requests", "--json"], env=ENV,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         text=True)
+    p.stdout.readline()     # "ready"
+    a, b, _ = both(n)
+    got = [asked(p, [n, *x, "--json"]) for x in ([], [], ["--recent"], [])]
+    p.stdin.close()
+    p.wait(20)
+    check("--requests: --recent is its own answer, not the kept snapshot, "
+          "nor kept", [g[0].get("line") for g in got] == [a, a, b, a] and
+          ["kept_ms" in g[-1] for g in got] == [False, True, False, True],
+          got)
     dch("-k", n)
 
 
@@ -386,17 +394,13 @@ def test_remote():
         p.stdout.readline()     # "ready"
         got = []
         for a in [[]] + [x for x in BAD if x[0] != "--answer"]:
-            p.stdin.write(json.dumps({"req": 1, "argv":
-                                      ["--recent", "--json"] + a}) + "\n")
-            p.stdin.flush()
-            o = [{}]
-            while "exit" not in o[-1]:
-                o.append(json.loads(p.stdout.readline() or '{"exit":-1}'))
-            got.append((a, o[-1]["exit"], o[1]))
+            o = asked(p, ["--recent", "--json"] + a)
+            got.append((a, o[-1]["exit"], o[0]))
         p.stdin.close()
         p.wait(20)
         check("--requests to another host: --recent is answered, each bad "
-              "combination refused", got[0][1] == 0 and
+              "combination refused, nothing sent",
+              open(log).read().count(": ctl ") == n0 + 1 and got[0][1] == 0 and
               got[0][2]["line"].get("recent") is True and
               [g[1] for g in got[1:]] == [2] * 12 and
               all("stderr" in g[2] for g in got[1:]) and

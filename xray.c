@@ -11883,13 +11883,12 @@ static size_t
 ch_shown(const struct xr_answer *a, size_t *sel)
 {
 	size_t n = a->ch ? a->ch->n : 0, work = n, k, j = 0;
+	const struct xr_chapter *c;
 
-	while (work > 0 && xr_chapter_at(a->ch, work - 1)->harness)
+	while (work > 0 && (c = xr_chapter_at(a->ch, work - 1)) && c->harness)
 		work--;		/* the chapter before it; 0 none */
-	for (k = 0; k < n; k++)
+	for (k = 0; k < n && (c = xr_chapter_at(a->ch, k)); k++)
 	{
-		const struct xr_chapter *c = xr_chapter_at(a->ch, k);
-
 		if (!a->recent || k + XR_RECENT >= n || k + 1 == work ||
 		    (c->tell && c->at >= a->recent - XR_RECENT_TELL))
 			sel[j++] = k;
