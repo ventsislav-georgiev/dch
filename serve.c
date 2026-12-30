@@ -444,7 +444,7 @@ meta_wire(struct sb *b, size_t base, const struct json_parser *jp, int meta,
 ** string or null (#714); block, as --ls-json has it (#952); questions and
 ** schedules when present (#755, #766); claude_foreground when it is a
 ** boolean, state_reason when it is a non-empty string, its first 200 code
-** points (#961); cwd
+** points (#961); usage as --ls-json has it (#965); cwd
 ** when known (#115, a dch client's --ls-json --remote shows it). Keys
 ** sorted, so equal rows are equal bytes (the watch stream compares). Rows
 ** that would take the payload past the send limit are left out. 0, or -1
@@ -564,6 +564,7 @@ rows_wire(const char *ls, struct sb *b)
 			sb_q(&r, state);
 		}
 		sb_reason(&r, ",\"state_reason\":", &jp, i);
+		sb_usage(&r, ",\"usage\":", &jp, i);	/* #965 */
 		sb_s(&r, "}");
 		if (!r.bad && b->n + r.n + 1 <= RF_SEND_MAX)
 			sb_add(b, r.p, r.n);
@@ -2332,6 +2333,26 @@ on_watch(struct conn *c, const unsigned char *p, size_t n)
 	notify('W', dev);
 }
 
+/* Two listResp payloads alike, "usage" aside: its "at" moves every minute in
+** every row, so it goes along with other news and is none of its own. */
+static int
+list_same(const char *a, const char *b)
+{
+	static const char key[] = ",\"usage\":{";
+	const char **s[2] = { &a, &b }, *e;
+	int i;
+
+	for (;; a++, b++)
+	{
+		for (i = 0; i < 2; i++)
+			if (!strncmp(*s[i], key, sizeof key - 1) &&
+			    (e = strstr(*s[i], "]}")))
+				*s[i] = e + 2;
+		if (*a != *b || !*a)
+			return *a == *b;
+	}
+}
+
 /* The stream after its snapshot: a 0x11 when the list changed, polled
 ** every 2 s (so at most one per 2 s), a 0x14 {} heartbeat after 25 s of
 ** nothing. Nothing new while the client has not taken the last frame. */
@@ -2345,7 +2366,8 @@ watch_tick(struct conn *c, long long now)
 	if (now >= c->next_poll)
 	{
 		c->next_poll = now + WATCH_POLL_MS;
-		if (list_payload(&b, WATCH_REUSE_MS) == 0 && strcmp(b.p, c->last_list))
+		if (list_payload(&b, WATCH_REUSE_MS) == 0 &&
+		    !list_same(b.p, c->last_list))
 		{
 			out_frame(c, 0x11, b.p, b.n);
 			free(c->last_list);

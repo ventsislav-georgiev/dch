@@ -358,7 +358,8 @@ unlink_socket(void)
 	                                ".allowed", ".questions", ".questions.json",
 	                                ".questions.refresh", ".schedules",
 	                                ".schedules.state", ".title", ".memdir",
-	                                ".perf", ".relaunch", ".block" };
+	                                ".perf", ".relaunch", ".block",
+	                                ".usage" };
 	struct stat st;
 	char side[1100];
 	size_t i;
@@ -2384,7 +2385,8 @@ touch_sidecars(void)
 	                                ".allowed", ".questions", ".questions.json",
 	                                ".questions.refresh", ".schedules",
 	                                ".schedules.state", ".title", ".memdir",
-	                                ".perf", ".relaunch", ".block" };
+	                                ".perf", ".relaunch", ".block",
+	                                ".usage" };
 	struct timespec times[2];
 	char path[1100];
 	size_t i;
@@ -6283,6 +6285,8 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 		if (sidecar_path(".questions.json", qp, sizeof qp) == 0)
 			unlink(qp);
 		if (sidecar_path(".schedules", qp, sizeof qp) == 0)
+			unlink(qp);
+		if (sidecar_path(".usage", qp, sizeof qp) == 0)
 			unlink(qp);
 	}
 	clock_gettime(CLOCK_MONOTONIC, &qs_at);

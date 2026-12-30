@@ -423,6 +423,61 @@ sb_reason(struct sb *b, const char *key, const struct json_parser *jp, int obj)
 	free(s);
 }
 
+/* Row obj's "usage" (#965) onto b after key, as --ls-json has it. Nothing
+** when it is absent or any of it is of another shape. */
+void
+sb_usage(struct sb *b, const char *key, const struct json_parser *jp, int obj)
+{
+	static const char *const num[] = { "input", "output", "cache_read",
+	                                   "cache_write", "cache_write_5m",
+	                                   "cache_write_1h" };
+	int u = jcont(jp, obj, "usage", JSON_OBJECT), m, i, r, n = 0;
+	long long win, at, v;
+	struct sb o = {0};
+	char s[65];
+
+	if (u < 0 || jint(jp, u, "window_s", &win) != 1 || win < 1 ||
+	    jint(jp, u, "at", &at) != 1 || at < 0 ||
+	    jstr(jp, u, "source", s, sizeof s) != 1 ||
+	    (strcmp(s, "claude") && strcmp(s, "codex")) ||
+	    (m = jcont(jp, u, "models", JSON_ARRAY)) < 0)
+		return;
+	sb_s(&o, key);
+	sb_s(&o, "{\"window_s\":");
+	sb_ll(&o, win);
+	sb_s(&o, ",\"at\":");
+	sb_ll(&o, at);
+	sb_s(&o, ",\"source\":");
+	sb_q(&o, s);
+	sb_s(&o, ",\"models\":[");
+	for (u = m + 1; u < jp->tok[m].next; u = jp->tok[u].next)
+	{
+		if (jp->tok[u].kind != JSON_OBJECT || n++ == 16 ||
+		    jstr(jp, u, "model", s, sizeof s) != 1 || !s[0])
+			goto out;
+		sb_s(&o, n > 1 ? ",{\"model\":" : "{\"model\":");
+		sb_q(&o, s);
+		for (i = 0; i < 6; i++)
+		{
+			if ((r = jint(jp, u, num[i], &v)) < 0 || (r && v < 0) ||
+			    (!r && i < 3))
+				goto out;
+			if (!r)
+				continue;
+			sb_s(&o, ",\"");
+			sb_s(&o, num[i]);
+			sb_s(&o, "\":");
+			sb_ll(&o, v);
+		}
+		sb_s(&o, "}");
+	}
+	sb_s(&o, "]}");
+	if (!o.bad)
+		sb_add(b, o.p, o.n);
+out:
+	free(o.p);
+}
+
 /* Field `key` of `obj` as a StableNodeID (status Self.ID, whois
 ** Node.StableID) into out[NODE_ID_MAX]: a non-empty string of ASCII
 ** letters, digits, '-', '_' or '.'. 1, 0 when absent ("" in out), -1
