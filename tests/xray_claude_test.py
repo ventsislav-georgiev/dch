@@ -4502,8 +4502,9 @@ def test_light_377():
                                  (i, "z" * 3900)}]}}) + "\n")
         # host-relative: --full reads the same file without the cwd walk, so
         # its time scales with the host (and ASan). 1.73.0's walk was ~33x
-        # it (4 s vs 0.12 s), the budgeted one ~3x; the bound is 15x the fastest
-        # of 3 runs, 1 s floor
+        # it (4 s vs 0.12 s), one that looks at its budget per block only 3x
+        # here and 15x on Linux (#974); the bound is 5x the fastest of 3
+        # runs, 1 s floor
         fulls = []
         for _ in range(3):  # the fastest of 3: one stalled run can't lift the bound
             t0 = time.time()
@@ -4517,11 +4518,11 @@ def test_light_377():
             r = dch("--xray", "xr-377", "--ref", "PROJ-77", "--budget-ms",
                     "50", "--json")
             dt = min(dt or 1e9, time.time() - t0)
-        lim = max(15 * full, 1.0)
+        lim = max(5 * full, 1.0)
         ls = ref_lines(r.stdout) or [{}]
         m = [l["mention"]["line"][5:8] for l in ls if "mention" in l]
         check("387 budget: the budget ends a 15.5 MiB cwd walk (%.2f s, "
-              "under %.2f s = 15x --full's %.2f s); the newest window's "
+              "under %.2f s = 5x --full's %.2f s); the newest window's "
               "notes still come, why budget" % (dt, lim, full),
               r.returncode == 0 and dt < lim and m and m[-1] == "250"
               and ls[-1].get("why") == "budget",

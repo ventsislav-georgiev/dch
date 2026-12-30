@@ -10376,8 +10376,12 @@ cwd_back(struct xr_claude *d, int fd, uint64_t lo, uint64_t hi,
 		{
 			for (j = e - 1; j > f && sb[j - 1] != '\n'; j--)
 				;
-			if (cwd_maybe(sb + j, e - j) &&
-			    (k = cwd_line(d, fd, bs + j, bs + e, buf, acc, cwd)))
+			if (!cwd_maybe(sb + j, e - j))
+				continue;
+			/* a block may hold thousands of these, each decoded alone */
+			if (w->tick && (d->halt = w->tick(w->tctx, w->base)))
+				return 0;
+			if ((k = cwd_line(d, fd, bs + j, bs + e, buf, acc, cwd)))
 				return k < 0 ? k : (*at = bs + j, 1);
 		}
 		be = bs + f;
