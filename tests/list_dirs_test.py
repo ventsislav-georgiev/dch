@@ -99,11 +99,13 @@ def main():
               o["ok"] is False and o["code"] == code and o["message"],
               repr(o)[:400])
 
-    def start(path, ms, e=henv):
-        """--list-dirs in the background: (it, its reader's pid)"""
+    def start(path, ms, e=henv, shut=()):
+        """--list-dirs in the background, started with the descriptors
+        shut closed: (it, its reader's pid)"""
         p = subprocess.Popen([DCH, "--list-dirs", path, "--json"],
                              env=dict(e, DCH_DIRS_MS=str(ms)), text=True,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             preexec_fn=lambda: [os.close(f) for f in shut])
         kid = []
 
         def found():
@@ -288,7 +290,8 @@ def main():
         check("...and it ends by itself", until(lambda: not alive(pid)))
 
         put(opened)
-        four = [start(P("a"), 60000) for _ in range(4)]
+        # two of them without a stdin or stderr: a lock on 0 or 2 counts too
+        four = [start(P("a"), 60000, shut=f) for f in ((), (0,), (0, 2), ())]
         t = time.time()
         no("the fifth reader at once", [P("b")], "failed")
         check("...without a wait", time.time() - t < 5)

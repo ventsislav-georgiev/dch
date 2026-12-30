@@ -28779,13 +28779,19 @@ ld_slot(void)
 static int
 ld_start(const char *path, pid_t *pid)
 {
-	int p[2], k, nul, lock = ld_slot();
+	int p[2], k, nul, lock;
 	long fd, max = sysconf(_SC_OPEN_MAX);
 
-	if (lock < 0)
+	/* 0 to 2 taken: the reader puts /dev/null there, not over its lock */
+	while ((nul = open("/dev/null", O_RDWR)) >= 0 && nul < 3)
+		;
+	if (nul >= 0)
+		close(nul);
+	if ((lock = ld_slot()) < 0)
 	{
-		(void)xr_read_no(stdout, "failed", "Other folders are still being "
-		                 "read here, on a disk that does not answer?");
+		(void)xr_read_no(stdout, "failed", errno == EWOULDBLOCK
+		                 ? "Other folders are still being read here, on a "
+		                   "disk that does not answer?" : strerror(errno));
 		return -1;
 	}
 	if (pipe_ce(p) < 0)
