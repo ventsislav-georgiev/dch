@@ -1036,7 +1036,8 @@ signal.pause()
             )
             target_start = proc_start(target_proc.pid)
             target = ClaudePeer(sessions, root, "target", target_proc.pid, target_start)
-            target.publish("native-target")
+            # #980: a session that Claude Code named itself
+            target.publish("native-target", name_source="auto")
             peers.append(target)
             target_list = subprocess.run(
                 [DCH, "--agent-list", "--json"],
@@ -1046,7 +1047,7 @@ signal.pause()
                 timeout=5,
             )
             check(
-                "agent-list sees a live target before reverse send",
+                "agent-list sees a live nameSource auto target (#980) before reverse send",
                 target_start
                 and target_list.returncode == 0
                 and any(

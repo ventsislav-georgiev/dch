@@ -382,7 +382,7 @@ static int socket_safe(const char *path) {
 
 static int load_peer_record(const char *path, const char *record_body,
                             struct peer *p, int verify_ps) {
-  char b[8192], num[32], key[1400], hash[65], actual[128], source[32];
+  char b[8192], num[32], key[1400], hash[65], actual[128];
   struct stat st;
   const char *base;
   char *end;
@@ -400,9 +400,6 @@ static int load_peer_record(const char *path, const char *record_body,
   if (json_long(b, "pid", &record_pid) < 0 || record_pid != p->pid ||
       json_long(b, "peerProtocol", &protocol) < 0 || protocol != 1 ||
       json_string(b, "name", p->name, sizeof p->name, 1) < 0 || !p->name[0] ||
-      (json_has(b, "nameSource") &&
-       (json_string(b, "nameSource", source, sizeof source, 1) < 0 ||
-        (strcmp(source, "user") && strcmp(source, "derived")))) ||
       json_string(b, "messagingSocketPath", p->socket, sizeof p->socket, 1) <
           0 ||
       !p->socket[0] ||
