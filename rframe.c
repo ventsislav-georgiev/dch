@@ -1339,18 +1339,21 @@ say_clean(char *t)
 	return (size_t)(o - t);
 }
 
-/* t past the blanks it starts with, U+00A0 too: the composer shows none of
-** them as text, and an agent may strip them from what is submitted (#973) */
+/* t past the blanks it starts with, all that JavaScript's trim() takes: an
+** agent may strip them from what is submitted (#973) */
 const char *
 say_lead(const char *t)
 {
-	for (;;)
-		if (*t && strchr(" \t\r\n", *t))
-			t++;
-		else if (!strncmp(t, "\xc2\xa0", 2))
-			t += 2;
-		else
-			return t;
+	unsigned cp;
+	int k;
+
+	for (; *t && (k = utf8_at((const unsigned char *)t, &cp)); t += k)
+		if (cp != ' ' && cp != '\t' && cp != '\r' && cp != '\n' &&
+		    cp != 0xa0 && cp != 0x1680 && (cp < 0x2000 || cp > 0x200a) &&
+		    cp != 0x2028 && cp != 0x2029 && cp != 0x202f &&
+		    cp != 0x205f && cp != 0x3000 && cp != 0xfeff)
+			break;
+	return t;
 }
 
 /* --say's rule for a text that says nothing: ' ' when it is blank, '/' or

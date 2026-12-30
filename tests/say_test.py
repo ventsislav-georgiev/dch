@@ -154,7 +154,8 @@ def main():
                           (["x", "--", "\x1b\x07\x7f", "\u009b"], "ESC only"),
                           (["x", "--", "\x1b/"], "ESC and a bare /"),
                           (["x", "--", "!\x1b"], "a bare ! and ESC"),
-                          (["x", "--", "\u00a0 \u00a0"], "U+00A0 only")):
+                          (["x", "--", "\u00a0 \u00a0"], "U+00A0 only"),
+                          (["x", "--", "\ufeff\u200a"], "U+FEFF only")):
             r = say(*args)
             check("usage error (%s): exit 1, stdout empty" % why,
                   r.returncode == 1 and r.stdout == "" and r.stderr)
@@ -399,7 +400,8 @@ def main():
         nb = len(events(b))
         for t in ("\x1b/clear", "/clear\n", "/clear\t", "!ls\nx",
                   " /clear", "\t/clear", "\n\r /clear", " !ls",
-                  "\u00a0/clear"):
+                  "\u00a0/clear", "\ufeff/clear", "\u3000 !ls",
+                  "\u2003\u2028/clear"):
             r = say("--all", "--", t, env=land)
             check("--all %r: refused as a command, nothing typed" % t,
                   r.returncode == 1 and r.stdout == "" and
