@@ -570,10 +570,21 @@ and
 .BR agents ", " questions ", " schedules ", " shells
 (a count),
 .BR meta ", " group ", " group_manual ", " block ", " claude_foreground
+.I usage
 and
 .I state_reason
 (its first 200 characters, never null)
 only when its host sends them.
+.I usage
+(left out when not known) is the tokens the agent used in the last 24 hours,
+subagents included:
+.BR {window_s,at,source,models} ,
+each model with
+.BR input ", " output ", " cache_read ", " cache_write_5m " and " cache_write_1h
+(or one
+.BR cache_write ),
+.I input
+without the cached ones.
 .I prompt
 is there only while a session is blocked at a startup prompt of Claude Code
 that dch knows:

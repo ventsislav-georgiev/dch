@@ -24524,9 +24524,11 @@ us_nums(char *s, us_n *v, int n, us_n max, char end)
 			return NULL;
 		for (x = 0; isdigit((unsigned char)*s); s++)
 		{
-			if (x > (max - (us_n)(*s - '0')) / 10)
+			us_n d = (us_n)(*s - '0');
+
+			if (d > max || x > (max - d) / 10)
 				return NULL;
-			x = x * 10 + (us_n)(*s - '0');
+			x = x * 10 + d;
 		}
 		if (*s++ != (n > 1 ? ' ' : end))
 			return NULL;
@@ -24806,8 +24808,8 @@ us_read(struct usage *u, struct us_file *f, int fd, int fresh)
 			b = s;
 			cap *= 2;
 		}
-		else if (n == cap)	/* too long a line: passed over */
-			at += (off_t)n, n = 0, skip = 1;
+		else if (n == cap)	/* too long a line: its rest is no JSON */
+			at += (off_t)n, n = 0;
 	}
 	free(b);
 	return u->left <= 0;

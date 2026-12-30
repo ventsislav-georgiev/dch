@@ -134,7 +134,7 @@ def files(root):
             p = os.path.join(dp, f)
             # the master's questions/schedules pass (#755, #766), not the read
             # and its schedules state (#850)
-            if re.search(r"(^\.questions\.lock|\.sock\.(questions|schedules)"
+            if re.search(r"(^\.questions\.lock|^\.subdirs3(\.\d+\.tmp)?|\.sock\.(questions|schedules|usage)"
                          r"(\.state)?(\.\d+)?)$", f):
                 continue
             m = re.search(r"\.json\.(\d+)\.tmp$", f)
