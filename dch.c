@@ -12365,11 +12365,17 @@ det_tip(char *fold)
 	do
 		for (p--; p > fold && p[-1] != '\n'; p--)
 			;
-	while (p > fold && !is_rule(p));
+	while (p > fold && strncmp(p, "\xe2\x94\x80", 3));
 	c = *r;
 	*r = '\0';
-	/* no rule up to the first row: it is above a low screen */
-	hit = (!strncmp(p, "\xe2\x94\x80", 3) || !is_rule(p)) && det_foot(p);
+	hit = !strncmp(p, "\xe2\x94\x80", 3);
+	/* a low screen: that rule is above it, and the tip's rows, indented with
+	** no blank one, are all there is from the first row on */
+	if (!hit)
+		for (hit = 1; hit && *p; p += strcspn(p, "\n"), p += *p == '\n')
+			hit = *p == ' ' && !is_rule(p) &&
+			      !strchr("\n", p[strspn(p, " ")]);
+	hit = hit && det_foot(*p ? p : fold);
 	*r = c;
 	return hit;
 }
