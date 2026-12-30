@@ -32791,8 +32791,9 @@ main_run(int argc, char **argv)
 					w[nw++] = argv[i];
 			if (nw != 2 || !w[0][0])
 			{
-				fprintf(stderr, "dch: usage: dch --group-rename <old> "
-				        "<new> [--json]\n");
+				fprintf(stderr, "dch: usage: dch %s\n", remote_host
+				        ? "--host <h> --group-rename <old> <new> --json"
+				        : "--group-rename <old> <new> [--json]");
 				return 2;
 			}
 			snprintf(session_name, sizeof session_name, "%s", w[0]);
