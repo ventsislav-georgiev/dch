@@ -24476,11 +24476,11 @@ typedef unsigned long long us_n;
 struct us_file
 {
 	us_n dev, ino, off, mt;
-	us_n bt;		/* older lines are copies (a fork); 0 count all */
+	us_n bt;		/* older lines are a fork's copies; 0 count all */
 	us_n id;		/* hash of the last message counted */
 	us_n tot[3];		/* Codex: the running total last seen */
 	us_n m;			/* Codex: its model's place + 1 */
-	char name[80];
+	char name[160];
 };
 
 struct usage
@@ -24706,16 +24706,29 @@ us_claude(struct usage *u, struct us_file *f, const struct json_parser *p)
 
 /* A rollout's line: turn_context names the model from here on, token_count
 ** the thread's running total, written again when nothing was used: its
-** growth counts, a total that fell starts anew. */
+** growth counts, a total that fell starts anew. A fork's first total holds
+** its parent's: only its last call counts then. Lines a fork copies are
+** stamped anew, all at once: nothing within 2 s of its session_meta counts. */
 static void
 us_codex(struct usage *u, struct us_file *f, const struct json_parser *p)
 {
 	static const char *const key[3] = { "input_tokens",
 	                                    "cached_input_tokens",
 	                                    "output_tokens" };
-	us_n t[3], n[US_N] = { 0 };
-	int pl = jfield(p, 0, "payload"), i, fell = 0;
+	us_n t[3], l, n[US_N] = { 0 };
+	int pl = jfield(p, 0, "payload"), last, i, fell = 0, first;
 	char name[65];
+	long at;
+
+	if (us_is(p, 0, "type", "session_meta"))
+	{
+		if (dch_json_decode(p, jfield(p, pl, "forked_from_id"), name,
+		                    sizeof name) == 0 &&
+		    dch_json_decode(p, jfield(p, 0, "timestamp"), name,
+		                    sizeof name) == 0 && (at = iso_epoch(name)) > 0)
+			f->bt = (us_n)at + 2;
+		return;
+	}
 
 	if (us_is(p, 0, "type", "turn_context"))
 	{
@@ -24726,7 +24739,9 @@ us_codex(struct usage *u, struct us_file *f, const struct json_parser *p)
 	if (!us_is(p, 0, "type", "event_msg") ||
 	    !us_is(p, pl, "type", "token_count"))
 		return;
+	last = jfield(p, jfield(p, pl, "info"), "last_token_usage");
 	pl = jfield(p, jfield(p, pl, "info"), "total_token_usage");
+	first = !(f->tot[0] | f->tot[1] | f->tot[2]);
 	for (i = 0; i < 3; i++)
 	{
 		if (us_int(p, pl, key[i], &t[i]) != 1)
@@ -24735,6 +24750,9 @@ us_codex(struct usage *u, struct us_file *f, const struct json_parser *p)
 	}
 	if (fell)
 		memset(f->tot, 0, sizeof f->tot);
+	for (i = 0; first && i < 3; i++)
+		if (us_int(p, last, key[i], &l) == 1 && l < t[i])
+			f->tot[i] = t[i] - l;
 	n[US_IN] = t[0] - f->tot[0];
 	n[US_READ] = t[1] - f->tot[1];
 	n[US_OUT] = t[2] - f->tot[2];
@@ -24750,7 +24768,8 @@ us_line(struct usage *u, struct us_file *f, char *s, size_t n)
 	struct json_parser p;
 
 	if (u->codex ? !mem_find(s, s + n, "\"token_count\"", 13) &&
-	               !mem_find(s, s + n, "\"turn_context\"", 14)
+	               !mem_find(s, s + n, "\"turn_context\"", 14) &&
+	               !mem_find(s, s + n, "\"forked_from_id\"", 16)
 	             : !mem_find(s, s + n, "\"usage\"", 7) ||
 	               !mem_find(s, s + n, "\"assistant\"", 11))
 		return;
@@ -24833,8 +24852,9 @@ us_one(struct usage *u, const char *path, const char *name, us_n ino,
 		return 0;	/* nothing of the window in it */
 	if ((fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)) < 0)
 		return -1;
-	r = fstat(fd, &st) || !S_ISREG(st.st_mode) ? -1 : 0;
-	if ((fresh = i == u->nf) && r == 0 && strlen(name) < sizeof n.name &&
+	r = fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+	    strlen(name) >= sizeof n.name ? -1 : 0;
+	if ((fresh = i == u->nf) && r == 0 &&
 	    (f = realloc(u->f, (size_t)(i + 1) * sizeof n)))
 	{
 		snprintf(n.name, sizeof n.name, "%s", name);
@@ -24865,7 +24885,7 @@ us_one(struct usage *u, const char *path, const char *name, us_n ino,
 static int
 us_conv(struct usage *u, const char *path)
 {
-	char p[PATH_MAX], nm[80];
+	char p[PATH_MAX], nm[80];	/* struct sfile's id and "agent-" */
 	size_t l = strlen(path);
 	const char *b = strrchr(path, '/');
 	struct sdir *d;

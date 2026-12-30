@@ -445,12 +445,15 @@ def codex():
     def ctx(m):
         return line("turn_context", {"cwd": T, "model": m})
 
-    def tok(i, cached, o, t=NOW - 60):
+    def tok(i, cached, o, t=NOW - 60, last=None):
         u = {"input_tokens": i, "cached_input_tokens": cached,
              "output_tokens": o, "reasoning_output_tokens": 1,
              "total_tokens": i + o}
         return line("event_msg", {"type": "token_count", "info": {
-            "total_token_usage": u, "last_token_usage": u}}, t)
+            "total_token_usage": u, "last_token_usage": dict(
+                u, **dict(zip(("input_tokens", "cached_input_tokens",
+                               "output_tokens"), last or (i, cached, o))))}},
+            t)
 
     def put(body, mode="a"):
         with open(path, mode) as f:
@@ -480,6 +483,24 @@ def codex():
     r = put(tok(200, 150, 5) + tok(210, 190, 6))
     check("codex: a total that falls starts anew, cached over input is 0",
           r == cx(("gpt-a", 410, 31, 100), ("gpt-b", 100, 16, 240)), r)
+    # a fork: the parent's lines copied in, stamped anew all at once; or not
+    # copied, its first total holding the parent's
+    keep, was = open(path).read(), open(sock("ux") + ".usage").read()
+    fork = line("session_meta", {"id": tid, "cwd": T, "forked_from_id": tid},
+                NOW - 60) + ctx("gpt-a")
+    r = []
+    for body in (tok(5000, 0, 50, NOW - 60) + tok(9000, 0, 90, NOW - 59,
+                                                  (4000, 0, 40)), ""):
+        os.unlink(sock("ux") + ".usage")
+        r.append(put(fork + body + tok(9100, 60, 97, NOW - 30, (100, 60, 7)),
+                     "w"))
+    check("codex: a fork's copied counts and its parent's total: not counted",
+          r == [cx(("gpt-a", 40, 7, 60))] * 2, r)
+    with open(path, "w") as f:
+        f.write(keep)
+    with open(sock("ux") + ".usage", "w") as f:
+        f.write(was)
+
     # the session's agent is a Codex now: a Claude's counts go
     p = sock("ux") + ".usage"
     s = open(p).read()

@@ -3085,7 +3085,7 @@ questions_command = ~/bin/my-questions
   out. It is also left out when nobody looked for 10 minutes, and before
   the first look. After `/clear` or another `--resume` the counts stay and the
   new conversation is added; lines a fork copied into its new file are not
-  counted again (macOS: told by the file's birth time). A file cut or
+  counted again (Claude: macOS only, told by the file's birth time). A file cut or
   replaced starts all anew. With the agent gone the key stays while the
   window holds something; a session that had a Claude and then a Codex
   shows the later one only. At most 16 models, a name at most 64 bytes. A
