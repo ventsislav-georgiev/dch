@@ -676,6 +676,9 @@ static const struct ctl_verb
 	** dial it with its own identity */
 	{ "--put-file", CN_NONE, CT_FILE, CTL_PUT | CTL_STDIN | CTL_LONG |
 	                CTL_JSON, "", PUT_MAX },
+	/* #979, "ctl-tell" in ops: the text and one LF on stdin */
+	{ "--tell",     CN_ONE,  CT_NONE,  CTL_TELL | CTL_STDIN | CTL_JSON,
+	                " --id --kind - ", TELL_MAX + 1 },
 	/* #975, "ctl-groups" in ops: a client sends them, ctl_groups has
 	** their forms; dch serve refuses both (ctl_request) */
 	{ "--group-rename", CN_NONE, CT_NONE, CTL_GROUPS | CTL_JSON, "", 0 },
@@ -863,10 +866,10 @@ xray_notify_ok(const char *s)
 	return n >= 1 && n <= 64 && !s[n] && s[0] != '-';
 }
 
-/* --answer's text (#692): 1 to XRAY_ANSWER_MAX bytes of UTF-8, no C0, DEL
-** or C1 but LF and tab, not all blank: several lines allowed. */
-int
-xray_answer_ok(const char *s)
+/* --answer's text (#692) and --tell's (#979): 1 to max bytes of UTF-8, no
+** C0, DEL or C1 but LF and tab, not all blank: several lines allowed. */
+static int
+lines_ok(const char *s, size_t max)
 {
 	const unsigned char *p = (const unsigned char *)s;
 	size_t n = strlen(s);
@@ -875,7 +878,7 @@ xray_answer_ok(const char *s)
 
 	int blank = 1;
 
-	if (n < 1 || n > XRAY_ANSWER_MAX)
+	if (n < 1 || n > max)
 		return 0;
 	for (; *p; p += k)
 	{
@@ -886,6 +889,18 @@ xray_answer_ok(const char *s)
 			blank = 0;
 	}
 	return !blank;
+}
+
+int
+xray_answer_ok(const char *s)
+{
+	return lines_ok(s, XRAY_ANSWER_MAX);
+}
+
+int
+tell_text_ok(const char *s)
+{
+	return lines_ok(s, TELL_MAX);
 }
 
 int
@@ -1263,6 +1278,16 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 			words++;
 			kind[i] = CK_TEXT;
 		}
+		else if (!strcmp(a, "-"))	/* --tell's: the text on stdin */
+			words |= 1;
+		else if (!strcmp(a, "--id") || !strcmp(a, "--kind"))
+		{
+			if (++i >= argc || !xray_qid_ok(argv[i]))
+				return ctl_no(why, cap, "%s wants 1 to 32 of A-Z a-z "
+				              "0-9 . _ -, not starting with -", a);
+			words |= a[2] == 'i' ? 2 : 4;
+			kind[i] = CK_VALUE;
+		}
 		else if (!strcmp(a, "--say-stdin"))
 			sayin = 1;
 		else if (!strcmp(a, "--json"))
@@ -1320,6 +1345,9 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 	if (v->flags & CTL_TAIL && words != 1)
 		return ctl_no(why, cap, "%s takes a session name and one of "
 		              "--shell <id> and --agent <id>", v->verb);
+	if (v->flags & CTL_TELL && (words != 7 || !json || argc != 8))
+		return ctl_no(why, cap, "%s takes a session name, --id <id>, "
+		              "--kind <kind>, - and --json, each once", v->verb);
 	if (v->flags & CTL_AGENTS && !agents)
 		return ctl_no(why, cap, "%s needs --include-agents", v->verb);
 	if (v->flags & CTL_JSON && !json)
@@ -1331,7 +1359,7 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 		return ctl_no(why, cap, "%s takes --say-stdin and --json together",
 		              v->verb);
 	return (v->flags & (CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_MANAGE |
-	                    CTL_FINISH | CTL_FILES | CTL_TAIL | CTL_PUT |
+	                    CTL_FINISH | CTL_FILES | CTL_TAIL | CTL_PUT | CTL_TELL |
 	                    CTL_STDIN)) |
 	       (grp ? CTL_GROUP : 0) | (sayin ? CTL_STDIN | CTL_LONG : 0);
 }
@@ -1555,6 +1583,30 @@ put_in_read(size_t *n, const char *len)
 		return b;
 	free(b);
 	return NULL;
+}
+
+/* ---- --tell's stdin (#979) -------------------------------------------- */
+
+char *
+tell_read(char b[TELL_MAX + 2], size_t *raw, int ms)
+{
+	size_t n;
+#ifdef _WIN32
+	ssize_t k = put_stdin((unsigned char *)b, TELL_MAX + 2);
+
+	(void)ms;	/* no poll on a pipe there */
+	if (k < 0 || k > TELL_MAX + 1 || memchr(b, '\0', (size_t)k))
+		return NULL;
+	b[k] = '\0';
+#else
+	if (isatty(STDIN_FILENO) ||
+	    !ctl_text_readn(STDIN_FILENO, b, TELL_MAX + 1, ms))
+		return NULL;
+#endif
+	*raw = n = strlen(b);
+	if (n && b[n - 1] == '\n')	/* echo's, a heredoc's */
+		b[n - 1] = '\0';
+	return tell_text_ok(b) ? b : NULL;
 }
 
 /* ---- subprocesses ---------------------------------------------------- */

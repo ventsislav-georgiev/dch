@@ -132,6 +132,7 @@ int rf_run(char *const argv[], char **out, size_t *outn, size_t cap,
 #define CTL_PUT 8192		/* needs "ctl-put" in ops (#967) */
 #define CTL_GROUPS 16384	/* needs "ctl-groups" in ops, a Prosper's; dch
 				** serve has it never (#975) */
+#define CTL_TELL 32768		/* needs "ctl-tell" in ops (#979) */
 #define CTL_ARGV_MAX 1024
 enum { CK_VERB = 1, CK_FLAG, CK_VALUE, CK_NAME, CK_TEXT };
 /* nin: the request's "stdin" N, CTL_IN_NONE without one, CTL_IN_LATER for a
@@ -175,6 +176,16 @@ int xray_search_ok(const char *s);
 int xray_qid_ok(const char *s);
 int xray_answer_ok(const char *s);
 int xray_notify_ok(const char *s);
+/* --tell (#979): its text, a --answer text with another limit; its id and
+** kind are xray_qid_ok. tell_read: stdin to its end within ms, less one LF
+** at its end, into b: b, or NULL for a text it does not take; *raw: the
+** bytes that came in. */
+#define TELL_MAX 12000
+#define TELL_IN_MS 5000
+int tell_text_ok(const char *s);
+char *tell_read(char b[TELL_MAX + 2], size_t *raw, int ms);
+#define TELL_BAD "bad text: 1 to 12000 bytes of UTF-8, no control character " \
+                 "but LF and tab"
 #define XRAY_NOTIFY_BAD "bad notify: 1 to 64 of A-Z a-z 0-9 . _ -, not " \
                         "starting with -"
 #define XRAY_QID_BAD "bad qid: 1 to 32 of A-Z a-z 0-9 . _ -, not starting " \

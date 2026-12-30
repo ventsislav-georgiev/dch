@@ -1611,15 +1611,21 @@ static void wrapper_name(const char *name, char *out, size_t cap) {
 
 /* A literal wrapper tag in peer text would close or reopen the wrapper, so
    "<cross-session-message" and "</cross-session-message" (any case) get a
-   backslash after the "<". Worst growth is 1 byte per 22; -1 if out
+   backslash after the "<"; with tags so does every "<" before a letter or a
+   "/" (#979). Worst growth is 1 byte per 22, with tags 1 per 2; -1 if out
    is too small. */
+/* --tell's 12000 bytes, each second one doubled, and the words before them */
+#define NOTIFY_MAX (2 * MESSAGE_MAX)
 #define ESCAPED_MAX(n) ((n) + (n) / 22 + 1)
-static int escape_wrapper(char *out, size_t cap, const char *in) {
+static int escape_wrapper(char *out, size_t cap, const char *in, int tags) {
   static const char tag[] = "cross-session-message";
   size_t used = 0;
   for (; *in; in++) {
     int slash = in[0] == '<' && in[1] == '/';
-    if (in[0] == '<' && !strncasecmp(in + 1 + slash, tag, sizeof tag - 1)) {
+    int letter = (in[1] | 0x20) >= 'a' && (in[1] | 0x20) <= 'z';
+    if (in[0] == '<' &&
+        (tags ? slash || letter
+              : !strncasecmp(in + 1 + slash, tag, sizeof tag - 1))) {
       if (used + 2 + slash >= cap)
         return -1;
       out[used++] = '<';
@@ -1662,7 +1668,7 @@ static int outgoing(int local, const char *payload, const char *own_socket,
     return -1;
   }
   wrapper_name(own_name, safe, sizeof safe);
-  if (escape_wrapper(esc, sizeof esc, message) < 0) {
+  if (escape_wrapper(esc, sizeof esc, message, 0) < 0) {
     local_result(local, "refused", "message encoding failed");
     return -1;
   }
@@ -2094,11 +2100,11 @@ int dch_bridge_agent_send(const char *name, int argc, char **argv) {
    no reply address and borrows no session's identity. 0 written (Claude
    sends no receipt for an accepted message), -1 no live peer record for
    that Claude, -2 the write failed. */
-int dch_bridge_notify(long pid, const char *sid, const char *text) {
+int dch_bridge_notify(long pid, const char *sid, const char *from,
+                      const char *text, int tags) {
   struct peer p[128], *hit = NULL;
-  char wrapped[MESSAGE_MAX + 200 + MESSAGE_MAX / 22], msgid[37], qsess[800],
-      q[(MESSAGE_MAX + 200 + MESSAGE_MAX / 22) * 6 + 3], frame[FRAME_MAX + 1],
-      esc[ESCAPED_MAX(MESSAGE_MAX) + 1];
+  char wrapped[NOTIFY_MAX + 200], msgid[37], qsess[800],
+      q[(NOTIFY_MAX + 200) * 6 + 3], frame[FRAME_MAX + 1], esc[NOTIFY_MAX];
   int n = scan_peers(p, 128, 0), fd;
   for (int i = 0; i < n; i++)
     if (p[i].pid == pid && !strcmp(p[i].session_id, sid) &&
@@ -2106,12 +2112,12 @@ int dch_bridge_notify(long pid, const char *sid, const char *text) {
       hit = &p[i];
   if (!hit)
     return -1;
-  if (escape_wrapper(esc, sizeof esc, text) < 0)
+  if (escape_wrapper(esc, sizeof esc, text, tags) < 0)
     return -2;
   if (snprintf(wrapped, sizeof wrapped,
-               "<cross-session-message from-name=\"operator (dch xray)\">\n%s"
+               "<cross-session-message from-name=\"%s\">\n%s"
                "\n</cross-session-message>",
-               esc) >= (int)sizeof wrapped ||
+               from, esc) >= (int)sizeof wrapped ||
       make_uuid(msgid) < 0 ||
       dch_json_quote(q, sizeof q, wrapped) == SIZE_MAX ||
       dch_json_quote(qsess, sizeof qsess, hit->session_id) == SIZE_MAX)

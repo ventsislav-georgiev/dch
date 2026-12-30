@@ -189,6 +189,7 @@ def main():
                "memory_command = ", "memory_dir_command = ",
                "define_command = ",
                "questions_command = ", "answer_command = ",
+               "tell_command = ",
                "questions_watch = ",
                "xray_github = true", "restart_agents_max = 3"])
         r = run("--config", "auto_allow")
