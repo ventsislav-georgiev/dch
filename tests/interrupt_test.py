@@ -88,10 +88,12 @@ while True:
         continue
     b, peer = s.recvfrom(65536)
     c, a = json.loads(b), {}
+    t0 = time.perf_counter()
     for i, t in enumerate(c.get("paint", [])):
         if i:
             time.sleep(c.get("gap", 0) / 1000)
         put(t)
+    a["drew"] = (time.perf_counter() - t0) * 1000
     if "deaf" in c:
         deaf = c["deaf"]
     if "round" in c:
@@ -403,6 +405,9 @@ def race_rows(h):
           len(gap) <= ROUNDS * GAP_SHARE, gap)
 
 
+LOOK_MS = 90    # INT_MAX_MS is 100; the request starts a little into it
+
+
 def frame_rows(h):
     n = h.claude_up("fr")
     for what, parts, gap in (
@@ -418,10 +423,12 @@ def frame_rows(h):
         time.sleep(0.01)
         s = ask("%s/%s.sock" % (h.socks, n))
         st = answer(s)
-        h.c.recv(65536)
+        drew = json.loads(h.c.recv(65536))["drew"]
         b = h.got(n)
-        check("%s: prompt, nothing sent" % what, st == (MSG_ACK, 11) and
-              b == b"", (st, b))
+        # a slow Mac draws for longer than a look may take: busy, no more
+        check("%s: prompt, nothing sent" % what, b == b"" and (
+            st == (MSG_ACK, 11) or st == (MSG_ACK, 2) and drew > LOOK_MS),
+              (st, b, drew))
     h.paint(n, "\033[?2026h" + work())
     refused(h, n, "busy", "a synchronized frame that never ends")
     h.paint(n, "\033[?2026l" + work())
