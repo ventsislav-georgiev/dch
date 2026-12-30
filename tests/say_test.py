@@ -153,7 +153,9 @@ def main():
                           # what is left once cleaned counts (#970)
                           (["x", "--", "\x1b\x07\x7f", "\u009b"], "ESC only"),
                           (["x", "--", "\x1b/"], "ESC and a bare /"),
-                          (["x", "--", "!\x1b"], "a bare ! and ESC")):
+                          (["x", "--", "!\x1b"], "a bare ! and ESC"),
+                          (["x", "--", "\u00a0 \u00a0"], "U+00A0 only"),
+                          (["x", "--", "\ufeff\u200a"], "U+FEFF only")):
             r = say(*args)
             check("usage error (%s): exit 1, stdout empty" % why,
                   r.returncode == 1 and r.stdout == "" and r.stderr)
@@ -360,6 +362,13 @@ def main():
                  # past the 32 bytes the composer is compared by
                  "x" * 40 + "\udcc2\x1b\udc9b201~b",
                  "x" * 40 + "\ufffd201~b", 0),
+                ("broken UTF-8 at the start (#973)", "--say",
+                 "caf\udce9 \udce2\udc82 x", "caf\ufffd \ufffd x", 0),
+                ("broken UTF-8 in a /command", "--say", "/x\udcff y",
+                 "/x\ufffd y", 1),
+                ("--run, broken UTF-8", "--run", "\udcff go", "\ufffd go",
+                 0),
+                ("a blank and /x to one session", "--say", " /x", " /x", 0),
                 ("/x<CR>hello stays a paste", "--say", "/x\rhello",
                  "/x\nhello", 0),
                 ("CR LF line ends", "--say", "one\r\ntwo\r\n", "one\ntwo\n",
@@ -389,7 +398,10 @@ def main():
             os.unlink(os.path.join(fc, cl + ".log"))
             names.remove(cl)
         nb = len(events(b))
-        for t in ("\x1b/clear", "/clear\n", "/clear\t", "!ls\nx"):
+        for t in ("\x1b/clear", "/clear\n", "/clear\t", "!ls\nx",
+                  " /clear", "\t/clear", "\n\r /clear", " !ls",
+                  "\u00a0/clear", "\ufeff/clear", "\u3000 !ls",
+                  "\u2003\u2028/clear"):
             r = say("--all", "--", t, env=land)
             check("--all %r: refused as a command, nothing typed" % t,
                   r.returncode == 1 and r.stdout == "" and
@@ -478,7 +490,8 @@ def main():
         bt = sess("sbnt", "claude", key_cap=5)
         up(bx)
         up(bt)
-        r = say(bx, "--json", "--", "!", "echo", "left", env=fast)
+        # its byte that is no UTF-8 is U+FFFD there, and still ours (#973)
+        r = say(bx, "--json", "--", "!", "echo", "left\udcff", env=fast)
         o = json.loads(r.stdout or "{}")
         check("!text, every Enter eaten: not_submitted, taken back, back to "
               "an empty prompt", r.returncode == 1 and

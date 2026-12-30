@@ -145,8 +145,16 @@ def kill(name):
 
 
 def gone(*paths):
+    """Remove them. A folder again for a while: a session's bridge that still
+    starts when the session ends makes <home>/sessions anew"""
     for p in paths:
-        (shutil.rmtree if os.path.isdir(p) else os.unlink)(p)
+        if not os.path.isdir(p):
+            os.unlink(p)
+            continue
+        until(lambda: not (shutil.rmtree(p, ignore_errors=True) or
+                           os.path.exists(p)))
+        if os.path.exists(p):
+            shutil.rmtree(p)
 
 
 def new():

@@ -268,6 +268,21 @@ def window(c):
           # 40 more when a 10 minutes began since NOW - 60
           r[0] == r[1] and r[0] in [models((M1, (3, o, 500, 6000, 70000)))
                                     for o in (10 ** 12, 10 ** 12 + 40)], r)
+    # the clock set back: slots ahead of it are one, their counts added up
+    c.talk(msg("m1", a))
+    got(n)
+    s = open(p).read()
+    m = re.search(r"^s \d+ (0 .*\n)", s, re.M)
+    r = []
+    for rest in (m.group(1), "0 0 900000000000 0 0 0 0\n"):
+        with open(p, "w") as f:
+            f.write(s.replace(m.group(0), "".join(
+                "s %d %s" % (NOW // 600 + k, rest) for k in (50, 51, 52))))
+        r.append(got(n))
+    check("three slots ahead of a clock set back: their sum, at most 10^12",
+          r == [models((M1, tuple(3 * x for x in a))),
+                models((M1, (0, 10 ** 12, 0, 0, 0)))], r)
+
 
     c.talk(user())
     r = got(n)
@@ -306,11 +321,42 @@ def files(c):
     a, b = (3, 40, 500, 6000, 70000), (1, 2, 3, 4, 5)
     ab = tuple(x + y for x, y in zip(a, b))
     c.talk(msg("m1", a) + msg("m2", a))
+    c.agent("same", msg("s1", a))
     r = [got(n)]
-    c.put(msg("m3", b))
+    a3, new = tuple(3 * x for x in a), time.time() + 1
+    c.talk(msg("n1", b, t=new) + msg("n2", b, t=new), fresh=False)
+    c.agent("same", msg("s1", b, t=new))
     r.append(got(n))
-    check("a file cut shorter: all anew", r[0] and r[1] == models((M1, b)), r)
-    c.put(msg("m4", a) + msg("m5", b) + user())
+    x3 = tuple(x + 3 * y for x, y in zip(a3, b))
+    check("a subagent of the same name in the next conversation: added",
+          r == [models((M1, a3)), models((M1, x3))], r)
+    # only cut shorter, in a line: what was read stays, and both conversations
+    os.truncate(c.path, os.path.getsize(c.path) - 40)
+    r = [got(n), got(n)]
+    c.put("\n" + msg("n3", b, t=new), "a")
+    r += [got(n), got(n)]
+    x4 = tuple(x + y for x, y in zip(x3, b))
+    check("a file cut shorter: the counts stay, what comes after is added",
+          r == [models((M1, x3))] * 2 + [models((M1, x4))] * 2, r)
+    # a last line longer than one read back, and a cut to nothing
+    c.put(user("w" * 150000) + msg("n4", b, t=new), "a")
+    r = [got(n)]
+    os.truncate(c.path, os.path.getsize(c.path) - len(msg("n4", b)) - 9)
+    r.append(got(n))
+    c.put(msg("n5", b, t=new), "a")     # the end of the line cut: no JSON
+    c.put(msg("n6", b, t=new), "a")
+    r.append(got(n))
+    os.truncate(c.path, 0)
+    r.append(got(n))
+    c.put(msg("n7", b, t=new), "a")
+    r.append(got(n))
+    x5, x6, x7 = (tuple(x + k * y for x, y in zip(x4, b)) for k in (1, 2, 3))
+    check("cut in a long line, then to nothing: the same",
+          r == [models((M1, x)) for x in (x5, x5, x6, x6, x7)], r)
+    c.talk(msg("m1", a) + msg("m2", a))
+    got(n)
+    with open(c.path, "r+") as f:       # cut and grown between two looks
+        f.write(msg("m4", a) + msg("m5", b) + user() + user("w" * 2000))
     r = got(n)
     check("cut and grown past the last look, no line starts there: all anew",
           r == models((M1, ab)), r)
@@ -338,6 +384,46 @@ def files(c):
     r = got(n)
     check("the old conversation is not followed on", r ==
           models((M1, ab), (M2, b)), r)
+
+    # a background subagent outlives the /clear, until it is quiet
+    c.talk(msg("m1", a))
+    c.agent("abg", msg("s1", a))
+    old, r = c.path, [got(n)]
+    c.talk(msg("n1", b, t=time.time() + 1), fresh=False)
+    r.append(got(n))
+    sub = os.path.join(old[:-6], "subagents", "agent-abg.jsonl")
+
+    def more(i):
+        with open(sub, "a") as f:
+            f.write(msg(i, b, t=time.time() + 1))
+    more("s2")
+    r += [got(n), got(n)]
+    more("s3")
+    r.append(got(n))
+    e = [tuple(2 * x + k * y for x, y in zip(a, b)) for k in range(4)]
+    check("a subagent of the conversation before /clear goes on: counted",
+          r == [models((M1, e[k])) for k in (0, 1, 2, 2, 3)], r)
+    s = [open(p).read()]
+    os.utime(sub, (time.time() - 1900,) * 2)
+    r = [got(n)]
+    s.append(open(p).read())
+    more("s4")
+    r.append(got(n))
+    check("quiet for 30 minutes: no longer looked at",
+          "\no " + old + "\n" in s[0] and "\no " not in s[1] and
+          r == [models((M1, e[3]))] * 2, (r, s))
+
+    # the agent gone while one still wrote: the key stays; the same back again
+    c.talk(msg("m1", a))
+    c.agent("abg", msg("s1", a))
+    got(n)
+    os.rename(c.rec, c.rec + ".away")
+    r, s = [got(n)], open(p).read()
+    os.rename(c.rec + ".away", c.rec)
+    r.append(got(n))
+    check("the agent gone, a subagent's file new: the key stays, and back",
+          r == [models((M1, e[0]))] * 2 and "\no " in s and
+          "\np " not in s and "\no " not in open(p).read(), (r, s))
 
     # a fork: a new file holding copies of old lines (birth time: macOS)
     c.talk(msg("m1", a))
@@ -514,6 +600,18 @@ def codex():
                      "w"))
     check("codex: a fork's copied counts and its parent's total: not counted",
           r == [cx(("gpt-a", 40, 7, 60))] * 2, r)
+    # cut: resumed from there its total is lower, only its last call is new;
+    # a Codex that still runs goes on from the total it had
+    r, base = [], ctx("gpt-a") + tok(1000, 0, 100, last=(200, 0, 20))
+    for t in ((1200, 0, 110), (1700, 0, 160)):
+        os.unlink(sock("ux") + ".usage")
+        put(base + tok(1600, 0, 150, last=(600, 0, 50)), "w")
+        os.truncate(path, len(base))
+        r.append(put(""))
+        r.append(put(tok(*t, last=(200 if t[0] == 1200 else 100, 0, 10))))
+    check("codex: a rollout cut shorter: the counts stay, the next call adds",
+          r == [cx(("gpt-a", i, o, 0)) for i, o in (
+              (800, 70), (1000, 80), (800, 70), (900, 80))], r)
     with open(path, "w") as f:
         f.write(keep)
     with open(sock("ux") + ".usage", "w") as f:

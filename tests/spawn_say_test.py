@@ -176,6 +176,7 @@ def main():
                 # what is left once cleaned counts (#970)
                 ("ESC only", b"\x1b\x1b\n", "no text"),
                 ("U+009B only", b"\xc2\x9b", "no text"),
+                ("U+00A0 only", b"\xc2\xa0 \xc2\xa0\n", "no text"),
                 ("ESC and a bare /", b"\x1b/", "a bare /"),
                 ("ESC and a bare !", b"\x1b!\r\n", "a bare !"),
                 ("a NUL", b"a\0b", "NUL"),

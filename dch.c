@@ -6453,6 +6453,21 @@ dch_pty_gate(const char *path)
 	return res;
 }
 
+/* t (malloc'd) as it is typed: cleaned (#970), and a byte that is no UTF-8
+** as U+FFFD, which is what the screen shows for it: with the byte itself
+** the composer would never read as holding the text (#973). */
+static char *
+ty_text(char *t)
+{
+	char *fx;
+
+	(void)say_clean(t);
+	if (!(fx = dch_utf8_fix(t)))
+		return t;
+	free(t);
+	return fx;
+}
+
 /* Type `text`, cleaned (say_clean, #970), into the session at socket `path`
 ** as one bracketed paste, or press Enter when text is NULL. Codex folds a CR
 ** that arrives in the same burst as pasted text into the paste, so Enter is a
@@ -12657,7 +12672,7 @@ ag_type_clean(const char *path, const char *text, int paste)
 	}
 }
 
-/* The text cleaned first (#970), so what is typed and what the composer is
+/* The text cleaned first, so what is typed and what the composer is
 ** compared with are the same. */
 static int
 ag_type(const char *path, const char *text, int paste)
@@ -12667,7 +12682,7 @@ ag_type(const char *path, const char *text, int paste)
 
 	if (!t)
 		return -1;
-	(void)say_clean(t);
+	t = ty_text(t);
 	r = ag_type_clean(path, t, paste);
 	free(t);
 	return r;
@@ -14878,7 +14893,7 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 		return 1;
 	for (text[0] = '\0', k = 0; k < nwords; k++)
 		strcat(strcat(text, k ? " " : ""), words[k]);
-	(void)say_clean(text);
+	text = ty_text(text);
 	if ((c = say_empty(text)))
 	{
 		/* a bare one: bash mode or the slash menu, submitted empty */
@@ -14889,10 +14904,11 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 		free(text);
 		return 1;
 	}
-	if (!names && (text[0] == '/' || text[0] == '!'))
+	if (!names && *say_lead(text) && strchr("/!", *say_lead(text)))
 	{
 		/* a /clear to every agent is one typo away; pasted too, with an
-		** LF or a tab after it: a pasted "/cmd" still runs as one */
+		** LF or a tab after it: a pasted "/cmd" still runs as one, and
+		** blanks before it may be stripped */
 		fprintf(stderr, "dch: --say --all: a /command or !command is not "
 		        "sent to every session; name them\n");
 		free(text);
@@ -24484,13 +24500,14 @@ xr_sc_fresh(const struct stat *st, const char *cwd, int live, char *k,
 **   m <in> <out> <cache read> <5m> <1h> <write, not told> <model>
 **					the window's sums; places from 0
 **   p <path>				the main transcript of the last look
+**   o <path>				the one before it, while its subagents write
 **   s <slot> <model> <in> <out> <cache read> <5m> <1h> <write, not told>
 **   f <dev> <ino> <offset> <mtime> <birth> <id> <in> <cached> <out>
 **     <model + 1> <name>
 **   e					the end
 */
 enum { US_SLOT = 600, US_SLOTS = 86400 / US_SLOT + 1, US_MODELS = 16,
-       US_OLD = 600, US_LINE = 64 << 20 };
+       US_OLD = 600, US_QUIET = 1800, US_LINE = 64 << 20 };
 enum { US_IN, US_OUT, US_READ, US_W5, US_W1, US_W, US_N };
 #define US_MAX 1000000000000ULL	/* a count, at most: sums stay exact in JSON */
 #define US_SUM (US_MAX * US_SLOTS)
@@ -24503,7 +24520,8 @@ struct us_file
 	us_n dev, ino, off, mt;
 	us_n bt;		/* older lines are a fork's copies; 0 count all */
 	us_n id;		/* hash of the last message counted */
-	us_n tot[3];		/* Codex: the running total last seen */
+	us_n tot[3];		/* Codex: the running total last seen; Claude: [0]
+				** its conversation's hash, 0 not known */
 	us_n m;			/* Codex: its model's place + 1 */
 	char name[160];
 };
@@ -24513,7 +24531,7 @@ struct usage
 	int codex, part, nm, nf, had, dirty;
 	long long left;
 	long long s0;		/* the window's first slot */
-	char path[2048], model[US_MODELS][65];
+	char path[2048], old[2048], model[US_MODELS][65];
 	struct us_file *f;
 	us_n sum[US_MODELS][US_N];	/* as in the file */
 	us_n v[US_MODELS][US_SLOTS][US_N];	/* last: us_clear */
@@ -24611,6 +24629,10 @@ us_load(char *b, size_t n, struct usage *u)
 			if (us_text(s + 2, u->path, sizeof u->path))
 				return -1;
 			break;
+		case 'o':
+			if (us_text(s + 2, u->old, sizeof u->old))
+				return -1;
+			break;
 		case 'm':
 			if (us_mline(u, s + 2))
 				return -1;
@@ -24619,9 +24641,11 @@ us_load(char *b, size_t n, struct usage *u)
 			if (!(s = us_nums(s + 2, h, 2, US_MAX, ' ')) ||
 			    h[1] >= (us_n)u->nm || !us_nums(s, v, US_N, US_MAX, '\0'))
 				return -1;
+			/* after a clock set back several slots are the last place's */
 			if ((k = us_at(u, (long long)h[0])) >= 0)
 				for (i = 0; i < US_N; i++)
-					u->v[h[1]][k][i] = v[i];
+					if ((u->v[h[1]][k][i] += v[i]) > US_MAX)
+						u->v[h[1]][k][i] = US_MAX;
 			break;
 		case 'f':
 			memset(&f, 0, sizeof f);
@@ -24708,13 +24732,23 @@ us_is(const struct json_parser *p, int obj, const char *key, const char *val)
 	       !strcmp(v, val);
 }
 
+static us_n
+us_hash(const char *s, size_t n)
+{
+	us_n h = 0xcbf29ce484222325ULL;
+
+	while (n-- > 0)
+		h = (h ^ (unsigned char)*s++) * 0x100000001b3ULL;
+	return h;
+}
+
 /* An "assistant" line: its message's usage, once per message id (one is
 ** written on several lines, each with the same numbers). */
 static void
 us_claude(struct usage *u, struct us_file *f, const struct json_parser *p)
 {
 	int ms = jfield(p, 0, "message"), us = jfield(p, ms, "usage"), cc, t;
-	us_n n[US_N], all, h = 0xcbf29ce484222325ULL;
+	us_n n[US_N], all, h;
 	char name[65];
 
 	if (us < 0 || !us_is(p, 0, "type", "assistant") ||
@@ -24732,8 +24766,8 @@ us_claude(struct usage *u, struct us_file *f, const struct json_parser *p)
 	n[US_W] = all > n[US_W5] + n[US_W1] ? all - n[US_W5] - n[US_W1] : 0;
 	if ((t = jfield(p, ms, "id")) >= 0)
 	{
-		for (cc = p->tok[t].start; cc < p->tok[t].end; cc++)
-			h = (h ^ (unsigned char)p->text[cc]) * 0x100000001b3ULL;
+		h = us_hash(p->text + p->tok[t].start,
+		            (size_t)(p->tok[t].end - p->tok[t].start));
 		if (h == f->id)
 			return;
 		f->id = h;
@@ -24744,7 +24778,8 @@ us_claude(struct usage *u, struct us_file *f, const struct json_parser *p)
 /* A rollout's line: turn_context names the model from here on, token_count
 ** the thread's running total, written again when nothing was used: its
 ** growth counts, a total that fell starts anew. A fork's first total holds
-** its parent's: only its last call counts then. Lines a fork copies are
+** its parent's, one that fell (a cut file resumed) what was counted before
+** the cut: only its last call counts then. Lines a fork copies are
 ** stamped anew, all at once: nothing within 2 s of its session_meta counts. */
 static void
 us_codex(struct usage *u, struct us_file *f, const struct json_parser *p)
@@ -24786,7 +24821,7 @@ us_codex(struct usage *u, struct us_file *f, const struct json_parser *p)
 		fell |= t[i] < f->tot[i];
 	}
 	if (fell)
-		memset(f->tot, 0, sizeof f->tot);
+		memset(f->tot, 0, sizeof f->tot), first = 1;
 	for (i = 0; first && i < 3; i++)
 		if (us_int(p, last, key[i], &l) == 1 && l < t[i])
 			f->tot[i] = t[i] - l;
@@ -24871,17 +24906,43 @@ us_read(struct usage *u, struct us_file *f, int fd, int fresh)
 	return u->left <= 0;
 }
 
-/* file path, as `name`, last seen as st says (its size, inode, mtime): what
-** it grew by. 0, 1 more is left, -1 not readable, -2 cut or replaced. */
+/* where fd's last whole line before `at` ends: 0 none, -1 not readable */
+static off_t
+us_eol(int fd, off_t at)
+{
+	char b[65536];
+	ssize_t n;
+
+	for (; at > 0; at -= (off_t)sizeof b)
+	{
+		off_t lo = at > (off_t)sizeof b ? at - (off_t)sizeof b : 0;
+
+		if ((n = pread(fd, b, (size_t)(at - lo), lo)) < 0)
+			return -1;
+		while (n-- > 0)
+			if (b[n] == '\n')
+				return lo + n + 1;
+	}
+	return 0;
+}
+
+/* file path, as `name` of conversation conv (0: a rollout), last seen as st
+** says (its size, inode, mtime): what it grew by. 0, 1 more is left, -1 not
+** readable, -2 replaced, or cut and grown past the last look. One only cut
+** goes on from its new end: what was cut off had been used (#973). */
 static int
-us_one(struct usage *u, const char *path, const char *name, us_n ino,
-       us_n size, long long mt)
+us_one(struct usage *u, const char *path, const char *name, us_n conv,
+       us_n ino, us_n size, long long mt)
 {
 	struct us_file *f = NULL, n = { 0 };
 	struct stat st;
+	off_t e;
 	int i, fd, r, fresh;
 
-	for (i = 0; i < u->nf && strcmp(u->f[i].name, name); i++)
+	/* two conversations can have a subagent of the same name */
+	for (i = 0; i < u->nf && (strcmp(u->f[i].name, name) ||
+	                          (conv && u->f[i].tot[0] &&
+	                           u->f[i].tot[0] != conv)); i++)
 		;
 	if (i < u->nf && u->f[i].ino == ino && u->f[i].off == size)
 		return 0;
@@ -24897,6 +24958,7 @@ us_one(struct usage *u, const char *path, const char *name, us_n ino,
 		snprintf(n.name, sizeof n.name, "%s", name);
 		n.dev = (us_n)st.st_dev;
 		n.ino = (us_n)st.st_ino;
+		n.tot[0] = conv;
 #ifdef __APPLE__
 		if (u->had && st.st_birthtime > 0)
 			n.bt = (us_n)st.st_birthtime;
@@ -24910,11 +24972,61 @@ us_one(struct usage *u, const char *path, const char *name, us_n ino,
 	{
 		f = &u->f[i];
 		f->mt = (us_n)st.st_mtime;
-		r = f->dev != (us_n)st.st_dev || f->ino != (us_n)st.st_ino ||
-		    f->off > (us_n)st.st_size ? -2 : us_read(u, f, fd, fresh);
+		if (f->dev != (us_n)st.st_dev || f->ino != (us_n)st.st_ino)
+			r = -2;
+		else if (f->off > (us_n)st.st_size)
+		{
+			if ((e = us_eol(fd, st.st_size)) < 0)
+				r = -1;
+			else
+				f->off = (us_n)e, u->dirty = 1;
+		}
+		if (r == 0)
+			r = us_read(u, f, fd, fresh);
 	}
 	close(fd);
 	return r;
+}
+
+/* the hash of the conversation at path */
+static us_n
+us_cid(const char *path)
+{
+	const char *b = strrchr(path, '/');
+
+	return b ? us_hash(b, strlen(b)) : 0;
+}
+
+/* the files of the subagents of the Claude conversation at path; *mt: when
+** the newest was written. As us_one, but not -1. */
+static int
+us_agents(struct usage *u, const char *path, time_t *mt)
+{
+	char p[PATH_MAX], nm[80];	/* struct sfile's id and "agent-" */
+	size_t l = strlen(path);
+	us_n conv = us_cid(path);
+	struct sdir *d;
+	int i, r = 0;
+
+	*mt = 0;
+	if (l < 7 || snprintf(p, sizeof p, "%.*s/subagents", (int)(l - 6),
+	                      path) >= (int)sizeof p || !(d = sd_scan(p)))
+		return 0;
+	for (i = 0; i < d->n && r != 1 && r != -2; i++)
+	{
+		struct sfile *x = &d->f[i];
+
+		if (x->reg && x->mt > *mt)
+			*mt = x->mt;
+		if (!x->reg || (long long)x->mt < u->s0 * US_SLOT)
+			continue;
+		snprintf(nm, sizeof nm, "agent-%s", x->id);
+		if (snprintf(p, sizeof p, "%.*s/subagents/%s.jsonl", (int)(l - 6),
+		             path, nm) < (int)sizeof p)
+			r = us_one(u, p, nm, conv, (us_n)x->ino, (us_n)x->sz,
+			           (long long)x->mt);
+	}
+	return r > 0 || r == -2 ? r : 0;
 }
 
 /* the conversation at path, its subagents' files too; as us_one, -1 for
@@ -24922,34 +25034,16 @@ us_one(struct usage *u, const char *path, const char *name, us_n ino,
 static int
 us_conv(struct usage *u, const char *path)
 {
-	char p[PATH_MAX], nm[80];	/* struct sfile's id and "agent-" */
-	size_t l = strlen(path);
 	const char *b = strrchr(path, '/');
-	struct sdir *d;
 	struct stat st;
-	int i, r;
+	time_t mt;
+	int r;
 
 	if (!b || stat(path, &st))
 		return -1;
-	r = us_one(u, path, b + 1, (us_n)st.st_ino, (us_n)st.st_size,
-	           (long long)st.st_mtime);
-	if (r || u->codex || l < 7 || snprintf(p, sizeof p, "%.*s/subagents",
-	                                       (int)(l - 6), path) >=
-	    (int)sizeof p || !(d = sd_scan(p)))
-		return r;
-	for (i = 0; i < d->n && r != 1 && r != -2; i++)
-	{
-		struct sfile *x = &d->f[i];
-
-		if (!x->reg || (long long)x->mt < u->s0 * US_SLOT)
-			continue;
-		snprintf(nm, sizeof nm, "agent-%s", x->id);
-		if (snprintf(p, sizeof p, "%.*s/subagents/%s.jsonl", (int)(l - 6),
-		             path, nm) < (int)sizeof p)
-			r = us_one(u, p, nm, (us_n)x->ino, (us_n)x->sz,
-			           (long long)x->mt);
-	}
-	return r > 0 || r == -2 ? r : 0;
+	r = us_one(u, path, b + 1, u->codex ? 0 : us_cid(path),
+	           (us_n)st.st_ino, (us_n)st.st_size, (long long)st.st_mtime);
+	return r || u->codex ? r : us_agents(u, path, &mt);
 }
 
 /* u, summed, as <sock>.usage: what is in the window, no unused model */
@@ -24978,6 +25072,8 @@ us_store(const struct usage *u)
 	}
 	if (*u->path)
 		fprintf(o, "p %s\n", u->path);
+	if (*u->old)
+		fprintf(o, "o %s\n", u->old);
 	for (k = 0; k < US_SLOTS; k++)
 		for (i = 0; i < u->nm; i++)
 		{
@@ -25012,6 +25108,7 @@ us_pass(void)
 	char p[1100], *b;
 	size_t n = 0;
 	int r, i, again = 0, any = 0;
+	time_t mt;
 
 	if (!xr_qs_sock || snprintf(p, sizeof p, "%s.usage", xr_qs_sock) >=
 	    (int)sizeof p)
@@ -25031,13 +25128,22 @@ us_pass(void)
 		/* /clear, or the agent left: what the last look's one wrote since */
 		if (*u.path && strcmp(u.path, xr_us_path) &&
 		    (r = us_conv(&u, u.path)) <= 0 && r != -2)
+		{
+			memcpy(u.old, u.path, sizeof u.old);
 			*u.path = '\0', u.dirty = 1, r = 0;
+		}
+		/* a background subagent goes on over a /clear: its files are
+		** looked at until none changed for US_QUIET (#973) */
+		if (r == 0 && *u.old && (!strcmp(u.old, xr_us_path) ||
+		    ((r = us_agents(&u, u.old, &mt)) == 0 &&
+		     mt < time(NULL) - US_QUIET)))
+			*u.old = '\0', u.dirty = 1;
 		if (r == 0 && *xr_us_path && (r = us_conv(&u, xr_us_path)) >= 0 &&
 		    !*u.path)
 			snprintf(u.path, sizeof u.path, "%s", xr_us_path), u.dirty = 1;
 		if (r != -2 || again)
 			break;
-		us_clear(&u, xr_us_codex);	/* cut or replaced: all anew */
+		us_clear(&u, xr_us_codex);	/* replaced: all anew */
 		u.left = US_RUN;
 	}
 	for (n = 0; (int)n < sdn; n++)	/* the other sessions' folders stay */
@@ -25089,7 +25195,7 @@ ls_usage(const char *name)
 			if (us_mline(&u, s + 2))
 				break;
 		}
-		ok = *s && strchr("psfe", *s);
+		ok = *s && strchr("posfe", *s);
 	}
 	if (!ok)
 		return;

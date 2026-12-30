@@ -145,6 +145,7 @@ int ctl_known(const char *verb);
 size_t say_clean(char *t);
 char *say_in_read(size_t *n, size_t *raw, const char **why);
 size_t say_in_cut(const char *b, size_t n);
+const char *say_lead(const char *t);
 int say_empty(const char *t);
 #define PUT_MAX (32u << 20)	/* --put-image's and --put-file's bytes, at most */
 ssize_t put_stdin(unsigned char *b, size_t cap);
