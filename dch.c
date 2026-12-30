@@ -27876,8 +27876,7 @@ pf_put(int dfd, const char *name, const unsigned char *b, size_t n)
 	if (sum < 0)
 		return pf_no(errno, "the folder for files");
 	if (sum + (n > PF_MIN ? (long long)n : PF_MIN) > PF_ALL)
-		return put_no("full", "Over 256 MiB of files not older than 7 "
-		              "days");
+		return put_no("full", "Over 256 MiB of files there");
 	if (ring_secret_hex(hex) < 0)
 		return put_no("error", "No randomness for a name");
 	if ((hfd = pf_dir(dfd, hex, 1)) < 0)
@@ -27891,17 +27890,25 @@ pf_put(int dfd, const char *name, const unsigned char *b, size_t n)
 		e = EIO;
 	else
 		e = pf_write(hfd, name, b, n) < 0 ? errno : 0;
-	close(hfd);
-	if (e)
+	if (!e)
 	{
-		(void)unlinkat(dfd, hex, AT_REMOVEDIR);
-		return pf_sig ? 1 : pf_no(e, "the file");
+		snprintf(path, sizeof path, "%s/%s", op, name);
+		fputs("{\"schema\":1,\"ok\":true,\"path\":", stdout);
+		xr_put_str(stdout, path);
+		printf(",\"size\":%zu}\n", n);
+		if (fflush(stdout) == 0 && !ferror(stdout))
+		{
+			close(hfd);
+			return 0;
+		}
+		/* nobody knows its path: it goes again */
+		fprintf(stderr, "dch: --put-file: the answer could not be "
+		        "written\n");
+		(void)unlinkat(hfd, name, 0);
 	}
-	snprintf(path, sizeof path, "%s/%s", op, name);
-	fputs("{\"schema\":1,\"ok\":true,\"path\":", stdout);
-	xr_put_str(stdout, path);
-	printf(",\"size\":%zu}\n", n);
-	return 0;
+	close(hfd);
+	(void)unlinkat(dfd, hex, AT_REMOVEDIR);
+	return pf_sig || !e ? 1 : pf_no(e, "the file");
 }
 
 /* `--put-file [<host>] <name> --json < file` (#967): with a host the client;

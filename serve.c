@@ -2024,6 +2024,9 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 		nonblock(pi[1]);
 		c->ctl_in = pi[1];
 		c->in_need = c->in_hold.lim = (size_t)nin;
+		/* at once: each step of its growing would stay with malloc as
+		** long as the connection does */
+		(void)sb_room(&c->in_hold, (size_t)nin);
 		c->in_at = now_ms();
 	}
 	c->closing = 0;

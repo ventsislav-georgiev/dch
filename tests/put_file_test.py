@@ -346,6 +346,18 @@ def main():
                       % (sig.name, size), at and len(was) == 2 and
                       r.returncode == -sig and not out and not tree(p),
                       (at, was, r.returncode, out, err, tree(p)))
+        a, b = os.pipe()
+        os.close(a)
+        for what, sh in (("closed", 'exec "$0" "$@" >&-'),
+                         ("a pipe nobody reads",
+                          'trap "" PIPE; exec "$0" "$@"')):
+            r = subprocess.run(["/bin/sh", "-c", sh, DCH, "--put-file", "w",
+                                "--json"], env=dict(env, TMPDIR=d), input=b"z",
+                               stdout=b, stderr=subprocess.PIPE, timeout=30)
+            check("stdout is %s: exit 1, said, nothing left" % what,
+                  r.returncode == 1 and b"could not be written" in r.stderr and
+                  not tree(p), (r, tree(p)))
+        os.close(b)
         r = start(d, "--put-file", "w", "--json", DCH_TEST_PUT_STOP="1")
         r.stdin.write(b"z")
         r.stdin.close()
@@ -451,6 +463,26 @@ def main():
         check("the log has the verb and N, no name", "ctl --put-file  (stdin "
               "200000)" in text(log) and "SECRET" not in text(log),
               text(log)[-800:])
+
+        # serve keeps nothing of a transfer, however many one connection
+        # brings (ASan holds what is freed)
+        if not os.environ.get("DCH_TEST_NO_BUDGET"):
+            s, kb, ok = conn(port), [], True
+            for k in range(5):
+                ask(s, 32 << 20, "again", "--json")
+                tx(s, blob * 32)
+                r = fin(s)
+                ok = ok and good(r[1], p, "again", blob * 32)
+                shutil.rmtree(os.path.dirname(r[1]["path"]))
+                # the connection's process, a child of sp
+                ps = subprocess.run(["ps", "-axo", "ppid=,rss="],
+                                    capture_output=True, text=True).stdout
+                kb.append(max([int(x.split()[1]) for x in ps.splitlines()
+                               if x.split()[0] == str(sp.pid)] or [0]))
+            check("five times 32 MiB on one connection: serve's memory does "
+                  "not grow", ok and kb[0] and
+                  kb[-1] - kb[0] < 32 << 10, kb)
+            s.close()
 
         # --- the client -----------------------------------------------------
         H = ["--hosts", "q=127.0.0.1:%d" % port]
