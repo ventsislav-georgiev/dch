@@ -3071,8 +3071,9 @@ questions_command = ~/bin/my-questions
   read of your own does not.
 - **Usage rides it too** (#965). The same run then adds what the agent's
   transcript and its subagents' files grew by to `<sock>.usage` (counts per
-  10 minutes and model, and how far each file is read), and `--ls-json`
-  sums that file as `"usage"`: a list never reads a transcript. The window is
+  10 minutes and model, their sums, and how far each file is read), and
+  `--ls-json` shows those sums as `"usage"`, `at` being when the run last
+  looked: a list never reads a transcript. The window is
   the 10-minute slots that end in the last 24 hours, so it holds up to 10
   minutes more. A message written on several lines counts once; `<synthetic>`
   messages do not count. A model has one `cache_write` in place of the two
@@ -3089,8 +3090,8 @@ questions_command = ~/bin/my-questions
   replaced starts all anew. With the agent gone the key stays while the
   window holds something; a session that had a Claude and then a Codex
   shows the later one only. At most 16 models, a name at most 64 bytes. A
-  `dch serve` watch stream sends the usage along with other changes, never
-  for its own sake, as `at` moves every minute.
+  `dch serve` watch stream sends the usage along with other changes, and
+  with none for 5 minutes for its own sake, as `at` moves every minute.
 
 `--questions` goes with no other flag but `--json` (`dch: bad usage:
 --questions and --tasks`, also with `--memory`, `--ref`, `--search`,

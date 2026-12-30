@@ -24456,11 +24456,12 @@ xr_sc_fresh(const struct stat *st, const char *cwd, int live, char *k,
 **
 ** The master's pass adds the bytes its transcript (and its subagents')
 ** grew by since the last one to <sock>.usage: the counts per 10 minutes
-** (UTC) and model, and how far each file is read. --ls-json only sums that
-** file; its mtime is when the pass last looked. Lines:
+** (UTC) and model, and how far each file is read. --ls-json only reads the
+** first lines, to the last m; the file's mtime is when the pass last looked:
 **   dch-usage 1 <codex 0|1> <part 0|1>	part: not all read yet, no key
+**   m <in> <out> <cache read> <5m> <1h> <write, not told> <model>
+**					the window's sums; places from 0
 **   p <path>				the main transcript of the last look
-**   m <model>				the models, by their place from 0
 **   s <slot> <model> <in> <out> <cache read> <5m> <1h> <write, not told>
 **   f <dev> <ino> <offset> <mtime> <birth> <id> <in> <cached> <out>
 **     <model + 1> <name>
@@ -24470,6 +24471,8 @@ enum { US_SLOT = 600, US_SLOTS = 86400 / US_SLOT + 1, US_MODELS = 16,
        US_OLD = 600, US_LINE = 64 << 20 };
 enum { US_IN, US_OUT, US_READ, US_W5, US_W1, US_W, US_N };
 #define US_MAX 1000000000000ULL	/* a count, at most: sums stay exact in JSON */
+#define US_SUM (US_MAX * US_SLOTS)
+#define US_HEAD 4096		/* what a list reads: more than 16 m lines take */
 #define US_RUN (256LL << 20)	/* bytes read in one pass, about */
 typedef unsigned long long us_n;
 
@@ -24490,6 +24493,7 @@ struct usage
 	long long s0;		/* the window's first slot */
 	char path[2048], model[US_MODELS][65];
 	struct us_file *f;
+	us_n sum[US_MODELS][US_N];	/* as in the file */
 	us_n v[US_MODELS][US_SLOTS][US_N];	/* last: us_clear */
 };
 
@@ -24545,6 +24549,18 @@ us_text(const char *s, char *d, size_t cap)
 	return *s && !strcmp(s, d) ? 0 : -1;
 }
 
+/* an m line's rest s as u's next model: 0, or -1 */
+static int
+us_mline(struct usage *u, char *s)
+{
+	if (u->nm == US_MODELS ||
+	    !(s = us_nums(s, u->sum[u->nm], US_N, US_SUM, ' ')) ||
+	    us_text(s, u->model[u->nm], sizeof *u->model))
+		return -1;
+	u->nm++;
+	return 0;
+}
+
 /* <sock>.usage's text b[n] into u: 0, or -1 when not whole and well formed */
 static int
 us_load(char *b, size_t n, struct usage *u)
@@ -24574,8 +24590,7 @@ us_load(char *b, size_t n, struct usage *u)
 				return -1;
 			break;
 		case 'm':
-			if (u->nm == US_MODELS ||
-			    us_text(s + 2, u->model[u->nm++], sizeof *u->model))
+			if (us_mline(u, s + 2))
 				return -1;
 			break;
 		case 's':
@@ -24616,9 +24631,9 @@ us_model(struct usage *u, const char *name)
 	return i + 1;
 }
 
-/* whether model m has any count in the window; s: each summed, NULL none */
+/* model m's counts in the window into u->sum: whether there are any */
 static int
-us_sum(const struct usage *u, int m, us_n *s)
+us_sum(struct usage *u, int m)
 {
 	us_n t[US_N] = { 0 }, any = 0;
 	int k, i;
@@ -24626,8 +24641,8 @@ us_sum(const struct usage *u, int m, us_n *s)
 	for (k = 0; k < US_SLOTS; k++)
 		for (i = 0; i < US_N; i++)
 			t[i] += u->v[m][k][i], any |= u->v[m][k][i];
-	if (s)
-		memcpy(s, t, sizeof t);
+	if (memcmp(u->sum[m], t, sizeof t))
+		memcpy(u->sum[m], t, sizeof t), u->dirty = 1;
 	return any != 0;
 }
 
@@ -24915,10 +24930,11 @@ us_conv(struct usage *u, const char *path)
 	return r > 0 || r == -2 ? r : 0;
 }
 
-/* u as <sock>.usage: what is in the window, no unused model */
+/* u, summed, as <sock>.usage: what is in the window, no unused model */
 static void
 us_store(const struct usage *u)
 {
+	const us_n *v;
 	int at[US_MODELS], i, k, n = 0;
 	size_t len = 0;
 	char *b = NULL;
@@ -24927,22 +24943,23 @@ us_store(const struct usage *u)
 	if (!o)
 		return;
 	fprintf(o, "dch-usage 1 %d %d\n", u->codex, u->part);
-	if (*u->path)
-		fprintf(o, "p %s\n", u->path);
 	for (i = 0; i < u->nm; i++)
 	{
-		at[i] = us_sum(u, i, NULL);
+		v = u->sum[i];
+		at[i] = (v[0] | v[1] | v[2] | v[3] | v[4] | v[5]) != 0;
 		for (k = 0; k < u->nf; k++)
 			at[i] |= u->f[k].m == (us_n)i + 1;
 		if (at[i])
-			fprintf(o, "m %s\n", u->model[i]);
+			fprintf(o, "m %llu %llu %llu %llu %llu %llu %s\n", v[0],
+			        v[1], v[2], v[3], v[4], v[5], u->model[i]);
 		at[i] = at[i] ? n++ : -1;
 	}
+	if (*u->path)
+		fprintf(o, "p %s\n", u->path);
 	for (k = 0; k < US_SLOTS; k++)
 		for (i = 0; i < u->nm; i++)
 		{
-			const us_n *v = u->v[i][k];
-
+			v = u->v[i][k];
 			if (v[0] | v[1] | v[2] | v[3] | v[4] | v[5])
 				fprintf(o, "s %lld %d %llu %llu %llu %llu %llu %llu\n",
 				        u->s0 + k, at[i], v[0], v[1], v[2], v[3],
@@ -25008,7 +25025,7 @@ us_pass(void)
 		return;		/* not looked: the file ages out */
 	u.part = r;
 	for (n = 0; (int)n < u.nm; n++)
-		any |= us_sum(&u, (int)n, NULL);
+		any |= us_sum(&u, (int)n);
 	if (!*xr_us_path && !any && !r)
 		unlink(p);
 	else if (u.dirty || u.part != i)
@@ -25022,39 +25039,55 @@ static void
 ls_usage(const char *name)
 {
 	static struct usage u;
-	char p[1100], *b;
+	char p[1100], b[US_HEAD], *s, *nl;
 	struct stat st;
-	size_t n;
-	us_n s[US_N];
-	int i, ok, sep = 0;
+	ssize_t n;
+	us_n h[2], *v;
+	int fd, i, ok = 0, sep = 0;
 
 	session_sock_path(name, p, sizeof p);
 	if (strlen(p) + 7 > sizeof p)
 		return;
 	strcat(p, ".usage");
-	if (lstat(p, &st) || time(NULL) - st.st_mtime > US_OLD ||
-	    !(b = xr_file_slurp(p, 0, &n)))
+	if ((fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)) < 0)
 		return;
-	ok = us_load(b, n, &u) == 0 && !u.part;
-	free(b);
+	n = fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+	    time(NULL) - st.st_mtime > US_OLD ? 0 : read(fd, b, sizeof b);
+	close(fd);
+	if (n <= 16)
+		return;
+	u.nm = 0;
+	b[n - 1] = '\0';	/* the file has more after the last m line */
+	if (!strncmp(b, "dch-usage 1 ", 12) &&
+	    (s = us_nums(b + 12, h, 2, 1, '\n')) && !h[1])
+	{
+		for (; *s == 'm' && s[1] == ' ' && (nl = strchr(s, '\n')); s = nl + 1)
+		{
+			*nl = '\0';
+			if (us_mline(&u, s + 2))
+				break;
+		}
+		ok = *s && strchr("psfe", *s);
+	}
 	if (!ok)
 		return;
 	printf(",\"usage\":{\"window_s\":86400,\"at\":%lld,\"source\":\"%s\","
 	       "\"models\":[", (long long)st.st_mtime,
-	       u.codex ? "codex" : "claude");
+	       h[0] ? "codex" : "claude");
 	for (i = 0; i < u.nm; i++)
 	{
-		if (!us_sum(&u, i, s))
+		v = u.sum[i];
+		if (!(v[0] | v[1] | v[2] | v[3] | v[4] | v[5]))
 			continue;
 		fputs(sep++ ? ",{\"model\":" : "{\"model\":", stdout);
 		put_json_str(u.model[i]);
 		printf(",\"input\":%llu,\"output\":%llu,\"cache_read\":%llu",
-		       s[US_IN], s[US_OUT], s[US_READ]);
-		if (s[US_W])
-			printf(",\"cache_write\":%llu", s[US_W5] + s[US_W1] + s[US_W]);
-		else if (!u.codex)
+		       v[US_IN], v[US_OUT], v[US_READ]);
+		if (v[US_W])
+			printf(",\"cache_write\":%llu", v[US_W5] + v[US_W1] + v[US_W]);
+		else if (!h[0])
 			printf(",\"cache_write_5m\":%llu,\"cache_write_1h\":%llu",
-			       s[US_W5], s[US_W1]);
+			       v[US_W5], v[US_W1]);
 		putchar('}');
 	}
 	fputs("]}", stdout);

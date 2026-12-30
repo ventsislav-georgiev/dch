@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """--ls-json "usage" (#965): a session's tokens of the last 24 h, by model.
 The session master's pass (DCH_LIST_PASS, as #755's and #766's) adds what the
-transcript grew by to <sock>.usage; --ls-json sums that file and reads no
+transcript grew by to <sock>.usage; --ls-json shows its sums and reads no
 transcript. Each row here runs one pass by hand (a master with a long tick),
 one goes through the master's own tick.
 
@@ -251,15 +251,15 @@ def window(c):
     r = got(n)
     check("25 h old: out, 23 h: in", r == models((M1, b)), r)
 
-    # a slot in the side file falls out with no pass writing it again
+    # a slot falls out: the next pass sees it, with nothing new to read
     p = sock(n) + ".usage"
     s = open(p).read()
     m = re.search(r"^s (\d+) ", s, re.M)
     with open(p, "w") as f:
         f.write(s.replace(m.group(0), "s %d " % (NOW // 600 - 146)))
-    r = usage(n)
-    check("a slot older than the window: out of the list's sum, []",
-          r and r["models"] == [], r)
+    r = [usage(n)["models"], got(n)]
+    check("a slot older than the window: out with the next pass, []",
+          r == [models((M1, b)), []], r)
 
     c.talk(msg("m1", a, NOW + 5400) + msg("m2", (0, 10 ** 12 - 1, 0, 0, 0)) +
            msg("m3", (0, 10 ** 12 - 1, 0, 0, 0)))
@@ -381,17 +381,28 @@ def files(c):
                            good),
         "short": re.sub(r"(\ns .*) \d+\n", r"\1\n", good),
         "no model": re.sub(r"\ns (\d+) 0 ", r"\ns \1 1 ", good),
-        "control": good.replace("m claude", "m \x1bclaude"),
-        "17 models": good.replace("m claude", "m a\n" * 16 + "m claude"),
+        "control": good.replace(" claude", " \x1bclaude"),
+        "17 models": good.replace("\nm ", "\nm 0 0 0 0 0 0 a" * 16 + "\nm "),
+        "a sum too big": re.sub(r"(\nm )\d+", r"\g<1>145000000000001", good),
+        "a short sum": re.sub(r"(\nm )\d+ ", r"\1", good),
+        "only sums": good[:good.index("\np ") + 1],
         "file line": good.replace(f, f.rsplit(" ", 1)[0]),
         "file's model": good.replace(f, re.sub(r" 0 (\S+)$", r" 9 \1", f)),
     }
     for how, s in bad.items():
         with open(p, "w") as o:
             o.write(s)
+        # a list reads no further than the sums: damage behind them, which
+        # no rename leaves, is the next pass's to find
+        far = how in ("cut", "no end", "past the end", "a NUL", "word",
+                      "too big", "overflow", "short", "no model", "file line",
+                      "file's model")
         r = [usage(n), got(n)]
-        check("a broken side file (%s): no key, then filled anew" % how,
-              s != good and r == [None, models((M1, ab))], r)
+        check("a broken side file (%s): %s, then filled anew" % (
+              how, "the sums" if far else "no key"),
+              s != good and (r[0] and r[0]["models"]) == (
+                  models((M1, ab)) if far else None) and
+              r[1] == models((M1, ab)), r)
     os.unlink(p)
     os.symlink("/dev/null", p)
     check("a symlink there: no key", usage(n) is None)
@@ -527,7 +538,7 @@ def side(c):
     time.sleep(1.5)
     check("a shell: no key", r.returncode == 0 and usage("us") is None and
           not os.path.exists(sock("us") + ".usage"), r.stderr)
-    text = ("dch-usage 1 0 0\nm %s\ns %d 0 1 2 3 4 5 0\ne\n"
+    text = ("dch-usage 1 0 0\nm 1 2 3 4 5 0 %s\ns %d 0 1 2 3 4 5 0\ne\n"
             % (M1, NOW // 600))
 
     def put():
@@ -584,7 +595,8 @@ def remote(c):
         with open(os.path.join(fake, name), "w") as f:
             json.dump(o, f)
     log = os.path.join(T, "serve.log")
-    env = dict(LONG, PATH=fake + ":/usr/bin:/bin", DCH_SERVE_TEST_LOOPBACK="1")
+    env = dict(LONG, PATH=fake + ":/usr/bin:/bin", DCH_SERVE_TEST_LOOPBACK="1",
+               DCH_SERVE_TEST_USAGE_MS="25000")
     a, b = (3, 40, 500, 6000, 70000), (1, 2, 3, 4, 5)
     c.talk(msg("m1", a) + msg("m2", b, model=M2, cache_creation="drop"))
     onepass(n)
@@ -653,6 +665,14 @@ def remote(c):
         check("watch: other news brings the usage along",
               r and r.get(n, {}).get("alias") == "news" and
               r[n].get("usage") == now, r)
+        time.sleep(1.1)
+        onepass(n)
+        now = usage(n)
+        t0 = time.time()
+        while (r := frame(40)) and r.get(n, {}).get("usage") != now:
+            pass
+        check("watch: the usage alone goes after a while (%d s)" %
+              (time.time() - t0), r is not None, (r, now))
         s.close()
     finally:
         sp.terminate()

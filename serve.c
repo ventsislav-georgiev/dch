@@ -108,6 +108,7 @@
 #define WATCH_POLL_MS 2000
 #define WATCH_REUSE_MS 1500	/* a shared list run this young is reused */
 #define WATCH_BEAT_MS 25000	/* spec heartbeat */
+#define WATCH_USAGE_MS 300000	/* a list pushed for its usage alone (#965) */
 #define MAX_CONN 64
 #define MAX_PER_PEER 16
 #define NEG_N 64		/* refused peers remembered by the parent */
@@ -959,7 +960,7 @@ struct conn
 	long long grp_until;	/* ...and until when its exit 1 may mean no_group */
 	int watching;
 	char *last_list;
-	long long next_poll, last_sent;
+	long long next_poll, last_sent, last_push;
 	int eof, closing, guard_close;
 	long long last_frame, last_write, eof_at;
 	/* a ctl (0x30, #114): the dch it runs (0 none yet, -1 done: warm),
@@ -991,6 +992,7 @@ static struct conn C;	/* one connection per handler process */
 static long g_ctl_ms;		/* DCH_CTL_TIMEOUT_MS (tests): every ctl's */
 static size_t g_ctl_cap = CTL_CAP;	/* DCH_CTL_CAP (tests), at most 8 MiB */
 static long g_ctl_idle = CTL_IDLE_MS;	/* DCH_CTL_IDLE_MS (tests) */
+static long g_usage_ms = WATCH_USAGE_MS;	/* DCH_SERVE_TEST_USAGE_MS */
 static long g_ctl_in = CTL_IN_MS;	/* DCH_CTL_STDIN_MS (tests) */
 /* SIGUSR1 from the parent: a newer attach took this handler's session */
 static volatile sig_atomic_t g_taken;
@@ -2322,7 +2324,7 @@ on_watch(struct conn *c, const unsigned char *p, size_t n)
 	out_frame(c, 0x11, b.p, b.n);
 	c->last_list = b.p;
 	c->watching = 1;
-	c->last_sent = now_ms();
+	c->last_push = c->last_sent = now_ms();
 	c->next_poll = c->last_sent + WATCH_POLL_MS;
 	if (r != 1 || !dev[0])
 		copy_str(dev, sizeof dev, c->ipstr);
@@ -2334,7 +2336,7 @@ on_watch(struct conn *c, const unsigned char *p, size_t n)
 }
 
 /* Two listResp payloads alike, "usage" aside: its "at" moves every minute in
-** every row, so it goes along with other news and is none of its own. */
+** every row, so it goes along with other news, or alone after g_usage_ms. */
 static int
 list_same(const char *a, const char *b)
 {
@@ -2367,12 +2369,13 @@ watch_tick(struct conn *c, long long now)
 	{
 		c->next_poll = now + WATCH_POLL_MS;
 		if (list_payload(&b, WATCH_REUSE_MS) == 0 &&
-		    !list_same(b.p, c->last_list))
+		    (now - c->last_push >= g_usage_ms ? strcmp(b.p, c->last_list)
+		                                      : !list_same(b.p, c->last_list)))
 		{
 			out_frame(c, 0x11, b.p, b.n);
 			free(c->last_list);
 			c->last_list = b.p;
-			c->last_sent = now;
+			c->last_push = c->last_sent = now;
 			return;
 		}
 		free(b.p);
@@ -3476,6 +3479,8 @@ serve_main(int argc, char **argv)
 		g_ctl_cap = (size_t)atol(e);
 	if ((e = getenv("DCH_CTL_IDLE_MS")) && atol(e) > 0)
 		g_ctl_idle = atol(e);
+	if ((e = getenv("DCH_SERVE_TEST_USAGE_MS")) && atol(e) > 0)
+		g_usage_ms = atol(e);
 	if ((e = getenv("DCH_CTL_STDIN_MS")) && atol(e) > 0)
 		g_ctl_in = atol(e);
 	unsetenv("DCH_CTL_STDIN_MS");
