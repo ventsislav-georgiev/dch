@@ -257,6 +257,12 @@ def test_shell():
     r = dch("--spawn", n, "--size", "80x24", "--cwd", cwd, "sh", "-c", prog)
     check("shell: spawned", r.returncode == 0, r.stderr)
     wait_for(lambda: "$" in screen(n), 5)
+    if dch("--build").stdout.strip() == "lite":     # keeps no ring
+        a, b, _ = both(n)
+        check("lite, a shell: the empty object, recent true",
+              a.get("reason") == "lite" and b == dict(a, recent=True), (a, b))
+        dch("-k", n)
+        return
     fl = None
     try:
         for i in range(13):     # the number it prints is in no command
