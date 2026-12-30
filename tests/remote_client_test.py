@@ -45,7 +45,7 @@ Run:  python3 tests/remote_client_test.py        (uses ./dch)
 import isolate  # noqa: F401  first (#930)
 import errno, glob, json, os, re, select, shutil, signal, socket
 import struct, subprocess, sys, tempfile, threading, time
-from serve_lib import MANAGE_BAD, fake_ts, manage_claude
+from serve_lib import GROUPS_GOOD, MANAGE_BAD, fake_ts, manage_claude
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # the 300 ms box plus a process start; ASan (DCH_TEST_NO_BUDGET) is slower
@@ -154,6 +154,7 @@ class Fake:
         # one each 0.1 s
         self.groups = None
         self.first = b""  # what comes ahead of a list
+        self.says = b""  # what answers a ctl, ahead of the mode's (#975)
         threading.Thread(target=self.loop, daemon=True).start()
 
     def loop(self):
@@ -199,7 +200,7 @@ class Fake:
                     elif t == 0x30:
                         # a ctl (#114): what the mode says, then the FIN
                         self.bodies.append(body)
-                        c.sendall({
+                        c.sendall(self.says or {
                             "ctlcoded": frame(0x13, REFUSAL),
                             "ctlerr": frame(0x13, {"message": "nope-why"}),
                             "ctlcut": frame(0x31, b"part\n")
@@ -3085,6 +3086,90 @@ def manage_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
         run("-k", n)
 
 
+def groups_checks(dch, check, cenv, fakes):
+    """#975: --group-rename and --group-edit with --host: each form sent byte
+    for byte, the host's answer and exit as they come; every other form
+    refused with nothing dialled; a host without "ctl-groups"; no host."""
+    ops = ["ctl", "ctl-cancel", "ctl-groups", "watch"]
+
+    def fake(o, mode="ctllist"):
+        f = Fake(mode, ops=o)
+        fakes.append(f)
+        return f, ["--hosts", "q=127.0.0.1:%d" % f.port]
+
+    def show(a):
+        return " ".join(repr(x[:24]) for x in a)
+
+    f, Q = fake(ops)
+    for a in GROUPS_GOOD:
+        for ok in (True, False):
+            out = (b'{"old":"Ops","new":"\xc3\xa9","moved":2,'
+                   if a[0] == "--group-rename" else
+                   b'{"name":"Ops","edit":"pattern",') + (
+                   b'"result":"ok","reason":""}\n' if ok else
+                   b'"result":"failed","reason":"no_group"}\n')
+            f.says = frame(0x31, out) + frame(0x33, {"exit": 0 if ok else 1})
+            f.bodies.clear()
+            r = dch(cenv, *Q, "--host", "q", *a)
+            sent = [json.loads(b) for b in f.bodies]
+            check("#975: %s, %s: sent as typed, the answer and exit as they "
+                  "come" % (show(a), "ok" if ok else "failed"),
+                  sent == [{"argv": a}] and r.stdout == out.decode() and
+                  r.returncode == (0 if ok else 1) and r.stderr == "",
+                  (r, sent))
+    R, E = "--group-rename", "--group-edit"
+    names = ["", "x" * 33, "é" * 17, "a=b", "a\tb", "a\nb", "a\x7fb",
+             "a\u0085b", b"a\xffb", "-ops"]
+    bad = [[R, n, "b", "--json"] for n in names] + [
+        [R, "a", n, "--json"] for n in names] + [
+        [E, n, "--add", "--json"] for n in names] + [
+        [E, "a", "--pattern", p, "--json"] for p in (
+            "x" * 513, "é" * 257, "a\nb", "a\x1bb", "a\u009bb", b"\xc3")] + [
+        [E, "a", "--color", c, "--json"] for c in (
+            "", "red", "#fff", "#12345g", "#1234567", "1234567", "None",
+            "#12345\n", "#ff8800x")] + [
+        # no --json, or not last (the text form of --group-set on a host)
+        [R, "a", "b"], [R, "--json", "a", "b"], [R, "a", "--json"],
+        [R, "a", "b", "c", "--json"], [R, "a", "b", "--json", "--json"], [R],
+        [E, "a", "--add"], [E, "a", "--json", "--add"], [E, "a", "--json"],
+        [E, "a", "--pattern", "--json"], [E, "a", "--pattern", "x"],
+        [E, "a", "--color", "--json"], [E, "a", "--add", "x", "--json"],
+        [E, "a", "--add", "--delete", "--json"], [E, "--add", "--json"],
+        [E, "a", "--auto", "--json"], [E],
+        [R, "a", "b", "c"], [E, "a", "--add", "x"]]
+    f.conns.clear()
+    for a in bad:
+        r = dch(cenv, *Q, "--host", "q", *a)
+        check("#975: %s: refused here, the host not dialled" % show(a),
+              r.returncode in (1, 2) and r.stderr.startswith("dch: ") and
+              r.stdout == "" and not f.conns, (r, f.conns))
+        f.conns.clear()
+    r = dch(cenv, *Q, "--host", "q", "--cwd", "/", E, "a", "--add", "--json")
+    check("#975: --cwd does not go with it", r.returncode == 1 and
+          "--cwd only works with --spawn" in r.stderr and not f.conns, r)
+    old, Q6 = fake([o for o in ops if o != "ctl-groups"] + ["ctl-manage"])
+    for a in (GROUPS_GOOD[0], GROUPS_GOOD[2]):
+        r = dch(cenv, *Q6, "--host", "q", *a)
+        check("#975: %s, a host without ctl-groups: exit 6, nothing sent"
+              % a[0], r.returncode == UNSUPPORTED_EXIT and not old.bodies and
+              r.stdout == "" and r.stderr == "dch: q: does not support %s "
+              "(needs a newer Prosper there, not dch serve)\n" % a[0],
+              (r, old.bodies))
+    # no --host: a group's name never routes, "q:Ops" is a local one
+    for a in ([E, "q:Ops", "--add", "--json"], [E], [E, "Ops", "--pattern",
+              "x", "--json", "--host", "q"]):
+        r = dch(cenv, *Q, *a)
+        check("#975: %s without a host: refused, says why" % show(a),
+              r.returncode == 2 and r.stdout == "" and not f.conns and
+              r.stderr == "dch: --group-edit needs --host <h> before it: the "
+              "groups here are the config's `group` lines\n", (r, f.conns))
+    r = dch(cenv, *Q, R, "q:Ops", "Core", "--json")
+    check("#975: --group-rename q:Ops without --host: the local verb",
+          r.returncode == 1 and r.stdout == '{"old":"q:Ops","new":"Core",'
+          '"moved":0,"result":"failed","reason":"no_group"}\n' and
+          not f.conns, (r, f.conns))
+
+
 def hosts_checks(dch, check, cenv, fakes):
     """#954: --ls-json --remote --with-hosts: {"sessions", "hosts"}, each host
     with the groups its answer to one 0x2f says. Each value is bounded and of
@@ -3613,6 +3698,7 @@ def main(part="a"):
             row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp)
             hosts_checks(dch, check, cenv, fakes)
             manage_checks(dch, check, senv, cenv, serve_at, fakes, tmp)
+            groups_checks(dch, check, cenv, fakes)
             addr_checks(dch, check, cenv, fakes, put)  # #966
         else:
             # the server and its session

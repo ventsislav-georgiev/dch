@@ -3976,6 +3976,11 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 	/* a reader that closed our stdout ends us with 0, as --follow's does */
 	signal(SIGPIPE, SIG_IGN);
 #endif
+	if (!host && fl & CTL_GROUPS)	/* Windows; dch.c never gets here */
+	{
+		fprintf(stderr, "dch: %s needs --host <h> before it\n", argv[0]);
+		return 1;
+	}
 	if (!(av = malloc(((size_t)argc + 1) * sizeof *av)))
 		return 1;
 	memcpy(av, argv, ((size_t)argc + 1) * sizeof *av);
@@ -4104,6 +4109,13 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 	{
 		fprintf(stderr, "dch: %s: does not support %s (needs dch serve "
 		        "1.310.0+)\n", sh, argv[0]);
+		rc = DCH_EXIT_UNSUPPORTED;
+	}
+	else if (fl & CTL_GROUPS && !hello_op(p->hello_js, "ctl-groups"))
+	{
+		/* no version of dch serve to name */
+		fprintf(stderr, "dch: %s: does not support %s (needs a newer "
+		        "Prosper there, not dch serve)\n", sh, argv[0]);
 		rc = DCH_EXIT_UNSUPPORTED;
 	}
 	else if (fl & CTL_MANAGE && fl & CTL_CREATE &&

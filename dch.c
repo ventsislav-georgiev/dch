@@ -3607,6 +3607,12 @@ usage(void)
 	    "                                             rename a group in the\n"
 	    "                                             config and every manual\n"
 	    "                                             assignment\n"
+	    "  dch --host <h> --group-rename <old> <new> --json\n"
+	    "  dch --host <h> --group-edit <name> --add|--delete|--pattern <re>|\n"
+	    "      --color <#rrggbb|none> --json          change a group of the\n"
+	    "                                             Prosper on host h (its\n"
+	    "                                             ctl-groups; no dch serve\n"
+	    "                                             has it)\n"
 	    "  dch --forget <name>... [-f] [--json]       delete ended sessions'\n"
 	    "                                             records; never a live\n"
 	    "                                             one, a pinned one only\n"
@@ -32498,7 +32504,7 @@ main_run(int argc, char **argv)
 	       A_REPORT, A_META, A_RESTART, A_AGENT_LIST, A_AGENT_SEND,
 	       A_RESPAWN, A_CMD, A_HISTORY, A_REVIVE, A_SAY, A_VIEW, A_STOPSHELL, A_STOP,
 	       A_PIN, A_UNPIN, A_FORGET, A_FOLLOW, A_PASSIVE, A_GROUPSET, A_GROUPRENAME,
-	       A_PERFLOG, A_PUTIMAGE, A_READFILE, A_TAIL }
+	       A_PERFLOG, A_PUTIMAGE, A_READFILE, A_TAIL, A_GROUPEDIT }
 	    action = argc == 1 ? A_LIST : A_ATTACH;	/* bare dch is dch -l (#590) */
 	char alias_arg[600] = "";
 	int opt_ansi = 0, opt_recent = -1, opt_timeout = 10000, opt_cursor = 0;
@@ -32830,6 +32836,19 @@ main_run(int argc, char **argv)
 			}
 			snprintf(session_name, sizeof session_name, "%s", w[0]);
 			opt_group = w[1];
+			break;
+		}
+		else if (strcmp(a, "--group-edit") == 0)
+		{
+			/* a host's (#975): ctl_check has its forms */
+			if (!remote_host)
+			{
+				fprintf(stderr, "dch: --group-edit needs --host <h> "
+				        "before it: the groups here are the "
+				        "config's `group` lines\n");
+				return 2;
+			}
+			action = A_GROUPEDIT;
 			break;
 		}
 		else if (strcmp(a, "--cwd") == 0)
@@ -33585,7 +33604,10 @@ main_run(int argc, char **argv)
 	     action == A_PIN || action == A_UNPIN || action == A_FORGET ||
 	     action == A_STOP || action == A_SAY || action == A_RESTART ||
 	     action == A_GROUPSET || action == A_VIEW || action == A_STOPSHELL ||
-	     action == A_READFILE || action == A_TAIL))
+	     action == A_READFILE || action == A_TAIL ||
+	     /* a group, no session (#975): only --host names its host */
+	     (remote_host && (action == A_GROUPRENAME ||
+	                      action == A_GROUPEDIT))))
 	{
 		int remote = remote_host != NULL, k, cn = 0;
 
@@ -33603,7 +33625,7 @@ main_run(int argc, char **argv)
 		}
 		/* --spawn's goes over ctl: remote.c checks create_group (#723) */
 		if (remote && opt_group && action != A_SPAWN &&
-		    action != A_GROUPSET)
+		    action != A_GROUPSET && action != A_GROUPRENAME)
 		{
 			fprintf(stderr, "dch: --group is local only\n");
 			return 2;
@@ -34339,6 +34361,7 @@ main_run(int argc, char **argv)
 	case A_STOPSHELL:
 	case A_READFILE:
 	case A_TAIL:
+	case A_GROUPEDIT:
 		return 1;	/* ran above */
 	case A_PERFLOG:
 		return perf_log_verb(opt_json);

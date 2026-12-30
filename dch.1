@@ -103,6 +103,10 @@ dch \- detachable terminal sessions with a headless agent API
 .I name group\fR|\fP\fB\-\-auto\fP
 .RB [ \-\-json ]
 .br
+.BI "dch \-\-host " h " \-\-group\-rename " "old new" " \-\-json"
+.br
+.BI "dch \-\-host " h " \-\-group\-edit " name " \-\-add" "\fR|\fP" \-\-delete "\fR|\fP" "\-\-pattern " re "\fR|\fP" "\-\-color " c " \-\-json"
+.br
 .B dch \-\-forget
 .IR name... " [" \fB\-f\fP "]|" \fB\-\-all\fP
 .RB [ \-\-json ]
@@ -4092,6 +4096,31 @@ pattern match, else null) as
 prints {"name","group","result","reason"}, reason no_session or no_group
 on failure. Exits 0 ok, 1 failed, 2 usage error.
 .TP
+.BI "\-\-host " h " \-\-group\-rename " "old new" " \-\-json"
+.TQ
+.BI "\-\-host " h " \-\-group\-edit " name " \-\-add" "\fR|\fP" \-\-delete "\fR|\fP" "\-\-pattern " regex "\fR|\fP" "\-\-color " c " \-\-json"
+Change a group of the Prosper on host
+.IR h ,
+over ctl: rename, add or delete it, or set its pattern or its colour
+(#rrggbb or none). That Prosper changes its own list and its answer is printed
+as it comes: {"old","new","moved","result","reason"} or
+{"name","edit","result","reason"}, reason bad_name, no_group, exists, full,
+bad_pattern, bad_color or io_error on failure. The regex is sent as it is, ""
+or one starting with \- too. Refused here, nothing sent: a name that is not 1
+to 32 bytes of UTF\-8, starts with \- or has = or a control or text\-direction
+character; a regex over 512 bytes, not UTF\-8 or with such a character; any
+other colour. Needs
+.B ctl\-groups
+in the host's ops, which
+.B dch serve
+never has. There is no
+.IR host : name
+form, and without
+.B \-\-host
+.B \-\-group\-edit
+is refused. Exits 0 ok, 1 failed or refused here, 2 usage error, or as the
+control verbs do.
+.TP
 .BI \-\-forget " name..." " " [ \-f "] [" \-\-json ]
 .TQ
 .BR "\-\-forget \-\-all " [ \-\-json ]
@@ -4489,6 +4518,8 @@ a session name that passes the attach name check and does not start with
 \-\-read\-file \fIn\fP \fIpath\fP \-\-json
 \-\-tail \fIn\fP \-\-shell|\-\-agent \fIid\fP \-\-json
 \-\-put\-file \fIname\fP \-\-json    (and "stdin":N, ctl\-put; never a host)
+\-\-group\-rename \fIold new\fP \-\-json    (ctl\-groups: a Prosper, never dch serve)
+\-\-group\-edit \fIname\fP \-\-add|\-\-delete|\-\-pattern \fIregex\fP|\-\-color \fIc\fP \-\-json    (the same)
 \-\-xray \fIn\fP \-\-json [\-\-follow|\-\-clear|\-\-chapter \fIanchor\fP]
 \-\-xray \fIn\fP \-\-ref \fIref\fP [\-\-scope \fIs\fP] [\-\-full] [\-\-budget\-ms \fIms\fP] \-\-json
 \-\-xray \fIn\fP \-\-search \fItext\fP \-\-json
@@ -4856,6 +4887,13 @@ for
 one whose hello lacks
 .BR ctl\-put :
 the same;
+for
+.B \-\-group\-rename
+and
+.BR \-\-group\-edit ,
+one whose hello lacks
+.BR ctl\-groups :
+.IR "(needs a newer Prosper there, not dch serve)" ;
 for
 .B \-\-restart
 without

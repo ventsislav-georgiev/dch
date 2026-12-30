@@ -308,6 +308,18 @@ MANAGE_BAD = [
         ["@", "a1", "-f", "--json"], ["@", "a1", "--all", "--json"],
         ["@", "a1", "--json", "--json"], ["--all", "a1", "--json"])]
 
+# #975: the "ctl-groups" verbs, each form of them; a client sends these
+GROUPS_GOOD = [
+    ["--group-rename", "Ops", "Core team", "--json"],
+    ["--group-rename", "a:b", "é" * 16, "--json"],
+    ["--group-edit", "x" * 32, "--add", "--json"],
+    ["--group-edit", "Ops", "--delete", "--json"],
+    ["--group-edit", "Ops", "--color", "#fF8800", "--json"],
+    ["--group-edit", "Ops", "--color", "none", "--json"]] + [
+    ["--group-edit", "Ops", "--pattern", p, "--json"] for p in (
+        "", "-qa", "^(api|web)-\\d+ \"é\"$", "--json", "--host", "-h", "a:b",
+        "x" * 512)]
+
 
 def manage_claude(run, home, fc, bindir):
     """#960: tests/fake_claude.py as `claude` in bindir, its knobs in fc. run:

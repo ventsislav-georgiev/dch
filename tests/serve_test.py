@@ -72,6 +72,23 @@ def manage_checks(L, mirror):
     check("#960: ...and none of them ran", not re.search(
         r" ctl --(restart|group-set|stop-shell|view-agent) \S* \(pid",
         text(log)), text(log)[-600:])
+    # #975: a group's verbs, well formed or not, get an unknown verb's answer
+    cfg = env.get("DCH_CONFIG", "")
+    was = open(cfg).read() if os.path.exists(cfg) else None
+    unknown = ctl1(port, ["--nope-verb", "x", "--json"])
+    check("#975: an unknown verb's answer",
+          unknown == ("refused", "--nope-verb is not allowed"), unknown)
+    for a in lib.GROUPS_GOOD + [["--group-rename", "a"],
+                                ["--group-edit", "a", "--bogus"]]:
+        got = ctl1(port, a)
+        check("#975: serve refuses %s as an unknown verb"
+              % " ".join(repr(x[:20]) for x in a),
+              got == ("refused", a[0] + " is not allowed"), got)
+    check("#975: ...none of them ran, the config as it was",
+          " ctl --group-" not in text(log).replace(
+              " ctl --group-set", "") and was ==
+          (open(cfg).read() if os.path.exists(cfg) else None),
+          text(log)[-600:])
     stop(p)
 
     # without --allow-create: --restart is off, in words of its own, and the
