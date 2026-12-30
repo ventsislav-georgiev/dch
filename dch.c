@@ -3427,7 +3427,8 @@ end_session(const char *name, const char *mark)
 	static const char *const more[] = { ".title", ".ver", ".allowed",
 	                                    ".memdir", ".questions.refresh",
 	                                    ".schedules.state", ".xray.state",
-	                                    ".xray.mem", ".perf", ".block" };
+	                                    ".xray.mem", ".perf", ".block",
+	                                    ".usage" };
 	for (size_t mi = 0; mi < sizeof more / sizeof more[0]; mi++)
 		if (snprintf(side, sizeof side, "%s/%s.sock%s", sock_dir, name,
 		             more[mi]) > 0)
@@ -23435,6 +23436,9 @@ xr_tasks_none(const char *session, const char *sid, const char *warn)
 static int xr_sc_pass;
 /* #773: the pass stored a count, or kept a fresh one */
 static int xr_sc_kept;
+/* #965: the pass: the live agent's transcript, "" for none */
+static char xr_us_path[2048];
+static int xr_us_codex;
 static int xr_sc_fresh(const struct stat *st, const char *cwd, int live,
                        char *k, size_t cap);
 static void xr_sc_store(size_t n, const char *k, long long until);
@@ -23557,6 +23561,11 @@ xr_tasks_file(const char *path, const struct stat *st, int codex,
 	int fd, capped = 0, rc = -1, hit = 0, whole, pf;
 	char dw[128] = "", key[200] = "";
 
+	if (live >= 0 && xr_sc_pass)
+	{
+		snprintf(xr_us_path, sizeof xr_us_path, "%s", path);
+		xr_us_codex = codex;
+	}
 	if (live >= 0 && xr_sc_pass &&
 	    xr_sc_fresh(st, codex ? NULL : cwd, live, key, sizeof key))
 	{
@@ -24462,6 +24471,647 @@ xr_sc_fresh(const struct stat *st, const char *cwd, int live, char *k,
 	return !strncmp(b + r + 3, k, kl) && b[r + 3 + kl] == ' ' &&
 	       sscanf(b + r + 4 + kl, "%lld", &until) == 1 &&
 	       (until < 0 || (long long)time(NULL) < until);
+}
+
+/* ---- usage (#965): a session's tokens of the last 24 h, by model --------
+**
+** The master's pass adds the bytes its transcript (and its subagents')
+** grew by since the last one to <sock>.usage: the counts per 10 minutes
+** (UTC) and model, and how far each file is read. --ls-json only reads the
+** first lines, to the last m; the file's mtime is when the pass last looked:
+**   dch-usage 1 <codex 0|1> <part 0|1>	part: not all read yet, no key
+**   m <in> <out> <cache read> <5m> <1h> <write, not told> <model>
+**					the window's sums; places from 0
+**   p <path>				the main transcript of the last look
+**   s <slot> <model> <in> <out> <cache read> <5m> <1h> <write, not told>
+**   f <dev> <ino> <offset> <mtime> <birth> <id> <in> <cached> <out>
+**     <model + 1> <name>
+**   e					the end
+*/
+enum { US_SLOT = 600, US_SLOTS = 86400 / US_SLOT + 1, US_MODELS = 16,
+       US_OLD = 600, US_LINE = 64 << 20 };
+enum { US_IN, US_OUT, US_READ, US_W5, US_W1, US_W, US_N };
+#define US_MAX 1000000000000ULL	/* a count, at most: sums stay exact in JSON */
+#define US_SUM (US_MAX * US_SLOTS)
+#define US_HEAD 4096		/* what a list reads: more than 16 m lines take */
+#define US_RUN (256LL << 20)	/* bytes read in one pass, about */
+typedef unsigned long long us_n;
+
+struct us_file
+{
+	us_n dev, ino, off, mt;
+	us_n bt;		/* older lines are a fork's copies; 0 count all */
+	us_n id;		/* hash of the last message counted */
+	us_n tot[3];		/* Codex: the running total last seen */
+	us_n m;			/* Codex: its model's place + 1 */
+	char name[160];
+};
+
+struct usage
+{
+	int codex, part, nm, nf, had, dirty;
+	long long left;
+	long long s0;		/* the window's first slot */
+	char path[2048], model[US_MODELS][65];
+	struct us_file *f;
+	us_n sum[US_MODELS][US_N];	/* as in the file */
+	us_n v[US_MODELS][US_SLOTS][US_N];	/* last: us_clear */
+};
+
+static void
+us_clear(struct usage *u, int codex)
+{
+	free(u->f);
+	/* the used models' counts only: a list never touches the rest */
+	memset(u->v, 0, (size_t)u->nm * sizeof *u->v);
+	memset(u, 0, offsetof(struct usage, v));
+	u->codex = codex;
+	u->s0 = ((long long)time(NULL) - 86400) / US_SLOT;
+}
+
+/* slot s's place in the window, -1 before it; one ahead of the clock is now */
+static int
+us_at(const struct usage *u, long long s)
+{
+	s -= u->s0;
+	return s < 0 ? -1 : s >= US_SLOTS ? US_SLOTS - 1 : (int)s;
+}
+
+/* n plain numbers, at most max, a blank between, then `end`: past it, or NULL */
+static char *
+us_nums(char *s, us_n *v, int n, us_n max, char end)
+{
+	us_n x;
+
+	for (; s && n > 0; n--, v++)
+	{
+		if (!isdigit((unsigned char)*s))
+			return NULL;
+		for (x = 0; isdigit((unsigned char)*s); s++)
+		{
+			us_n d = (us_n)(*s - '0');
+
+			if (d > max || x > (max - d) / 10)
+				return NULL;
+			x = x * 10 + d;
+		}
+		if (*s++ != (n > 1 ? ' ' : end))
+			return NULL;
+		*v = x;
+	}
+	return s;
+}
+
+/* s into d[cap], cut_text's way; -1 when that changes it */
+static int
+us_text(const char *s, char *d, size_t cap)
+{
+	cut_text(s, strlen(s), d, cap);
+	return *s && !strcmp(s, d) ? 0 : -1;
+}
+
+/* an m line's rest s as u's next model: 0, or -1 */
+static int
+us_mline(struct usage *u, char *s)
+{
+	if (u->nm == US_MODELS ||
+	    !(s = us_nums(s, u->sum[u->nm], US_N, US_SUM, ' ')) ||
+	    us_text(s, u->model[u->nm], sizeof *u->model))
+		return -1;
+	u->nm++;
+	return 0;
+}
+
+/* <sock>.usage's text b[n] into u: 0, or -1 when not whole and well formed */
+static int
+us_load(char *b, size_t n, struct usage *u)
+{
+	us_n h[2], v[US_N];
+	struct us_file f, *nf;
+	char *s, *nl;
+	int k, i;
+
+	us_clear(u, 0);
+	if (n < 16 || b[n - 1] != '\n' || memchr(b, '\0', n) ||
+	    strncmp(b, "dch-usage 1 ", 12) || !(s = us_nums(b + 12, h, 2, 1, '\n')))
+		return -1;
+	u->codex = (int)h[0];
+	u->part = (int)h[1];
+	for (; (nl = memchr(s, '\n', (size_t)(b + n - s))); s = nl + 1)
+	{
+		*nl = '\0';
+		if (*s == 'e')
+			return s[1] || nl + 1 != b + n ? -1 : 0;
+		if (!*s || s[1] != ' ')
+			return -1;
+		switch (*s)
+		{
+		case 'p':
+			if (us_text(s + 2, u->path, sizeof u->path))
+				return -1;
+			break;
+		case 'm':
+			if (us_mline(u, s + 2))
+				return -1;
+			break;
+		case 's':
+			if (!(s = us_nums(s + 2, h, 2, US_MAX, ' ')) ||
+			    h[1] >= (us_n)u->nm || !us_nums(s, v, US_N, US_MAX, '\0'))
+				return -1;
+			if ((k = us_at(u, (long long)h[0])) >= 0)
+				for (i = 0; i < US_N; i++)
+					u->v[h[1]][k][i] = v[i];
+			break;
+		case 'f':
+			memset(&f, 0, sizeof f);
+			if (!(s = us_nums(s + 2, &f.dev, 10, ~0ULL, ' ')) ||
+			    f.m > (us_n)u->nm || us_text(s, f.name, sizeof f.name) ||
+			    !(nf = realloc(u->f, (size_t)(u->nf + 1) * sizeof f)))
+				return -1;
+			(u->f = nf)[u->nf++] = f;
+			break;
+		default:
+			return -1;
+		}
+	}
+	return -1;
+}
+
+/* model name's place + 1; 0 for a 17th */
+static int
+us_model(struct usage *u, const char *name)
+{
+	int i;
+
+	for (i = 0; i < u->nm; i++)
+		if (!strcmp(u->model[i], name))
+			return i + 1;
+	if (!*name || i == US_MODELS)
+		return 0;
+	snprintf(u->model[u->nm++], sizeof *u->model, "%s", name);
+	return i + 1;
+}
+
+/* model m's counts in the window into u->sum: whether there are any */
+static int
+us_sum(struct usage *u, int m)
+{
+	us_n t[US_N] = { 0 }, any = 0;
+	int k, i;
+
+	for (k = 0; k < US_SLOTS; k++)
+		for (i = 0; i < US_N; i++)
+			t[i] += u->v[m][k][i], any |= u->v[m][k][i];
+	if (memcmp(u->sum[m], t, sizeof t))
+		memcpy(u->sum[m], t, sizeof t), u->dirty = 1;
+	return any != 0;
+}
+
+/* the line's counts n to model m (its place + 1), when in the window */
+static void
+us_add(struct usage *u, const struct us_file *f, const struct json_parser *p,
+       int m, const us_n *n)
+{
+	char ts[40];
+	long t;
+	int k, i;
+
+	if (m < 1 || dch_json_decode(p, jfield(p, 0, "timestamp"), ts,
+	                             sizeof ts) != 0 ||
+	    (t = iso_epoch(ts)) < 0 || (us_n)t < f->bt ||
+	    (k = us_at(u, t / US_SLOT)) < 0)
+		return;
+	for (i = 0; i < US_N; i++)
+		if ((u->v[m - 1][k][i] += n[i]) > US_MAX)
+			u->v[m - 1][k][i] = US_MAX;
+}
+
+/* obj's count `key` into *v: 1, 0 absent or null (*v 0), -1 no count */
+static int
+us_int(const struct json_parser *p, int obj, const char *key, us_n *v)
+{
+	long long x;
+	int r = obj < 0 || jnull(p, obj, key) ? 0 : jint(p, obj, key, &x);
+
+	*v = r == 1 ? (us_n)x : 0;
+	return r == 1 && (x < 0 || *v > US_MAX) ? -1 : r;
+}
+
+static int
+us_is(const struct json_parser *p, int obj, const char *key, const char *val)
+{
+	char v[32];
+	int t = jfield(p, obj, key);
+
+	return t >= 0 && dch_json_decode(p, t, v, sizeof v) == 0 &&
+	       !strcmp(v, val);
+}
+
+/* An "assistant" line: its message's usage, once per message id (one is
+** written on several lines, each with the same numbers). */
+static void
+us_claude(struct usage *u, struct us_file *f, const struct json_parser *p)
+{
+	int ms = jfield(p, 0, "message"), us = jfield(p, ms, "usage"), cc, t;
+	us_n n[US_N], all, h = 0xcbf29ce484222325ULL;
+	char name[65];
+
+	if (us < 0 || !us_is(p, 0, "type", "assistant") ||
+	    json_cut(p, jfield(p, ms, "model"), name, sizeof name) ||
+	    !strcmp(name, "<synthetic>"))
+		return;
+	cc = jfield(p, us, "cache_creation");
+	if (us_int(p, us, "input_tokens", &n[US_IN]) != 1 ||
+	    us_int(p, us, "output_tokens", &n[US_OUT]) != 1 ||
+	    us_int(p, us, "cache_read_input_tokens", &n[US_READ]) < 0 ||
+	    us_int(p, us, "cache_creation_input_tokens", &all) < 0 ||
+	    us_int(p, cc, "ephemeral_5m_input_tokens", &n[US_W5]) < 0 ||
+	    us_int(p, cc, "ephemeral_1h_input_tokens", &n[US_W1]) < 0)
+		return;
+	n[US_W] = all > n[US_W5] + n[US_W1] ? all - n[US_W5] - n[US_W1] : 0;
+	if ((t = jfield(p, ms, "id")) >= 0)
+	{
+		for (cc = p->tok[t].start; cc < p->tok[t].end; cc++)
+			h = (h ^ (unsigned char)p->text[cc]) * 0x100000001b3ULL;
+		if (h == f->id)
+			return;
+		f->id = h;
+	}
+	us_add(u, f, p, us_model(u, name), n);
+}
+
+/* A rollout's line: turn_context names the model from here on, token_count
+** the thread's running total, written again when nothing was used: its
+** growth counts, a total that fell starts anew. A fork's first total holds
+** its parent's: only its last call counts then. Lines a fork copies are
+** stamped anew, all at once: nothing within 2 s of its session_meta counts. */
+static void
+us_codex(struct usage *u, struct us_file *f, const struct json_parser *p)
+{
+	static const char *const key[3] = { "input_tokens",
+	                                    "cached_input_tokens",
+	                                    "output_tokens" };
+	us_n t[3], l, n[US_N] = { 0 };
+	int pl = jfield(p, 0, "payload"), last, i, fell = 0, first;
+	char name[65];
+	long at;
+
+	if (us_is(p, 0, "type", "session_meta"))
+	{
+		if (dch_json_decode(p, jfield(p, pl, "forked_from_id"), name,
+		                    sizeof name) == 0 &&
+		    dch_json_decode(p, jfield(p, 0, "timestamp"), name,
+		                    sizeof name) == 0 && (at = iso_epoch(name)) > 0)
+			f->bt = (us_n)at + 2;
+		return;
+	}
+
+	if (us_is(p, 0, "type", "turn_context"))
+	{
+		if (json_cut(p, jfield(p, pl, "model"), name, sizeof name) == 0)
+			f->m = (us_n)us_model(u, name);
+		return;
+	}
+	if (!us_is(p, 0, "type", "event_msg") ||
+	    !us_is(p, pl, "type", "token_count"))
+		return;
+	last = jfield(p, jfield(p, pl, "info"), "last_token_usage");
+	pl = jfield(p, jfield(p, pl, "info"), "total_token_usage");
+	first = !(f->tot[0] | f->tot[1] | f->tot[2]);
+	for (i = 0; i < 3; i++)
+	{
+		if (us_int(p, pl, key[i], &t[i]) != 1)
+			return;
+		fell |= t[i] < f->tot[i];
+	}
+	if (fell)
+		memset(f->tot, 0, sizeof f->tot);
+	for (i = 0; first && i < 3; i++)
+		if (us_int(p, last, key[i], &l) == 1 && l < t[i])
+			f->tot[i] = t[i] - l;
+	n[US_IN] = t[0] - f->tot[0];
+	n[US_READ] = t[1] - f->tot[1];
+	n[US_OUT] = t[2] - f->tot[2];
+	n[US_IN] -= n[US_READ] < n[US_IN] ? n[US_READ] : n[US_IN];
+	memcpy(f->tot, t, sizeof t);
+	us_add(u, f, p, (int)f->m, n);
+}
+
+/* the whole line s[0, n), its newline a NUL; parsed only when it can count */
+static void
+us_line(struct usage *u, struct us_file *f, char *s, size_t n)
+{
+	struct json_parser p;
+
+	if (u->codex ? !mem_find(s, s + n, "\"token_count\"", 13) &&
+	               !mem_find(s, s + n, "\"turn_context\"", 14) &&
+	               !mem_find(s, s + n, "\"forked_from_id\"", 16)
+	             : !mem_find(s, s + n, "\"usage\"", 7) ||
+	               !mem_find(s, s + n, "\"assistant\"", 11))
+		return;
+	if (dch_json_parse(&p, s) == 0)
+		(u->codex ? us_codex : us_claude)(u, f, &p);
+	dch_json_free(&p);
+}
+
+/* fd's whole lines past f->off (0, a line's start, or fresh: any place);
+** 0, 1 stopped at the pass's bytes, -2 no line starts there any more */
+static int
+us_read(struct usage *u, struct us_file *f, int fd, int fresh)
+{
+	size_t cap = 1 << 20, n = 0;
+	off_t at = f->off ? (off_t)f->off - 1 : 0;
+	int skip = f->off > 0, chk = skip && !fresh;
+	char *b = malloc(cap), *s, *nl;
+	ssize_t r;
+
+	while (b && u->left > 0)
+	{
+		if ((r = pread(fd, b + n, cap - n, at + (off_t)n)) < 0 &&
+		    errno == EINTR)
+			continue;
+		if (r <= 0)
+			break;
+		if (chk && *b != '\n')
+		{
+			free(b);
+			return -2;
+		}
+		chk = 0;
+		u->left -= r;
+		/* the part before was searched: no newline in it */
+		for (s = b, nl = b + n, n += (size_t)r;
+		     (nl = memchr(nl, '\n', (size_t)(b + n - nl))); s = ++nl)
+		{
+			*nl = '\0';
+			if (!skip)
+				us_line(u, f, s, (size_t)(nl - s));
+			skip = 0;
+		}
+		if (s > b)
+		{
+			n -= (size_t)(s - b);
+			memmove(b, s, n);
+			at += s - b;
+			f->off = (us_n)at;
+			u->dirty = 1;
+		}
+		else if (n == cap && cap < US_LINE)
+		{
+			if (!(s = realloc(b, cap * 2)))
+				break;
+			b = s;
+			cap *= 2;
+		}
+		else if (n == cap)	/* too long a line: its rest is no JSON */
+			at += (off_t)n, n = 0;
+	}
+	free(b);
+	return u->left <= 0;
+}
+
+/* file path, as `name`, last seen as st says (its size, inode, mtime): what
+** it grew by. 0, 1 more is left, -1 not readable, -2 cut or replaced. */
+static int
+us_one(struct usage *u, const char *path, const char *name, us_n ino,
+       us_n size, long long mt)
+{
+	struct us_file *f = NULL, n = { 0 };
+	struct stat st;
+	int i, fd, r, fresh;
+
+	for (i = 0; i < u->nf && strcmp(u->f[i].name, name); i++)
+		;
+	if (i < u->nf && u->f[i].ino == ino && u->f[i].off == size)
+		return 0;
+	if (mt < u->s0 * US_SLOT)
+		return 0;	/* nothing of the window in it */
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)) < 0)
+		return -1;
+	r = fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+	    strlen(name) >= sizeof n.name ? -1 : 0;
+	if ((fresh = i == u->nf) && r == 0 &&
+	    (f = realloc(u->f, (size_t)(i + 1) * sizeof n)))
+	{
+		snprintf(n.name, sizeof n.name, "%s", name);
+		n.dev = (us_n)st.st_dev;
+		n.ino = (us_n)st.st_ino;
+#ifdef __APPLE__
+		if (u->had && st.st_birthtime > 0)
+			n.bt = (us_n)st.st_birthtime;
+#endif
+		/* a rollout whole: its total and model are from before */
+		if (!u->codex)
+			n.off = (us_n)ts_seek(fd, st.st_size, u->s0 * US_SLOT);
+		(u->f = f)[u->nf++] = n;
+	}
+	if (r == 0 && i < u->nf)
+	{
+		f = &u->f[i];
+		f->mt = (us_n)st.st_mtime;
+		r = f->dev != (us_n)st.st_dev || f->ino != (us_n)st.st_ino ||
+		    f->off > (us_n)st.st_size ? -2 : us_read(u, f, fd, fresh);
+	}
+	close(fd);
+	return r;
+}
+
+/* the conversation at path, its subagents' files too; as us_one, -1 for
+** the main file only */
+static int
+us_conv(struct usage *u, const char *path)
+{
+	char p[PATH_MAX], nm[80];	/* struct sfile's id and "agent-" */
+	size_t l = strlen(path);
+	const char *b = strrchr(path, '/');
+	struct sdir *d;
+	struct stat st;
+	int i, r;
+
+	if (!b || stat(path, &st))
+		return -1;
+	r = us_one(u, path, b + 1, (us_n)st.st_ino, (us_n)st.st_size,
+	           (long long)st.st_mtime);
+	if (r || u->codex || l < 7 || snprintf(p, sizeof p, "%.*s/subagents",
+	                                       (int)(l - 6), path) >=
+	    (int)sizeof p || !(d = sd_scan(p)))
+		return r;
+	for (i = 0; i < d->n && r != 1 && r != -2; i++)
+	{
+		struct sfile *x = &d->f[i];
+
+		if (!x->reg || (long long)x->mt < u->s0 * US_SLOT)
+			continue;
+		snprintf(nm, sizeof nm, "agent-%s", x->id);
+		if (snprintf(p, sizeof p, "%.*s/subagents/%s.jsonl", (int)(l - 6),
+		             path, nm) < (int)sizeof p)
+			r = us_one(u, p, nm, (us_n)x->ino, (us_n)x->sz,
+			           (long long)x->mt);
+	}
+	return r > 0 || r == -2 ? r : 0;
+}
+
+/* u, summed, as <sock>.usage: what is in the window, no unused model */
+static void
+us_store(const struct usage *u)
+{
+	const us_n *v;
+	int at[US_MODELS], i, k, n = 0;
+	size_t len = 0;
+	char *b = NULL;
+	FILE *o = open_memstream(&b, &len);
+
+	if (!o)
+		return;
+	fprintf(o, "dch-usage 1 %d %d\n", u->codex, u->part);
+	for (i = 0; i < u->nm; i++)
+	{
+		v = u->sum[i];
+		at[i] = (v[0] | v[1] | v[2] | v[3] | v[4] | v[5]) != 0;
+		for (k = 0; k < u->nf; k++)
+			at[i] |= u->f[k].m == (us_n)i + 1;
+		if (at[i])
+			fprintf(o, "m %llu %llu %llu %llu %llu %llu %s\n", v[0],
+			        v[1], v[2], v[3], v[4], v[5], u->model[i]);
+		at[i] = at[i] ? n++ : -1;
+	}
+	if (*u->path)
+		fprintf(o, "p %s\n", u->path);
+	for (k = 0; k < US_SLOTS; k++)
+		for (i = 0; i < u->nm; i++)
+		{
+			v = u->v[i][k];
+			if (v[0] | v[1] | v[2] | v[3] | v[4] | v[5])
+				fprintf(o, "s %lld %d %llu %llu %llu %llu %llu %llu\n",
+				        u->s0 + k, at[i], v[0], v[1], v[2], v[3],
+				        v[4], v[5]);
+		}
+	for (k = 0; k < u->nf; k++)
+	{
+		const struct us_file *f = &u->f[k];
+
+		if ((long long)f->mt >= u->s0 * US_SLOT)
+			fprintf(o, "f %llu %llu %llu %llu %llu %llu %llu %llu %llu "
+			        "%d %s\n", f->dev, f->ino, f->off, f->mt, f->bt,
+			        f->id, f->tot[0], f->tot[1], f->tot[2],
+			        f->m ? at[f->m - 1] + 1 : 0, f->name);
+	}
+	fputs("e\n", o);
+	if (fclose(o) == 0)
+		xr_side_store(".usage", b, (int)len);
+	free(b);
+}
+
+/* The pass's end: the live agent's transcript (xr_us_path) read on. With
+** no agent the counts stay while the window holds any. */
+static void
+us_pass(void)
+{
+	static struct usage u;
+	char p[1100], *b;
+	size_t n = 0;
+	int r, i, again = 0, any = 0;
+
+	if (!xr_qs_sock || snprintf(p, sizeof p, "%s.usage", xr_qs_sock) >=
+	    (int)sizeof p)
+		return;
+	b = xr_side_slurp(xr_qs_sock, ".usage", &n);
+	u.had = b && us_load(b, n, &u) == 0;
+	r = u.had;
+	free(b);
+	if (!r || (*xr_us_path && u.codex != xr_us_codex))
+		us_clear(&u, xr_us_codex), r = 0;
+	u.had = r;
+	i = u.part;
+	u.left = US_RUN;
+	for (;; again = 1)
+	{
+		r = 0;
+		/* /clear, or the agent left: what the last look's one wrote since */
+		if (*u.path && strcmp(u.path, xr_us_path) &&
+		    (r = us_conv(&u, u.path)) <= 0 && r != -2)
+			*u.path = '\0', u.dirty = 1, r = 0;
+		if (r == 0 && *xr_us_path && (r = us_conv(&u, xr_us_path)) >= 0 &&
+		    !*u.path)
+			snprintf(u.path, sizeof u.path, "%s", xr_us_path), u.dirty = 1;
+		if (r != -2 || again)
+			break;
+		us_clear(&u, xr_us_codex);	/* cut or replaced: all anew */
+		u.left = US_RUN;
+	}
+	for (n = 0; (int)n < sdn; n++)	/* the other sessions' folders stay */
+		sdv[n].used = 1;
+	sd_save();
+	if (r < 0)
+		return;		/* not looked: the file ages out */
+	u.part = r;
+	for (n = 0; (int)n < u.nm; n++)
+		any |= us_sum(&u, (int)n);
+	if (!*xr_us_path && !any && !r)
+		unlink(p);
+	else if (u.dirty || u.part != i)
+		us_store(&u);
+	else
+		utimensat(AT_FDCWD, p, NULL, AT_SYMLINK_NOFOLLOW);
+}
+
+/* ,"usage" of session name, when the pass knows it and still looks */
+static void
+ls_usage(const char *name)
+{
+	static struct usage u;
+	char p[1100], b[US_HEAD], *s, *nl;
+	struct stat st;
+	ssize_t n;
+	us_n h[2], *v;
+	int fd, i, ok = 0, sep = 0;
+
+	session_sock_path(name, p, sizeof p);
+	if (strlen(p) + 7 > sizeof p)
+		return;
+	strcat(p, ".usage");
+	if ((fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)) < 0)
+		return;
+	n = fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+	    time(NULL) - st.st_mtime > US_OLD ? 0 : read(fd, b, sizeof b);
+	close(fd);
+	if (n <= 16)
+		return;
+	u.nm = 0;
+	b[n - 1] = '\0';	/* the file has more after the last m line */
+	if (!strncmp(b, "dch-usage 1 ", 12) &&
+	    (s = us_nums(b + 12, h, 2, 1, '\n')) && !h[1])
+	{
+		for (; *s == 'm' && s[1] == ' ' && (nl = strchr(s, '\n')); s = nl + 1)
+		{
+			*nl = '\0';
+			if (us_mline(&u, s + 2))
+				break;
+		}
+		ok = *s && strchr("psfe", *s);
+	}
+	if (!ok)
+		return;
+	printf(",\"usage\":{\"window_s\":86400,\"at\":%lld,\"source\":\"%s\","
+	       "\"models\":[", (long long)st.st_mtime,
+	       h[0] ? "codex" : "claude");
+	for (i = 0; i < u.nm; i++)
+	{
+		v = u.sum[i];
+		if (!(v[0] | v[1] | v[2] | v[3] | v[4] | v[5]))
+			continue;
+		fputs(sep++ ? ",{\"model\":" : "{\"model\":", stdout);
+		put_json_str(u.model[i]);
+		printf(",\"input\":%llu,\"output\":%llu,\"cache_read\":%llu",
+		       v[US_IN], v[US_OUT], v[US_READ]);
+		if (v[US_W])
+			printf(",\"cache_write\":%llu", v[US_W5] + v[US_W1] + v[US_W]);
+		else if (!h[0])
+			printf(",\"cache_write_5m\":%llu,\"cache_write_1h\":%llu",
+			       v[US_W5], v[US_W1]);
+		putchar('}');
+	}
+	fputs("]}", stdout);
 }
 
 /* The user's tasks_command or memory_command (their own dch config only),
@@ -29482,6 +30132,7 @@ xray_main(const char *host, int argc, char **argv)
 			    (int)sizeof p)
 				unlink(p);
 		}
+		us_pass();	/* #965 */
 	}
 	hrec_free(r, nr);
 	return rc;
@@ -29721,6 +30372,7 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		printf(",\"questions\":%ld", qn);
 	if ((qn = session_count(sl->v[k], ".schedules")) >= 0)
 		printf(",\"schedules\":%ld", qn);	/* #766 */
+	ls_usage(sl->v[k]);	/* #965 */
 	const char *aa = session_allowed(sl->v[k], &mep);
 	fputs(",\"auto_allowed\":", stdout);
 	if (aa)

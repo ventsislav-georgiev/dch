@@ -149,7 +149,7 @@ def files(root):
         for f in dn + fn:
             p = os.path.join(dp, f)
             # the master's questions/schedules pass (#755, #766), not the read
-            if re.search(r"(^\.questions\.lock|\.sock\.(questions|schedules)"
+            if re.search(r"(^\.questions\.lock|^\.subdirs3(\.\d+\.tmp)?|\.sock\.(questions|schedules|usage)"
                          r"(\.\d+)?)$", f):
                 continue
             # the masters' own session records, written on their timer: a

@@ -2756,6 +2756,14 @@ def row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
     group_manual and block; #961: claude_foreground, and state_reason cut to
     200 characters; the same from the cache once the host is gone."""
     block = {"type": "notes", "title": "T \u00e9", "beside": "s1"}
+    use = {"window_s": 86400, "at": 1700000000, "source": "claude", "models": [
+        {"model": "m \u202e", "input": 1, "output": 2, "cache_read": 3,
+         "cache_write_5m": 4, "cache_write_1h": 5},
+        {"model": "n", "input": 1, "output": 2, "cache_read": 3,
+         "cache_write": 4}, {"model": "o", "input": 0, "output": 0,
+                             "cache_read": 0}]}
+    one = lambda **k: {"usage": dict(use, models=[  # noqa: E731
+        dict({"model": "m", "input": 1, "output": 2, "cache_read": 3}, **k)])}
     full = {"activity": 1700000040, "agents": 0, "block": block,
             "claude_foreground": True, "effort": "high", "group": "Ops",
             "group_manual": "Core",
@@ -2763,7 +2771,8 @@ def row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
                 {"url": "https://github.com/o/r/pull/5", "title": "\u202eT"}],
                 "merged": 2}, "f": 1.5e3, "n": None},
             "meta_epoch": 1700000000, "model": "Opus 4.7", "questions": 3,
-            "schedules": 0, "shells": 2, "state_reason": "Run \"x\"? \u202e"}
+            "schedules": 0, "shells": 2, "state_reason": "Run \"x\"? \u202e",
+            "usage": use}
     keys = set(full)
     nulls = {"group": None, "group_manual": None, "block": None}
     nest = lambda n: {"d": json.loads("[" * n + "]" * n)}  # noqa: E731
@@ -2828,6 +2837,26 @@ def row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
         "whyempty": ({"state_reason": ""}, {}),
         "whysur": ('"state_reason":"\\ud800"', {}),
         "whydup": ('"state_reason":"a","state_reason":"b"', {}),
+        "usenone": ({"usage": dict(use, models=[])},
+                    {"usage": dict(use, models=[])}),
+        "usemore": (one(price=[1]), one()),
+        "use16": ({"usage": dict(use, models=one()["usage"]["models"] * 16)},
+                  {"usage": dict(use, models=one()["usage"]["models"] * 16)}),
+        "use17": ({"usage": dict(use, models=one()["usage"]["models"] * 17)},
+                  {}),
+        "usesrc": ({"usage": dict(use, source="other")}, {}),
+        "useat": ({"usage": dict(use, at=-1)}, {}),
+        "useatstr": ({"usage": dict(use, at="1")}, {}),
+        "usewin": ({"usage": dict(use, window_s=0)}, {}),
+        "usemods": ({"usage": dict(use, models={})}, {}),
+        "usemod": ({"usage": dict(use, models=[1])}, {}),
+        "useneg": (one(cache_write=-1), {}),
+        "usefrac": (one(output=1.5), {}),
+        "usenull": (one(cache_read=None), {}),
+        "usegone": ('"usage":{"window_s":1,"at":1,"source":"codex",'
+                    '"models":[{"model":"m","input":1,"output":2}]}', {}),
+        "usename": (one(model=""), {}),
+        "uselong": (one(model="x" * 65), {}),
     }
     raw = []
     for n, (sent, _) in rows.items():

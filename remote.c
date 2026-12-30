@@ -868,6 +868,7 @@ row_more(const struct json_parser *jp, int o)
 		sb_s(&b, t ? "true" : "false");
 	}
 	sb_reason(&b, ",\"state_reason\":", jp, o);
+	sb_usage(&b, ",\"usage\":", jp, o);	/* #965 */
 	if (b.bad)
 	{
 		free(b.p);
