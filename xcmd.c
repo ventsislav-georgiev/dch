@@ -1213,7 +1213,8 @@ xcmd_rows(enum xcmd_kind kind, const struct xcmd_ctx *ctx, xcmd_row_fn fn,
 		goto out;
 	}
 	until = 0;
-	xc_late_at += xr_now_ms();
+	if (xc_late_fn)
+		xc_late_at += xr_now_ms();
 	p[0].fd = ep[0];	/* a first exec can wait seconds (xcmd.h) */
 	p[0].events = POLLIN;
 	while (xc_late_fn && poll(p, 1, xc_late(&until, 60000)) <= 0)

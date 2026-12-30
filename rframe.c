@@ -1251,6 +1251,10 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 			continue;
 		}
 		snprintf(sp, sizeof sp, " %.70s ", a);
+		/* a text put here by mistake: in no message, and serve logs them */
+		if (v->flags & CTL_TELL && (a[0] != '-' || !strstr(v->opts, sp)))
+			return ctl_no(why, cap, "%s takes no other word: the text "
+			              "goes on stdin", v->verb);
 		if (a[0] != '-' || strchr(a, ' ') || !strstr(v->opts, sp))
 			return ctl_never(a) || !strcmp(a, "--all")
 			       ? ctl_no(why, cap, "%.60s is not allowed", a)
