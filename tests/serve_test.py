@@ -979,7 +979,7 @@ def main():
               == ["create", "create_group", "ctl", "ctl-cancel",
                   "ctl-files", "ctl-interrupt", "ctl-manage", "ctl-put",
                   "ctl-stdin", "ctl-tail", "ctl-tell",
-                  "watch", "xray"])
+                  "watch", "xray", "xray-recent"])
         send(s, 0x08, {"proto": "2.0"})
         t, pl = frame(s)
         check("a newer proto major gets 0x13",
@@ -1842,7 +1842,7 @@ def main():
                                       "ctl-interrupt", "ctl-manage",
                                       "ctl-put", "ctl-stdin",
                                       "ctl-tail", "ctl-tell", "watch",
-                                  "xray"])
+                                  "xray", "xray-recent"])
         check("device_id is stable across runs", info["device_id"] == dev1)
         send(s, 0x02, {"name": "svc-nope"})
         t, pl = frame(s)

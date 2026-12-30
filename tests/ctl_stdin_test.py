@@ -460,7 +460,7 @@ def main():
                   "cl-wait" in sessions(), (pr.returncode, out, err))
         ops = ["create", "create_group", "ctl", "ctl-cancel", "ctl-files",
                "ctl-interrupt", "ctl-manage", "ctl-put", "ctl-stdin", "ctl-tail",
-               "ctl-tell", "watch", "xray"]
+               "ctl-tell", "watch", "xray", "xray-recent"]
         f = Fake("ctldrop", ops=ops)
         for what, data in (("empty", b""), ("blank", b" \n"),
                            ("a bare /", b"/\n"), ("a NUL", b"a\0b"),

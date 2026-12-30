@@ -2672,6 +2672,32 @@ then the oldest chapters;
 .BR why:\(dqoutput\(dq ).
 Nothing is written to disk and nothing is shelled out.
 With
+.B \-\-recent
+(1.316.0; alone or with
+.BR \-\-follow ,
+else exit 2) the object is small, for a slow link, and has
+.BR recent:true :
+.B chapters
+has the newest 10 and, when older than those, the newest that is not
+.B auto
+and each with a
+.B tell
+of the last 10 minutes;
+.B refs
+is [], which does not say that there are none, and the stream has no
+.B ref
+line.
+.BR complete ,
+.B why
+and
+.B dropped_keys
+do not speak of what it left out;
+.B response_from
+can name a chapter that is not in it, and a
+.B chapter
+line can carry one the snapshot did not have.
+A chapter that leaves the newest 10 is not announced.
+With
 .BR \-\-clear ,
 empty a live shell session's ring through its control socket (nothing is
 typed into the session) and print
@@ -4510,8 +4536,12 @@ and always lists
 .B \-\-stop\-shell
 and
 .BR \-\-view\-agent )
-and
+,
 .B xray
+and
+.B xray\-recent
+(dch serve 1.316.0+: it knows
+.BR "\-\-xray \-\-recent" )
 in
 .B ops
 .RB ( create
@@ -4620,7 +4650,7 @@ a session name that passes the attach name check and does not start with
 \-\-xray \fIn\fP \-\-questions \-\-json
 \-\-xray \fIn\fP \-\-answer \fIqid\fP \fItext\fP \-\-json
 \-\-xray \fIn\fP \-\-memory \-\-json
-\-\-xray \fIn\fP \-\-follow [\-\-tasks] [\-\-memory] \-\-json
+\-\-xray \fIn\fP \-\-follow [\-\-tasks] [\-\-memory] \-\-json    (the snapshot and this: [\-\-recent], xray\-recent)
 .fi
 .RE
 .PP
@@ -4953,6 +4983,11 @@ on
 one whose hello lacks
 .BR xray :
 .IR "(needs dch serve 1.55.0+)" ;
+for
+.BR "\-\-xray \-\-recent" ,
+one whose hello lacks
+.BR xray\-recent :
+.IR "(needs dch serve 1.316.0+)" ;
 for
 .BR \-\-ls\-json :
 .IR "(needs dch serve 1.227.0+)" ;

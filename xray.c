@@ -11883,6 +11883,27 @@ piece_out(FILE *w, char *const *wb, FILE *m, long *off)
 	return len;
 }
 
+/* The chapters a's snapshot has, oldest first, their indexes into sel; how
+** many. All of them; with --recent (#982) the newest XR_RECENT, the newest
+** that is not auto (the work a client names), and each told in the last
+** XR_RECENT_TELL seconds (a client that comes back finds its message). */
+static size_t
+ch_shown(const struct xr_answer *a, size_t *sel)
+{
+	size_t n = a->ch ? a->ch->n : 0, work = n, k, j = 0;
+	const struct xr_chapter *c;
+
+	while (work > 0 && (c = xr_chapter_at(a->ch, work - 1)) && c->harness)
+		work--;		/* the chapter before it; 0 none */
+	for (k = 0; k < n && (c = xr_chapter_at(a->ch, k)); k++)
+	{
+		if (!a->recent || k + XR_RECENT >= n || k + 1 == work ||
+		    (c->tell && c->at >= a->recent - XR_RECENT_TELL))
+			sel[j++] = k;
+	}
+	return j;
+}
+
 /* One pass (#895): every chapter, its response and every ref rendered once,
 ** with no comma, into the body, their offsets kept; the cap is worked out
 ** from those sizes, then the kept pieces are copied out with their commas. */
@@ -11909,6 +11930,7 @@ xr_print(FILE *f, const struct xr_answer *a)
 	const char *proj = a->project ? a->project : "";
 	size_t nr = a->refs ? a->refs->n : 0, keep, *ord = NULL, *rat = NULL;
 	size_t *drop = NULL, rl, j;
+	size_t *sel = NULL;	/* the chapters written, n of them */
 	uint64_t dropped = a->refs ? a->refs->dropped : 0;
 	const struct xr_chapter *c;
 	long long others = a->other_projects;
@@ -11920,9 +11942,11 @@ xr_print(FILE *f, const struct xr_answer *a)
 	    !(co = calloc(n + 1, sizeof *co)) ||
 	    !(ro = calloc(2 * n + 1, sizeof *ro)) ||
 	    !(fo = calloc(nr + 1, sizeof *fo)) ||
+	    !(sel = calloc(n + 1, sizeof *sel)) ||
 	    (nr && (!(ord = malloc(nr * sizeof *ord)) ||
 	            !(drop = malloc(nr * sizeof *drop)))))
 		goto fail;
+	n = ch_shown(a, sel);
 	/* nr from here: the refs written (#460: no one-turn name) */
 	for (k = j = 0; k < nr; k++)
 		if (ix_shown(a->refs, &a->refs->v[k]))
@@ -11950,7 +11974,7 @@ xr_print(FILE *f, const struct xr_answer *a)
 	for (k = 0; k < n; k++)
 	{
 		co[k] = off;
-		put_chapter(w, a->ch, k, first + k + 1, 0, 1, ro + 2 * k);
+		put_chapter(w, a->ch, sel[k], first + sel[k] + 1, 0, 1, ro + 2 * k);
 		if ((len = piece_out(w, &wb, m, &off)) < 0)
 			goto fail;
 		ro[2 * k] += co[k];
@@ -11994,8 +12018,8 @@ xr_print(FILE *f, const struct xr_answer *a)
 	rl -= nr > 0;
 	for (r = 0; r < 2; r++)	/* r 0: the sharers' copies, 1: the sources' */
 		for (k = 0; k < n && bl + rl + slack > xr_lim.out; k++)
-			if (rs[k] && (resp_at(a->ch, k) == k ||
-			              ((c = xr_chapter_at(a->ch, k)) && c->reply)) == r)
+			if (rs[k] && (resp_at(a->ch, sel[k]) == sel[k] ||
+			              ((c = xr_chapter_at(a->ch, sel[k])) && c->reply)) == r)
 			{
 				bl -= rs[k];
 				rs[k] = SIZE_MAX;
@@ -12043,7 +12067,8 @@ xr_print(FILE *f, const struct xr_answer *a)
 	xr_put_str(m, a->project ? a->project : "");
 	fputs(",\"project_label\":", m);
 	xr_put_str(m, a->project_label ? a->project_label : "");
-	fprintf(m, ",\"other_projects\":%lld,\"chapters\":[", others);
+	fprintf(m, ",\"other_projects\":%lld%s,\"chapters\":[", others,
+	        a->recent ? ",\"recent\":true" : "");
 	rc = fclose(m) != 0 ? -1 : 0;
 	m = NULL;
 	if (rc == 0)
@@ -12098,6 +12123,7 @@ fail:
 	free(ord);
 	free(drop);
 	free(gone);
+	free(sel);
 	free(rat);
 	return rc;
 }

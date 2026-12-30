@@ -130,7 +130,7 @@ parse_pieces(const uint8_t *d, size_t n, size_t room, struct sb *out)
 }
 
 /* An --xray ctl_check let through (#157, spec #832 4.4), as ctl_xray: the
-** name right after the verb; its 20 flags only, each once, --json among
+** name right after the verb; its 21 flags only, each once, --json among
 ** them; at most one of --follow, --clear, --ref, --chapter, --search,
 ** --tasks, --memory, --since, --questions, --schedules, --answer,
 ** --prompts, --refs, but --follow takes --tasks, --memory and --schedules
@@ -150,7 +150,8 @@ xray_inv(int ac, char **av, const unsigned char *kind, int fl)
 	                                   "--tasks", "--memory", "--since",
 	                                   "--no-github", "--questions",
 	                                   "--schedules", "--answer", "--notify",
-	                                   "--prompts", "--refs", "--limit" };
+	                                   "--prompts", "--refs", "--limit",
+	                                   "--recent" };
 	unsigned seen = 0, k, one;
 	int i;
 
@@ -158,9 +159,9 @@ xray_inv(int ac, char **av, const unsigned char *kind, int fl)
 		abort();
 	for (i = 2; i < ac; i++)
 	{
-		for (k = 0; k < 20 && strcmp(av[i], opt[k]); k++)
+		for (k = 0; k < 21 && strcmp(av[i], opt[k]); k++)
 			;
-		if (k == 20 || kind[i] != CK_FLAG || seen & 1u << k)
+		if (k == 21 || kind[i] != CK_FLAG || seen & 1u << k)
 			abort();
 		seen |= 1u << k;
 		if (k == 15)
@@ -194,7 +195,9 @@ xray_inv(int ac, char **av, const unsigned char *kind, int fl)
 	    (seen & (8 | 128 | 4096) && !(seen & 16)) ||
 	    (seen & 64 && !(seen & (16 | 256))) ||
 	    (seen & 65536 && !(seen & 32768)) ||
-	    fl != (seen & 2 ? CTL_FOREVER | CTL_NOCAP : 0))
+	    (seen & 1u << 20 && one & ~2u) ||
+	    fl != ((seen & 2 ? CTL_FOREVER | CTL_NOCAP : 0) |
+	           (seen & 1u << 20 ? CTL_RECENT : 0)))
 		abort();
 }
 
@@ -273,7 +276,7 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	    (fl & ~(CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_NOCAP |
 	            CTL_GROUP | CTL_MANAGE | CTL_FINISH | CTL_STDIN |
 	            CTL_FILES | CTL_TAIL | CTL_PUT | CTL_GROUPS |
-	            CTL_TELL | CTL_INTERRUPT)) ||
+	            CTL_TELL | CTL_INTERRUPT | CTL_RECENT)) ||
 	    (fl & CTL_STDIN && !(fl & CTL_TELL) &&
 	                       ((strcmp(av[0], "--spawn") &&
 	                         strcmp(av[0], "--put-file")) ||

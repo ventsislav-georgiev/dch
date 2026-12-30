@@ -3766,6 +3766,9 @@ usage(void)
 	    "                                             the task, memory and\n"
 	    "                                             schedule blocks and\n"
 	    "                                             their deltas\n"
+	    "  dch --xray <n> [--follow] --recent --json  the small object: the\n"
+	    "                                             newest 10 chapters, no\n"
+	    "                                             refs\n"
 	    "  dch --xray <n> --ref <ref>|- [--scope session|project|all] [--full]\n"
 	    "       [--budget-ms <ms>] [--no-github] --json\n"
 	    "                                             one ref's mentions and\n"
@@ -22133,6 +22136,15 @@ xr_xstore_sweep(void)
 
 /* --prompts 1, --refs 2 (#767): xr_json's answer as xr_light_print's rows */
 static int xr_light;
+/* --recent (#982): xr_answer.recent, and no refs */
+static int xr_recent;
+
+static long long
+xr_recent_now(void)
+{
+	return xr_recent ? (long long)time(NULL) : 0;
+}
+
 static void xf_others_ahead(const char *self, const char *project, int conn);
 static long long xf_others(const char *self, const char *project);
 
@@ -22955,6 +22967,8 @@ xr_codex_answer(const struct xr_cx *x, struct xr_answer *a,
 	int capped = 0, rc;
 
 	xr_index_sink(refs, &k);
+	if (xr_recent)
+		k.hit = NULL;	/* as xf_sink */
 	rc = xr_codex_read(x, &d, &st, &k, NULL, NULL, &capped);
 	if (d)
 	{
@@ -23422,7 +23436,7 @@ xr_json(const struct xr_target *t, const struct xr_refq *q, int snap)
 				memset(acc, 0, sizeof *acc);
 				xr_shell_begin(&acc->sh, &ch);
 				/* refs over the ring, keyed by the pane's cwd (7.3) */
-				if ((refs = xr_index_new()))
+				if (!xr_recent && (refs = xr_index_new()))
 					xr_index_sink(refs, &k);
 				if (refs && xr_shell_refs(&acc->sh, &k, label) != 0)
 					break;
@@ -23470,6 +23484,8 @@ xr_json(const struct xr_target *t, const struct xr_refq *q, int snap)
 	a.available = strcmp(a.corpus, "none") != 0;
 	if (a.available && !a.refs && refs && !strcmp(a.corpus, "claude"))
 		a.refs = refs;
+	if ((a.recent = xr_recent_now()))
+		a.refs = NULL;	/* read with the saved decode, not shown */
 	dch_trace("xray json: chapters=%zu seam opened=%lu refused=%lu",
 	          ch.n, xr_seam_opened, xr_seam_refused);
 	rc = xr_out_exit((xr_light ? xr_light_print(stdout, &a, xr_light == 2,
@@ -27259,6 +27275,16 @@ xf_cl_sinks(const struct xf *f, const struct xf_cl *s, struct xr_claude *d,
 	return 0;
 }
 
+/* ix's sink for s's decoder; --recent over a Codex (#982): none, its refs
+** are not found (a Claude's are: its decode is saved for every reader) */
+static void
+xf_sink(const struct xf_cl *s, struct xr_index *ix, struct xr_sink *k)
+{
+	xr_index_sink(ix, k);
+	if (xr_recent && s->cx)
+		k->hit = NULL;
+}
+
 /* s's decoder, index and sinks, new; then its read of fd's first size
 ** bytes: the newest win only, else (win 0) the range xr_claude_read reads */
 static int
@@ -27279,7 +27305,7 @@ xf_cl_load(const struct xf *f, struct xf_cl *s, uint64_t size, uint64_t win)
 		return -1;
 	if (s->cx)
 		xr_claude_codex(s->d);
-	xr_index_sink(s->ix, &k);
+	xf_sink(s, s->ix, &k);
 	xr_claude_refs(s->d, &k, s->ino, NULL, NULL);
 	if (xf_cl_sinks(f, s, s->d, &s->tk, &s->xm, &s->sc) < 0)
 		return -1;
@@ -27451,7 +27477,7 @@ xf_cl_new2(const struct xf *f, struct xf_cl *s)
 		return -1;
 	if (s->cx)
 		xr_claude_codex(s->d2);
-	xr_index_sink(s->ix2, &k);
+	xf_sink(s, s->ix2, &k);
 	xr_claude_refs(s->d2, &k, s->ino, xf_slice, s);
 	return xf_cl_sinks(f, s, s->d2, &s->tk2, &s->xm2, &s->sc2);
 }
@@ -27513,7 +27539,7 @@ xf_cl_swap(struct xf_cl *s)
 	s->tk2 = NULL;
 	s->xm2 = NULL;
 	s->sc2 = NULL;
-	xr_index_sink(s->ix, &k);
+	xf_sink(s, s->ix, &k);
 	xr_claude_refs(s->d, &k, s->ino, NULL, NULL);
 }
 
@@ -27622,6 +27648,7 @@ xf_cl_answer(const struct xr_target *t, struct xf_cl *s, struct xr_answer *a)
 	a->project = s->project;
 	a->project_label = s->label;
 	a->other_projects = xf_others(s->sid, s->project);
+	a->recent = xr_recent_now();
 	/* one of several followed on: the count, as a paused ring says it */
 	a->agent = s->claudes > 1;
 	a->claudes = s->claudes;
@@ -27633,7 +27660,7 @@ xf_cl_answer(const struct xr_target *t, struct xf_cl *s, struct xr_answer *a)
 	a->mentions_only = 0;	/* #657: a Codex rollout defines too */
 	a->available = 1;
 	a->ch = xr_claude_chapters(s->d);
-	a->refs = s->ix;
+	a->refs = xr_recent ? NULL : s->ix;
 	a->complete = !s->capped && a->ch->total == a->ch->n;
 	a->why = a->complete ? NULL : "range";
 }
@@ -28171,11 +28198,14 @@ xf_sb_build(struct xf *f, struct xf_sb *b, const char *label)
 		xf_sb_free(b);
 		memset(&b->acc, 0, sizeof b->acc);
 		xr_shell_begin(&b->acc.sh, &b->ch);
-		if (!(b->refs = xr_index_new()))
-			return -5;
-		xr_index_sink(b->refs, &k);
-		if (xr_shell_refs(&b->acc.sh, &k, label) != 0)
-			return -5;
+		if (!xr_recent)
+		{
+			if (!(b->refs = xr_index_new()))
+				return -5;
+			xr_index_sink(b->refs, &k);
+			if (xr_shell_refs(&b->acc.sh, &k, label) != 0)
+				return -5;
+		}
 		fr = ring_fetch_rd(f->conn, &f->rd, DCH_RING_F_SUB |
 		                   DCH_RING_F_SCREEN, NULL, &b->rs, xr_ring_rec,
 		                   &b->acc);
@@ -28207,6 +28237,7 @@ xf_sb_answer(const struct xr_target *t, struct xf_sb *b, const char *project,
 	a->project = project;
 	a->project_label = label;
 	a->other_projects = xf_others(b->rs.sid, project);
+	a->recent = xr_recent_now();
 	if (!b->none)
 		xr_shell_fill(a, &b->rs, &b->acc, &b->ch, b->refs, t->sock);
 	a->available = strcmp(a->corpus, "none") != 0;
@@ -28400,7 +28431,7 @@ xf_shell(struct xf *f, const char *label, int first)
 		}
 		xf_built(f, took);
 		dch_trace("xray follow: batch keys=%zu changed=%zu evict=%d",
-		          xr_index_keys(b->refs), nref, evict);
+		          b->refs ? xr_index_keys(b->refs) : 0, nref, evict);
 		was = b->rs;
 	}
 out:
@@ -29721,6 +29752,7 @@ xq_argv(char **av, int ac, const char **n, int *kind, int *perf)
 	static const char *one[] = { "--json", "--perf", "--tasks", "--memory",
 	                             "--schedules", "--full", "--no-github",
 	                             "--prompts", "--refs", "--questions",
+	                             "--recent",
 	                             NULL };
 	int k, j, json = 0, other = 0, blk = 0, seen = 0;
 
@@ -30232,7 +30264,7 @@ xray_main(const char *host, int argc, char **argv)
 	const char *notify = NULL, *limit = NULL;
 	int json = 0, clear = 0, full = 0, follow = 0, k, rc, nr, ni = 0, qi = 0;
 	int requests = 0, tasks = 0, memory = 0, nogh = 0, questions = 0, live;
-	int schedules = 0, prompts = 0, refs = 0;
+	int schedules = 0, prompts = 0, refs = 0, recent = 0;
 	struct hrec *r = NULL;
 	struct xr_target t;
 	struct xr_refq q;
@@ -30306,6 +30338,8 @@ xray_main(const char *host, int argc, char **argv)
 			prompts = 1;
 		else if (!strcmp(argv[k], "--refs") && !refs)
 			refs = 1;
+		else if (!strcmp(argv[k], "--recent") && !recent)
+			recent = 1;
 		else if (!strcmp(argv[k], "--perf") && !xr_pf.on)
 			xr_pf_init();
 		else if (!strcmp(argv[k], "--answer") && !qid)
@@ -30337,6 +30371,7 @@ xray_main(const char *host, int argc, char **argv)
 			           !strcmp(argv[k], "--schedules") ||
 			           !strcmp(argv[k], "--prompts") ||
 			           !strcmp(argv[k], "--refs") ||
+			           !strcmp(argv[k], "--recent") ||
 			           !strcmp(argv[k], "--perf") ||
 			           !strcmp(argv[k], "--answer")) ? " twice"
 			        : " is not an --xray flag of this dch");
@@ -30439,6 +30474,15 @@ xray_main(const char *host, int argc, char **argv)
 		        : "--answer");
 		return 2;
 	}
+	/* --recent (#982): the snapshot's, alone or --follow's */
+	if (recent && (prompts || refs || ref || search || chapter || clear ||
+	               questions || since || qid || requests ||
+	               (!follow && (tasks || memory || schedules))))
+	{
+		fputs("dch: bad usage: --recent takes --json and --follow only\n",
+		      stderr);
+		return 2;
+	}
 	if (limit && !prompts && !refs)
 	{
 		fputs("dch: bad usage: --limit comes with --prompts or --refs\n",
@@ -30462,6 +30506,7 @@ xray_main(const char *host, int argc, char **argv)
 		xr_light_lim = (size_t)lv;
 	}
 	xr_light = prompts ? 1 : refs ? 2 : 0;
+	xr_recent = recent;
 	/* --notify (#693): --answer's, a plain session name */
 	if (notify && !qid)
 	{
@@ -30709,7 +30754,7 @@ xray_main(const char *host, int argc, char **argv)
 	/* the view (#175): `--xray <n>` alone */
 	if (!json && (ref || chapter || clear || follow || (search && !q.txt) ||
 	              tasks || memory || questions || schedules || since ||
-	              prompts || refs || xr_pf.on))
+	              prompts || refs || recent || xr_pf.on))
 	{
 		fputs("dch: bad usage: --json is required (the --xray view takes "
 		      "no flag)\n", stderr);

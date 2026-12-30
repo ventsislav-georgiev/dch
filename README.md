@@ -453,6 +453,7 @@ dch --xray <n>                                  # the X-ray view: prompts, refs 
 dch --xray <n> --json                           # a session's chapters (prompts / commands) as one JSON object
 dch --xray <n> --clear --json                   # empty a shell session's X-ray ring
 dch --xray <n> --follow --json                  # the same object, then its deltas as NDJSON until the session ends
+dch --xray <n> [--follow] --recent --json       # the small object for a slow link: the newest 10 chapters, no refs
 dch --xray <n> --follow --tasks --memory --schedules --json # that stream with the task, memory and schedule blocks and their deltas
 dch --xray <n> --follow --schedules --json --perf # ...plus one perf line: ms from exec to each step (any --json form takes --perf)
 dch --xray <n> --ref <ref|-> [--scope session|project|all] [--full] [--budget-ms <ms>] [--no-github] --json  # one ref's mentions and definitions, NDJSON
@@ -1529,7 +1530,7 @@ time. It takes `host:name` and `--json` only; a local name exits 2 (see
 standard input is a request, as NDJSON:
 - `{"req":N,"argv":["--ref","#831","--full","--json"]}`: the flags after
   `--xray <name>`, `N` from 1 to 2147483647. Only the request forms are
-  taken: `--json`, `--ref` (with its `--scope`, `--full`, `--budget-ms`, `--no-github`),
+  taken: `--json` (with `--recent` when `ready` lists `xray-recent`), `--ref` (with its `--scope`, `--full`, `--budget-ms`, `--no-github`),
   `--search` (with `--scope`; `["--search","push retry","--scope","project",
   "--json"]`, one answer per request, the bytes `dch --xray <n> --search
   ... --json` writes on the host), `--since` (#516), `--chapter`,
@@ -1579,7 +1580,8 @@ drawer) that answers without a `dch` spawn per ask. It takes `--json` only
 then reads asks, one JSON object per line on standard input:
 - `{"req":N,"argv":["<n>","--schedules","--json"]}`: `argv` is what would
   follow `dch --xray` in the one-shot, the session among the flags, `N` from
-  1 to 2147483647. The read forms only: the snapshot (`["<n>","--json"]`),
+  1 to 2147483647. The read forms only: the snapshot (`["<n>","--json"]`,
+  with `--recent` too, never a kept one),
   `--tasks`, `--memory`, `--schedules`, `--questions`, `--ref`, `--search`,
   `--since`, `--chapter`, `--prompts`, `--refs`, with their own flags and
   `--perf`; `--json` required. `--follow`, `--clear`, `--answer`,
@@ -1896,6 +1898,32 @@ The corpus:
   then
   `refs`, from the end of the list, each counted in `dropped_keys`; then the
   oldest chapters go. `why` is `"output"`.
+
+**The small object (`--recent`, 1.316.0, #982).** `dch --xray <n> --recent
+--json`, and `--recent` with `--follow` (its `--tasks`, `--memory` and
+`--schedules` too), is for a slow link such as a phone's. The object has the
+same shape, with `"recent":true` before `chapters`:
+- `chapters` has the newest 10; also, when older than those, the newest that
+  is not `auto` (the work a client names) and each one with a `tell` whose
+  `at` is in the last 10 minutes (a client that comes back finds its message
+  and the `reply`). They are in the usual order, each as without the flag.
+- `refs` is `[]`, and nothing a shell's commands printed is in it.
+
+What not to conclude from it:
+- `refs: []` does not say that the session names no ref, nor `dropped_keys: 0`
+  that none was left out. Ask `--refs`, `--ref` or the object without the flag.
+- The chapters are not all, and can have gaps: a chapter's `i` is its number
+  among all of them, so two neighbours here need not be neighbours there.
+- `complete`, `why`, `lines` and `chapters_evicted` speak of the corpus
+  that was read, as without the flag, never of what `--recent` left out.
+- `response_from` can name a chapter that is not in it (the `response` itself
+  is there).
+
+`--recent` takes `--json` and `--follow` only: with `--ref`, `--search`,
+`--chapter`, `--clear`, `--since`, `--questions`, `--answer`, `--prompts` or
+`--refs`, or with `--tasks`, `--memory` or `--schedules` without `--follow`, it
+exits 2. A remote host needs `xray-recent` in its `ops`, else exit 6 and nothing
+is sent. A dch before it exits 2 on the flag.
 
 `dch --xray <n> --clear --json` empties a live shell session's ring through
 the master's control socket. Nothing is typed into the session. It prints
@@ -3428,6 +3456,13 @@ client can hold more chapters than `--json` shows. When the 4 MiB cap left
 a ref out of the snapshot, a change to that ref or its removal sends no line
 until the next snapshot. A new key still sends one.
 
+With `--recent` every snapshot, one after a `reset` too, is [the small
+object](#x-ray-queries---xray), and no `ref` line comes. A `chapter` line comes
+for any chapter that is new or changes, so it can carry one the snapshot did
+not have: put it in its place by `offset`. A chapter that leaves the newest 10
+is not announced, so a client that wants only 10 drops the others itself, and
+what it holds is then not the `--recent --json` answer of that moment.
+
 **Tasks and Memory in the stream.** `dch --xray <n> --follow --tasks
 --memory --json` (either flag alone too) adds them to the same stream, so a
 client needs no `--tasks` or `--memory` polls and the transcript is read
@@ -3741,8 +3776,8 @@ system, like any name.
 | --- | --- |
 | 0 | the object was printed (the view: quit); a `--follow` ended with its session, its connection, or its reader |
 | 1 | `dch: no such session` (also a master that hangs up after the connect, before its answer is complete, in every form: nothing more is written; `--ref` keeps the lines already out and writes no `done`; `--follow` once its snapshot is out exits 0 instead), `dch: ambiguous session`, `dch: no x-ray corpus` (`--clear`, `--ref`, `--search`, `--tasks`, `--chapter`), `dch: chapter gone` (`--chapter`: no chapter has that anchor now), `dch: busy` (a fifth `--follow` on one shell; also after the snapshot, when a stalled follower's slot went to a fifth: the stream stopped, the session did not end) |
-| 2 | bad usage: `--json` missing (the view: any other flag, or a stdout that is not a terminal), a flag twice, `--follow` with `--ref` or `--clear`, `--chapter` with `--ref`, `--follow` or `--clear`, `--search`, `--tasks`, `--questions` or `--memory` with any of them, `--answer` with any other flag but `--json`, from inside a session, or a bad qid or answer text, a flag of a later release, `--xray` not first, a bad `<n>`, a bad `--ref`, `--chapter` anchor, `--scope`, `--budget-ms` or `--search` text |
-| 4, 6, 7 | a remote `host:name` only: refused by the host's gate; the host lacks `xray`; the host is unreachable or the connection was lost |
+| 2 | bad usage: `--json` missing (the view: any other flag, or a stdout that is not a terminal), a flag twice, `--follow` with `--ref` or `--clear`, `--chapter` with `--ref`, `--follow` or `--clear`, `--search`, `--tasks`, `--questions` or `--memory` with any of them, `--answer` with any other flag but `--json`, from inside a session, or a bad qid or answer text, `--recent` with a flag it has no meaning for, a flag of a later release, `--xray` not first, a bad `<n>`, a bad `--ref`, `--chapter` anchor, `--scope`, `--budget-ms` or `--search` text |
+| 4, 6, 7 | a remote `host:name` only: refused by the host's gate; the host lacks `xray`, or `xray-recent` for `--recent`; the host is unreachable or the connection was lost |
 | 3 | `dch: X-ray failed on this session`: the session answered garbage, the transcript could not be read (it is there, but opening or reading it failed), memory ran out, or a write failed with an error other than a closed pipe |
 | 5 | `--answer`: not answered, the question changed: not open any more (answered or dropped elsewhere) or no such question; the result line says which (`--answer`'s exit 1 is no `answer_command`, 3 refused or failed, see [Answering](#answering-answer_command)) |
 
@@ -4807,7 +4842,8 @@ there. `0x18` says `"proto":"1.1"` and always lists `ctl`, `ctl-cancel`,
 `ctl-tail` (dch serve 1.310.0+: it knows `--tail`),
 `ctl-tell` (dch serve 1.315.0+: it knows `--tell`),
 `ctl-manage` (dch serve 1.307.0+: it knows `--restart`, `--group-set`,
-`--stop-shell` and `--view-agent`) and `xray` in `ops` (never `ctl-groups`, a
+`--stop-shell` and `--view-agent`), `xray` and `xray-recent` (dch serve
+1.316.0+: it knows `--xray --recent`) in `ops` (never `ctl-groups`, a
 Prosper's own: `--group-rename` and `--group-edit`, below; `create` and `create_group` only with `--allow-create`;
 `create_group`, dch serve 1.202.0+, says `0x02` takes `group` and ctl
 `--spawn` takes `--group`). A client checks for
@@ -4910,6 +4946,7 @@ for a local session named that way.
 | `--group-edit` | `--group-edit <name> --add --json`, `--group-edit <name> --pattern <regex> --json`, `--group-edit <name> --color <#rrggbb\|none> --json`, `--group-edit <name> --delete --json`, exactly; as `--group-rename` | 60 s |
 | `--xray` | `--xray <n> --json [--clear \| --chapter <anchor>]` | 60 s |
 | `--xray` | `--xray <n> --json --follow [--tasks] [--memory] [--schedules]` (no cap either) | none |
+| `--xray` | the snapshot or `--follow` with `--recent`; needs `xray-recent` in `ops` | as without it |
 | `--xray` | `--xray <n> --ref <ref> [--scope <s>] [--full] [--budget-ms <ms>] [--no-github] --json` | 60 s |
 | `--xray` | `--xray <n> --search <text> --json` | 60 s |
 | `--xray` | `--xray <n> --tasks --json` | 60 s |
@@ -4934,7 +4971,8 @@ client-side only)`); two of `--ref`, `--search`, `--tasks`, `--memory`,
 `--questions`, `--answer`, `--follow`, `--chapter` and `--clear`;
 `--scope`, `--full` or `--budget-ms` without `--ref`; a flag not in the
 table (`--requests is not allowed with --xray`); a missing value (`--ref
-needs a value`); and a value that fails `dch --xray`'s rules (`bad ref`,
+needs a value`); `--recent` with any flag but `--follow` (`--recent takes
+--json and --follow only`); and a value that fails `dch --xray`'s rules (`bad ref`,
 `not a ref`, `bad anchor`, `bad scope`, `bad budget`, `bad search: 2 to
 200 bytes, no control character`). `--clear` needs no
 `--allow-create`, only the gate, like `-k`. Everything else, `--scope
@@ -5355,7 +5393,7 @@ local names, in any of these forms.
 | 0-3 | The remote dch's own exit status. 2 with `dch: <host>: <verb> stopped by the host (cap\|timeout)` on stderr: the host cut it short. |
 | 1 | Also: the host refused the request (`dch: <host>: <why>`), an unknown host, or a request dch would not send. |
 | 4 | Refused: the host's gate sent a coded `0x13` (`dch: <host> refused: <message>`). |
-| 6 | The host lacks the op: `dch: <host>: does not support <verb> (needs dch serve 1.41+)`, or `(needs dch serve --allow-create)` for `--spawn` and `--revive`, or `(needs dch serve 1.55.0+)` for `--xray` when the hello lacks `xray`, or `(needs dch serve 1.227.0+)` for `--ls-json` (such a host refuses the request), or `dch: <host>: does not support --group (needs dch serve 1.202.0+)` for `--spawn --group` when the hello has `create` but not `create_group`, or `(needs dch serve 1.307.0+)` for `--restart`, `--group-set`, `--stop-shell` and `--view-agent` when it lacks `ctl-manage`, or `(needs dch serve 1.309.0+)` for `--read-file` when it lacks `ctl-files`, or `(needs dch serve 1.310.0+)` for `--tail` when it lacks `ctl-tail` and for `--put-file` when it lacks `ctl-put`, or `(needs dch serve 1.315.0+)` for `--tell` when it lacks `ctl-tell`, or `(needs dch serve 1.316.0+)` for `--interrupt` when it lacks `ctl-interrupt`, or `(needs a newer Prosper there, not dch serve)` for `--group-rename` and `--group-edit` when it lacks `ctl-groups`, or `dch: <host>: --restart is off there (needs dch serve --allow-create)`; nothing runs there. |
+| 6 | The host lacks the op: `dch: <host>: does not support <verb> (needs dch serve 1.41+)`, or `(needs dch serve --allow-create)` for `--spawn` and `--revive`, or `(needs dch serve 1.55.0+)` for `--xray` when the hello lacks `xray`, or `(needs dch serve 1.227.0+)` for `--ls-json` (such a host refuses the request), or `dch: <host>: does not support --group (needs dch serve 1.202.0+)` for `--spawn --group` when the hello has `create` but not `create_group`, or `(needs dch serve 1.307.0+)` for `--restart`, `--group-set`, `--stop-shell` and `--view-agent` when it lacks `ctl-manage`, or `(needs dch serve 1.309.0+)` for `--read-file` when it lacks `ctl-files`, or `(needs dch serve 1.310.0+)` for `--tail` when it lacks `ctl-tail` and for `--put-file` when it lacks `ctl-put`, or `(needs dch serve 1.315.0+)` for `--tell` when it lacks `ctl-tell`, or `(needs dch serve 1.316.0+)` for `--interrupt` when it lacks `ctl-interrupt`, or `dch: <host>: does not support --xray --recent (needs dch serve 1.316.0+)` when it lacks `xray-recent`, or `(needs a newer Prosper there, not dch serve)` for `--group-rename` and `--group-edit` when it lacks `ctl-groups`, or `dch: <host>: --restart is off there (needs dch serve --allow-create)`; nothing runs there. |
 | 7 | Unreachable: `dch: <host>: unreachable: <why>` (down, `busy`, or the connection lost before the exit status). With `--say-stdin` a link lost after the text was sent ends like this too. The outcome is then unknown: the session may run, and the prompt may be in it. Do not send it again by itself; look at the host's `--ls-json` first. After `--put-file` the file may be there; a second try is harmless, it makes another one. After `--tell` the text may be told: send the same id and text again, it is told once. After `--interrupt` the Escape may have been written; a second try looks at the screen again first. |
 | 128+N | The host's dch died of signal N: `dch: <host>: <verb> on the host ended by signal <N>`. |
 
