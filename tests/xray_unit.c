@@ -3265,6 +3265,19 @@ t_tell_held(void)
 	      !xr_chapter_at(&c, c.n - 1)->reply_offset);
 	xr_chapters_free(&c);
 
+	/* the same with nothing after it: the bound holds as they are given */
+	begin();
+	line(U("p"));
+	line(RTU("b", "Bash", "{}"));
+	for (k = 0; k < XR_RESPONSES / 2001 + 10; k++)
+		line(TELL("a", "x"));
+	line(l);
+	end(&c);
+	CHECK("tell: one text for many, the last line: held within the cap",
+	      c.resheld <= XR_RESPONSES && c.resheld == held_of(&c) &&
+	      !xr_chapter_at(&c, 1)->reply && xr_chapter_at(&c, c.n - 1)->reply);
+	xr_chapters_free(&c);
+
 	/* the ring's drops */
 	begin();
 	for (k = 0; k < XR_CHAPTERS + 50; k++)
