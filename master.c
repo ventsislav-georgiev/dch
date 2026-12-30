@@ -4301,6 +4301,10 @@ do_keys(struct client *p, const unsigned char *payload, unsigned int len)
 #define INT_QUIET_MS 5
 #define INT_MAX_MS 100
 
+#ifdef __linux__
+char *ptsname(int);	/* glibc declares it only under _XOPEN_SOURCE */
+#endif
+
 /* Input the program has not read: ours, or in its terminal's own queue. An
 ** ESC behind it would act on what that input makes of the screen. Read at
 ** the slave side, the master's FIONREAD on Linux being its output. */
