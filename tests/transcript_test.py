@@ -112,6 +112,9 @@ def main():
     for k in list(os.environ):
         if k.startswith("CLAUDE") or k.startswith("DCH_"):
             del os.environ[k]
+    # no --questions pass of a master in between: it writes .subdirs3 too, and
+    # one within 2 s of a change to an agents dir drops that dir (#909)
+    os.environ["DCH_QUESTIONS_TICK_MS"] = "600000"
     os.environ.update(HOME=home, XDG_RUNTIME_DIR=tmp, CLAUDE_CODE_TMPDIR=tmp,
                       XDG_STATE_HOME=os.path.join(tmp, "state"),
                       FAKE_CLAUDE_DIR=fc, DCH_LOGIN_ENV="0",
