@@ -3261,7 +3261,8 @@ printf 'Ship it after lunch.' | dch --tell api --id m1 --kind voice - --json
   transcribed speech, and asks for a first answer of one or two sentences to be
   read aloud. A `<` before a letter, a `/` or an invisible character (a zero
   width space, a direction mark) gets a backslash after it, so the text cannot
-  end the message or look like one of Claude Code's own tags. Claude queues the message into a running turn.
+  end the message or look like one of Claude Code's own tags. Claude queues
+  the message into a running turn.
 - **Once per id.** dch keeps the last 64 ids it told a session, each with a
   hash of its text, in a file next to the session's socket that goes with the
   session. The same id and text again sends nothing: `"ok":true,"again":true`.
