@@ -6827,8 +6827,9 @@ main_block(struct xr_claude *d, int b, const char *kind, const char *title)
 	char *sum;
 
 	/* #978: a prompt that starts a turn: the told messages before it get no
-	** reply (a compaction starts none; queued past an end_turn, it may) */
-	if ((b == B_PROMPT || b == B_IMAGE) &&
+	** reply (a compaction starts none; queued past an end_turn, it may; two
+	** told with no step between were delivered together: one turn) */
+	if ((b == B_PROMPT || b == B_IMAGE) && !(d->tell && d->lead) &&
 	    (d->queued ? d->ended == 1 && !d->durs
 	               : !kind || strcmp(kind, "compact")))
 		d->tellw = 0;

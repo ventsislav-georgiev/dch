@@ -99,6 +99,12 @@ def run(i):
 
 
 DUR = [{"type": "system", "subtype": "turn_duration", "durationMs": 9}]
+# /usage as a running Claude Code records it: system records, its echo and
+# its output
+LOCAL = [{"type": "system", "subtype": "local_command", "content": c}
+         for c in ("<command-name>/usage</command-name>\n<command-message>"
+                   "usage</command-message>\n<command-args></command-args>",
+                   "<local-command-stdout>41%</local-command-stdout>")]
 COMPACT = [{"type": "system", "subtype": "compact_boundary",
             "content": "Conversation compacted"},
            {"type": "user", "isCompactSummary": True,
@@ -224,6 +230,18 @@ def test_rows():
     row("right after it, before any step: no reply either",
         idle(v("a")) + ask("new") + say("for the new one"),
         [("a", "voice", H, None)])
+    row("two waiting for a text-only turn, delivered together as two user "
+        "records: both get the one text",
+        ask("start") + [qop("enqueue"), qop("enqueue")] +
+        say("long text", "end_turn") + DUR + idle(v("a"))[1:] +
+        idle(v("b", "second"))[1:] + say("Both.", "end_turn"),
+        [("a", "voice", H, "Both."), ("b", "voice", "second", "Both.")])
+    row("two user records with a step between: the first gets none",
+        idle(v("a")) + think("x") + idle(v("b", "second")) + say("Mine."),
+        [("a", "voice", H, None), ("b", "voice", "second", "Mine.")])
+    row("a local command between (it starts no model turn): the reply stays",
+        start + step(v("a")) + run("a2") + LOCAL + say("Still yours."),
+        [("a", "voice", H, "Still yours.")])
     row("/clear between: no reply",
         idle(v("a")) + run("a2") + ask("<command-name>/clear</command-name>") +
         say("fresh"), [("a", "voice", H, None)])
@@ -389,7 +407,8 @@ def test_live():
               "still running", b and b[0]["chapter"]["reply"] ==
               "Halfway there." and "response" not in b[0]["chapter"] and
               "reset" not in fl.kinds(k), fl.objs(k))
-        check("follow: within its batch (%.0f ms)" % (dt * 1000), dt < 3, dt)
+        check("follow: within 1 s of the write (%.0f ms)" % (dt * 1000),
+              dt < (3 if SANITIZED else 1), dt)
         late = Follow(n)
         try:
             s = late.wait(lambda o: "snapshot" in o)
