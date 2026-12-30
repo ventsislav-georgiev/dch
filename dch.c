@@ -29085,8 +29085,6 @@ tell_store(struct tell *t, struct xcmd_result *res, const char **why)
 		*why = "id_taken";
 	else if (res->ran && res->code == 2)
 		*why = "refused";
-	else if (!res->err[0])
-		snprintf(res->err, sizeof res->err, "%s", res->warn);
 	return 0;
 }
 
@@ -29154,7 +29152,8 @@ tell_main(const char *host, int argc, char **argv)
 	if (why && strcmp(why, "no_command") != 0)
 	{
 		fputs(",\"detail\":", stdout);
-		xr_put_str(stdout, res.err);
+		xr_put_str(stdout, res.err[0] || strcmp(why, "failed") != 0
+		                   ? res.err : res.warn);
 	}
 	fputs(",\"told\":{\"session\":", stdout);
 	xr_put_str(stdout, t.name);
