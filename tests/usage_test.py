@@ -326,33 +326,58 @@ def files(c):
     a3, new = tuple(3 * x for x in a), time.time() + 1
     c.talk(msg("n1", b, t=new) + msg("n2", b, t=new), fresh=False)
     c.agent("same", msg("s1", b, t=new))
+    os.utime(c.path, (new,) * 2)
     r.append(got(n))
     x3 = tuple(x + 3 * y for x, y in zip(a3, b))
     check("a subagent of the same name in the next conversation: added",
           r == [models((M1, a3)), models((M1, x3))], r)
+
+    def put(body, k):
+        """Lines stamped new + k, the file's last write then too."""
+        c.put(body, "a")
+        os.utime(c.path, (new + k,) * 2)
     # only cut shorter, in a line: what was read stays, and both conversations
     os.truncate(c.path, os.path.getsize(c.path) - 40)
     r = [got(n), got(n)]
-    c.put("\n" + msg("n3", b, t=new), "a")
+    put("\n" + msg("n3", b, t=new + 1), 1)
     r += [got(n), got(n)]
     x4 = tuple(x + y for x, y in zip(x3, b))
     check("a file cut shorter: the counts stay, what comes after is added",
           r == [models((M1, x3))] * 2 + [models((M1, x4))] * 2, r)
     # a last line longer than one read back, and a cut to nothing
-    c.put(user("w" * 150000) + msg("n4", b, t=new), "a")
+    put(user("w" * 150000) + msg("n4", b, t=new + 2), 2)
     r = [got(n)]
     os.truncate(c.path, os.path.getsize(c.path) - len(msg("n4", b)) - 9)
     r.append(got(n))
-    c.put(msg("n5", b, t=new), "a")     # the end of the line cut: no JSON
-    c.put(msg("n6", b, t=new), "a")
+    # n5 is the end of the line cut: no JSON
+    put(msg("n5", b, t=new + 3) + msg("n6", b, t=new + 3), 3)
     r.append(got(n))
     os.truncate(c.path, 0)
     r.append(got(n))
-    c.put(msg("n7", b, t=new), "a")
+    put(msg("n7", b, t=new + 4), 4)
     r.append(got(n))
     x5, x6, x7 = (tuple(x + k * y for x, y in zip(x4, b)) for k in (1, 2, 3))
     check("cut in a long line, then to nothing: the same",
           r == [models((M1, x)) for x in (x5, x5, x6, x6, x7)], r)
+    # written after a cut, before the next look (#976); m1's second line, too
+    c.talk(msg("m1", a) + msg("m2", a) + user("w" * 3000))
+    r, new = [got(n)], time.time() + 2
+    os.truncate(c.path, len(msg("m1", a)))
+    c.put(msg("m1", a, t=new) + msg("m3", b, t=new), "a")
+    r.append(got(n))
+    c.put(msg("m4", b, t=new), "a")
+    r.append(got(n))
+    e = [tuple(2 * x + k * y for x, y in zip(a, b)) for k in range(3)]
+    check("a message written between a cut and the look: counted, once",
+          r == [models((M1, x)) for x in e], r)
+    c.talk(msg("m1", a) + msg("m2", b))
+    r = [got(n)]
+    os.truncate(c.path, len(msg("m1", a)) - 1)
+    r.append(got(n))
+    c.put("\n", "a")
+    r.append(got(n))
+    check("a cut that takes only a line's end, written again: not twice",
+          r == [models((M1, ab))] * 3, r)
     c.talk(msg("m1", a) + msg("m2", a))
     got(n)
     with open(c.path, "r+") as f:       # cut and grown between two looks
@@ -385,8 +410,9 @@ def files(c):
     check("the old conversation is not followed on", r ==
           models((M1, ab), (M2, b)), r)
 
-    # a background subagent outlives the /clear, until it is quiet
-    c.talk(msg("m1", a))
+    # a background subagent outlives the /clear, until it is quiet; a line
+    # the main transcript never ended is no growth
+    c.talk(msg("m1", a) + '{"type":')
     c.agent("abg", msg("s1", a))
     old, r = c.path, [got(n)]
     c.talk(msg("n1", b, t=time.time() + 1), fresh=False)
@@ -412,6 +438,35 @@ def files(c):
     check("quiet for 30 minutes: no longer looked at",
           "\no " + old + "\n" in s[0] and "\no " not in s[1] and
           r == [models((M1, e[3]))] * 2, (r, s))
+
+    # another session resumes it: its subagents are that one's now (#976).
+    # Only touched it is still ours; idle: its last write before the window
+    for idle in (0, 1):
+        t = NOW - 30 * 3600 if idle else NOW - 60
+        c.talk(msg("m1", a, t=t))
+        os.utime(c.path, (t, t))
+        c.agent("abg", msg("s1", a))
+        old, r = c.path, [got(n)]
+        sub = os.path.join(old[:-6], "subagents", "agent-abg.jsonl")
+        c.talk(msg("n1", b, t=time.time() + 1), fresh=False)
+        r.append(got(n))
+        if not idle:
+            os.utime(old)
+        more("s2")
+        r.append(got(n))
+        with open(old, "a") as f:
+            f.write(msg("m2", b, t=time.time() + 1))
+        more("s3")
+        r.append(got(n))
+        s = open(p).read()
+        more("s4")
+        r.append(got(n))
+        w = [tuple((2 - idle) * x + k * y for x, y in zip(a, b))
+             for k in range(3)]
+        check("the conversation before /clear%s resumed elsewhere: its "
+              "subagents no longer count" % (", idle for 30 h," * idle),
+              r == [models((M1, w[k])) for k in (0, 1, 2, 2, 2)] and
+              "\no " not in s, (r, s))
 
     # the agent gone while one still wrote: the key stays; the same back again
     c.talk(msg("m1", a))
