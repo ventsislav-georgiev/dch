@@ -272,8 +272,10 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	    kind[0] != CK_VERB ||
 	    (fl & ~(CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_NOCAP |
 	            CTL_GROUP | CTL_MANAGE | CTL_FINISH | CTL_STDIN |
-	            CTL_FILES | CTL_TAIL | CTL_PUT | CTL_GROUPS)) ||
-	    (fl & CTL_STDIN && ((strcmp(av[0], "--spawn") &&
+	            CTL_FILES | CTL_TAIL | CTL_PUT | CTL_GROUPS |
+	            CTL_TELL)) ||
+	    (fl & CTL_STDIN && !(fl & CTL_TELL) &&
+	                       ((strcmp(av[0], "--spawn") &&
 	                         strcmp(av[0], "--put-file")) ||
 	                        !(fl & CTL_LONG))) ||
 	    (fl & CTL_NOCAP && strcmp(av[0], "--xray")) ||
@@ -333,6 +335,20 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 		    !strcmp(av[i], "..") || !text_ok(av[i], 255))
 			abort();
 	}
+	/* #979: --tell, a name, an id, a kind, "-" and --json, each once: no
+	** word that could be the text */
+	if (!!(fl & CTL_TELL) != !strcmp(av[0], "--tell") ||
+	    (fl & CTL_TELL && (fl != (CTL_TELL | CTL_STDIN) || ac != 8 ||
+	                       kind[1] != CK_NAME)))
+		abort();
+	for (i = 2; fl & CTL_TELL && i < ac; i++)
+		if (!strcmp(av[i], "--id") || !strcmp(av[i], "--kind"))
+		{
+			if (kind[++i] != CK_VALUE || !xray_qid_ok(av[i]))
+				abort();
+		}
+		else if (strcmp(av[i], "-") && strcmp(av[i], "--json"))
+			abort();
 	/* #975: a group's verbs, no session in them, --json last */
 	if (!!(fl & CTL_GROUPS) != (!strcmp(av[0], "--group-rename") ||
 	                            !strcmp(av[0], "--group-edit")) ||
@@ -505,7 +521,8 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 		           : !av || (cwd[0] && cwd[0] != '/') ||
 		             ctl_check(ac, av, nin, kind, why, sizeof why) != fl ||
 		             (fl & CTL_STDIN ? nin < 1 || nin > (long long)
-		                               (fl & CTL_PUT ? PUT_MAX : SAY_IN_MAX)
+		                               (fl & CTL_PUT ? PUT_MAX : fl &
+		                                CTL_TELL ? TELL_MAX + 1 : SAY_IN_MAX)
 		                             : nin != CTL_IN_NONE))
 			abort();
 		if (fl >= 0 && fl & CTL_GROUPS)

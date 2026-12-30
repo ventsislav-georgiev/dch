@@ -443,6 +443,7 @@ dch --stop-shell <name> <id> [--json]           # end one Claude Bash tool shell
 dch --read-file <name> <path> --json            # one text file the session names, as JSON
 dch --tail <name> --shell <id>|--agent <id> --json  # the last 64 KiB of a Claude shell's output or a subagent's transcript, as JSON
 dch --put-file [<host>] <name> --json < file    # the file into a new private temporary folder (on that host), its path as JSON
+dch --tell <name> --id <id> --kind <kind> - --json < text  # a text of yours into a live Claude's own inbox, once per id, stored by your tell_command first
 dch --host <h> --group-rename <old> <new> --json  # rename a group of the Prosper on host h
 dch --host <h> --group-edit <name> --add|--delete|--pattern <re>|--color <c> --json  # add, delete or change one there
 dch --config [<key> [<value>|--unset]]          # show, read or set the config file
@@ -588,6 +589,7 @@ someone is watching is invisible to them.
 | `--read-file <n> <path> --json` | Print one text file that session `<n>` names, as one JSON object: `{"schema":1,"ok":true,"path":"<real path>","size":N,"mtime":N,"cut":false,"text":"..."}`. `<path>` is absolute, starts with `~/`, or is relative to the session's folder (its Claude's or Codex's, else its program's): 1 to 4096 bytes, no control character, no leading `-` (write `./-x`). One file per call, no wildcards, no folders. At most 1 MiB is read: of a larger file `text` is what comes before its last line end there (without one, up to its last whole character), `cut` is `true` and `size` the real size. Else `{"schema":1,"ok":false,"code":"...","message":"..."}`: `not_found`; `not_regular` (a folder, a pipe, a device, a file with a second hard link, anything under `/proc`, `/sys` or `/dev`); `not_text` (not UTF-8, or a NUL byte); `secret_name` (a name that often holds secrets, X-ray's list: `.env*`, `.ssh`, `.aws`, `*.pem`, `id_*`, `credentials`, `*history`, ...); `no_permission`; `no_session` (no such live session). The name rules hold for the path as given, for the real path behind links and for the file once it is open. One exception: files ending in `.md` in a `.claude` folder are shown. It is a guard for well-known names, no guarantee: a secret in a file with another name is shown, also in `~/.config` and `~/Library`. Changes nothing. `host:<n>` (or `--host`) goes over ctl | 0 a text, 1 any `"ok":false` or a usage error; `host:<n>` also 4, 6, 7 |
 | `--tail <n> --shell <id>\|--agent <id> --json` | Print the end of what one of the session's Claude shells or Monitors wrote (`<id>` in `--ls-json`'s `shells`), or of a subagent's transcript (`<id>` in `subagents`), as the same JSON object as `--read-file`. dch finds the file itself; it takes no path. At most the last 64 KiB: with more before them `cut` is `true` and `text` starts after the first line end there (without one, at the first whole character). The last line may be unfinished. NUL and each byte that is no UTF-8 come as U+FFFD. **Escape sequences stay in** (`\u001b` in the JSON): who prints `text` to a terminal must strip them. Else `"ok":false` with `not_found` (the id is not in the list now, or the session has no Claude), `not_regular` (a link, a file with a second hard link, or another file than the shell's own), `no_permission` or `no_session`. One answer per call. Changes nothing. `host:<n>` (or `--host`) goes over ctl | 0 a text, 1 any `"ok":false` or a usage error; `host:<n>` also 4, 6, 7 |
 | `--put-file [<host>] <name> --json < file` | Put the bytes on stdin (1 byte to 32 MiB) into a new file and print its path: `{"schema":1,"ok":true,"path":"<real path>","size":N}`. With `<host>` (a label, no `host:name` and no `--host`) on that host, over ctl; without it on this machine. The file is `<tmp>/dch-files-<uid>/<32 hex digits>/<name>`, mode 0600, both folders 0700; `<tmp>` is `$TMPDIR` when it is an absolute path, else the user's temporary folder on macOS, else `/tmp`. dch never opens or runs the file, and never writes over one. `<name>`: 1 to 255 bytes of UTF-8, no `/`, no control or text-direction character, no leading `-`, not `.` or `..`. stdin is read to its end first, so a transfer cut short leaves nothing. All such files together: at most 256 MiB, each counted as 4 KiB or more. A folder older than 7 days goes at the next `--put-file` on that machine, when it is empty or holds one file that has not changed in these 7 days. Else `{"schema":1,"ok":false,"code":"...","message":"..."}`: `empty`; `too_large`; `cut`; `full` (the 256 MiB, or the disk); `busy` (another `--put-file` held the lock for 10 s); `no_permission` (also when `dch-files-<uid>` is a link, not yours, or not mode 0700); `error`. SIGINT, SIGTERM and SIGHUP remove the partial file | 0 put, 1 any `"ok":false` or a usage error; with `<host>` also 4, 6, 7 |
+| `--tell <n> --id <id> --kind <kind> - --json < text` | Give the text on stdin (1 to 12000 bytes) to `<n>`'s live Claude through its own inbox, once per id, after your `tell_command` stored it; one JSON line says what became of it: `{"id":"m1","kind":"voice","stored":true,"told":{"session":"api","via":"native","ok":true}}`. See [Telling a session](#telling-a-session-tell_command). `host:<n>` (or `--host`) goes over ctl | 0 told (now or before), 3 not told, 2 usage; `host:<n>` also 1, 4, 6, 7 |
 | `--agent-list [--json]` | List the native Claude peers, read from Claude Code's own session records, bridged Codex sessions included (see [Native Claude and Codex messages](#native-claude-and-codex-messages)). `--json`: `[{"name","session_id"}]`. | 0 ok, 1 registry ambiguous or too large |
 | `--agent-send <peer> <message...>` | Send one native message to the peer of that exact name, from inside a bridged Codex session only. | 0 written, 1 refused / ambiguous / timed out / not in a bridged Codex session |
 | `--put-image <host> [--json]` | Put the image on stdin (32 MiB at most) on a remote host's clipboard (see [Remote hosts](#remote-hosts)). | 0 done, 1 error, 4 refused, 6 the host takes no images, 7 unreachable, 8 too large |
@@ -1046,6 +1048,7 @@ running sessions.
 | `questions_command` | the same for X-ray's open questions (`--questions`); no built-in list (see [Your own open questions](#your-own-open-questions-questions_command)) | empty |
 | `questions_watch` | (#856) the files your `questions_command` reads (such as a ledger database and its `-wal`), separated by spaces as a command line's words are (quotes for a space in a name, a leading `~/` is your home): while none of them changed, a kept answer is served at any age, and the master's 60 s pass skips the command for up to 60 minutes (#902, #915; see [The kept answer](#your-own-open-questions-questions_command)). `dch --config questions_watch <value>` sets it. Off by default | empty |
 | `answer_command` | a program and its arguments, run with no shell, the qid last and the answer on its stdin: records your answer to an open question (`--answer`). Its exit is the contract: 0 answered, 5 or 3 not open any more, 4 no such question, 2 refused the qid or text, any other failed (see [Answering](#answering-answer_command)). Your own config only; through `dch serve` the host's | empty |
+| `tell_command` | a program and its arguments, run with no shell, the kind and the id last and the text on its stdin: stores a text before a session is told it (`--tell`). Its exit is the contract: 0 stored, 5 stored already, 4 the id is taken by another text, 2 refused, any other failed (see [Telling a session](#telling-a-session-tell_command)). Your own config only; through `dch serve` the host's | empty |
 | `define_command` | a program and its arguments, run with no shell, the ref last: X-ray's definition of a ref no transcript defines (see [Your own definitions](#your-own-definitions-define_command)). Your own config only; through `dch serve` the host's | empty |
 | `xray_github` | `true`/`false`: X-ray looks up a `#N`, `owner/repo#N` or GitHub issue/pull URL with your `gh` (title and state; see [Refs](#refs)) | `true` |
 | `restart_agents_max` | how many agents `--restart --include-agents` relaunches at the same time, over all dch processes of yours on the machine (see [Restarting Claude Code agents](#restarting-claude-code-agents)); `0`: no limit, over `64` counts as `64`, not a number as `3` | `3` |
@@ -3172,6 +3175,63 @@ printf 'Yes, ship it.' | dch --xray api --answer OQ-7 - --json
   `host:name` the flag goes with the request and the host tells its own
   session (it alone reaches that Claude's socket).
 
+##### Telling a session (`tell_command`)
+
+`dch --tell <n> --id <id> --kind <kind> - --json` gives a live Claude Code
+session a text of the operator's (#979), the way Prosper sends a voice
+message. It stores the text first:
+```
+tell_command = ~/bin/my-store
+printf 'Ship it after lunch.' | dch --tell api --id m1 --kind voice - --json
+```
+- **The text** is always standard input (`-` and `--json` are required), read
+  to its end (5 s at most): 1 to 12000 bytes of UTF-8 with no control
+  character but LF and tab, and not only blanks. One trailing newline is
+  dropped. The text is in no argv, no log and no file of dch's.
+- **The id and the kind** are each 1 to 32 of `A-Z a-z 0-9 . _ -`, not
+  starting with `-`.
+- **The store.** `tell_command` runs as `answer_command` does (no shell, 5 s,
+  its stdout ignored, its stderr's first line is the `detail`), with the
+  kind and the id as its last two words, the text and one newline on its
+  stdin, and `DCH_SESSION`, `DCH_SESSION_HARNESS`, `DCH_SESSION_ALIAS` and
+  `DCH_SESSION_CWD` of the told session.
+
+  | Command exit | In the line | The session |
+  | --- | --- | --- |
+  | 0, or 5 (stored already) | `"stored":true` | is told |
+  | 4, the id is taken by another text | `"stored":false,"why":"id_taken","detail":"…"` | is not told |
+  | 2 | `"stored":false,"why":"refused","detail":"…"` | is told |
+  | other, killed, the clock | `"stored":false,"why":"failed","detail":"…"` (`timeout` past 5 s) | is told |
+  | no `tell_command` | `"stored":false,"why":"no_command"` | is told |
+
+- **A slow store does not hold the session up.** When `tell_command` has not
+  ended after 1 s, the session is told then. dch goes on waiting and prints
+  its one line at the end, with the true outcome: an exit 4 that late gives
+  `"stored":false,"why":"id_taken"` beside `"told":{…,"ok":true}`.
+- **What Claude reads**, from the sender `operator (dch tell)`:
+  `<kind> message <id> from the operator. Text: <text>`, on one line (each LF
+  and tab a space, runs of spaces one). The kind `voice` adds that the text is
+  transcribed speech, and asks for a first answer of one or two sentences to be
+  read aloud. A `<` before a letter or a `/` gets a backslash after it, so
+  the text cannot end the message or look like one of Claude Code's own
+  tags. Claude queues the message into a running turn.
+- **Once per id.** dch keeps the last 64 ids it told a session, each with a
+  hash of its text, in a file next to the session's socket that goes with the
+  session. The same id and text again sends nothing: `"ok":true,"again":true`.
+  The same id with another text: `"ok":false,"why":"id_taken"`. An id whose
+  telling failed can be sent again.
+- **The result** is one line, `told` as in the example above, or with
+  `"ok":false` and a `why`: `not_claude` (a Codex), `no_agent` (a shell),
+  `no_session`, `no_inbox` (that Claude publishes no peer record), `failed`
+  (the message was not written) or `id_taken`. The text is stored in all of
+  these but the last. Claude sends no receipt, so `ok` means the message was
+  written. Exit 0 told, 3 not told, 2 usage.
+- **The operator's only.** From inside a session (`DCH_SESSION` set) it is
+  refused, exit 2, as `--answer` is.
+- **Another host.** On `host:name` (or with `--host`) that host's `dch serve`
+  checks all of it again, runs its own `tell_command` and tells its own
+  session (no opt-in). A host whose dch does not know it: exit 6.
+
 #### Your own definitions (`define_command`)
 
 X-ray defines a ref only from what the transcript shows (a heading, a
@@ -4677,6 +4737,7 @@ there. `0x18` says `"proto":"1.1"` and always lists `ctl`, `ctl-cancel`,
 `ctl-put` (dch serve 1.310.0+: it knows `--put-file`),
 `ctl-stdin` (dch serve 1.308.0+: a request can carry bytes, below),
 `ctl-tail` (dch serve 1.310.0+: it knows `--tail`),
+`ctl-tell` (dch serve 1.315.0+: it knows `--tell`),
 `ctl-manage` (dch serve 1.307.0+: it knows `--restart`, `--group-set`,
 `--stop-shell` and `--view-agent`) and `xray` in `ops` (never `ctl-groups`, a
 Prosper's own: `--group-rename` and `--group-edit`, below; `create` and `create_group` only with `--allow-create`;
@@ -4722,7 +4783,7 @@ sends a `0x34` and then the FIN still gets the `0x33`.
 
 **Bytes for the verb** (`ctl-stdin` in `ops`, dch serve 1.308.0+). A `0x30`
 with `"stdin":N` has exactly N bytes after it, in `0x38` frames of at most
-64 KiB. Only `--spawn` with `--say-stdin` and `--put-file` take them. A missing N where one is
+64 KiB. Only `--spawn` with `--say-stdin`, `--put-file` and `--tell` take them. A missing N where one is
 needed, an N for another verb, 0, or an N over the limit is refused with a
 `0x13`. Only a `0x34` may come before the last byte. The verb ends with exit 2
 and the why `input` after more than N bytes, after another `0x30` while bytes
@@ -4775,6 +4836,7 @@ for a local session named that way.
 | `--read-file` | `--read-file <n> <path> --json`; needs `ctl-files` in `ops`; `<path>`: 1 to 4096 bytes of UTF-8, no control character, no leading `-`. The JSON of 1 MiB of control characters is about 6 MiB | 60 s |
 | `--tail` | `--tail <n> --shell <id> --json`, `--tail <n> --agent <id> --json`: one of the two, once; needs `ctl-tail` in `ops`; `<id>` as for `--stop-shell` | 60 s |
 | `--put-file` | `--put-file <name> --json`; needs `ctl-put` in `ops`, `"stdin":N` with N 1 to 33554432; `<name>` as in the table of verbs. A host in it is a word too many: refused. The log has N, not the name. Not behind `--allow-create`: on a host with no session a peer can still write up to 256 MiB into that one private folder | 660 s |
+| `--tell` | `--tell <n> --id <id> --kind <kind> - --json`, each once; needs `ctl-tell` in `ops`, `"stdin":N` with N 1 to 12001 (the text and one newline); `<id>` and `<kind>`: 1 to 32 of `A-Z a-z 0-9 . _ -`, not starting with `-`. The host checks all three again. The log has N and the argv, never the text. Not behind `--allow-create`, as `--answer` | 60 s |
 | `--group-rename` | `--group-rename <old> <new> --json`, exactly; needs `ctl-groups` in `ops`. `dch serve` does not list it and refuses the verb as an unknown one: it never writes groups, a Prosper on the host would write over them | 60 s |
 | `--group-edit` | `--group-edit <name> --add --json`, `--group-edit <name> --pattern <regex> --json`, `--group-edit <name> --color <#rrggbb\|none> --json`, `--group-edit <name> --delete --json`, exactly; as `--group-rename` | 60 s |
 | `--xray` | `--xray <n> --json [--clear \| --chapter <anchor>]` | 60 s |
@@ -5224,8 +5286,8 @@ local names, in any of these forms.
 | 0-3 | The remote dch's own exit status. 2 with `dch: <host>: <verb> stopped by the host (cap\|timeout)` on stderr: the host cut it short. |
 | 1 | Also: the host refused the request (`dch: <host>: <why>`), an unknown host, or a request dch would not send. |
 | 4 | Refused: the host's gate sent a coded `0x13` (`dch: <host> refused: <message>`). |
-| 6 | The host lacks the op: `dch: <host>: does not support <verb> (needs dch serve 1.41+)`, or `(needs dch serve --allow-create)` for `--spawn` and `--revive`, or `(needs dch serve 1.55.0+)` for `--xray` when the hello lacks `xray`, or `(needs dch serve 1.227.0+)` for `--ls-json` (such a host refuses the request), or `dch: <host>: does not support --group (needs dch serve 1.202.0+)` for `--spawn --group` when the hello has `create` but not `create_group`, or `(needs dch serve 1.307.0+)` for `--restart`, `--group-set`, `--stop-shell` and `--view-agent` when it lacks `ctl-manage`, or `(needs dch serve 1.309.0+)` for `--read-file` when it lacks `ctl-files`, or `(needs dch serve 1.310.0+)` for `--tail` when it lacks `ctl-tail` and for `--put-file` when it lacks `ctl-put`, or `(needs a newer Prosper there, not dch serve)` for `--group-rename` and `--group-edit` when it lacks `ctl-groups`, or `dch: <host>: --restart is off there (needs dch serve --allow-create)`; nothing runs there. |
-| 7 | Unreachable: `dch: <host>: unreachable: <why>` (down, `busy`, or the connection lost before the exit status). With `--say-stdin` a link lost after the text was sent ends like this too. The outcome is then unknown: the session may run, and the prompt may be in it. Do not send it again by itself; look at the host's `--ls-json` first. After `--put-file` the file may be there; a second try is harmless, it makes another one. |
+| 6 | The host lacks the op: `dch: <host>: does not support <verb> (needs dch serve 1.41+)`, or `(needs dch serve --allow-create)` for `--spawn` and `--revive`, or `(needs dch serve 1.55.0+)` for `--xray` when the hello lacks `xray`, or `(needs dch serve 1.227.0+)` for `--ls-json` (such a host refuses the request), or `dch: <host>: does not support --group (needs dch serve 1.202.0+)` for `--spawn --group` when the hello has `create` but not `create_group`, or `(needs dch serve 1.307.0+)` for `--restart`, `--group-set`, `--stop-shell` and `--view-agent` when it lacks `ctl-manage`, or `(needs dch serve 1.309.0+)` for `--read-file` when it lacks `ctl-files`, or `(needs dch serve 1.310.0+)` for `--tail` when it lacks `ctl-tail` and for `--put-file` when it lacks `ctl-put`, or `(needs dch serve 1.315.0+)` for `--tell` when it lacks `ctl-tell`, or `(needs a newer Prosper there, not dch serve)` for `--group-rename` and `--group-edit` when it lacks `ctl-groups`, or `dch: <host>: --restart is off there (needs dch serve --allow-create)`; nothing runs there. |
+| 7 | Unreachable: `dch: <host>: unreachable: <why>` (down, `busy`, or the connection lost before the exit status). With `--say-stdin` a link lost after the text was sent ends like this too. The outcome is then unknown: the session may run, and the prompt may be in it. Do not send it again by itself; look at the host's `--ls-json` first. After `--put-file` the file may be there; a second try is harmless, it makes another one. After `--tell` the text may be told: send the same id and text again, it is told once. |
 | 128+N | The host's dch died of signal N: `dch: <host>: <verb> on the host ended by signal <N>`. |
 
 `-a`'s codes are unchanged.
