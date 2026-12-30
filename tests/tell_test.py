@@ -104,7 +104,7 @@ if w[0] == "slow":
     if "shut" in w:
         os.close(1)
         os.close(2)
-    time.sleep(30 if w[1] == "x" else 6 if "held" in w else 2)
+    time.sleep(30 if w[1] == "x" else 8 if "held" in w else 2)
 out["end"] = time.time()
 with open(os.path.join(%r, q), "w") as f:
     json.dump(out, f)
@@ -445,7 +445,7 @@ def late_rows(w):
           (rc, out, err) == (0, line("exec", True, OK), "") and
           len(got) == 1 and got[0][0] < r["start"] - 0.3,
           (rc, out, err, got and got[0][0], r["start"]))
-    # the telling waits 5.5 s of tell_command's 6: its clock stands still
+    # the telling waits 5.5 s of tell_command's 8: its clock stands still
     f = open(w.told + ".lock", "a")
     fcntl.flock(f, fcntl.LOCK_EX)
     threading.Timer(6.5, f.close).start()
@@ -458,6 +458,8 @@ def late_rows(w):
 
 def once_rows(w):
     env, box = w.env, w.box
+    tell(env, "nc", "note")
+    box.take()
     note = open(w.told).read()
     check("the note file: mode 0600, ids and sha256 only",
           os.stat(w.told).st_mode & 0o777 == 0o600 and
@@ -854,6 +856,18 @@ def session_rows(w):
         time.sleep(0.05)
     check("the session's end takes the note and its lock file along",
           not any(map(os.path.exists, left)), left)
+    # one whose program ends by itself: its master cleans up alone
+    own = [w.told.replace("/nc.sock", "/own.sock"),
+           w.told.replace("/nc.sock", "/own.sock") + ".lock"]
+    w.spawn("own", "sleep", "3")
+    for p in own:
+        open(p, "w").close()
+    there = os.path.exists(own[0][:-len(".told")])
+    end = time.time() + 20
+    while time.time() < end and any(map(os.path.exists, own)):
+        time.sleep(0.05)
+    check("a program that ends by itself: the note and its lock file go too",
+          there and not any(map(os.path.exists, own)), (there, own))
     # a crash leaves them; the next session of that name is another one
     with open(w.told, "w") as f:
         f.write("life %s\n" % hashlib.sha256(b"one life").hexdigest())
