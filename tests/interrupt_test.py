@@ -88,12 +88,10 @@ while True:
         continue
     b, peer = s.recvfrom(65536)
     c, a = json.loads(b), {}
-    t0 = time.perf_counter()
     for i, t in enumerate(c.get("paint", [])):
         if i:
             time.sleep(c.get("gap", 0) / 1000)
         put(t)
-    a["drew"] = (time.perf_counter() - t0) * 1000
     if "deaf" in c:
         deaf = c["deaf"]
     if "round" in c:
@@ -405,14 +403,11 @@ def race_rows(h):
           len(gap) <= ROUNDS * GAP_SHARE, gap)
 
 
-LOOK_MS = 90    # INT_MAX_MS is 100; the request starts a little into it
-
-
 def frame_rows(h):
     n = h.claude_up("fr")
     for what, parts, gap in (
             ("a prompt in pieces 3 ms apart",
-             [work(), "\033[4;1H\033[J"] +
+             [work() + "\033[4;1H\033[J"] +
              ["\r\n" + x for x in BASH], 3),
             ("a synchronized frame, its prompt 30 ms behind the clear",
              ["\033[?2026h" + work(), "\033[4;1H\033[J" + "\r\n".join(BASH) +
@@ -423,12 +418,12 @@ def frame_rows(h):
         time.sleep(0.01)
         s = ask("%s/%s.sock" % (h.socks, n))
         st = answer(s)
-        drew = json.loads(h.c.recv(65536))["drew"]
+        h.c.recv(65536)
         b = h.got(n)
-        # a slow Mac draws for longer than a look may take: busy, no more
-        check("%s: prompt, nothing sent" % what, b == b"" and (
-            st == (MSG_ACK, 11) or st == (MSG_ACK, 2) and drew > LOOK_MS),
-              (st, b, drew))
+        # half a prompt that stands for over 5 ms has no composer: no_screen
+        half = [2] if gap == 3 else []
+        check("%s: prompt, nothing sent" % what, b == b"" and
+              st[0] == MSG_ACK and st[1] in [11] + half, (st, b))
     h.paint(n, "\033[?2026h" + work())
     refused(h, n, "busy", "a synchronized frame that never ends")
     h.paint(n, "\033[?2026l" + work())
