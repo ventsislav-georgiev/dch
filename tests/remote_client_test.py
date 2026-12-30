@@ -3127,7 +3127,7 @@ def groups_checks(dch, check, cenv, fakes):
             "x" * 513, "é" * 257, "a\nb", "a\x1bb", "a\u009bb", b"\xc3")] + [
         [E, "a", "--color", c, "--json"] for c in (
             "", "red", "#fff", "#12345g", "#1234567", "1234567", "None",
-            "#12345\n")] + [
+            "#12345\n", "#ff8800x")] + [
         # no --json, or not last (the text form of --group-set on a host)
         [R, "a", "b"], [R, "--json", "a", "b"], [R, "a", "--json"],
         [R, "a", "b", "c", "--json"], [R, "a", "b", "--json", "--json"], [R],
@@ -3135,7 +3135,8 @@ def groups_checks(dch, check, cenv, fakes):
         [E, "a", "--pattern", "--json"], [E, "a", "--pattern", "x"],
         [E, "a", "--color", "--json"], [E, "a", "--add", "x", "--json"],
         [E, "a", "--add", "--delete", "--json"], [E, "--add", "--json"],
-        [E, "a", "--auto", "--json"], [E]]
+        [E, "a", "--auto", "--json"], [E],
+        [R, "a", "b", "c"], [E, "a", "--add", "x"]]
     f.conns.clear()
     for a in bad:
         r = dch(cenv, *Q, "--host", "q", *a)
