@@ -361,6 +361,17 @@ def test_reads():
         check("light --ref, the message %s: its own chapter, as --full" % what,
               got[0] == got[1] and len(got[0]) == 1 and
               str(got[0][0]).endswith(":%d" % (at * 4096)), (at * 4096, got))
+    # --search's windows are 1 MiB and 2 bytes from the file's end: the last
+    # one's first line is 256 lines before it
+    L = (ask("start") + say("pad") * 342 + ask("typed") + [step(ref)[1]] +
+         say("pad") * 255)
+    plant([fill(o) for o in L])
+    r = dch("--xray", "xt", "--search", "4711", "--json")
+    hs = json.loads(r.stdout or "{}").get("hits", [])
+    check("--search, the message first in a window after a typed prompt: its "
+          "own chapter", len(hs) == 1 and
+          str(hs[0]["chapter"]).endswith(":%d" % (344 * 4096)),
+          (344 * 4096, r.stdout, r.stderr))
 
 
 def test_live():
