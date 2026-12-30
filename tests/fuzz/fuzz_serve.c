@@ -434,6 +434,29 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 		if (name_ok(text) && strcmp(out, text))
 			abort();
 	}
+	{
+		/* #970: a cleaned text is never longer, holds no control byte
+		** but LF and tab and no C1, raw or as UTF-8, and cleaning it
+		** again changes nothing */
+		char *t = strdup(text), *u;
+		const unsigned char *q = (const unsigned char *)t;
+		size_t l = t ? say_clean(t) : 0;
+		unsigned cp;
+		int k;
+
+		if (!t || l > strlen(text) || l != strlen(t))
+			abort();
+		for (; *q; q += k ? k : 1)
+			if ((*q < 0x20 && *q != '\n' && *q != '\t') ||
+			    *q == 0x7f || (*q == 0xc2 && q[1] >= 0x80 &&
+			                   q[1] <= 0x9f) ||
+			    (!(k = utf8_at(q, &cp)) && *q >= 0x80 && *q <= 0x9f))
+				abort();
+		if (!(u = strdup(t)) || say_clean(u) != l || strcmp(u, t))
+			abort();
+		free(u);
+		free(t);
+	}
 	if (gh_pull(text, repo, sizeof repo, &num) == 0 &&
 	    (num < 0 || num > 999999999 || strlen(repo) > 100))
 		abort();

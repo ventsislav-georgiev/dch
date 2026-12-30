@@ -570,10 +570,21 @@ and
 .BR agents ", " questions ", " schedules ", " shells
 (a count),
 .BR meta ", " group ", " group_manual ", " block ", " claude_foreground
+.I usage
 and
 .I state_reason
 (its first 200 characters, never null)
 only when its host sends them.
+.I usage
+(left out when not known) is the tokens the agent used in the last 24 hours,
+subagents included:
+.BR {window_s,at,source,models} ,
+each model with
+.BR input ", " output ", " cache_read ", " cache_write_5m " and " cache_write_1h
+(or one
+.BR cache_write ),
+.I input
+without the cached ones.
 .I prompt
 is there only while a session is blocked at a startup prompt of Claude Code
 that dch knows:
@@ -1210,7 +1221,9 @@ exits 2 and spawns nothing.
 .BI \-\-spawn " name" " ... \-\-say\-stdin \-\-json " " cmd..." " < " text
 Start a session and type a first prompt into its Claude Code or Codex.
 The text is stdin to its end, checked before anything starts: UTF\-8, 1 to
-262144 bytes, no NUL, not blank, no bare / or !. One line end at the end is
+262144 bytes, no NUL, and, once cleaned as
+.B \-\-say
+does, not blank, no bare / or !. One line end at the end is
 cut off. A bad text exits 1 and starts nothing.
 The first line, at once, is
 .BR {\(dqname\(dq,\(dqresult\(dq:\(dqstarted\(dq} .
@@ -3426,13 +3439,16 @@ Only a screen showing the empty composer is typed into; a prompt or dialog
 (the Enter would answer it) or an unsent draft is skipped, never waited for.
 Enter is pressed again while the text stays in the composer, never into a
 dialog; text that left the composer, submitted or shown queued, is sent. Sessions are typed into concurrently.
+The text is cleaned first: a CR or CR LF becomes a line feed, and every other
+control character but line feed and tab goes, so no code hidden in it is taken
+for a key.
 A text starting with
 .B /
-and holding no control characters is typed as keys, not pasted, so Claude Code opens its slash menu:
+and then holding no line feed or tab is typed as keys, not pasted, so Claude Code opens its slash menu:
 .B dch \-\-say \fIname\fP \-\-json \-\- /model \fImodel\fP
 switches a live Claude's model. With
 .B \-\-all
-such a text is a usage error (exit 1, nothing typed).
+a text starting with / or ! is a usage error (exit 1, nothing typed).
 One line per session as it finishes:
 .IB name ": sent" ,
 .IB name ": skipped \(em " why

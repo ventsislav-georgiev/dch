@@ -172,7 +172,7 @@ def gone_exe():
 def master_cmd(name):
     """The command line of the master serving <name> ('' if none)."""
     r = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True,
-                       text=True)
+                       text=True, errors="replace")
     for l in r.stdout.splitlines():
         if "--master-of" in l and "/%s.sock " % name in l:
             return l

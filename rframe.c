@@ -423,6 +423,61 @@ sb_reason(struct sb *b, const char *key, const struct json_parser *jp, int obj)
 	free(s);
 }
 
+/* Row obj's "usage" (#965) onto b after key, as --ls-json has it. Nothing
+** when it is absent or any of it is of another shape. */
+void
+sb_usage(struct sb *b, const char *key, const struct json_parser *jp, int obj)
+{
+	static const char *const num[] = { "input", "output", "cache_read",
+	                                   "cache_write", "cache_write_5m",
+	                                   "cache_write_1h" };
+	int u = jcont(jp, obj, "usage", JSON_OBJECT), m, i, r, n = 0;
+	long long win, at, v;
+	struct sb o = {0};
+	char s[65];
+
+	if (u < 0 || jint(jp, u, "window_s", &win) != 1 || win < 1 ||
+	    jint(jp, u, "at", &at) != 1 || at < 0 ||
+	    jstr(jp, u, "source", s, sizeof s) != 1 ||
+	    (strcmp(s, "claude") && strcmp(s, "codex")) ||
+	    (m = jcont(jp, u, "models", JSON_ARRAY)) < 0)
+		return;
+	sb_s(&o, key);
+	sb_s(&o, "{\"window_s\":");
+	sb_ll(&o, win);
+	sb_s(&o, ",\"at\":");
+	sb_ll(&o, at);
+	sb_s(&o, ",\"source\":");
+	sb_q(&o, s);
+	sb_s(&o, ",\"models\":[");
+	for (u = m + 1; u < jp->tok[m].next; u = jp->tok[u].next)
+	{
+		if (jp->tok[u].kind != JSON_OBJECT || n++ == 16 ||
+		    jstr(jp, u, "model", s, sizeof s) != 1 || !s[0])
+			goto out;
+		sb_s(&o, n > 1 ? ",{\"model\":" : "{\"model\":");
+		sb_q(&o, s);
+		for (i = 0; i < 6; i++)
+		{
+			if ((r = jint(jp, u, num[i], &v)) < 0 || (r && v < 0) ||
+			    (!r && i < 3))
+				goto out;
+			if (!r)
+				continue;
+			sb_s(&o, ",\"");
+			sb_s(&o, num[i]);
+			sb_s(&o, "\":");
+			sb_ll(&o, v);
+		}
+		sb_s(&o, "}");
+	}
+	sb_s(&o, "]}");
+	if (!o.bad)
+		sb_add(b, o.p, o.n);
+out:
+	free(o.p);
+}
+
 /* Field `key` of `obj` as a StableNodeID (status Self.ID, whois
 ** Node.StableID) into out[NODE_ID_MAX]: a non-empty string of ASCII
 ** letters, digits, '-', '_' or '.'. 1, 0 when absent ("" in out), -1
@@ -1252,7 +1307,37 @@ ctl_check(int argc, char *const argv[], long long nin, unsigned char *kind,
 	return fl;
 }
 
-/* ---- --say-stdin's text (#962) --------------------------------------- */
+/* ---- a text dch types: --say's, --say-stdin's (#962) and others' ------ */
+
+/* A text as dch types it, cleaned in place, never longer (#970): CR LF and a
+** lone CR become LF, every other control character but LF and tab goes, so
+** no ESC[201~ in it ends the paste early. C1 goes as UTF-8 and as a raw byte
+** outside a good character, which an 8-bit terminal reads as CSI; so what is
+** left on both sides of a removed one never makes a C1 either. The rest
+** stays byte for byte, broken UTF-8 too. Returns the length. */
+size_t
+say_clean(char *t)
+{
+	const unsigned char *p = (const unsigned char *)t;
+	char *o = t;
+	unsigned cp;
+	int k;
+
+	for (; *p; p += k)
+	{
+		if (!(k = utf8_at(p, &cp)))
+			cp = *p, k = 1;
+		if (cp == '\r' && p[1] == '\n')
+			continue;	/* its LF comes next */
+		if (cp == '\r')
+			*o++ = '\n';
+		else if (cp == '\n' || cp == '\t' ||
+		         (cp >= 0x20 && (cp < 0x7f || cp >= 0xa0)))
+			memmove(o, p, (size_t)k), o += k;
+	}
+	*o = '\0';
+	return (size_t)(o - t);
+}
 
 /* --say's rule for a text that says nothing: ' ' when it is blank, '/' or
 ** '!' for that alone (it would open the slash menu or bash mode), else 0. */
@@ -1265,19 +1350,18 @@ say_empty(const char *t)
 	       ? t[0] : 0;
 }
 
-/* b's length without one line end at its end (a shell pipe adds one). */
+/* The cleaned b's length without one LF at its end (a shell pipe adds one). */
 size_t
 say_in_cut(const char *b, size_t n)
 {
-	if (n && b[n - 1] == '\n')
-		n -= n > 1 && b[n - 2] == '\r' ? 2 : 1;
-	return n;
+	return n && b[n - 1] == '\n' ? n - 1 : n;
 }
 
-/* Stdin to its end: its *n bytes, malloc'd with a NUL after them, or NULL
-** with why it is no text to say. */
+/* Stdin to its end, cleaned: its *n bytes, malloc'd with a NUL after them,
+** or NULL with why it is no text to say. *raw: how many bytes came in, when
+** asked. */
 char *
-say_in_read(size_t *n, const char **why)
+say_in_read(size_t *n, size_t *raw, const char **why)
 {
 	char *b = malloc(SAY_IN_MAX + 2), c;
 	const unsigned char *p = (const unsigned char *)b;
@@ -1301,6 +1385,9 @@ say_in_read(size_t *n, const char **why)
 			*why = "the text is not UTF-8";
 	if (!*why)
 	{
+		if (raw)
+			*raw = *n;
+		*n = say_clean(b);
 		e = say_in_cut(b, *n);
 		c = b[e];
 		b[e] = '\0';
@@ -1506,7 +1593,8 @@ ctl_text_readn(int fd, char *b, size_t max, int ms)
 ** cap) when out is set, else /dev/null; its stderr to err[errcap] when err
 ** is set, else /dev/null. Past timeout_ms or cap it is SIGKILLed and
 ** reaped. The wait status, or -1 when it could not run, timed out or
-** overflowed. */
+** overflowed. A dch run here is about this machine only: serve hands it a
+** peer's name, and host:name would act on another host as us (#972). */
 int
 rf_run(char *const argv[], char **out, size_t *outn, size_t cap, char *err,
     size_t errcap, int timeout_ms)
@@ -1537,6 +1625,7 @@ rf_run(char *const argv[], char **out, size_t *outn, size_t cap, char *err,
 		dup2(nul, 0);
 		dup2(out ? po[1] : nul, 1);
 		dup2(err ? pe[1] : nul, 2);
+		setenv("DCH_NO_REMOTE", "1", 1);
 		exec_prep();
 		execv(argv[0], argv);
 		_exit(127);

@@ -108,6 +108,7 @@
 #define WATCH_POLL_MS 2000
 #define WATCH_REUSE_MS 1500	/* a shared list run this young is reused */
 #define WATCH_BEAT_MS 25000	/* spec heartbeat */
+#define WATCH_USAGE_MS 300000	/* a list pushed for its usage alone (#965) */
 #define MAX_CONN 64
 #define MAX_PER_PEER 16
 #define NEG_N 64		/* refused peers remembered by the parent */
@@ -444,7 +445,7 @@ meta_wire(struct sb *b, size_t base, const struct json_parser *jp, int meta,
 ** string or null (#714); block, as --ls-json has it (#952); questions and
 ** schedules when present (#755, #766); claude_foreground when it is a
 ** boolean, state_reason when it is a non-empty string, its first 200 code
-** points (#961); cwd
+** points (#961); usage as --ls-json has it (#965); cwd
 ** when known (#115, a dch client's --ls-json --remote shows it). Keys
 ** sorted, so equal rows are equal bytes (the watch stream compares). Rows
 ** that would take the payload past the send limit are left out. 0, or -1
@@ -564,6 +565,7 @@ rows_wire(const char *ls, struct sb *b)
 			sb_q(&r, state);
 		}
 		sb_reason(&r, ",\"state_reason\":", &jp, i);
+		sb_usage(&r, ",\"usage\":", &jp, i);	/* #965 */
 		sb_s(&r, "}");
 		if (!r.bad && b->n + r.n + 1 <= RF_SEND_MAX)
 			sb_add(b, r.p, r.n);
@@ -958,7 +960,7 @@ struct conn
 	long long grp_until;	/* ...and until when its exit 1 may mean no_group */
 	int watching;
 	char *last_list;
-	long long next_poll, last_sent;
+	long long next_poll, last_sent, last_push;
 	int eof, closing, guard_close;
 	long long last_frame, last_write, eof_at;
 	/* a ctl (0x30, #114): the dch it runs (0 none yet, -1 done: warm),
@@ -990,6 +992,7 @@ static struct conn C;	/* one connection per handler process */
 static long g_ctl_ms;		/* DCH_CTL_TIMEOUT_MS (tests): every ctl's */
 static size_t g_ctl_cap = CTL_CAP;	/* DCH_CTL_CAP (tests), at most 8 MiB */
 static long g_ctl_idle = CTL_IDLE_MS;	/* DCH_CTL_IDLE_MS (tests) */
+static long g_usage_ms = WATCH_USAGE_MS;	/* DCH_SERVE_TEST_USAGE_MS */
 static long g_ctl_in = CTL_IN_MS;	/* DCH_CTL_STDIN_MS (tests) */
 /* SIGUSR1 from the parent: a newer attach took this handler's session */
 static volatile sig_atomic_t g_taken;
@@ -2321,7 +2324,7 @@ on_watch(struct conn *c, const unsigned char *p, size_t n)
 	out_frame(c, 0x11, b.p, b.n);
 	c->last_list = b.p;
 	c->watching = 1;
-	c->last_sent = now_ms();
+	c->last_push = c->last_sent = now_ms();
 	c->next_poll = c->last_sent + WATCH_POLL_MS;
 	if (r != 1 || !dev[0])
 		copy_str(dev, sizeof dev, c->ipstr);
@@ -2330,6 +2333,26 @@ on_watch(struct conn *c, const unsigned char *p, size_t n)
 			*q = '_';
 	slog("%s: watch (device %s)", c->ipstr, dev);
 	notify('W', dev);
+}
+
+/* Two listResp payloads alike, "usage" aside: its "at" moves every minute in
+** every row, so it goes along with other news, or alone after g_usage_ms. */
+static int
+list_same(const char *a, const char *b)
+{
+	static const char key[] = ",\"usage\":{";
+	const char **s[2] = { &a, &b }, *e;
+	int i;
+
+	for (;; a++, b++)
+	{
+		for (i = 0; i < 2; i++)
+			if (!strncmp(*s[i], key, sizeof key - 1) &&
+			    (e = strstr(*s[i], "]}")))
+				*s[i] = e + 2;
+		if (*a != *b || !*a)
+			return *a == *b;
+	}
 }
 
 /* The stream after its snapshot: a 0x11 when the list changed, polled
@@ -2345,12 +2368,14 @@ watch_tick(struct conn *c, long long now)
 	if (now >= c->next_poll)
 	{
 		c->next_poll = now + WATCH_POLL_MS;
-		if (list_payload(&b, WATCH_REUSE_MS) == 0 && strcmp(b.p, c->last_list))
+		if (list_payload(&b, WATCH_REUSE_MS) == 0 &&
+		    (now - c->last_push >= g_usage_ms ? strcmp(b.p, c->last_list)
+		                                      : !list_same(b.p, c->last_list)))
 		{
 			out_frame(c, 0x11, b.p, b.n);
 			free(c->last_list);
 			c->last_list = b.p;
-			c->last_sent = now;
+			c->last_push = c->last_sent = now;
 			return;
 		}
 		free(b.p);
@@ -3454,6 +3479,8 @@ serve_main(int argc, char **argv)
 		g_ctl_cap = (size_t)atol(e);
 	if ((e = getenv("DCH_CTL_IDLE_MS")) && atol(e) > 0)
 		g_ctl_idle = atol(e);
+	if ((e = getenv("DCH_SERVE_TEST_USAGE_MS")) && atol(e) > 0)
+		g_usage_ms = atol(e);
 	if ((e = getenv("DCH_CTL_STDIN_MS")) && atol(e) > 0)
 		g_ctl_in = atol(e);
 	unsetenv("DCH_CTL_STDIN_MS");

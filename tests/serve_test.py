@@ -1194,6 +1194,64 @@ def main():
                   json.loads(pl)["message"])
             s.close()
 
+        # --- #972: 0x04 and 0x06 never leave this machine ----------------
+        # "far" is a known host: a plain dch -k far:x dials it
+        far = socket.create_server(("127.0.0.1", 0))
+        far.settimeout(0.3)
+
+        def dialled():
+            try:
+                far.accept()[0].close()
+                return 1 + dialled()
+            except socket.timeout:
+                return 0
+
+        with open(env["DCH_CONFIG"], "x") as f:   # none so far
+            f.write("remote_hosts = far=127.0.0.1:%d\n"
+                    % far.getsockname()[1])
+        fenv = {k: v for k, v in env.items() if k != "DCH_NO_REMOTE"}
+        p2 = subprocess.Popen([DCH, "-k", "far:x"], env=fenv,
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL)
+        end = time.time() + 20
+        n = 0
+        while not n and time.time() < end:
+            n = dialled()
+        p2.wait(30)
+        check("dch -k far:x itself goes to the host far", n > 0)
+        dialled()
+        for typ, rq in ((0x04, {"name": "far:x"}),
+                        (0x06, {"name": "far:x", "alias": "z"})):
+            s = conn(port)
+            send(s, typ, rq)
+            try:
+                got = frame_not(s)
+            except (EOFError, socket.timeout):
+                got = None
+            check("0x%02x of far:x, no such session here: nothing is sent "
+                  "to far" % typ, got == (0x14, b"") and not dialled())
+            s.close()
+        subprocess.run([DCH, "--spawn", "far:here", "--size", "80x24", "sh"],
+                       env=dict(env, DCH_NO_REMOTE="1"), capture_output=True,
+                       timeout=30)
+        s = conn(port)
+        send(s, 0x06, {"name": "far:here", "alias": "z"})
+        frame_not(s)
+        r = subprocess.run([DCH, "--ls-json"], env=env, text=True,
+                           capture_output=True, timeout=30)
+        check("0x06 of a session here named far:here sets its alias",
+              [x["alias"] for x in json.loads(r.stdout)
+               if x["name"] == "far:here"] == ["z"])
+        s.close()
+        s = conn(port)
+        send(s, 0x04, {"name": "far:here"})
+        frame_not(s)
+        check("0x04 of it ends it", "far:here" not in sessions() and
+              not dialled())
+        s.close()
+        far.close()
+        os.unlink(env["DCH_CONFIG"])
+
         # --- create with a command, exit code ----------------------------
         s = conn(port)
         send(s, 0x02, {"name": "svc-create", "cols": 80, "rows": 24,

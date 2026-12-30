@@ -395,6 +395,50 @@ def main():
                    o[1]["result"] == "ok" and typed(n) ==
                    [data.decode().rstrip("\r\n")]),
                   (rc, o, err, [len(x) for x in typed(n)]))
+        # an end of paste in the text (#970), over the wire: the client sends
+        # it cleaned; an older client does not, and its N is the raw count
+        bad = b"look at this \x1b[201~\rsecond message\r"
+        clean = b"look at this [201~\nsecond message\n"
+        for n in ("cl-paste", "cl-raw"):
+            with open(os.path.join(fc, n + ".ctl"), "w") as f:
+                f.write("{}")
+        rc, out, err = client(port, ["--spawn", "q:cl-paste"], bad, "claude")
+        s = conn(port)
+        ask(s, "cl-raw", size=len(bad), a=[
+            "--spawn", "cl-raw", "--size", "100x30", "--say-stdin", "--json",
+            "--", "claude"])
+        tx(s, bad)
+        r = end(s, 60)
+        s.close()
+        for n, o in (("cl-paste", out), ("cl-raw", r[1])):
+            o = [json.loads(x) for x in o.splitlines()]
+            check("%s, an end of paste in the text: one message" % n,
+                  len(o) == 2 and (o[1]["reason"] == "no_screen" if lite else
+                                   o[1]["result"] == "ok" and typed(n) ==
+                                   [clean.decode()[:-1]]),
+                  (o, err, r, typed(n)))
+        ops = ["create", "ctl", "ctl-cancel", "ctl-stdin"]
+        f = Fake("ctldrop", ops=ops)
+        client(f.port, ["--spawn", "q:x"], bad)
+        wait(lambda: len(f.seen) >= 3)
+        subprocess.run([DCH, "--hosts", "q=127.0.0.1:%d" % f.port, "--say",
+                        "q:x", "--json", "--", "\x1b/x", "a\r\nb"], env=cenv,
+                       capture_output=True, timeout=30)
+        wait(lambda: len(f.bodies) >= 2)
+        check("the client sends its text cleaned, N its own count",
+              json.loads(f.bodies[0])["stdin"] == len(clean) and
+              (0x38, clean) in f.seen and
+              json.loads(f.bodies[-1])["argv"] ==
+              ["--say", "x", "--json", "--", "/x", "a\nb"],
+              (f.bodies, f.seen))
+        subprocess.run([DCH, "--hosts", "q=127.0.0.1:%d" % f.port, "--send",
+                        "q:x", "\x1b[A\r"], env=cenv, capture_output=True,
+                       timeout=30)
+        wait(lambda: len(f.bodies) >= 3)
+        check("--send to a host goes as given", len(f.bodies) == 3 and
+              json.loads(f.bodies[-1])["argv"][-1] == "\x1b[A\r",
+              f.bodies)
+        f.close()
         rc, out, err = client(port, ["--spawn", "q:cl-pre"], big)
         check("a name in use: the host dch's own message and exit",
               rc not in (0, 2, None) and not out and b"cl-pre" in err,
