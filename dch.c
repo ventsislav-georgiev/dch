@@ -12457,7 +12457,7 @@ is_mark(unsigned u)
 	       (u >= 0x11a8 && u <= 0x11c2) || u == 0x3099 || u == 0x309a;
 }
 
-/* a symbol or emoji: what U+200D joins into one picture */
+/* a symbol or emoji, a skin tone, half a flag */
 static int
 is_pict(unsigned u)
 {
@@ -12467,17 +12467,17 @@ is_pict(unsigned u)
 /* s (NUL-terminated past n) without spaces, NBSPs and line breaks (wrapping
 ** moves them) and characters of no width (a screen loses some of them, #976);
 ** it ends with the character that reaches cap bytes. Those of no width stay
-** when there is nothing else: such a text is compared by them. Of a joined
-** emoji only the first part stays, all a screen may show (#977). marks (our
-** text): what is_mark stays behind its character, not counted, for
-** typed_same. */
+** when there is nothing else: such a text is compared by them. Of emoji in a
+** row only the first stays: of a joined one, a flag or one with a skin tone
+** the screen has only the first part (#977). marks (our text): what is_mark
+** stays behind its character, not counted, for typed_same. */
 static char *
 squeeze(const char *s, size_t n, size_t cap, int marks)
 {
 	char *o = malloc(n + 1);
 	size_t i, k = 0, len = 0;
 	unsigned u;
-	int l, blank, all = 0, base = 0, pict = 0, join = 0;
+	int l, blank, all = 0, base = 0, pict = 0;
 
 	if (!o)
 		return NULL;
@@ -12494,19 +12494,13 @@ again:
 			blank = u == ' ' || u == '\n' || u == '\t' || u == 0xa0;
 			if (blank || (!all && no_cell(u)))
 			{
-				join = pict && u == 0x200d;
-				pict &= !blank;
 				base = 0;
 				continue;
 			}
-			if (join && is_pict(u))
-			{
-				join = 0;
-				continue;
-			}
-			pict = is_pict(u);
-			join = 0;
 			base = !all;
+			if (is_pict(u) && pict++)
+				continue;
+			pict = is_pict(u);
 			len += (size_t)l;
 		}
 		memcpy(o + k, s + i, (size_t)l);
@@ -12574,7 +12568,6 @@ typed_same(const char *want, const char *have)
 	}
 	return loose && !same ? 0 : (*want ? 0 : 1) | (*have ? 0 : 2);
 }
-
 
 /* Where the composer row's text starts: past the "❯", at a bash mode's "!"
 ** (the text typed there starts with it). */
