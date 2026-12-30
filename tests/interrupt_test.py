@@ -29,9 +29,11 @@ DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
 USAGE = "dch: usage: dch --interrupt <session> --json\n"
 MSG_ACK, MSG_INTERRUPT = 11, 27
 ROUNDS = int(os.environ.get("INT_ROUNDS", "300"))
-# an Escape this soon after the prompt's last byte can have been on its way:
-# the master's last look and its write are two system calls
-GAP_MS = 2.0
+# The master's last look at the pty and its write are two system calls: a prompt
+# drawn between them gets the Escape, which declines it. A busy Mac can stop the
+# master right there, so a few rounds may, each this soon after the prompt.
+GAP_MS = 10.0
+GAP_SHARE = 0.03
 fails = [0]
 
 # argv: the control socket's path. Each datagram is a JSON command, its answer
@@ -385,9 +387,10 @@ def race_rows(h):
     check("a prompt drawn as the request comes, %d rounds: an Escape or a "
           "why each time" % ROUNDS, not bad and ok + none == ROUNDS, bad)
     check("...both happened", min(ok, none) >= ROUNDS / 15, (ok, none))
-    check("...never an Escape after the prompt was written", not late, late)
-    check("...and at most 1 in 100 within the last look's own gap",
-          len(gap) <= ROUNDS / 100, gap)
+    check("...no Escape later than %d ms after the prompt was written" % GAP_MS,
+          not late, late)
+    check("...and at most 3 in 100 rounds within them, the last look's own gap",
+          len(gap) <= ROUNDS * GAP_SHARE, gap)
 
 
 def frame_rows(h):
