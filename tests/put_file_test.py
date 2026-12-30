@@ -578,7 +578,8 @@ def main():
         s.close()
         stop(sp)
         ops = ["ctl", "ctl-cancel", "ctl-files", "ctl-interrupt",
-               "ctl-manage", "ctl-put", "ctl-stdin", "ctl-tail", "ctl-tell", "watch", "xray"]
+               "ctl-manage", "ctl-put", "ctl-stdin", "ctl-tail",
+               "ctl-tell", "watch", "xray"]
         f = Fake("ctldrop", ops=ops)
         H = ["--hosts", "q=127.0.0.1:%d" % f.port]
         for data, code in ((b"", "empty"), (blob * 32 + b"x", "too_large")):
