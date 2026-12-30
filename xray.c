@@ -6682,6 +6682,7 @@ struct xr_claude
 	int titled;		/* the open chapter has its prompt */
 	int queued;		/* #615: the prompt being blocked is a
 				** queued_command attachment */
+	int stopped;		/* an end_turn since the open chapter began */
 	int ended;		/* #615: since the open chapter began, 1 an
 				** end_turn, 2 a turn_duration */
 	int durs;		/* #620: a turn_duration seen: the turn ends at
@@ -6811,8 +6812,8 @@ turn_end(struct xr_claude *d)
 	d->hold = 0;
 	d->durs = d->ended = 2;
 	/* #978: over with no text: no reply. With no step since the prompt it
-	** is the turn before's, written late */
-	if (!d->lead)
+	** is the turn before's, written late, but past an end_turn */
+	if (!d->lead || d->stopped)
 		d->tellw = 0;
 }
 
@@ -6828,8 +6829,10 @@ main_block(struct xr_claude *d, int b, const char *kind, const char *title)
 
 	/* #978: a prompt that starts a turn: the told messages before it get no
 	** reply (a compaction starts none; queued past an end_turn, it may; two
-	** told with no step between were delivered together: one turn) */
-	if ((b == B_PROMPT || b == B_IMAGE) && !(d->tell && d->lead) &&
+	** told with no step and no end_turn between were delivered together: one
+	** turn) */
+	if ((b == B_PROMPT || b == B_IMAGE) &&
+	    !(d->tell && d->lead && !d->stopped && (x = cur(d)) && x->tell) &&
 	    (d->queued ? d->ended == 1 && !d->durs
 	               : !kind || strcmp(kind, "compact")))
 		d->tellw = 0;
@@ -6850,6 +6853,7 @@ main_block(struct xr_claude *d, int b, const char *kind, const char *title)
 		if (!(x = ch_push(&d->ch)))
 			return;
 		d->ended = 0;
+		d->stopped = 0;
 		/* #637: the spread share's denominator is the turns read, not
 		** the newest turn with a ref */
 		if ((ix = ix_of(&d->rk)) && d->ch.total > ix->maxturn)
@@ -8981,8 +8985,12 @@ entry_assistant(struct xr_claude *d, const struct json_parser *p,
 	char *s;
 
 	c = m >= 0 ? j_get(p, m, A_CONTENT) : -1;
-	if (!ag && m >= 0 && k_streq(p, m, A_STOP, "end_turn") && !d->ended)
-		d->ended = 1;	/* #615 */
+	if (!ag && m >= 0 && k_streq(p, m, A_STOP, "end_turn"))
+	{
+		d->stopped = 1;
+		if (!d->ended)
+			d->ended = 1;	/* #615 */
+	}
 	if (c >= 0 && p->tok[c].kind == JSON_STRING)
 	{
 		if ((s = j_str(p, c, &n)) && !blank(s, n))

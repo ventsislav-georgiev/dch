@@ -448,12 +448,14 @@ def late_rows(w):
     # the telling waits 5.5 s of tell_command's 8: its clock stands still
     f = open(w.told + ".lock", "a")
     fcntl.flock(f, fcntl.LOCK_EX)
+    at = time.time()
     threading.Timer(6.5, f.close).start()
     rc, out, err = tell(env, "nc", "slow-0-held")
+    got = box.take()
     check("another --tell holds the lock: this one waits and tells, the wait "
           "is not tell_command's time",
           (rc, out, err) == (0, line("slow-0-held", True, OK), "") and
-          len(box.take()) == 1, (rc, out, err))
+          len(got) == 1 and got[0][0] > at + 6, (rc, out, err, at, got))
 
 
 def once_rows(w):
