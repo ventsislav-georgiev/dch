@@ -3192,6 +3192,147 @@ out:
 	xr_index_free(ix);
 }
 
+/* #978: a told message (its body the words t) */
+#define TELL(id, t) "{\"type\":\"attachment\",\"attachment\":{\"type\":" \
+	"\"queued_command\",\"prompt\":\"w\",\"origin\":{\"kind\":\"peer\"," \
+	"\"name\":\"operator (dch tell)\",\"body\":\"note message " id \
+	" from the operator. Text: " t "\"}}}"
+
+/* what the chapters hold by their own strings */
+static size_t
+held_of(const struct xr_chapters *c)
+{
+	size_t i, n = 0;
+
+	for (i = 0; i < c->n; i++)
+	{
+		const struct xr_chapter *x = xr_chapter_at(c, i);
+
+		n += x->response ? strlen(x->response) + 1 : 0;
+		n += x->reply ? strlen(x->reply) + 1 : 0;
+	}
+	return n;
+}
+
+/* #978: replies count into XR_RESPONSES, a chapter's go with its response;
+** the 4 MiB cap drops the plain copies of a response before any reply */
+static void
+t_tell_held(void)
+{
+	struct xr_chapters c;
+	struct xr_answer a;
+	const struct xr_chapter *x;
+	char big[2001], l[2200], *b = NULL, *p, *q;
+	size_t k, n, bl = 0, out0 = xr_lim.out;
+	FILE *f;
+
+	memset(big, 'r', 2000);
+	big[2000] = '\0';
+	snprintf(l, sizeof l, A("%s"), big);
+	/* each its own reply: a chapter holds two texts */
+	begin();
+	for (k = 0; k < XR_RESPONSES / 4002 + 10; k++)
+	{
+		line(TELL("a", "x"));
+		line(l);
+	}
+	end(&c);
+	x = xr_chapter_at(&c, 9);
+	CHECK("tell: past XR_RESPONSES the oldest chapters give both texts up, "
+	      "both offsets stay", c.n == XR_RESPONSES / 4002 + 10 &&
+	      c.resheld <= XR_RESPONSES && c.resheld == held_of(&c) &&
+	      !x->response && !x->reply && x->responded && x->reply_offset &&
+	      xr_chapter_at(&c, 10)->response && xr_chapter_at(&c, 10)->reply);
+	xr_chapters_free(&c);
+
+	/* one text for more waiting messages than its copies fit */
+	begin();
+	line(U("p"));
+	line(RTU("b", "Bash", "{}"));
+	for (k = 0; k < XR_RESPONSES / 2001 + 10; k++)
+		line(TELL("a", "x"));
+	line(l);
+	line(U("q"));
+	line(l);
+	end(&c);
+	for (k = 1, n = 0; k + 1 < c.n; k++)
+		n += xr_chapter_at(&c, k)->reply_offset != 0;
+	CHECK("tell: one text for many: each has its offset, the oldest no "
+	      "text, the count held right", c.n == XR_RESPONSES / 2001 + 12 &&
+	      n == c.n - 2 && c.resheld <= XR_RESPONSES &&
+	      c.resheld == held_of(&c) && !xr_chapter_at(&c, 1)->reply &&
+	      xr_chapter_at(&c, c.n - 2)->reply &&
+	      !xr_chapter_at(&c, c.n - 1)->reply_offset);
+	xr_chapters_free(&c);
+
+	/* the ring's drops */
+	begin();
+	for (k = 0; k < XR_CHAPTERS + 50; k++)
+	{
+		line(TELL("a", "x"));
+		line(A("short"));
+	}
+	end(&c);
+	CHECK("tell: the ring's drops give their room back", c.n == XR_CHAPTERS &&
+	      c.resheld == held_of(&c) && c.resheld == XR_CHAPTERS * 12);
+
+	/* the output cap: chapter 1 a copy with a reply, 2 a plain copy, 3 the
+	** source */
+	xr_chapters_free(&c);
+	begin();
+	line(U("p"));
+	line(RTU("b", "Bash", "{}"));
+	line(TELL("a", "x"));
+	line(A("the reply"));
+	line(RTU("c", "Bash", "{}"));
+	line("{\"type\":\"attachment\",\"attachment\":{\"type\":"
+	     "\"queued_command\",\"prompt\":\"more\"}}");
+	line(RTU("d", "Bash", "{}"));
+	line("{\"type\":\"attachment\",\"attachment\":{\"type\":"
+	     "\"queued_command\",\"prompt\":\"last\"}}");
+	line(l);
+	end(&c);
+	memset(&a, 0, sizeof a);
+	a.session = a.session_id = "s";
+	a.corpus = "claude";
+	a.project = a.project_label = "";
+	a.available = a.complete = 1;
+	a.lines = -1;
+	a.ch = &c;
+	for (k = 0; k < 3; k++)
+	{
+		if (!(f = open_memstream(&b, &bl)))
+			break;
+		(void)xr_print(f, &a);
+		fclose(f);
+		for (n = 0, p = b; (p = strstr(p, "\"response\":")); p++)
+			n++;
+		p = strstr(b, "\"reply\":\"the reply\",\"response_offset\":");
+		q = strstr(b, "\"reply_offset\":");
+		if (k == 0)
+		{
+			CHECK("tell cap: under it, every text", c.n == 4 &&
+			      n == 4 && p && q);
+			/* the slack is 4096 + 12; two texts over */
+			xr_lim.out = bl + 4108 - 3000;
+		}
+		else if (k == 1)
+		{
+			CHECK("tell cap: the copies with no reply go first",
+			      n == 2 && p && q);
+			xr_lim.out -= 2000;
+		}
+		else
+			CHECK("tell cap: then the oldest text and its reply at "
+			      "once, the offsets stay", n == 1 && !p && q &&
+			      strstr(b, "\"why\":\"output\""));
+		free(b);
+		b = NULL;
+	}
+	xr_lim.out = out0;
+	xr_chapters_free(&c);
+}
+
 /* Codex: the last assistant message after the last call or output; calls by
 ** name, apply_patch's files and lines from its body */
 static void
@@ -8972,6 +9113,7 @@ main(int argc, char **argv)
 	t_auto_cap();
 	t_responses();
 	t_responses_cap();
+	t_tell_held();
 	t_result_pack();
 	t_dec_pack();
 	t_excl();

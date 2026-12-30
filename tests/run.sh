@@ -1482,6 +1482,7 @@ pyrun "xray --json: saved read, invalidation (#891)" xray_result_state_test.py
 pyrun "xray --json: ended sessions' saved reads, the store (#897)" xray_ended_state_test.py
 pyrun "xray --follow: saved decode, one snapshot (#896)" xray_follow_dec_test.py
 pyrun "xray --json/--follow: one saved decode for both (#899)" xray_shared_dec_test.py
+pyrun "xray: a message of dch --tell and its first reply (#978)" xray_tell_test.py
 pyrun "xray --follow --schedules: the saved state first (#854)" xray_follow_schedules_state_test.py
 pyrun "xray --prompts/--refs: light reads, newest first, --limit (#767)" xray_light_test.py
 pyrun "xray --follow --schedules: block [2], ended when the Claude leaves (#686)" xray_follow_schedules_test.py

@@ -1855,6 +1855,22 @@ The corpus:
     chapter of its own; an earlier chapter of that turn with no response of
     its own shows the turn's `response` and `response_offset`, and adds
     `response_from`, the anchor of the chapter that holds them (#615).
+  - `tell` and `reply` (#978) are there only on a message told to a Claude
+    Code session with `dch --tell`. `tell` is `{"id","kind"}`, on a `peer`
+    whose sender is `operator (dch tell)` and whose text begins with
+    `<kind> message <id> from the operator` and `,` or `.`; the text alone
+    never makes one. Such a message is always a chapter of its own, and its
+    `title` is the first line of what follows `Text: `. `reply` is the first
+    main-thread assistant text after the message in the transcript (thinking
+    and subagent text never), cut as `response` is (then with `reply_cut`
+    and `reply_cut_chars`); `reply_offset` is the byte offset of its line.
+    Unlike `response` it is there while the turn still runs and stays when
+    tools run after it. Several messages told before one text each get it.
+    There is no `reply` when the turn ended without a text, a prompt started
+    a new turn first, or part of the transcript between the two was not read
+    (a file over the range caps). Replies count into the 2 MiB of responses:
+    the oldest chapters go first, each with its `response` and `reply` at
+    once, and keep both offsets.
 - **`refs`.** The refs the corpus mentions (see [Refs](#refs)), at most 2400
   keys, each kind in a room of its own: 300 tickets, 400 issues, 500 pull
   requests, 250 commits, 350 files, 200 URLs and 400 terms, so files,
@@ -1869,9 +1885,10 @@ The corpus:
   was dropped.
 - **Size.** The object is capped at 4 MiB: past that, the copies of a
   shared turn response (chapters with `response_from`) go first, oldest
-  first (`response_from` stays); then the oldest chapters' own
-  `response` texts (`response_offset` and `tools` stay; a text goes only
-  once every copy of it has); then
+  first (`response_from` stays), but on a chapter with a `reply`; then the
+  oldest chapters' own `response` texts, a chapter's `reply` with it (the
+  offsets and `tools` stay; a text goes only once every copy of it has);
+  then
   `refs`, from the end of the list, each counted in `dropped_keys`; then the
   oldest chapters go. `why` is `"output"`.
 
@@ -2698,7 +2715,7 @@ one row each, then `{"done":true,"count":N,"dropped":M}`.
   per chapter, newest first; `anchor`, `i`, `offset`, `at` and `kind` are
   the object's chapter's, `text` its `title` (the prompt's first line, 120
   characters at most, the corpus keeps no more), then `"cut":true` when
-  that line was cut at 120, `auto`, `summary` and `peer` as a chapter
+  that line was cut at 120, `auto`, `summary`, `peer` and `tell` as a chapter
   has them, and `response_from` (#906: the anchor of the chapter holding
   the response) on a chapter that shares another's response (#615), exactly
   where the object's chapter has it; absent otherwise. `dropped` counts the chapters the corpus dropped (its 5000 cap)
@@ -3541,7 +3558,7 @@ Rules for shells and endings:
 
 `dch --xray <n> --chapter <anchor> --json` prints one chapter's entries as
 one object: `{"schema":1,"session","session_id","anchor","title","at","kind","entries":[…],"truncated":bool}`,
-with `auto`, `summary` and `peer` after `kind` when the chapter list has them.
+with `auto`, `summary`, `peer` and `tell` after `kind` when the chapter list has them.
 Another agent's prompt (`peer`) has the message alone as its `user` text: no
 wrapper, socket path or ids; who sent it is only in `peer`.
 `<anchor>` is a chapter's `anchor` from `--json`: 1 to 128 bytes of
