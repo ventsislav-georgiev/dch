@@ -3094,10 +3094,9 @@ questions_command = ~/bin/my-questions
   cut shorter keeps its counts, and the messages stamped after its last write
   before the cut are added (to the second; a Codex rollout: what is written
   after the run that saw the cut). One replaced by another of its name (or cut and grown past where the
-  last run stopped) starts all anew: the conversations before it go too. After
-  a `/clear` the subagents of the conversation before it, and only of that
-  one, still count, until none of them wrote for 30 minutes or that
-  conversation itself goes on (another session resumed it). With the agent
+  last run stopped) starts all anew: the conversations before it go too. A
+  subagent that runs on over a `/clear` still counts: Claude Code goes on
+  writing it in the new conversation's folder. With the agent
   gone the key stays while the window holds something; a session that had
   a Claude and then a Codex shows the later one only. At most 16 models, a name at most 64 bytes. A
   `dch serve` watch stream sends the usage along with other changes, and

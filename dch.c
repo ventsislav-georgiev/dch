@@ -24527,7 +24527,7 @@ xr_sc_fresh(const struct stat *st, const char *cwd, int live, char *k,
 **   e					the end
 */
 enum { US_SLOT = 600, US_SLOTS = 86400 / US_SLOT + 1, US_MODELS = 16,
-       US_OLD = 600, US_QUIET = 1800, US_LINE = 64 << 20 };
+       US_OLD = 600, US_LINE = 64 << 20 };
 enum { US_IN, US_OUT, US_READ, US_W5, US_W1, US_W, US_N };
 #define US_MAX 1000000000000ULL	/* a count, at most: sums stay exact in JSON */
 #define US_SUM (US_MAX * US_SLOTS)
@@ -24551,7 +24551,7 @@ struct usage
 	int codex, part, nm, nf, had, dirty;
 	long long left;
 	long long s0;		/* the window's first slot */
-	char path[2048], old[2048], model[US_MODELS][65];
+	char path[2048], model[US_MODELS][65];
 	struct us_file *f;
 	us_n sum[US_MODELS][US_N];	/* as in the file */
 	us_n v[US_MODELS][US_SLOTS][US_N];	/* last: us_clear */
@@ -24650,8 +24650,6 @@ us_load(char *b, size_t n, struct usage *u)
 				return -1;
 			break;
 		case 'o':
-			if (us_text(s + 2, u->old, sizeof u->old))
-				return -1;
 			break;
 		case 'm':
 			if (us_mline(u, s + 2))
@@ -25024,10 +25022,10 @@ us_cid(const char *path)
 	return b ? us_hash(b, strlen(b)) : 0;
 }
 
-/* the files of the subagents of the Claude conversation at path; *mt: when
-** the newest was written. As us_one, but not -1. */
+/* the files of the subagents of the Claude conversation at path. As us_one,
+** but not -1. */
 static int
-us_agents(struct usage *u, const char *path, time_t *mt)
+us_agents(struct usage *u, const char *path)
 {
 	char p[PATH_MAX], nm[80];	/* struct sfile's id and "agent-" */
 	size_t l = strlen(path);
@@ -25035,7 +25033,6 @@ us_agents(struct usage *u, const char *path, time_t *mt)
 	struct sdir *d;
 	int i, r = 0;
 
-	*mt = 0;
 	if (l < 7 || snprintf(p, sizeof p, "%.*s/subagents", (int)(l - 6),
 	                      path) >= (int)sizeof p || !(d = sd_scan(p)))
 		return 0;
@@ -25043,8 +25040,6 @@ us_agents(struct usage *u, const char *path, time_t *mt)
 	{
 		struct sfile *x = &d->f[i];
 
-		if (x->reg && x->mt > *mt)
-			*mt = x->mt;
 		if (!x->reg || (long long)x->mt < u->s0 * US_SLOT)
 			continue;
 		snprintf(nm, sizeof nm, "agent-%s", x->id);
@@ -25063,34 +25058,13 @@ us_conv(struct usage *u, const char *path)
 {
 	const char *b = strrchr(path, '/');
 	struct stat st;
-	time_t mt;
 	int r;
 
 	if (!b || stat(path, &st))
 		return -1;
 	r = us_one(u, path, b + 1, u->codex ? 0 : us_cid(path),
 	           (us_n)st.st_ino, (us_n)st.st_size, (long long)st.st_mtime);
-	return r || u->codex ? r : us_agents(u, path, &mt);
-}
-
-/* whether the main transcript at path has a whole line more than at the last
-** look; with no entry its last write was before the window */
-static int
-us_grew(const struct usage *u, const char *path)
-{
-	const char *b = strrchr(path, '/');
-	struct stat st;
-	int i, fd, r = 0;
-
-	if (!b || (fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)) < 0)
-		return 0;
-	for (i = 0; i < u->nf && strcmp(u->f[i].name, b + 1); i++)
-		;
-	if (fstat(fd, &st) == 0)
-		r = i == u->nf ? (long long)st.st_mtime >= u->s0 * US_SLOT
-		    : us_eol(fd, st.st_size) > (off_t)u->f[i].off;
-	close(fd);
-	return r;
+	return r || u->codex ? r : us_agents(u, path);
 }
 
 /* u, summed, as <sock>.usage: what is in the window, no unused model */
@@ -25119,8 +25093,6 @@ us_store(const struct usage *u)
 	}
 	if (*u->path)
 		fprintf(o, "p %s\n", u->path);
-	if (*u->old)
-		fprintf(o, "o %s\n", u->old);
 	for (k = 0; k < US_SLOTS; k++)
 		for (i = 0; i < u->nm; i++)
 		{
@@ -25155,7 +25127,6 @@ us_pass(void)
 	char p[1100], *b;
 	size_t n = 0;
 	int r, i, again = 0, any = 0;
-	time_t mt;
 
 	if (!xr_qs_sock || snprintf(p, sizeof p, "%s.usage", xr_qs_sock) >=
 	    (int)sizeof p)
@@ -25175,17 +25146,7 @@ us_pass(void)
 		/* /clear, or the agent left: what the last look's one wrote since */
 		if (*u.path && strcmp(u.path, xr_us_path) &&
 		    (r = us_conv(&u, u.path)) <= 0 && r != -2)
-		{
-			memcpy(u.old, u.path, sizeof u.old);
 			*u.path = '\0', u.dirty = 1, r = 0;
-		}
-		/* a background subagent goes on over a /clear: its files are
-		** looked at until none changed for US_QUIET (#973), or its main
-		** transcript grew: another session has resumed it (#976) */
-		if (r == 0 && *u.old && (!strcmp(u.old, xr_us_path) ||
-		    us_grew(&u, u.old) || ((r = us_agents(&u, u.old, &mt)) == 0 &&
-		     mt < time(NULL) - US_QUIET)))
-			*u.old = '\0', u.dirty = 1;
 		if (r == 0 && *xr_us_path && (r = us_conv(&u, xr_us_path)) >= 0 &&
 		    !*u.path)
 			snprintf(u.path, sizeof u.path, "%s", xr_us_path), u.dirty = 1;

@@ -410,63 +410,32 @@ def files(c):
     check("the old conversation is not followed on", r ==
           models((M1, ab), (M2, b)), r)
 
-    # a background subagent outlives the /clear, until it is quiet; a line
-    # the main transcript never ended is no growth
-    c.talk(msg("m1", a) + '{"type":')
+    # a background subagent goes on over the /clear in the new conversation's
+    # folder: a file of the same name with its new lines only (real, #977)
+    c.talk(msg("m1", a))
     c.agent("abg", msg("s1", a))
     old, r = c.path, [got(n)]
     c.talk(msg("n1", b, t=time.time() + 1), fresh=False)
-    r.append(got(n))
-    sub = os.path.join(old[:-6], "subagents", "agent-abg.jsonl")
-
-    def more(i):
-        with open(sub, "a") as f:
-            f.write(msg(i, b, t=time.time() + 1))
-    more("s2")
+    c.agent("abg", msg("s2", b, t=time.time() + 1))
     r += [got(n), got(n)]
-    more("s3")
-    r.append(got(n))
+    c.agent("abg", msg("s3", b, t=time.time() + 1), "a")
+    r += [got(n), got(n)]
     e = [tuple(2 * x + k * y for x, y in zip(a, b)) for k in range(4)]
-    check("a subagent of the conversation before /clear goes on: counted",
-          r == [models((M1, e[k])) for k in (0, 1, 2, 2, 3)], r)
-    s = [open(p).read()]
-    os.utime(sub, (time.time() - 1900,) * 2)
-    r = [got(n)]
-    s.append(open(p).read())
-    more("s4")
-    r.append(got(n))
-    check("quiet for 30 minutes: no longer looked at",
-          "\no " + old + "\n" in s[0] and "\no " not in s[1] and
-          r == [models((M1, e[3]))] * 2, (r, s))
+    check("a subagent goes on over a /clear, the same name in the new "
+          "folder: each line counted once",
+          r == [models((M1, e[k])) for k in (0, 2, 2, 3, 3)], r)
 
-    # another session resumes it: its subagents are that one's now (#976).
-    # Only touched it is still ours; idle: its last write before the window
-    for idle in (0, 1):
-        t = NOW - 30 * 3600 if idle else NOW - 60
-        c.talk(msg("m1", a, t=t))
-        os.utime(c.path, (t, t))
-        c.agent("abg", msg("s1", a))
-        old, r = c.path, [got(n)]
-        sub = os.path.join(old[:-6], "subagents", "agent-abg.jsonl")
-        c.talk(msg("n1", b, t=time.time() + 1), fresh=False)
-        r.append(got(n))
-        if not idle:
-            os.utime(old)
-        more("s2")
-        r.append(got(n))
-        with open(old, "a") as f:
-            f.write(msg("m2", b, t=time.time() + 1))
-        more("s3")
-        r.append(got(n))
-        s = open(p).read()
-        more("s4")
-        r.append(got(n))
-        w = [tuple((2 - idle) * x + k * y for x, y in zip(a, b))
-             for k in range(3)]
-        check("the conversation before /clear%s resumed elsewhere: its "
-              "subagents no longer count" % (", idle for 30 h," * idle),
-              r == [models((M1, w[k])) for k in (0, 1, 2, 2, 2)] and
-              "\no " not in s, (r, s))
+    # the "o" line of 1.312 and 1.313: read, not used, gone at the next write
+    s = open(p).read()
+    with open(p, "w") as f:
+        f.write(s.replace("\np ", "\no " + old + "\np ", 1))
+    r = [usage(n)["models"], got(n)]
+    c.put(msg("n2", b, t=time.time() + 1), "a")
+    r.append(got(n))
+    check("a side file of 1.313 with an \"o\" line: the counts stay",
+          "\np " in s and r == [models((M1, e[3]))] * 2 +
+          [models((M1, tuple(x + y for x, y in zip(e[3], b))))] and
+          "\no " not in open(p).read(), (r, s))
 
     # the agent gone while one still wrote: the key stays; the same back again
     c.talk(msg("m1", a))
@@ -477,8 +446,7 @@ def files(c):
     os.rename(c.rec + ".away", c.rec)
     r.append(got(n))
     check("the agent gone, a subagent's file new: the key stays, and back",
-          r == [models((M1, e[0]))] * 2 and "\no " in s and
-          "\np " not in s and "\no " not in open(p).read(), (r, s))
+          r == [models((M1, e[0]))] * 2 and "\np " not in s, (r, s))
 
     # a fork: a new file holding copies of old lines (birth time: macOS)
     c.talk(msg("m1", a))
