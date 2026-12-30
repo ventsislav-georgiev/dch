@@ -3086,10 +3086,14 @@ questions_command = ~/bin/my-questions
   out. It is also left out when nobody looked for 10 minutes, and before
   the first look. After `/clear` or another `--resume` the counts stay and the
   new conversation is added; lines a fork copied into its new file are not
-  counted again (Claude: macOS only, told by the file's birth time). A file cut or
-  replaced starts all anew. With the agent gone the key stays while the
-  window holds something; a session that had a Claude and then a Codex
-  shows the later one only. At most 16 models, a name at most 64 bytes. A
+  counted again (Claude: macOS only, told by the file's birth time). A file only
+  cut shorter keeps its counts, and what is written after its new end is
+  added. One replaced by another of its name (or cut and grown past where the
+  last run stopped) starts all anew: the conversations before it go too. After
+  a `/clear` the subagents of the conversation before it, and only of that
+  one, still count, until none of them wrote for 30 minutes. With the agent
+  gone the key stays while the window holds something; a session that had
+  a Claude and then a Codex shows the later one only. At most 16 models, a name at most 64 bytes. A
   `dch serve` watch stream sends the usage along with other changes, and
   with none for 5 minutes for its own sake, as `at` moves every minute.
 
