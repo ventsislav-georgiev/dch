@@ -2672,6 +2672,32 @@ then the oldest chapters;
 .BR why:\(dqoutput\(dq ).
 Nothing is written to disk and nothing is shelled out.
 With
+.B \-\-recent
+(1.316.0; alone or with
+.BR \-\-follow ,
+else exit 2) the object is small, for a slow link, and has
+.BR recent:true :
+.B chapters
+has the newest 10 and, when older than those, the newest that is not
+.B auto
+and each with a
+.B tell
+of the last 10 minutes;
+.B refs
+is [], which does not say that there are none, and the stream has no
+.B ref
+line.
+.BR complete ,
+.B why
+and
+.B dropped_keys
+do not speak of what it left out;
+.B response_from
+can name a chapter that is not in it, and a
+.B chapter
+line can carry one the snapshot did not have.
+A chapter that leaves the newest 10 is not announced.
+With
 .BR \-\-clear ,
 empty a live shell session's ring through its control socket (nothing is
 typed into the session) and print
@@ -3638,6 +3664,91 @@ Exits 0 when put, 1 otherwise and on a usage error; with a
 .I host
 also 4, 6 or 7.
 .TP
+.BI \-\-tell " name " \-\-id " id " \-\-kind " kind " "\- \-\-json < " text
+Give the text on stdin (1 to 12000 bytes of UTF\-8, no control character but
+LF and tab) to the session's live Claude Code through its own inbox, once per
+.IR id .
+.I id
+and
+.I kind
+are 1 to 32 of A\-Z a\-z 0\-9 . _ \-, not starting with
+.BR \- .
+The config key
+.BR tell_command ,
+a program and its arguments, stores the text first: it runs with no shell,
+.I kind
+and
+.I id
+as its last two words and the text on its stdin. Its exit 0 is stored, 5
+stored already, 4 the id is taken by another text, and then the session is not
+told; it is told after any other exit. Past 1 s the session is told without
+waiting for it. One JSON object says what became of it:
+.BR id ,
+.BR kind ,
+.B stored
+and
+.BR told ,
+whose
+.B ok
+is true when the message was written, or false with the
+.B why
+.BR not_claude ,
+.BR no_agent ,
+.BR no_session ,
+.BR no_inbox ,
+.B failed
+or
+.BR id_taken .
+The same id and text again sends nothing and is
+.B ok
+with
+.BR again .
+Refused from inside a session. Exits 0 when told, now or before, 3 when not,
+2 on a usage error.
+.IR host : name
+goes over ctl (dch serve 1.315.0+), with that host's
+.BR tell_command .
+.TP
+.BI \-\-interrupt " name " \-\-json
+Type one Escape to the session's working Claude Code, never into an open
+prompt: the session's dch process looks at its screen and types in one step.
+One JSON object:
+.B session
+and
+.BR ok ,
+which is true when the Escape was written, not when the turn has ended. Else
+nothing was sent and
+.B why
+is
+.B not_working
+(no sign of work, or no output for 30 s),
+.B prompt
+(a permission prompt, question, plan, menu or tip is open),
+.B busy
+(output without a pause, or input not read yet),
+.B not_foreground
+(suspended or in the background),
+.BR no_agent ,
+.B not_claude
+(a Codex),
+.BR no_session ,
+.B no_screen
+(dch\-lite,
+.B DCH_NO_VT
+or
+.BR DCH_NO_DETECT ,
+or a dialog dch does not know),
+.B old_master
+(older than 1.316.0:
+.B \-\-restart
+helps) or
+.BR failed .
+A prompt not drawn yet, or drawn between that look and the write, still gets
+the Escape: it declines that prompt and can never approve one. Refused from
+inside a session. Exits 0 when sent, 3 when not, 2 on a usage error.
+.IR host : name
+goes over ctl (dch serve 1.316.0+).
+.TP
 .BI \-\-stop " name..." " " [ \-\-json ]
 .TQ
 .BR "\-\-stop \-\-all " [ \-\-json ]
@@ -4412,6 +4523,12 @@ and always lists
 .B ctl\-tail
 (dch serve 1.310.0+: it knows
 .BR \-\-tail ),
+.B ctl\-tell
+(dch serve 1.315.0+: it knows
+.BR \-\-tell ),
+.B ctl\-interrupt
+(dch serve 1.316.0+: it knows
+.BR \-\-interrupt ),
 .B ctl\-manage
 (dch serve 1.307.0+: it knows
 .BR \-\-restart ,
@@ -4419,8 +4536,12 @@ and always lists
 .B \-\-stop\-shell
 and
 .BR \-\-view\-agent )
-and
+,
 .B xray
+and
+.B xray\-recent
+(dch serve 1.316.0+: it knows
+.BR "\-\-xray \-\-recent" )
 in
 .B ops
 .RB ( create
@@ -4518,6 +4639,8 @@ a session name that passes the attach name check and does not start with
 \-\-read\-file \fIn\fP \fIpath\fP \-\-json
 \-\-tail \fIn\fP \-\-shell|\-\-agent \fIid\fP \-\-json
 \-\-put\-file \fIname\fP \-\-json    (and "stdin":N, ctl\-put; never a host)
+\-\-tell \fIn\fP \-\-id \fIid\fP \-\-kind \fIkind\fP \- \-\-json    (and "stdin":N, ctl\-tell)
+\-\-interrupt \fIn\fP \-\-json    (ctl\-interrupt)
 \-\-group\-rename \fIold new\fP \-\-json    (ctl\-groups: a Prosper, never dch serve)
 \-\-group\-edit \fIname\fP \-\-add|\-\-delete|\-\-pattern \fIregex\fP|\-\-color \fIc\fP \-\-json    (the same)
 \-\-xray \fIn\fP \-\-json [\-\-follow|\-\-clear|\-\-chapter \fIanchor\fP]
@@ -4527,7 +4650,7 @@ a session name that passes the attach name check and does not start with
 \-\-xray \fIn\fP \-\-questions \-\-json
 \-\-xray \fIn\fP \-\-answer \fIqid\fP \fItext\fP \-\-json
 \-\-xray \fIn\fP \-\-memory \-\-json
-\-\-xray \fIn\fP \-\-follow [\-\-tasks] [\-\-memory] \-\-json
+\-\-xray \fIn\fP \-\-follow [\-\-tasks] [\-\-memory] \-\-json    (the snapshot and this: [\-\-recent], xray\-recent)
 .fi
 .RE
 .PP
@@ -4861,6 +4984,11 @@ one whose hello lacks
 .BR xray :
 .IR "(needs dch serve 1.55.0+)" ;
 for
+.BR "\-\-xray \-\-recent" ,
+one whose hello lacks
+.BR xray\-recent :
+.IR "(needs dch serve 1.316.0+)" ;
+for
 .BR \-\-ls\-json :
 .IR "(needs dch serve 1.227.0+)" ;
 for
@@ -4887,6 +5015,16 @@ for
 one whose hello lacks
 .BR ctl\-put :
 the same;
+for
+.BR \-\-tell ,
+one whose hello lacks
+.BR ctl\-tell :
+.IR "(needs dch serve 1.315.0+)" ;
+for
+.BR \-\-interrupt ,
+one whose hello lacks
+.BR ctl\-interrupt :
+.IR "(needs dch serve 1.316.0+)" ;
 for
 .B \-\-group\-rename
 and

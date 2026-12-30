@@ -3700,6 +3700,10 @@ usage(void)
 	    "                                             live Claude's own inbox,\n"
 	    "                                             once per id, stored by\n"
 	    "                                             tell_command first\n"
+	    "  dch --interrupt <name> --json              one Escape to a\n"
+	    "                                             working Claude, never\n"
+	    "                                             into an open prompt;\n"
+	    "                                             says why it sent none\n"
 	    "  dch --ls-json    like -lj but JSON, adds \"state\" and\n"
 	    "                   \"program_status\" (OSC 7501); --remote\n"
 	    "                   adds remote rows, each with a \"host\";\n"
@@ -3762,6 +3766,9 @@ usage(void)
 	    "                                             the task, memory and\n"
 	    "                                             schedule blocks and\n"
 	    "                                             their deltas\n"
+	    "  dch --xray <n> [--follow] --recent --json  the small object: the\n"
+	    "                                             newest 10 chapters, no\n"
+	    "                                             refs\n"
 	    "  dch --xray <n> --ref <ref>|- [--scope session|project|all] [--full]\n"
 	    "       [--budget-ms <ms>] [--no-github] --json\n"
 	    "                                             one ref's mentions and\n"
@@ -6269,6 +6276,18 @@ static const struct det_rule det_cmenu[] = {
 	{ "arrow keys to navigate", 0 },
 };
 
+/* A busy sign on folded screen text, with a Claude Code's own ones too. */
+static int
+det_busy(const char *fold, int claude)
+{
+	return det_match(det_working, sizeof(det_working) /
+	                 sizeof(det_working[0]), fold) ||
+	       det_spinner(fold) ||
+	       (claude && (det_claude_spin(fold) ||
+	                   det_match(det_cworking, sizeof det_cworking /
+	                             sizeof det_cworking[0], fold)));
+}
+
 /* Classify the visible screen: "blocked", "working", or NULL (no signal
 ** or no screen — caller falls back). Detected "working" additionally
 ** requires recent pty output: the covered harnesses animate their
@@ -6303,12 +6322,8 @@ detect_state(const char *name, const char **cres, int *cmp)
 		long ep = activity_epoch(name);
 		int fresh = ep && time(NULL) - ep <= DET_WORK_ACT_SECS;
 
-		busy = det_match(det_working, sizeof(det_working) /
-		                 sizeof(det_working[0]), fold) ||
-		       det_spinner(fold);
-		cbusy = busy || det_claude_spin(fold) ||
-		        det_match(det_cworking, sizeof det_cworking /
-		                  sizeof det_cworking[0], fold);
+		busy = det_busy(fold, 0);
+		cbusy = busy || det_busy(fold, 1);
 		if (busy && fresh)
 			res = "working";
 		if (cbusy && fresh)
@@ -12353,7 +12368,14 @@ det_tip(char *fold)
 	while (p > fold && strncmp(p, "\xe2\x94\x80", 3));
 	c = *r;
 	*r = '\0';
-	hit = !strncmp(p, "\xe2\x94\x80", 3) && det_foot(p);
+	hit = !strncmp(p, "\xe2\x94\x80", 3);
+	/* a low screen: that rule is above it, and the tip's rows, indented with
+	** no blank one, are all there is from the first row on */
+	if (!hit)
+		for (hit = 1; hit && *p; p += strcspn(p, "\n"), p += *p == '\n')
+			hit = *p == ' ' && !is_rule(p) &&
+			      !strchr("\n", p[strspn(p, " ")]);
+	hit = hit && det_foot(*p ? p : fold);
 	*r = c;
 	return hit;
 }
@@ -12379,6 +12401,40 @@ screen_modal(const char *txt)
 		res = CG_QUEUED;
 	free(fold);
 	return res;
+}
+
+unsigned int
+dch_interrupt_agent(long child, long *pid)
+{
+	struct crec r;
+	long cx;
+	int n = agent_front(child, &r, &cx);
+
+	*pid = r.pid;
+	return n < 0 ? DCH_ST_NOTCLAUDE : n ? DCH_ST_OK : DCH_ST_NOAGENT;
+}
+
+/* The composer must be there, as for --say: a dialog no rule knows stands in
+** its place, and the spinner may still be drawn above that. */
+unsigned int
+dch_interrupt_screen(char *screen, long act)
+{
+	char *fold = tail_fold(screen, strlen(screen)), *end;
+	unsigned int st = DCH_ST_OK;
+
+	if (!fold)
+		return DCH_ST_ERR;
+	if (screen_modal(screen) == CG_DIALOG ||
+	    det_match(det_cmenu, sizeof det_cmenu / sizeof det_cmenu[0],
+	              det_from(fold)))
+		st = DCH_ST_PROMPT;
+	else if (!composer_find(screen, &end))
+		st = DCH_ST_NOVT;
+	else if (!act || time(NULL) - act > DET_WORK_ACT_SECS ||
+	         !det_busy(fold, 1))
+		st = DCH_ST_NOTWORKING;
+	free(fold);
+	return st;
 }
 
 /* Is the Claude Code screen at `path` safe to type into? Positive evidence
@@ -14824,6 +14880,22 @@ ag_run(struct agent *ag, int na, const char *pmsg, const char *rmsg)
 }
 
 #else /* !HAVE_LIBGHOSTTY_VT */
+
+/* No screen to look at: the master says DCH_ST_NOVT before it asks these. */
+unsigned int
+dch_interrupt_agent(long child, long *pid)
+{
+	(void)child;
+	*pid = 0;
+	return DCH_ST_NOVT;
+}
+
+unsigned int
+dch_interrupt_screen(char *screen, long act)
+{
+	(void)screen, (void)act;
+	return DCH_ST_NOVT;
+}
 
 static int
 restart_agents(int force, const char *only, int json)
@@ -22071,6 +22143,15 @@ xr_xstore_sweep(void)
 
 /* --prompts 1, --refs 2 (#767): xr_json's answer as xr_light_print's rows */
 static int xr_light;
+/* --recent (#982): xr_answer.recent, and no refs */
+static int xr_recent;
+
+static long long
+xr_recent_now(void)
+{
+	return xr_recent ? (long long)time(NULL) : 0;
+}
+
 static void xf_others_ahead(const char *self, const char *project, int conn);
 static long long xf_others(const char *self, const char *project);
 
@@ -22893,6 +22974,8 @@ xr_codex_answer(const struct xr_cx *x, struct xr_answer *a,
 	int capped = 0, rc;
 
 	xr_index_sink(refs, &k);
+	if (xr_recent)
+		k.hit = NULL;	/* as xf_sink */
 	rc = xr_codex_read(x, &d, &st, &k, NULL, NULL, &capped);
 	if (d)
 	{
@@ -23360,7 +23443,7 @@ xr_json(const struct xr_target *t, const struct xr_refq *q, int snap)
 				memset(acc, 0, sizeof *acc);
 				xr_shell_begin(&acc->sh, &ch);
 				/* refs over the ring, keyed by the pane's cwd (7.3) */
-				if ((refs = xr_index_new()))
+				if (!xr_recent && (refs = xr_index_new()))
 					xr_index_sink(refs, &k);
 				if (refs && xr_shell_refs(&acc->sh, &k, label) != 0)
 					break;
@@ -23408,6 +23491,8 @@ xr_json(const struct xr_target *t, const struct xr_refq *q, int snap)
 	a.available = strcmp(a.corpus, "none") != 0;
 	if (a.available && !a.refs && refs && !strcmp(a.corpus, "claude"))
 		a.refs = refs;
+	if ((a.recent = xr_recent_now()))
+		a.refs = NULL;	/* read with the saved decode, not shown */
 	dch_trace("xray json: chapters=%zu seam opened=%lu refused=%lu",
 	          ch.n, xr_seam_opened, xr_seam_refused);
 	rc = xr_out_exit((xr_light ? xr_light_print(stdout, &a, xr_light == 2,
@@ -27197,6 +27282,16 @@ xf_cl_sinks(const struct xf *f, const struct xf_cl *s, struct xr_claude *d,
 	return 0;
 }
 
+/* ix's sink for s's decoder; --recent over a Codex (#982): none, its refs
+** are not found (a Claude's are: its decode is saved for every reader) */
+static void
+xf_sink(const struct xf_cl *s, struct xr_index *ix, struct xr_sink *k)
+{
+	xr_index_sink(ix, k);
+	if (xr_recent && s->cx)
+		k->hit = NULL;
+}
+
 /* s's decoder, index and sinks, new; then its read of fd's first size
 ** bytes: the newest win only, else (win 0) the range xr_claude_read reads */
 static int
@@ -27217,7 +27312,7 @@ xf_cl_load(const struct xf *f, struct xf_cl *s, uint64_t size, uint64_t win)
 		return -1;
 	if (s->cx)
 		xr_claude_codex(s->d);
-	xr_index_sink(s->ix, &k);
+	xf_sink(s, s->ix, &k);
 	xr_claude_refs(s->d, &k, s->ino, NULL, NULL);
 	if (xf_cl_sinks(f, s, s->d, &s->tk, &s->xm, &s->sc) < 0)
 		return -1;
@@ -27389,7 +27484,7 @@ xf_cl_new2(const struct xf *f, struct xf_cl *s)
 		return -1;
 	if (s->cx)
 		xr_claude_codex(s->d2);
-	xr_index_sink(s->ix2, &k);
+	xf_sink(s, s->ix2, &k);
 	xr_claude_refs(s->d2, &k, s->ino, xf_slice, s);
 	return xf_cl_sinks(f, s, s->d2, &s->tk2, &s->xm2, &s->sc2);
 }
@@ -27451,7 +27546,7 @@ xf_cl_swap(struct xf_cl *s)
 	s->tk2 = NULL;
 	s->xm2 = NULL;
 	s->sc2 = NULL;
-	xr_index_sink(s->ix, &k);
+	xf_sink(s, s->ix, &k);
 	xr_claude_refs(s->d, &k, s->ino, NULL, NULL);
 }
 
@@ -27560,6 +27655,7 @@ xf_cl_answer(const struct xr_target *t, struct xf_cl *s, struct xr_answer *a)
 	a->project = s->project;
 	a->project_label = s->label;
 	a->other_projects = xf_others(s->sid, s->project);
+	a->recent = xr_recent_now();
 	/* one of several followed on: the count, as a paused ring says it */
 	a->agent = s->claudes > 1;
 	a->claudes = s->claudes;
@@ -27571,7 +27667,7 @@ xf_cl_answer(const struct xr_target *t, struct xf_cl *s, struct xr_answer *a)
 	a->mentions_only = 0;	/* #657: a Codex rollout defines too */
 	a->available = 1;
 	a->ch = xr_claude_chapters(s->d);
-	a->refs = s->ix;
+	a->refs = xr_recent ? NULL : s->ix;
 	a->complete = !s->capped && a->ch->total == a->ch->n;
 	a->why = a->complete ? NULL : "range";
 }
@@ -28109,11 +28205,14 @@ xf_sb_build(struct xf *f, struct xf_sb *b, const char *label)
 		xf_sb_free(b);
 		memset(&b->acc, 0, sizeof b->acc);
 		xr_shell_begin(&b->acc.sh, &b->ch);
-		if (!(b->refs = xr_index_new()))
-			return -5;
-		xr_index_sink(b->refs, &k);
-		if (xr_shell_refs(&b->acc.sh, &k, label) != 0)
-			return -5;
+		if (!xr_recent)
+		{
+			if (!(b->refs = xr_index_new()))
+				return -5;
+			xr_index_sink(b->refs, &k);
+			if (xr_shell_refs(&b->acc.sh, &k, label) != 0)
+				return -5;
+		}
 		fr = ring_fetch_rd(f->conn, &f->rd, DCH_RING_F_SUB |
 		                   DCH_RING_F_SCREEN, NULL, &b->rs, xr_ring_rec,
 		                   &b->acc);
@@ -28145,6 +28244,7 @@ xf_sb_answer(const struct xr_target *t, struct xf_sb *b, const char *project,
 	a->project = project;
 	a->project_label = label;
 	a->other_projects = xf_others(b->rs.sid, project);
+	a->recent = xr_recent_now();
 	if (!b->none)
 		xr_shell_fill(a, &b->rs, &b->acc, &b->ch, b->refs, t->sock);
 	a->available = strcmp(a->corpus, "none") != 0;
@@ -28338,7 +28438,7 @@ xf_shell(struct xf *f, const char *label, int first)
 		}
 		xf_built(f, took);
 		dch_trace("xray follow: batch keys=%zu changed=%zu evict=%d",
-		          xr_index_keys(b->refs), nref, evict);
+		          b->refs ? xr_index_keys(b->refs) : 0, nref, evict);
 		was = b->rs;
 	}
 out:
@@ -29168,6 +29268,75 @@ tell_main(const char *host, int argc, char **argv)
 	return t.why ? 3 : 0;
 }
 
+/* `--interrupt <session> --json` (#981): one Escape to the session's Claude
+** at work, never into an open prompt: the master looks and types in one step
+** (MSG_INTERRUPT). host: --host's, else NULL. argv[0]: the verb. 0 sent,
+** 3 not sent, 2 usage. */
+static int
+interrupt_main(const char *host, int argc, char **argv)
+{
+	static const struct
+	{
+		unsigned int st;
+		const char *why;
+	} no[] = {
+		{ DCH_ST_NOVT, "no_screen" }, { DCH_ST_BUSY, "busy" },
+		{ DCH_ST_UNSUP, "old_master" }, { DCH_ST_NOAGENT, "no_agent" },
+		{ DCH_ST_NOTCLAUDE, "not_claude" },
+		{ DCH_ST_NOTFG, "not_foreground" }, { DCH_ST_PROMPT, "prompt" },
+		{ DCH_ST_NOTWORKING, "not_working" },
+	};
+	unsigned char kind[CTL_ARGV_MAX], payload[PKT_MAX], type;
+	struct ctl_reader r = {0};
+	const char *why = "failed";
+	char bad[300], path[1100];
+	unsigned int st;
+	size_t k;
+	int s;
+
+	if (ctl_check(argc, argv, CTL_IN_NONE, kind, bad, sizeof bad) < 0)
+	{
+		fprintf(stderr, "dch: %s\ndch: usage: dch --interrupt <session> "
+		        "--json\n", bad);
+		return 2;
+	}
+	if (getenv("DCH_SESSION"))	/* as --tell's */
+	{
+		fputs("dch: --interrupt is the operator's: not from inside a "
+		      "session\n", stderr);
+		return 2;
+	}
+	if (host || name_routes_remote(argv[1]))
+		return dch_remote_ctl(host, argc, argv, NULL);
+	session_sock_path(argv[1], path, sizeof path);
+	if ((s = control_connect_path(path)) < 0)
+		why = errno == EAGAIN ? "failed" : "no_session";	/* stuck */
+	else
+	{
+		send_ctl(s, MSG_INTERRUPT, NULL, 0);
+		if (ctl_next_frame(s, &r, CTL_IDLE_MS, &type, payload, &st) > 0 &&
+		    type == MSG_ACK)
+		{
+			for (k = 0; k < sizeof no / sizeof no[0]; k++)
+				if (no[k].st == st)
+					why = no[k].why;
+			if (st == DCH_ST_OK)
+				why = NULL;
+		}
+		close(s);	/* the master types for nobody who hung up */
+	}
+	fputs("{\"session\":", stdout);
+	xr_put_str(stdout, argv[1]);
+	if (why)
+		printf(",\"ok\":false,\"why\":\"%s\"}\n", why);
+	else
+		puts(",\"ok\":true}");
+	if (fflush(stdout) != 0 || ferror(stdout))
+		fputs("dch: --interrupt: the answer could not be written\n",
+		      stderr);
+	return why ? 3 : 0;
+}
+
 /* `--tail <session> --shell <id> | --agent <id> --json` (#969): the end of
 ** what a shell wrote or of a subagent's transcript, one that --ls-json lists
 ** for the session now. The peer names no path. Read only. */
@@ -29590,6 +29759,7 @@ xq_argv(char **av, int ac, const char **n, int *kind, int *perf)
 	static const char *one[] = { "--json", "--perf", "--tasks", "--memory",
 	                             "--schedules", "--full", "--no-github",
 	                             "--prompts", "--refs", "--questions",
+	                             "--recent",
 	                             NULL };
 	int k, j, json = 0, other = 0, blk = 0, seen = 0;
 
@@ -30101,7 +30271,7 @@ xray_main(const char *host, int argc, char **argv)
 	const char *notify = NULL, *limit = NULL;
 	int json = 0, clear = 0, full = 0, follow = 0, k, rc, nr, ni = 0, qi = 0;
 	int requests = 0, tasks = 0, memory = 0, nogh = 0, questions = 0, live;
-	int schedules = 0, prompts = 0, refs = 0;
+	int schedules = 0, prompts = 0, refs = 0, recent = 0;
 	struct hrec *r = NULL;
 	struct xr_target t;
 	struct xr_refq q;
@@ -30175,6 +30345,8 @@ xray_main(const char *host, int argc, char **argv)
 			prompts = 1;
 		else if (!strcmp(argv[k], "--refs") && !refs)
 			refs = 1;
+		else if (!strcmp(argv[k], "--recent") && !recent)
+			recent = 1;
 		else if (!strcmp(argv[k], "--perf") && !xr_pf.on)
 			xr_pf_init();
 		else if (!strcmp(argv[k], "--answer") && !qid)
@@ -30206,6 +30378,7 @@ xray_main(const char *host, int argc, char **argv)
 			           !strcmp(argv[k], "--schedules") ||
 			           !strcmp(argv[k], "--prompts") ||
 			           !strcmp(argv[k], "--refs") ||
+			           !strcmp(argv[k], "--recent") ||
 			           !strcmp(argv[k], "--perf") ||
 			           !strcmp(argv[k], "--answer")) ? " twice"
 			        : " is not an --xray flag of this dch");
@@ -30308,6 +30481,15 @@ xray_main(const char *host, int argc, char **argv)
 		        : "--answer");
 		return 2;
 	}
+	/* --recent (#982): the snapshot's, alone or --follow's */
+	if (recent && (prompts || refs || ref || search || chapter || clear ||
+	               questions || since || qid || requests ||
+	               (!follow && (tasks || memory || schedules))))
+	{
+		fputs("dch: bad usage: --recent takes --json and --follow only\n",
+		      stderr);
+		return 2;
+	}
 	if (limit && !prompts && !refs)
 	{
 		fputs("dch: bad usage: --limit comes with --prompts or --refs\n",
@@ -30331,6 +30513,7 @@ xray_main(const char *host, int argc, char **argv)
 		xr_light_lim = (size_t)lv;
 	}
 	xr_light = prompts ? 1 : refs ? 2 : 0;
+	xr_recent = recent;
 	/* --notify (#693): --answer's, a plain session name */
 	if (notify && !qid)
 	{
@@ -30578,7 +30761,7 @@ xray_main(const char *host, int argc, char **argv)
 	/* the view (#175): `--xray <n>` alone */
 	if (!json && (ref || chapter || clear || follow || (search && !q.txt) ||
 	              tasks || memory || questions || schedules || since ||
-	              prompts || refs || xr_pf.on))
+	              prompts || refs || recent || xr_pf.on))
 	{
 		fputs("dch: bad usage: --json is required (the --xray view takes "
 		      "no flag)\n", stderr);
@@ -33004,6 +33187,8 @@ main_run(int argc, char **argv)
 		return put_file_main(argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--tell") == 0)
 		return tell_main(NULL, argc - 1, argv + 1);
+	if (argc >= 2 && strcmp(argv[1], "--interrupt") == 0)
+		return interrupt_main(NULL, argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--path-use") == 0)
 		return path_use_main(argc - 2, argv + 2);
 
@@ -33565,6 +33750,10 @@ main_run(int argc, char **argv)
 			return !opt_cwd && (remote_host || (i == 3 && cskip[1]))
 			       ? tell_main(remote_host, argc - i, argv + i)
 			       : tell_main(NULL, 1, argv + i);
+		else if (strcmp(a, "--interrupt") == 0)
+			return !opt_cwd && (remote_host || (i == 3 && cskip[1]))
+			       ? interrupt_main(remote_host, argc - i, argv + i)
+			       : interrupt_main(NULL, 1, argv + i);
 		else if (strcmp(a, "--view-agent") == 0)
 		{
 			/* <name> <id|main> [--json]: the rest of the line */

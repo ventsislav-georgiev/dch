@@ -4293,6 +4293,98 @@ do_keys(struct client *p, const unsigned char *payload, unsigned int len)
 	return queue_status(p, MSG_ACK, DCH_ST_OK);
 }
 
+/* ---- the Escape that answers no prompt (MSG_INTERRUPT, #981) ----------- */
+
+/* A screen that stood this long after it was read is the one the ESC meets:
+** a frame comes through the pty in pieces, about 1 KB each. Claude Code's
+** spinner leaves longer pauses. INT_MAX_MS: no longer than that in all. */
+#define INT_QUIET_MS 5
+#define INT_MAX_MS 100
+
+#ifdef __linux__
+char *ptsname(int);	/* glibc declares it only under _XOPEN_SOURCE */
+#endif
+
+/* Input the program has not read: ours, or in its terminal's own queue. An
+** ESC behind it would act on what that input makes of the screen. Read at
+** the slave side, the master's FIONREAD on Linux being its output. */
+static int
+pty_input_waits(void)
+{
+	const char *tty = ptsname(the_pty.fd);
+	int n = 1, fd;
+
+	if (pty_in.outoff < pty_in.outlen || !tty ||
+	    (fd = open(tty, O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC)) < 0)
+		return 1;
+	if (ioctl(fd, FIONREAD, &n) < 0)
+		n = 1;
+	close(fd);
+	return n != 0;
+}
+
+/* The look and the ESC in one step, so that no prompt the program has drawn
+** can get it: the last thing before the write is a pty with no output. The
+** slow part, which agent runs here, is asked first. */
+static unsigned int
+interrupt_status(struct client *p)
+{
+	struct pollfd out = { the_pty.fd, POLLIN, 0 };
+	struct timespec t0;
+	struct stat act;
+	char path[1100], *scr, c;
+	unsigned int st;
+	size_t n;
+	long pid;
+	int fg;
+
+	if (the_pty.fd < 0)
+		return DCH_ST_NOAGENT;	/* held: no child */
+	if (!dch_vt_enabled() || dch_env_on("DCH_NO_DETECT"))
+		return DCH_ST_NOVT;
+	if ((st = dch_interrupt_agent(the_pty.pid, &pid)) != DCH_ST_OK)
+		return st;
+	if (sidecar_path(".act", path, sizeof path) < 0)
+		return DCH_ST_ERR;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	do
+	{
+		drain_pty();
+		if (dch_vt_snapshot(DCH_VT_FMT_PLAIN, 0, &scr, &n) < 0)
+			return DCH_ST_ERR;
+		st = dch_interrupt_screen(scr, stat(path, &act) == 0
+		                               ? (long)act.st_mtime : 0);
+		dch_vt_buf_free(scr);
+		/* suspended with Ctrl-Z, it leaves its working screen behind */
+		if ((fg = proc_fg(the_pty.pid, pid)) != 1)
+			return fg ? DCH_ST_ERR : DCH_ST_NOTFG;
+		if (poll(&out, 1, INT_QUIET_MS) != 0 || dch_vt_syncing())
+			continue;	/* another screen by now, or half of one */
+		if (st != DCH_ST_OK)
+			return st;
+		if (pty_input_waits())
+			continue;
+		/* a requester that gave up (we were stopped, say) asked about
+		** a screen of then */
+		if (recv(p->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0)
+			return DCH_ST_ERR;
+		if (poll(&out, 1, 0) != 0)
+			continue;	/* those last looks took their time too */
+		return pty_input("\033", 1) == 0 ? DCH_ST_OK : DCH_ST_ERR;
+	} while (ms_since(&t0) < INT_MAX_MS);
+	return st == DCH_ST_OK ? DCH_ST_BUSY : st;
+}
+
+static int
+do_interrupt(struct client *p)
+{
+	unsigned int st = interrupt_status(p);
+
+	check_waiters(p);	/* it may have read the output they wait for */
+	dch_trace("interrupt: %u", st);
+	return queue_status(p, MSG_ACK, st);
+}
+
 /* ---- live restart (MSG_RESTART) --------------------------------------- */
 /*
 ** Swap the code serving a live session without touching the child.
@@ -5408,6 +5500,7 @@ handle_packet(struct client *p, unsigned int type, unsigned int len,
 		return queue_status(p, MSG_ACK, DCH_ST_OK);
 	}
 	else if (type == MSG_KEYS || type == MSG_READ || type == MSG_WAIT ||
+	         type == MSG_INTERRUPT ||
 	         type == MSG_RESPAWN || type == MSG_CMD ||
 	         type == MSG_RING_READ || type == MSG_RING_CLEAR)
 	{
@@ -5471,6 +5564,8 @@ handle_packet(struct client *p, unsigned int type, unsigned int len,
 
 	else if (type == MSG_KEYS)
 		return do_keys(p, payload, len);
+	else if (type == MSG_INTERRUPT)
+		return do_interrupt(p);
 	else if (type == MSG_RESPAWN)
 		return do_respawn(p, payload, len);
 	else if (type == MSG_CMD)

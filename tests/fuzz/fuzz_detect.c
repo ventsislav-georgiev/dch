@@ -64,6 +64,7 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 		memcpy(z, raw, n);
 		z[n] = '\0';
 		(void)composer_find(z, &end);
+		(void)dch_interrupt_screen(z, (long)time(NULL));
 		if (dch_allow_prompt(z, &ident, &title))
 		{
 			free(ident);

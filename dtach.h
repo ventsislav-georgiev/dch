@@ -252,6 +252,15 @@ enum
 				** given; children: child records working. ONLY
 				** sent, ahead of the MSG_CMD reply, with
 				** DCH_CMD_F_STATUS and a record to send. */
+	MSG_INTERRUPT	= 27,	/* no payload (dch --interrupt, #981): one ESC
+				** to the program, only when the master's own
+				** screen shows a Claude Code in front, at
+				** work, with nothing open that would take the
+				** key. MSG_ACK reply: DCH_ST_OK it was
+				** written, else nothing was sent and the status
+				** says why (DCH_ST_NOAGENT and on, _NOVT, _BUSY,
+				** _ERR); a master before it answers
+				** DCH_ST_UNSUP. */
 };
 #define DCH_SWKEY_LEN 32
 #define DCH_SWITCH_OSC "\033]5911;"
@@ -302,6 +311,12 @@ enum
 	DCH_ST_ALT	= 7,	/* DCH_READ_F_PRIMARY: the alt screen is active
 				** or capture is paused for an agent, nothing
 				** rendered */
+	/* MSG_INTERRUPT (#981), no ESC sent: */
+	DCH_ST_NOAGENT	= 8,	/* no agent runs there */
+	DCH_ST_NOTCLAUDE = 9,	/* a Codex does */
+	DCH_ST_NOTFG	= 10,	/* its Claude is suspended or in the back */
+	DCH_ST_PROMPT	= 11,	/* a prompt, question, menu or tip is open */
+	DCH_ST_NOTWORKING = 12,	/* no sign of work on the screen */
 };
 
 /* MSG_READ payload fields */
@@ -530,6 +545,12 @@ int dch_config_get(const char *key, char *out, size_t cap);
 int dch_config_bool(const char *key);
 int dch_env_on(const char *key);
 int dch_allow_prompt(const char *screen, char **ident, char **title);
+/* #981, the master's two looks before a MSG_INTERRUPT's ESC, as DCH_ST_*:
+** the Claude at or below child, its pid in *pid, and whether the screen
+** (plain text) shows it at work with nothing open. act: when the program
+** wrote last, 0 unknown: a frozen screen is no work, as for --status. */
+unsigned int dch_interrupt_agent(long child, long *pid);
+unsigned int dch_interrupt_screen(char *screen, long act);
 /* A connect to a master's socket (dch.c): the fd, or -1 with errno, EAGAIN
 ** when its backlog stayed full for 500 ms: a live master, stuck (#265). */
 int control_connect_path(const char *path);

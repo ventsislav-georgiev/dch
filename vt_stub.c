@@ -139,6 +139,12 @@ dch_vt_clear(void)
 {
 }
 
+int
+dch_vt_syncing(void)
+{
+	return 0;
+}
+
 size_t
 dch_vt_replies(int seen, const unsigned char **out)
 {

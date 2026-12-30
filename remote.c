@@ -4131,6 +4131,12 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 		        "1.310.0+)\n", sh, argv[0]);
 		rc = DCH_EXIT_UNSUPPORTED;
 	}
+	else if (fl & CTL_INTERRUPT && !hello_op(p->hello_js, "ctl-interrupt"))
+	{
+		fprintf(stderr, "dch: %s: does not support %s (needs dch serve "
+		        "1.316.0+)\n", sh, argv[0]);
+		rc = DCH_EXIT_UNSUPPORTED;
+	}
 	else if (fl & CTL_GROUPS && !hello_op(p->hello_js, "ctl-groups"))
 	{
 		/* no version of dch serve to name */
@@ -4154,6 +4160,12 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 		        "%s)\n", sh, argv[0], xray ? "1.55.0+"
 		        : !strcmp(argv[0], "--ls-json") ? LSJ_SINCE
 		        : hello_op(p->hello_js, "ctl") ? "--allow-create" : "1.41+");
+		rc = DCH_EXIT_UNSUPPORTED;
+	}
+	else if (fl & CTL_RECENT && !hello_op(p->hello_js, "xray-recent"))
+	{
+		fprintf(stderr, "dch: %s: does not support --xray --recent "
+		        "(needs dch serve 1.316.0+)\n", sh);
 		rc = DCH_EXIT_UNSUPPORTED;
 	}
 	else

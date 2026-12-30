@@ -478,6 +478,7 @@ def main():
                 ("up", ["\u23fa ok", rule] + tip, 0),
                 ("quoted, a blank row under it", ["\u23fa ok", rule] + tip +
                  [""], 1),
+                ("quoted without its rule", ["\u23fa ok"] + tip, 1),
                 ("quoted, its rule indented", ["\u23fa so:", "  " + rule] +
                  tip, 1),
                 ("quoted, prose under it", ["\u23fa ok", rule] + tip +

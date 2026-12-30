@@ -82,6 +82,9 @@ int dch_vt_size(int *cols, int *rows, unsigned long *gen);
 /* 1 while the alternate screen is active; 0 on the primary or disabled. */
 int dch_vt_alt(void);
 
+/* 1 inside a synchronized update (mode 2026): the frame is not whole yet. */
+int dch_vt_syncing(void);
+
 /*
  * Render the screen. lines == 0: visible screen only; lines > 0: the
  * last `lines` rows including scrollback. format is DCH_VT_FMT_*.

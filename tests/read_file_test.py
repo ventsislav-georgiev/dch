@@ -419,7 +419,7 @@ def main():
         ts()
         p, port, log = serve(e=dict(benv, DCH_TEST_READ_STOP="1"))
         check("the first log line lists ctl-files", "ops: ctl, ctl-cancel, "
-              "ctl-files, ctl-manage," in text(log), text(log))
+              "ctl-files, ctl-interrupt, ctl-manage," in text(log), text(log))
 
         def wire(*a):
             return ctl1(port, ["--read-file"] + list(a))
@@ -465,8 +465,9 @@ def main():
         check("--hosts and a local name: this host's", answer(dch(
             *H, "--read-file", "rf", "a.txt", "--json")).get("ok") is True)
         stop(p)
-        ops = ["ctl", "ctl-cancel", "ctl-files", "ctl-manage", "ctl-put", "ctl-stdin",
-               "ctl-tail", "ctl-tell", "watch", "xray"]
+        ops = ["ctl", "ctl-cancel", "ctl-files", "ctl-interrupt",
+               "ctl-manage", "ctl-put", "ctl-stdin", "ctl-tail",
+               "ctl-tell", "watch", "xray", "xray-recent"]
         f = Fake("ctllist", ops=ops)
         H = ["--hosts", "q=127.0.0.1:%d" % f.port]
         dch(*H, "--read-file", "q:x", "~/a b", "--json")
