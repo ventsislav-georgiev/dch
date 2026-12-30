@@ -495,6 +495,12 @@ def once_rows(w):
     check("four at once with one id: one frame, three say again",
           n == 1 and all(x.get("ok") for x in r) and
           sum("again" in x for x in r) == 3, (n, r))
+    # a phone that asks again while the first one's store is still slow
+    r = both("slow-0-pair", "slow-0-pair")
+    n = len(box.take(2, 1))
+    check("the same id again while tell_command is slow: one frame, one says "
+          "again", n == 1 and all(x.get("ok") for x in r) and
+          sum("again" in x for x in r) == 1, (n, r))
     r = both("p1", "p2", "p3", "p4")
     n = len(box.take(4))
     check("four at once with four ids: four frames, four notes",
