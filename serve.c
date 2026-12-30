@@ -925,9 +925,10 @@ build_hello(void)
 	sb_s(&g_hello, g_allow_create
 	     ? ",\"ops\":[\"create\",\"create_group\",\"ctl\",\"ctl-cancel\","
 	       "\"ctl-files\",\"ctl-manage\",\"ctl-put\",\"ctl-stdin\","
-	       "\"ctl-tail\",\"ctl-tell\",\"watch\",\"xray\"]"
+	       "\"ctl-tail\",\"ctl-tell\",\"watch\",\"xray\",\"xray-recent\"]"
 	     : ",\"ops\":[\"ctl\",\"ctl-cancel\",\"ctl-files\",\"ctl-manage\","
-	       "\"ctl-put\",\"ctl-stdin\",\"ctl-tail\",\"ctl-tell\",\"watch\",\"xray\"]");
+	       "\"ctl-put\",\"ctl-stdin\",\"ctl-tail\",\"ctl-tell\",\"watch\",\"xray\","
+	       "\"xray-recent\"]");
 	sb_s(&g_hello, ",\"os\":");
 	sb_q(&g_hello, os);
 	sb_s(&g_hello, ",\"proto\":\"1.1\",\"server\":\"dch\"}");
@@ -3697,8 +3698,8 @@ serve_main(int argc, char **argv)
 	nonblock(np[1]);
 	g_notify = np[1];
 	slog("listening on %s:%ld (dch %s, proto 1.1, ops: %s)", ipstr, port,
-	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, ctl-files, ctl-manage, ctl-put, ctl-stdin, ctl-tail, ctl-tell, watch, xray"
-	                                 : "ctl, ctl-cancel, ctl-files, ctl-manage, ctl-put, ctl-stdin, ctl-tail, ctl-tell, watch, xray");
+	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, ctl-files, ctl-manage, ctl-put, ctl-stdin, ctl-tail, ctl-tell, watch, xray, xray-recent"
+	                                 : "ctl, ctl-cancel, ctl-files, ctl-manage, ctl-put, ctl-stdin, ctl-tail, ctl-tell, watch, xray, xray-recent");
 	if (g_gate.self_uid >= 0)
 		slog("accepting nodes of user %lld%s", g_gate.self_uid,
 		     g_gate.nallow ? " and --allow-user" : "");

@@ -4156,6 +4156,12 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 		        : hello_op(p->hello_js, "ctl") ? "--allow-create" : "1.41+");
 		rc = DCH_EXIT_UNSUPPORTED;
 	}
+	else if (fl & CTL_RECENT && !hello_op(p->hello_js, "xray-recent"))
+	{
+		fprintf(stderr, "dch: %s: does not support --xray --recent "
+		        "(needs dch serve 1.316.0+)\n", sh);
+		rc = DCH_EXIT_UNSUPPORTED;
+	}
 	else
 	{
 		keepalive(p->fd);

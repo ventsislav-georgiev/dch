@@ -474,7 +474,11 @@ struct xr_answer
 	long long (*others)(const struct xr_answer *);
 	const struct xr_chapters *ch;
 	struct xr_index *refs;		/* NULL prints [] */
+	long long recent;		/* --recent (#982): now, epoch seconds:
+					** only ch_recent's chapters; 0 all */
 };
+#define XR_RECENT      10		/* --recent: the newest chapters, */
+#define XR_RECENT_TELL 600		/* and those told these last seconds */
 /* Write the object and a newline; past XR_OUT_MAX the oldest chapters go,
 ** with complete:false, why:"output". 0, or -1 when the write failed. */
 int xr_print(FILE *f, const struct xr_answer *a);

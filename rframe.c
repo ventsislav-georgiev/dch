@@ -987,13 +987,14 @@ ctl_xray(int argc, char *const argv[], unsigned char *kind, char *why,
 	                                   "--tasks", "--memory", "--since",
 	                                   "--no-github", "--questions",
 	                                   "--schedules", "--answer", "--notify",
-	                                   "--prompts", "--refs", "--limit" };
+	                                   "--prompts", "--refs", "--limit",
+	                                   "--recent" };
 	enum { X_JSON = 1, X_FOLLOW = 2, X_CLEAR = 4, X_FULL = 8, X_REF = 16,
 	       X_CHAPTER = 32, X_SCOPE = 64, X_BUDGET = 128, X_SEARCH = 256,
 	       X_TASKS = 512, X_MEMORY = 1024, X_SINCE = 2048,
 	       X_NOGH = 4096, X_QUESTIONS = 8192, X_SCHEDULES = 16384,
 	       X_ANSWER = 32768, X_NOTIFY = 65536, X_PROMPTS = 1u << 17,
-	       X_REFS = 1u << 18, X_LIMIT = 1u << 19 };
+	       X_REFS = 1u << 18, X_LIMIT = 1u << 19, X_RECENT = 1u << 20 };
 	const char *val[12] = { NULL }, *qid = NULL, *text = NULL, *tell = NULL;
 	unsigned seen = 0, k, one;
 	int i;
@@ -1006,9 +1007,9 @@ ctl_xray(int argc, char *const argv[], unsigned char *kind, char *why,
 	{
 		const char *a = argv[i];
 
-		for (k = 0; k < 20 && strcmp(a, opt[k]); k++)
+		for (k = 0; k < 21 && strcmp(a, opt[k]); k++)
 			;
-		if (k == 20)
+		if (k == 21)
 			return ctl_never(a) || !strcmp(a, "--all")
 			       ? ctl_no(why, cap, "%.60s is not allowed", a)
 			       : a[0] == '-'
@@ -1097,7 +1098,11 @@ ctl_xray(int argc, char *const argv[], unsigned char *kind, char *why,
 		return ctl_no(why, cap, "--notify comes with --answer");
 	if (tell && !xray_notify_ok(tell))
 		return ctl_no(why, cap, XRAY_NOTIFY_BAD);
-	return seen & X_FOLLOW ? CTL_FOREVER | CTL_NOCAP : 0;
+	/* the snapshot alone or --follow, with the blocks it takes (#982) */
+	if (seen & X_RECENT && one & ~(unsigned)X_FOLLOW)
+		return ctl_no(why, cap, "--recent takes --json and --follow only");
+	return (seen & X_FOLLOW ? CTL_FOREVER | CTL_NOCAP : 0) |
+	       (seen & X_RECENT ? CTL_RECENT : 0);
 }
 
 /* --group-rename <old> <new> --json; --group-edit <name> and --add, --delete,

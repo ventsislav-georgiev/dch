@@ -642,8 +642,9 @@ def test_scope():
 # ---- --follow --------------------------------------------------------------
 
 class Follow:
-    def __init__(self, n, env=None):
-        self.p = subprocess.Popen([DCH, "--xray", n, "--follow", "--json"],
+    def __init__(self, n, env=None, extra=()):
+        self.p = subprocess.Popen([DCH, "--xray", n, "--follow", "--json",
+                                   *extra],
                                   stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, env=env or ENV)
         self.got = []
@@ -695,6 +696,8 @@ def test_follow():
         check("follow: the first line is the --json object as a snapshot",
               s and fl.objs()[0] == s[0] and s[0]["snapshot"] == one,
               (fl.objs(), one))
+        fr = Follow(n, extra=["--recent"])
+        fr.wait(snap_of())
 
         k = len(fl.got)
         with open(p, "a") as f:
@@ -710,6 +713,19 @@ def test_follow():
         check("follow: growth gives a chapter and a ref delta",
               ch and ch[0]["chapter"]["title"] == "next ask #44" and rf and
               rf[0]["ref"]["defined"] is False, fl.objs(k))
+        # #982: --recent, one-shot and follow, looks for no refs in a rollout
+        _, one, _ = xray(n, "--json")
+        _, few, _ = xray(n, "--recent", "--json")
+        s = fr.wait(snap_of())
+        ch = fr.wait(lambda o: "chapter" in o and
+                     o["chapter"]["title"] == "next ask #44")
+        check("--recent: the same chapters, refs [], no ref delta",
+              few["chapters"] == one["chapters"] and one["refs"] and
+              few["refs"] == s[0]["snapshot"]["refs"] == [] and
+              s[0]["snapshot"]["recent"] is True and ch and
+              ch[0]["chapter"] == one["chapters"][-1] and
+              not [o for o in fr.objs() if "ref" in o], (few, one, fr.objs()))
+        fr.stop()
 
         time.sleep(0.4)
         k = len(fl.got)

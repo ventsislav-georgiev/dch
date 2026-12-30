@@ -601,7 +601,8 @@ def main():
             is True)
         stop(p)
         ops = ["ctl", "ctl-cancel", "ctl-files", "ctl-manage", "ctl-put", "ctl-stdin",
-               "ctl-tail", "ctl-tell", "watch", "xray"]
+               "ctl-tail", "ctl-tell", "watch", "xray",
+               "xray-recent"]
         f = Fake("ctllist", ops=ops)
         H = ["--hosts", "q=127.0.0.1:%d" % f.port]
         dch(*H, "--tail", "q:x", "--shell", "b1", "--json")

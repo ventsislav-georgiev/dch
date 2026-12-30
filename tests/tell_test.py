@@ -814,7 +814,7 @@ def remote_rows(w):
             sp.kill()
             sp.wait(10)
     ops = ["ctl", "ctl-cancel", "ctl-files", "ctl-manage", "ctl-put",
-           "ctl-stdin", "ctl-tail", "watch", "xray"]
+           "ctl-stdin", "ctl-tail", "watch", "xray", "xray-recent"]
     f = Fake("ctldrop", ops=ops)  # 1.314.0's
     config(cenv, "remote_hosts = old=127.0.0.1:%d\n" % f.port)
     rc, out, err = tell(cenv, "old:nc", "old")
