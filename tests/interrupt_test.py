@@ -227,9 +227,9 @@ class Host:
                               cwd=self.d, capture_output=True, text=True,
                               timeout=60)
 
-    def spawn(self, n, *av, **kw):
+    def spawn(self, n, *av, size="100x40", **kw):
         self.names.append(n)
-        return self.run("--spawn", n, "--size", "100x40", *av, **kw)
+        return self.run("--spawn", n, "--size", size, *av, **kw)
 
     def claude_up(self, n, shell=False, **kw):
         """a Claude n on its working screen; in a shell when asked"""
@@ -319,6 +319,16 @@ def screen_rows(h):
         r, b = h.hit(n), h.got(n)
         check("...gone, and working again: one Escape",
               r == yes(n) and b == b"\x1b", (r, b))
+    for rows in (8, 10, 12):    # the tip's own top rule is off the first two
+        low = h.claude_up("low%d" % rows, size="80x%d" % rows)
+        end = COMP + [MODE + " \u00b7 esc to interrupt"]
+        h.paint(low, scr((TOP + TIP + end)[-rows:]))
+        refused(h, low, "prompt", "a tip on a screen of %d rows" % rows)
+        h.paint(low, scr((["  " + x for x in TIP[1:]] + [""] + end)[
+            -rows:]))
+        r, b = h.hit(low), h.got(low)
+        check("a quoted tip on %d rows, working: one Escape" % rows,
+              r == yes(low) and b == b"\x1b", (r, b))
     act = "%s/%s.sock.act" % (h.socks, n)
     os.utime(act, (time.time() - 60,) * 2)
     refused(h, n, "not_working", "a working screen with no output for 60 s")
@@ -551,20 +561,29 @@ def master_rows(h):
     b = h.got(n, 0.5)
     check("a master stopped past the client's 2 s: failed, and no Escape once "
           "it goes on", r == no(n, "failed") and b == b"", (r, b))
-    w = subprocess.Popen([DCH, "--wait", n, "--match", "Tail marker"], env=h.env,
-                         stdout=subprocess.PIPE, text=True)
-    time.sleep(0.5)
-    h.c.sendto(json.dumps({"paint": [work(), work(above=["Tail marker"])],
-                           "gap": 20}).encode(), "%s/%s" % (SD, n))
-    r = [h.hit(n) for _ in range(4)][-1]
-    h.c.recv(65536)
-    try:
-        out = w.communicate(timeout=10)[0]
-    except subprocess.TimeoutExpired:
-        w.kill()
-        out = w.communicate()[0]
-    check("a --wait on the session still sees what was read meanwhile",
-          "Tail marker" in out and r == yes(n), (out, r))
+    # text that only the look itself reads, nothing after it: a request that
+    # forgets the waiters leaves about one in three of these asleep
+    lost, bad = 0, []
+    for i in range(10):
+        m = "Marker%dx" % i
+        h.paint(n, work())
+        w = subprocess.Popen([DCH, "--wait", n, "--match", m], env=h.env,
+                             stdout=subprocess.PIPE, text=True)
+        time.sleep(0.25)
+        h.c.sendto(json.dumps({"paint": ["\033[1;1H.", "\033[1;1H" + m],
+                               "gap": 2 + i}).encode(), "%s/%s" % (SD, n))
+        r = answer(ask("%s/%s.sock" % (h.socks, n)))
+        if r != (MSG_ACK, 0):
+            bad.append(r)
+        h.c.recv(65536)
+        try:
+            w.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            lost += 1
+            w.kill()
+            w.communicate()
+    check("a --wait on the session is told of text the look read, 10 times",
+          not lost and not bad, (lost, bad))
     h.got(n)
     r = h.run("--restart", n, "--include-agents")
     r2 = h.run("--restart", n)
