@@ -3688,6 +3688,10 @@ usage(void)
 	    "                                             sequences stay in\n"
 	    "  dch --tail <name> --agent <id> --json      ... of a subagent's\n"
 	    "                                             transcript\n"
+	    "  dch [--host <h>] --list-dirs [<path>] --json\n"
+	    "                                             the folders in one\n"
+	    "                                             folder (home without a\n"
+	    "                                             path), as JSON\n"
 	    "  dch --put-file [<host>] <name> --json < file\n"
 	    "                                             put stdin (32 MiB at\n"
 	    "                                             most) there as <name> in\n"
@@ -28659,6 +28663,302 @@ read_file_main(int argc, char **argv)
 	return xr_read_file(stdout, argv[2 + !strcmp(argv[2], "--json")], cwd);
 }
 
+/* ---- --list-dirs (#987) ---------------------------------------------- */
+
+#define LD_MS 5000		/* for all of it */
+#define LD_MAX 1000		/* names in one answer */
+#define LD_ENTRIES 100000	/* of the folder, looked at */
+#define LD_SLOTS 4		/* readers at once on this host */
+
+/* Tests: the reader waits here while $DCH_TEST_DIRS_HANG/<at> exists. */
+static void
+ld_hang(const char *at)
+{
+	const char *d = getenv("DCH_TEST_DIRS_HANG");
+	char p[PATH_MAX];
+
+	while (d && snprintf(p, sizeof p, "%s/%s", d, at) < (int)sizeof p &&
+	       access(p, F_OK) == 0)
+		usleep(20000);
+}
+
+/* One record for the parent, k, s and a NUL: P the folder's real path, D a
+** name in it, M more than LD_ENTRIES, Z the end with an errno or 0. With
+** the parent gone the reader ends here. */
+static void
+ld_say(int fd, char k, const char *s)
+{
+	char b[PATH_MAX + 2];
+	size_t n = (size_t)snprintf(b, sizeof b, "%c%s", k, s) + 1, at = 0;
+	ssize_t w;
+
+	if (n > sizeof b)
+		n = sizeof b;
+	while (at < n)
+		if ((w = write(fd, b + at, n - at)) > 0)
+			at += (size_t)w;
+		else if (errno != EINTR)
+			_exit(1);
+}
+
+/* The reader: every call here can hang for as long as a dead mount does.
+** What a stat alone tells, a link's target or an entry of no known type,
+** comes after all the real folders. */
+static void
+ld_read(int fd, int lock, const char *path)
+{
+	struct sb later = { .lim = 128u << 20 };
+	char rp[PATH_MAX], end[16];
+	struct dirent *e;
+	struct stat st;
+	DIR *d = NULL;
+	size_t at;
+	int n = 0, err = 0;
+
+	ld_hang("open");
+	if (!realpath(path, rp) || !(d = opendir(rp)))
+		err = errno;
+	else
+		ld_say(fd, 'P', rp);
+	while (d && (errno = 0, e = readdir(d)))
+	{
+		const char *s = e->d_name;
+
+		if (!strcmp(s, ".") || !strcmp(s, ".."))
+			continue;
+		if (++n > LD_ENTRIES)
+		{
+			ld_say(fd, 'M', "");
+			break;
+		}
+		if (s[0] == '.')
+			continue;
+		if (e->d_type == DT_DIR)
+			ld_say(fd, 'D', s);
+		else if (e->d_type == DT_LNK || e->d_type == DT_UNKNOWN)
+			sb_add(&later, s, strlen(s) + 1);
+	}
+	if (d && n <= LD_ENTRIES)
+		err = later.bad ? ENOMEM : errno;
+	for (at = 0; at < later.n; at += strlen(later.p + at) + 1)
+	{
+		ld_hang("stat");
+		if (fstatat(dirfd(d), later.p + at, &st, 0) == 0 &&
+		    S_ISDIR(st.st_mode))
+			ld_say(fd, 'D', later.p + at);
+	}
+	close(lock);	/* free for whoever asks after this answer */
+	snprintf(end, sizeof end, "%d", err);
+	ld_say(fd, 'Z', end);
+	_exit(0);
+}
+
+/* A lock file of ours, locked: its reader holds it, so it is free again
+** however that one ends. -1 with all LD_SLOTS taken. */
+static int
+ld_slot(void)
+{
+	char p[sizeof sock_dir + 32];
+	int fd, k;
+
+	for (k = 0; k < LD_SLOTS; k++)
+	{
+		snprintf(p, sizeof p, "%s/.dirs.%d.lock", sock_dir, k);
+		fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
+			return fd;
+		if (fd >= 0)
+			close(fd);
+	}
+	return -1;
+}
+
+/* A reader of path in a session of its own, with nothing of ours open but
+** its pipe and its lock: whoever waits for our stdout or stderr to close
+** must not wait for a dead mount. Its pipe's end, or -1. */
+static int
+ld_start(const char *path, pid_t *pid)
+{
+	int p[2], k, nul, lock = ld_slot();
+	long fd, max = sysconf(_SC_OPEN_MAX);
+
+	if (lock < 0)
+	{
+		(void)xr_read_no(stdout, "failed", "Other folders are still being "
+		                 "read here, on a disk that does not answer?");
+		return -1;
+	}
+	if (pipe_ce(p) < 0)
+		p[0] = p[1] = -1;
+	*pid = p[0] < 0 ? -1 : fork();
+	if (*pid == 0)
+	{
+		setsid();
+		if ((nul = open("/dev/null", O_RDWR)) < 0)
+			_exit(1);
+		for (k = 0; k < 3; k++)
+			dup2(nul, k);
+		/* a cap of 4096, as exec_prep's */
+		if (max < 0 || max > 4096)
+			max = 4096;
+		for (fd = 3; fd < max; fd++)
+			if (fd != p[1] && fd != lock)
+				close((int)fd);
+		ld_read(p[1], lock, path);
+	}
+	close(lock);
+	if (p[1] >= 0)
+		close(p[1]);
+	if (*pid > 0)
+		return p[0];
+	(void)xr_read_no(stdout, "failed", strerror(errno));
+	if (p[0] >= 0)
+		close(p[0]);
+	return -1;
+}
+
+static int
+ld_cmp(const void *a, const void *b)
+{
+	return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* The answer from the reader's records. eof: it ended, else the time did.
+** What came before a hang or an error is an answer, with "more". */
+static int
+ld_answer(const struct sb *in, int eof)
+{
+	const char **v = malloc(LD_ENTRIES * sizeof *v), *path = NULL;
+	char *s = in->p, *end = in->p + in->n, *e;
+	size_t n = 0, k;
+	int skipped = 0, more = 0, done = 0, err = 0;
+
+	for (; v && s < end && (e = memchr(s, '\0', (size_t)(end - s)));
+	     s = e + 1)
+		if (*s == 'P')
+			path = s + 1;
+		else if (*s == 'M')
+			more = 1;
+		else if (*s == 'Z')
+			done = 1, err = atoi(s + 1);
+		else if (!text_ok(s + 1, PATH_MAX))
+			skipped++;
+		else if (n < LD_ENTRIES)
+			v[n++] = s + 1;
+	if (!v || in->bad)
+		done = 1, err = ENOMEM, path = NULL;
+	if (!done || err)
+	{
+		if (!path || !(n || skipped))
+		{
+			free(v);
+			return !done && !eof
+			       ? xr_read_no(stdout, "timeout", "No answer in time; a "
+			                    "Mac may be asking on its own screen "
+			                    "whether dch may look there")
+			       : !done ? xr_read_no(stdout, "failed", "The reader ended")
+			       : xr_read_no(stdout, err == ENOTDIR ? "not_dir"
+			                    : err == ENOENT || err == ELOOP ||
+			                      err == ENAMETOOLONG ? "not_found"
+			                    : err == EACCES || err == EPERM
+			                    ? "no_permission" : "failed",
+			                    strerror(err));
+		}
+		more = 1;
+	}
+	if (!text_ok(path, PATH_MAX))	/* behind a link: nobody could ask on */
+	{
+		free(v);
+		return xr_read_no(stdout, "failed", "Its real path is not UTF-8 or "
+		                  "holds a control character");
+	}
+	qsort(v, n, sizeof *v, ld_cmp);
+	if (n > LD_MAX)
+	{
+		n = LD_MAX;
+		more = 1;
+	}
+	fputs("{\"schema\":1,\"ok\":true,\"path\":", stdout);
+	xr_put_str(stdout, path);
+	fputs(",\"parent\":", stdout);
+	if (path[1])
+	{
+		char up[PATH_MAX];
+
+		snprintf(up, sizeof up, "%s", path);
+		*(strrchr(up, '/') + (strrchr(up, '/') == up)) = '\0';
+		xr_put_str(stdout, up);
+	}
+	else
+		fputs("null", stdout);
+	fputs(",\"dirs\":[", stdout);
+	for (k = 0; k < n; k++)
+	{
+		if (k)
+			putchar(',');
+		xr_put_str(stdout, v[k]);
+	}
+	printf("],\"more\":%s,\"skipped\":%d}\n", more ? "true" : "false",
+	       skipped);
+	free(v);
+	return 0;
+}
+
+/* `--list-dirs [<path>] --json` (#987): the names of the folders in one
+** folder, the home folder without a path. Read only. host: --host's, else
+** NULL. argv[0]: the verb. */
+static int
+list_dirs_main(const char *host, int argc, char **argv)
+{
+	unsigned char kind[CTL_ARGV_MAX];
+	char why[300], b[4096];
+	const char *given = "~", *home = getenv("HOME");
+	struct sb path = {0}, in = { .lim = 128u << 20 };
+	struct pollfd pf;
+	long long end, left;
+	ssize_t r = -1;
+	pid_t pid;
+	int i;
+
+	if (ctl_check(argc, argv, CTL_IN_NONE, kind, why, sizeof why) < 0)
+	{
+		fprintf(stderr, "dch: usage: dch --list-dirs [<path>] --json, "
+		        "the path from / or ~/\n");
+		return 1;
+	}
+	if (host)
+		return dch_remote_ctl(host, argc, argv, NULL);
+	for (i = 1; i < argc; i++)
+		if (kind[i] == CK_TEXT)
+			given = argv[i];
+	if (given[0] == '~')
+	{
+		if (!home || home[0] != '/')
+			return xr_read_no(stdout, "failed", "HOME is not set");
+		sb_s(&path, home);
+		given++;
+	}
+	sb_s(&path, given);
+	if (path.bad)
+		return xr_read_no(stdout, "failed", strerror(ENOMEM));
+	end = now_ms() + env_ms("DCH_DIRS_MS", LD_MS);
+	pf.fd = ld_start(path.p, &pid);
+	pf.events = POLLIN;
+	free(path.p);
+	if (pf.fd < 0)
+		return 1;
+	while (r && !in.bad && (left = end - now_ms()) > 0)
+		if (poll(&pf, 1, (int)left) > 0 &&
+		    (r = read(pf.fd, b, sizeof b)) > 0)
+			sb_add(&in, b, (size_t)r);
+	/* never waited for: a dead mount may keep even a killed one */
+	if (r)
+		kill(pid, SIGKILL);
+	i = ld_answer(&in, !r);
+	free(in.p);
+	return i;
+}
+
 /* --tail's file for shell id of Claude c. A Bash shell needs the kernel
 ** alone; a Monitor's is dch's own path, its folders real but for the first
 ** (/tmp is a link on a Mac), so any other link on it shows. */
@@ -33250,6 +33550,8 @@ main_run(int argc, char **argv)
 		return tail_main(argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--put-file") == 0)
 		return put_file_main(argc - 1, argv + 1);
+	if (argc >= 2 && strcmp(argv[1], "--list-dirs") == 0)
+		return list_dirs_main(NULL, argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--tell") == 0)
 		return tell_main(NULL, argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--interrupt") == 0)
@@ -33819,6 +34121,10 @@ main_run(int argc, char **argv)
 			return !opt_cwd && (remote_host || (i == 3 && cskip[1]))
 			       ? interrupt_main(remote_host, argc - i, argv + i)
 			       : interrupt_main(NULL, 1, argv + i);
+		else if (strcmp(a, "--list-dirs") == 0)
+			return !opt_cwd && (remote_host || (i == 3 && cskip[1]))
+			       ? list_dirs_main(remote_host, argc - i, argv + i)
+			       : list_dirs_main(NULL, 1, argv + i);
 		else if (strcmp(a, "--view-agent") == 0)
 		{
 			/* <name> <id|main> [--json]: the rest of the line */

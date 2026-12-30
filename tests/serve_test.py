@@ -977,7 +977,7 @@ def main():
         check("ops lists create, create_group (and ctl, ctl-cancel, xray) "
               "with --allow-create", info.get("ops")
               == ["create", "create_group", "ctl", "ctl-cancel",
-                  "ctl-files", "ctl-interrupt", "ctl-manage", "ctl-put",
+                  "ctl-dirs", "ctl-files", "ctl-interrupt", "ctl-manage", "ctl-put",
                   "ctl-stdin", "ctl-tail", "ctl-tell",
                   "watch", "xray", "xray-recent"])
         send(s, 0x08, {"proto": "2.0"})

@@ -611,7 +611,7 @@ text_ok(const char *s, int max)
 
 enum { CN_NONE, CN_ONE, CN_MANY };	/* the session names a verb takes */
 enum { CT_NONE, CT_ID, CT_GROUP, CT_PATH,	/* one checked word after the name */
-       CT_FILE,				/* ...or with no session name */
+       CT_FILE, CT_DIR,			/* ...or with no session name */
        CT_TEXT, CT_ALIAS, CT_SAY };	/* free text after them */
 #define CTL_JSON 8	/* --json, required */
 #define CTL_ALL 16	/* --all instead of the names (--forget only) */
@@ -624,7 +624,7 @@ enum { CT_NONE, CT_ID, CT_GROUP, CT_PATH,	/* one checked word after the name */
 ** --keys' keys, --spawn's command), for CT_SAY a required `--` and the
 ** text, for CT_ALIAS exactly one word, for CT_ID an agent's or shell's id,
 ** for CT_GROUP a group name or --auto, for CT_PATH a file, for CT_FILE a
-** file's name. --recent takes
+** file's name, for CT_DIR a folder or nothing. --recent takes
 ** an optional count, --size COLSxROWS, --as a session name, --shell and
 ** --agent an id. in: the most bytes its "stdin" may have, 0 for a verb that
 ** reads none; --spawn reads them only with --say-stdin (#962), a row with
@@ -678,6 +678,9 @@ static const struct ctl_verb
 	** dial it with its own identity */
 	{ "--put-file", CN_NONE, CT_FILE, CTL_PUT | CTL_STDIN | CTL_LONG |
 	                CTL_JSON, "", PUT_MAX },
+	/* #987, "ctl-dirs" in ops: no session, and no host, as --put-file */
+	{ "--list-dirs", CN_NONE, CT_DIR, CTL_DIRS | CTL_CREATE | CTL_JSON, "",
+	                0 },
 	/* #979, "ctl-tell" in ops: the text and one LF on stdin */
 	{ "--tell",     CN_ONE,  CT_NONE,  CTL_TELL | CTL_STDIN | CTL_JSON,
 	                " --id --kind - ", TELL_MAX + 1 },
@@ -788,6 +791,15 @@ static int
 ctl_path_ok(const char *s)
 {
 	return s[0] && s[0] != '-' && strlen(s) <= 4096 && text_ok(s, 4096);
+}
+
+/* --list-dirs' path (#987): ctl_path_ok's, from "/" or the home folder: the
+** host has no folder a relative one could start from. */
+static int
+ctl_dir_ok(const char *s)
+{
+	return (s[0] == '/' || (s[0] == '~' && (!s[1] || s[1] == '/'))) &&
+	       ctl_path_ok(s);
 }
 
 /* --put-file's name (#967): a file's alone, never a path; no control or
@@ -1150,6 +1162,9 @@ ctl_groups(int argc, char *const argv[], unsigned char *kind, char *why,
 	return CTL_GROUPS;
 }
 
+#define DIRS_BAD "%s takes --json and at most one path: /..., ~ or ~/..., 1 " \
+                 "to 4096 bytes, no control characters"
+
 /* ctl_check but for its N */
 static int
 ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
@@ -1234,6 +1249,14 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 				              "to 255 bytes, no '/', no control "
 				              "characters, no leading '-', and --json",
 				              v->verb);
+			kind[i] = CK_TEXT;
+			continue;
+		}
+		/* the same: no part of a path in the log */
+		if (v->tail == CT_DIR)
+		{
+			if (!ctl_dir_ok(a) || ++words > 1)
+				return ctl_no(why, cap, DIRS_BAD, v->verb);
 			kind[i] = CK_TEXT;
 			continue;
 		}
@@ -1353,6 +1376,8 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 	if (v->tail == CT_FILE && (words != 1 || argc != 3))
 		return ctl_no(why, cap, "%s takes one file name and one --json",
 		              v->verb);
+	if (v->tail == CT_DIR && argc != 2 + words)	/* --json, once */
+		return ctl_no(why, cap, DIRS_BAD, v->verb);
 	if (v->flags & CTL_TAIL && words != 1)
 		return ctl_no(why, cap, "%s takes a session name and one of "
 		              "--shell <id> and --agent <id>", v->verb);
@@ -1372,7 +1397,7 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 		              v->verb);
 	return (v->flags & (CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_MANAGE |
 	                    CTL_FINISH | CTL_FILES | CTL_TAIL | CTL_PUT | CTL_TELL |
-	                    CTL_STDIN | CTL_INTERRUPT)) |
+	                    CTL_STDIN | CTL_INTERRUPT | CTL_DIRS)) |
 	       (grp ? CTL_GROUP : 0) | (sayin ? CTL_STDIN | CTL_LONG : 0);
 }
 

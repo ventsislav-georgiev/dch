@@ -276,7 +276,7 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	    (fl & ~(CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_NOCAP |
 	            CTL_GROUP | CTL_MANAGE | CTL_FINISH | CTL_STDIN |
 	            CTL_FILES | CTL_TAIL | CTL_PUT | CTL_GROUPS |
-	            CTL_TELL | CTL_INTERRUPT | CTL_RECENT)) ||
+	            CTL_TELL | CTL_INTERRUPT | CTL_RECENT | CTL_DIRS)) ||
 	    (fl & CTL_STDIN && !(fl & CTL_TELL) &&
 	                       ((strcmp(av[0], "--spawn") &&
 	                         strcmp(av[0], "--put-file")) ||
@@ -307,6 +307,18 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 		abort();
 	for (i = 2; fl & CTL_FILES && i < ac; i++)
 		if (kind[i] == CK_TEXT ? !av[i][0] || av[i][0] == '-' ||
+		                         !text_ok(av[i], 4096)
+		    : strcmp(av[i], "--json"))
+			abort();
+	/* #987: --list-dirs, behind the create gate, --json and at most one
+	** path from / or ~ */
+	if (!!(fl & CTL_DIRS) != !strcmp(av[0], "--list-dirs") ||
+	    (fl & CTL_DIRS && (fl != (CTL_DIRS | CTL_CREATE) || ac > 3)))
+		abort();
+	for (i = 1; fl & CTL_DIRS && i < ac; i++)
+		if (kind[i] == CK_TEXT ? (av[i][0] != '/' &&
+		                          strcmp(av[i], "~") &&
+		                          strncmp(av[i], "~/", 2)) ||
 		                         !text_ok(av[i], 4096)
 		    : strcmp(av[i], "--json"))
 			abort();

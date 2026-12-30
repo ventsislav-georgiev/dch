@@ -924,6 +924,7 @@ build_hello(void)
 	sb_q(&g_hello, host);
 	sb_s(&g_hello, g_allow_create
 	     ? ",\"ops\":[\"create\",\"create_group\",\"ctl\",\"ctl-cancel\","
+	       "\"ctl-dirs\","	/* #987: with --allow-create alone */
 	       "\"ctl-files\",\"ctl-interrupt\",\"ctl-manage\",\"ctl-put\",\"ctl-stdin\","
 	       "\"ctl-tail\",\"ctl-tell\",\"watch\",\"xray\",\"xray-recent\"]"
 	     : ",\"ops\":[\"ctl\",\"ctl-cancel\",\"ctl-files\",\"ctl-interrupt\",\"ctl-manage\","
@@ -1932,7 +1933,7 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 		out_err(c, why);
 		return;
 	}
-	if (fl & CTL_MANAGE && fl & CTL_CREATE && !g_allow_create)
+	if (fl & (CTL_MANAGE | CTL_DIRS) && fl & CTL_CREATE && !g_allow_create)
 		snprintf(why, sizeof why, "%s is off on this host (needs dch "
 		         "serve --allow-create)", av[0]);
 	else if (fl & CTL_CREATE && !g_allow_create)
@@ -2073,8 +2074,8 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 		     av[sx], (long)pid);
 	else
 		slog("%s: ctl %s %s%s%s%s (pid %ld)", c->ipstr, av[0],
-		     /* --put-file's is a file's name: not for the log (#967) */
-		     ac > 1 && !(fl & CTL_PUT) ? av[1] : "",
+		     /* a file's name (#967) or a path (#987): not for the log */
+		     ac > 1 && !(fl & (CTL_PUT | CTL_DIRS)) ? av[1] : "",
 		     len[0] ? " (stdin " : "", len,
 		     len[0] ? ")" : "", (long)pid);
 	if (c->ctl_follow)
@@ -3697,7 +3698,7 @@ serve_main(int argc, char **argv)
 	nonblock(np[1]);
 	g_notify = np[1];
 	slog("listening on %s:%ld (dch %s, proto 1.1, ops: %s)", ipstr, port,
-	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, ctl-files, ctl-interrupt, ctl-manage, ctl-put, ctl-stdin, ctl-tail, ctl-tell, watch, xray, xray-recent"
+	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, ctl-dirs, ctl-files, ctl-interrupt, ctl-manage, ctl-put, ctl-stdin, ctl-tail, ctl-tell, watch, xray, xray-recent"
 	                                 : "ctl, ctl-cancel, ctl-files, ctl-interrupt, ctl-manage, ctl-put, ctl-stdin, ctl-tail, ctl-tell, watch, xray, xray-recent");
 	if (g_gate.self_uid >= 0)
 		slog("accepting nodes of user %lld%s", g_gate.self_uid,
