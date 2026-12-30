@@ -42,6 +42,8 @@ usage(FILE *f)
 	    "                   private folder there, its path back (1.310.0+)\n"
 	    "  dch --tell host:name --id <id> --kind <kind> - --json < text  a text\n"
 	    "                   into a live Claude's own inbox (1.315.0+)\n"
+	    "  dch --interrupt host:name --json  one Escape to a working Claude,\n"
+	    "                   never into an open prompt (1.316.0+)\n"
 	    "  dch --host <h> --group-rename <old> <new> --json\n"
 	    "  dch --host <h> --group-edit <name> --add|--delete|--pattern <re>|\n"
 	    "                   --color <#rrggbb|none> --json  change a group of the\n"

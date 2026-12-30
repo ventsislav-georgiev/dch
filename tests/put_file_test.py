@@ -577,7 +577,7 @@ def main():
               r2[0] == {"exit": 2, "why": "cancel"}, (r, r2))
         s.close()
         stop(sp)
-        ops = ["ctl", "ctl-cancel", "ctl-files", "ctl-manage", "ctl-put",
+        ops = ["ctl", "ctl-cancel", "ctl-files", "ctl-interrupt", "ctl-manage", "ctl-put",
                "ctl-stdin", "ctl-tail", "ctl-tell", "watch", "xray"]
         f = Fake("ctldrop", ops=ops)
         H = ["--hosts", "q=127.0.0.1:%d" % f.port]

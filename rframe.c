@@ -672,6 +672,8 @@ static const struct ctl_verb
 	/* #969, "ctl-tail" in ops: one of the two, with its id */
 	{ "--tail",     CN_ONE,  CT_NONE,  CTL_TAIL | CTL_JSON,
 	                " --shell --agent ", 0 },
+	/* #981, "ctl-interrupt" in ops */
+	{ "--interrupt", CN_ONE, CT_NONE,  CTL_INTERRUPT | CTL_JSON, "", 0 },
 	/* #967, "ctl-put" in ops: no session, and no host, or this host would
 	** dial it with its own identity */
 	{ "--put-file", CN_NONE, CT_FILE, CTL_PUT | CTL_STDIN | CTL_LONG |
@@ -1357,14 +1359,15 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 	if (v->flags & CTL_JSON && !json)
 		return ctl_no(why, cap, "%s needs --json", v->verb);
 	if ((v->flags & (CTL_MANAGE | CTL_FILES) && argc > 4) ||
-	    (v->flags & CTL_TAIL && argc > 5))	/* --json twice */
+	    (v->flags & CTL_TAIL && argc > 5) ||
+	    (v->flags & CTL_INTERRUPT && argc > 3))	/* --json twice */
 		return ctl_no(why, cap, "%s has a word too many", v->verb);
 	if (!(v->flags & CTL_JSON) && json != sayin)
 		return ctl_no(why, cap, "%s takes --say-stdin and --json together",
 		              v->verb);
 	return (v->flags & (CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_MANAGE |
 	                    CTL_FINISH | CTL_FILES | CTL_TAIL | CTL_PUT | CTL_TELL |
-	                    CTL_STDIN)) |
+	                    CTL_STDIN | CTL_INTERRUPT)) |
 	       (grp ? CTL_GROUP : 0) | (sayin ? CTL_STDIN | CTL_LONG : 0);
 }
 

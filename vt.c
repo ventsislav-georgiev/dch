@@ -1552,6 +1552,16 @@ dch_vt_alt(void)
 }
 
 int
+dch_vt_syncing(void)
+{
+	GhosttyTerminalModeConfig m = { GHOSTTY_MODE_SYNC_OUTPUT, false };
+
+	return the_term && ghostty_terminal_get(the_term,
+	                       GHOSTTY_TERMINAL_DATA_MODE, &m) ==
+	                       GHOSTTY_SUCCESS && m.value;
+}
+
+int
 dch_vt_snapshot(int format, int lines, char **out, size_t *outlen)
 {
 	GhosttySelection sel;

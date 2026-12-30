@@ -3700,6 +3700,10 @@ usage(void)
 	    "                                             live Claude's own inbox,\n"
 	    "                                             once per id, stored by\n"
 	    "                                             tell_command first\n"
+	    "  dch --interrupt <name> --json              one Escape to a\n"
+	    "                                             working Claude, never\n"
+	    "                                             into an open prompt;\n"
+	    "                                             says why it sent none\n"
 	    "  dch --ls-json    like -lj but JSON, adds \"state\" and\n"
 	    "                   \"program_status\" (OSC 7501); --remote\n"
 	    "                   adds remote rows, each with a \"host\";\n"
@@ -6269,6 +6273,18 @@ static const struct det_rule det_cmenu[] = {
 	{ "arrow keys to navigate", 0 },
 };
 
+/* A busy sign on folded screen text, with a Claude Code's own ones too. */
+static int
+det_busy(const char *fold, int claude)
+{
+	return det_match(det_working, sizeof(det_working) /
+	                 sizeof(det_working[0]), fold) ||
+	       det_spinner(fold) ||
+	       (claude && (det_claude_spin(fold) ||
+	                   det_match(det_cworking, sizeof det_cworking /
+	                             sizeof det_cworking[0], fold)));
+}
+
 /* Classify the visible screen: "blocked", "working", or NULL (no signal
 ** or no screen — caller falls back). Detected "working" additionally
 ** requires recent pty output: the covered harnesses animate their
@@ -6303,12 +6319,8 @@ detect_state(const char *name, const char **cres, int *cmp)
 		long ep = activity_epoch(name);
 		int fresh = ep && time(NULL) - ep <= DET_WORK_ACT_SECS;
 
-		busy = det_match(det_working, sizeof(det_working) /
-		                 sizeof(det_working[0]), fold) ||
-		       det_spinner(fold);
-		cbusy = busy || det_claude_spin(fold) ||
-		        det_match(det_cworking, sizeof det_cworking /
-		                  sizeof det_cworking[0], fold);
+		busy = det_busy(fold, 0);
+		cbusy = busy || det_busy(fold, 1);
 		if (busy && fresh)
 			res = "working";
 		if (cbusy && fresh)
@@ -12379,6 +12391,40 @@ screen_modal(const char *txt)
 		res = CG_QUEUED;
 	free(fold);
 	return res;
+}
+
+unsigned int
+dch_interrupt_agent(long child, long *pid)
+{
+	struct crec r;
+	long cx;
+	int n = agent_front(child, &r, &cx);
+
+	*pid = r.pid;
+	return n < 0 ? DCH_ST_NOTCLAUDE : n ? DCH_ST_OK : DCH_ST_NOAGENT;
+}
+
+/* The composer must be there, as for --say: a dialog no rule knows stands in
+** its place, and the spinner may still be drawn above that. */
+unsigned int
+dch_interrupt_screen(char *screen, long act)
+{
+	char *fold = tail_fold(screen, strlen(screen)), *end;
+	unsigned int st = DCH_ST_OK;
+
+	if (!fold)
+		return DCH_ST_ERR;
+	if (screen_modal(screen) == CG_DIALOG ||
+	    det_match(det_cmenu, sizeof det_cmenu / sizeof det_cmenu[0],
+	              det_from(fold)))
+		st = DCH_ST_PROMPT;
+	else if (!composer_find(screen, &end))
+		st = DCH_ST_NOVT;
+	else if (!act || time(NULL) - act > DET_WORK_ACT_SECS ||
+	         !det_busy(fold, 1))
+		st = DCH_ST_NOTWORKING;
+	free(fold);
+	return st;
 }
 
 /* Is the Claude Code screen at `path` safe to type into? Positive evidence
@@ -29166,6 +29212,75 @@ tell_main(const char *host, int argc, char **argv)
 	return t.why ? 3 : 0;
 }
 
+/* `--interrupt <session> --json` (#981): one Escape to the session's Claude
+** at work, never into an open prompt: the master looks and types in one step
+** (MSG_INTERRUPT). host: --host's, else NULL. argv[0]: the verb. 0 sent,
+** 3 not sent, 2 usage. */
+static int
+interrupt_main(const char *host, int argc, char **argv)
+{
+	static const struct
+	{
+		unsigned int st;
+		const char *why;
+	} no[] = {
+		{ DCH_ST_NOVT, "no_screen" }, { DCH_ST_BUSY, "busy" },
+		{ DCH_ST_UNSUP, "old_master" }, { DCH_ST_NOAGENT, "no_agent" },
+		{ DCH_ST_NOTCLAUDE, "not_claude" },
+		{ DCH_ST_NOTFG, "not_foreground" }, { DCH_ST_PROMPT, "prompt" },
+		{ DCH_ST_NOTWORKING, "not_working" },
+	};
+	unsigned char kind[CTL_ARGV_MAX], payload[PKT_MAX], type;
+	struct ctl_reader r = {0};
+	const char *why = "failed";
+	char bad[300], path[1100];
+	unsigned int st;
+	size_t k;
+	int s;
+
+	if (ctl_check(argc, argv, CTL_IN_NONE, kind, bad, sizeof bad) < 0)
+	{
+		fprintf(stderr, "dch: %s\ndch: usage: dch --interrupt <session> "
+		        "--json\n", bad);
+		return 2;
+	}
+	if (getenv("DCH_SESSION"))	/* as --tell's */
+	{
+		fputs("dch: --interrupt is the operator's: not from inside a "
+		      "session\n", stderr);
+		return 2;
+	}
+	if (host || name_routes_remote(argv[1]))
+		return dch_remote_ctl(host, argc, argv, NULL);
+	session_sock_path(argv[1], path, sizeof path);
+	if ((s = control_connect_path(path)) < 0)
+		why = errno == EAGAIN ? "failed" : "no_session";	/* stuck */
+	else
+	{
+		send_ctl(s, MSG_INTERRUPT, NULL, 0);
+		if (ctl_next_frame(s, &r, CTL_IDLE_MS, &type, payload, &st) > 0 &&
+		    type == MSG_ACK)
+		{
+			for (k = 0; k < sizeof no / sizeof no[0]; k++)
+				if (no[k].st == st)
+					why = no[k].why;
+			if (st == DCH_ST_OK)
+				why = NULL;
+		}
+		close(s);	/* the master types for nobody who hung up */
+	}
+	fputs("{\"session\":", stdout);
+	xr_put_str(stdout, argv[1]);
+	if (why)
+		printf(",\"ok\":false,\"why\":\"%s\"}\n", why);
+	else
+		puts(",\"ok\":true}");
+	if (fflush(stdout) != 0 || ferror(stdout))
+		fputs("dch: --interrupt: the answer could not be written\n",
+		      stderr);
+	return why ? 3 : 0;
+}
+
 /* `--tail <session> --shell <id> | --agent <id> --json` (#969): the end of
 ** what a shell wrote or of a subagent's transcript, one that --ls-json lists
 ** for the session now. The peer names no path. Read only. */
@@ -33002,6 +33117,8 @@ main_run(int argc, char **argv)
 		return put_file_main(argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--tell") == 0)
 		return tell_main(NULL, argc - 1, argv + 1);
+	if (argc >= 2 && strcmp(argv[1], "--interrupt") == 0)
+		return interrupt_main(NULL, argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--path-use") == 0)
 		return path_use_main(argc - 2, argv + 2);
 
@@ -33563,6 +33680,10 @@ main_run(int argc, char **argv)
 			return !opt_cwd && (remote_host || (i == 3 && cskip[1]))
 			       ? tell_main(remote_host, argc - i, argv + i)
 			       : tell_main(NULL, 1, argv + i);
+		else if (strcmp(a, "--interrupt") == 0)
+			return !opt_cwd && (remote_host || (i == 3 && cskip[1]))
+			       ? interrupt_main(remote_host, argc - i, argv + i)
+			       : interrupt_main(NULL, 1, argv + i);
 		else if (strcmp(a, "--view-agent") == 0)
 		{
 			/* <name> <id|main> [--json]: the rest of the line */

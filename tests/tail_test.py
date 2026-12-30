@@ -600,7 +600,7 @@ def main():
             *H, "--tail", "tl", "--shell", "bsh1", "--json")).get("ok")
             is True)
         stop(p)
-        ops = ["ctl", "ctl-cancel", "ctl-files", "ctl-manage", "ctl-put", "ctl-stdin",
+        ops = ["ctl", "ctl-cancel", "ctl-files", "ctl-interrupt", "ctl-manage", "ctl-put", "ctl-stdin",
                "ctl-tail", "ctl-tell", "watch", "xray"]
         f = Fake("ctllist", ops=ops)
         H = ["--hosts", "q=127.0.0.1:%d" % f.port]

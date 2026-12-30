@@ -273,7 +273,7 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	    (fl & ~(CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_NOCAP |
 	            CTL_GROUP | CTL_MANAGE | CTL_FINISH | CTL_STDIN |
 	            CTL_FILES | CTL_TAIL | CTL_PUT | CTL_GROUPS |
-	            CTL_TELL)) ||
+	            CTL_TELL | CTL_INTERRUPT)) ||
 	    (fl & CTL_STDIN && !(fl & CTL_TELL) &&
 	                       ((strcmp(av[0], "--spawn") &&
 	                         strcmp(av[0], "--put-file")) ||
@@ -349,6 +349,12 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 		}
 		else if (strcmp(av[i], "-") && strcmp(av[i], "--json"))
 			abort();
+	/* #981: --interrupt, a name and --json, nothing else */
+	if (!!(fl & CTL_INTERRUPT) != !strcmp(av[0], "--interrupt") ||
+	    (fl & CTL_INTERRUPT &&
+	     (fl != CTL_INTERRUPT || ac != 3 || kind[1] != CK_NAME ||
+	      strcmp(av[2], "--json"))))
+		abort();
 	/* #975: a group's verbs, no session in them, --json last */
 	if (!!(fl & CTL_GROUPS) != (!strcmp(av[0], "--group-rename") ||
 	                            !strcmp(av[0], "--group-edit")) ||

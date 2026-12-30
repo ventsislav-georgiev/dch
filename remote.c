@@ -4131,6 +4131,12 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 		        "1.310.0+)\n", sh, argv[0]);
 		rc = DCH_EXIT_UNSUPPORTED;
 	}
+	else if (fl & CTL_INTERRUPT && !hello_op(p->hello_js, "ctl-interrupt"))
+	{
+		fprintf(stderr, "dch: %s: does not support %s (needs dch serve "
+		        "1.316.0+)\n", sh, argv[0]);
+		rc = DCH_EXIT_UNSUPPORTED;
+	}
 	else if (fl & CTL_GROUPS && !hello_op(p->hello_js, "ctl-groups"))
 	{
 		/* no version of dch serve to name */

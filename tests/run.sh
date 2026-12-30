@@ -491,6 +491,7 @@ pyrun "--questions with a questions_command: command rows, else source none, war
 pyrun "--ls-json questions: the master's cached open-questions count (#755)" ls_questions_test.py
 pyrun "--ls-json schedules: the same pass's pending schedules count (#766)" ls_schedules_test.py
 pyrun "--ls-json usage: the same pass's tokens of the last 24 h, by model (#965)" usage_test.py
+pyrun "--interrupt: one Escape to a working Claude, never to a prompt, serve (#981)" interrupt_test.py
 pyrun "--answer: answer_command, the result line, bounds, self-guard, serve (#692)" xray_answer_test.py
 pyrun "--tell: tell_command, the inbox frame, once per id, a slow store, serve (#979)" tell_test.py
 pyrun "--questions warm: a kept answer with no process walk (#858)" xray_questions_warm_test.py
