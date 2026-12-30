@@ -34,7 +34,7 @@ ROUNDS = int(os.environ.get("INT_ROUNDS", "300"))
 # master right there, so a few rounds may, each this soon after the prompt.
 GAP_MS = 10.0
 GAP_SHARE = 0.03
-LATE_SHARE = 0.01   # ... or stop it there for longer
+LATE_MAX = 1        # ... or, on a slow Mac, stop it there for longer
 # prompt, not_working, and what a prompt drawn slowly may read as: no_screen
 # (half of it stands, no composer), busy (no pause within the look's 100 ms)
 WHYS = (11, 12, 2, 4)
@@ -393,6 +393,8 @@ def race_rows(h):
         else:
             bad += 1
             print("       round %d: %r %r %r" % (i, st, b, q))
+        if st == (MSG_ACK, 0) and not q["before"] and not q["late"]:
+            late.append(60)     # sent, but after the watch
         for ms in q["late"]:
             (late if ms > GAP_MS else gap).append(round(ms, 3))
     print("       %d rounds: %d sent, %d not; after the prompt's last byte: "
@@ -401,8 +403,8 @@ def race_rows(h):
     check("a prompt drawn as the request comes, %d rounds: an Escape or a "
           "why each time" % ROUNDS, not bad and ok + none == ROUNDS, bad)
     check("...both happened", min(ok, none) >= ROUNDS / 15, (ok, none))
-    check("...at most 1 in 100 later than %d ms after the prompt was written" %
-          GAP_MS, len(late) <= ROUNDS * LATE_SHARE, late)
+    check("...at most one later than %d ms after the prompt was written" %
+          GAP_MS, len(late) <= LATE_MAX, late)
     check("...and at most 3 in 100 rounds within them, the last look's own gap",
           len(gap) <= ROUNDS * GAP_SHARE, gap)
 
