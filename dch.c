@@ -14871,6 +14871,22 @@ ag_run(struct agent *ag, int na, const char *pmsg, const char *rmsg)
 
 #else /* !HAVE_LIBGHOSTTY_VT */
 
+/* No screen to look at: the master says DCH_ST_NOVT before it asks these. */
+unsigned int
+dch_interrupt_agent(long child, long *pid)
+{
+	(void)child;
+	*pid = 0;
+	return DCH_ST_NOVT;
+}
+
+unsigned int
+dch_interrupt_screen(char *screen, long act)
+{
+	(void)screen, (void)act;
+	return DCH_ST_NOVT;
+}
+
 static int
 restart_agents(int force, const char *only, int json)
 {
