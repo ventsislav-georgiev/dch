@@ -3671,6 +3671,20 @@ usage(void)
 	    "                                             as the session names it;\n"
 	    "                                             no file that may hold\n"
 	    "                                             secrets\n"
+	    "  dch --tail <name> --shell <id> --json      the last 64 KiB of what\n"
+	    "                                             a Claude shell or Monitor\n"
+	    "                                             (an --ls-json shells id)\n"
+	    "                                             wrote, as JSON; escape\n"
+	    "                                             sequences stay in\n"
+	    "  dch --tail <name> --agent <id> --json      ... of a subagent's\n"
+	    "                                             transcript\n"
+	    "  dch --put-file [<host>] <name> --json < file\n"
+	    "                                             put stdin (32 MiB at\n"
+	    "                                             most) there as <name> in\n"
+	    "                                             a new private temporary\n"
+	    "                                             folder, print its path\n"
+	    "                                             as JSON; folders older\n"
+	    "                                             than 7 days go then\n"
 	    "  dch --ls-json    like -lj but JSON, adds \"state\" and\n"
 	    "                   \"program_status\" (OSC 7501); --remote\n"
 	    "                   adds remote rows, each with a \"host\";\n"
@@ -10440,8 +10454,9 @@ shell_owner(const char *tp, const char *id, time_t t, time_t tmin,
 ** command equals a Monitor tool_use's input.command, started from that
 ** call's timestamp to 10 s past its result (which names the task id), is
 ** one; see mon_shells. A subagent's Monitor (#759): agent its agentId,
-** adesc its meta's description ("" for a main one). */
-struct shl { long pid, pgid; time_t t; int mon;
+** adesc its meta's description ("" for a main one). dev, ino: the file a
+** Bash shell writes to, as the kernel has it (#969). */
+struct shl { long pid, pgid; time_t t; int mon; dev_t dev; ino_t ino;
              char id[64], cmd[201], out[PATH_MAX], desc[201], agent[64],
                   adesc[201]; };
 
@@ -10627,6 +10642,30 @@ out:
 	close(fd);
 }
 
+/* A Monitor's .output: <CLAUDE_CODE_TMPDIR or /tmp>/claude-<uid>/<the
+** transcript's project dir>/<sid>/tasks/<id>.output, as Claude Code names
+** it. mon_root: that first folder for the Claude at pid. mon_path: 0, or
+** -1 without a transcript. */
+static void
+mon_root(long pid, char root[PATH_MAX])
+{
+	if (proc_env_value(pid, "CLAUDE_CODE_TMPDIR", root, PATH_MAX))
+		snprintf(root, PATH_MAX, "/tmp");
+}
+
+static int
+mon_path(char f[PATH_MAX], const char *root, const char *tp, const char *sid,
+         const char *id)
+{
+	const char *se = tp ? strrchr(tp, '/') : NULL, *sl = se;
+
+	while (sl && sl > tp && sl[-1] != '/')
+		sl--;
+	return sl && snprintf(f, PATH_MAX, "%s/claude-%ld/%.*s/%s/tasks/%s.output",
+	                      root, (long)getuid(), (int)(se - sl), sl, sid, id)
+	             < PATH_MAX ? 0 : -1;
+}
+
 /* Add the Monitor tasks among the direct children of the Claude at `pid`
 ** (tree[n] its proc_tree) to sh[*ns] (newest first; transcript tp, NULL
 ** none). A child in the Bash tool's wrapper (an `eval '…'` after `-c`)
@@ -10654,7 +10693,6 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 	char dir[PATH_MAX], af[PATH_MAX + 100];
 	char ov[64] = {0};	/* a call of c[i]'s command dropped by the cap */
 	struct sub sv[256];
-	const char *sl, *se;
 	time_t tl;
 	size_t r0, l = tp ? strlen(tp) : 0;
 	int nc = 0, nm = 0, nsv = -1, i, j, k, q, w, ev, ok;
@@ -10780,14 +10818,8 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 			}
 		}
 	}
-	/* the .output: <CLAUDE_CODE_TMPDIR or /tmp>/claude-<uid>/<the
-	** transcript's project dir>/<sid>/tasks/<id>.output, as Claude Code
-	** names it, when it exists */
-	if (nc && proc_env_value(pid, "CLAUDE_CODE_TMPDIR", root, sizeof root))
-		snprintf(root, sizeof root, "/tmp");
-	for (se = tp ? strrchr(tp, '/') : NULL, sl = se; sl && sl > tp &&
-	     sl[-1] != '/'; sl--)
-		;
+	if (nc)
+		mon_root(pid, root);
 	for (i = 0; i < nc; i++)
 	{
 		if (c[i].u != -1 && *ns < 64)
@@ -10807,9 +10839,8 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 					(void)sub_meta(dir, x.agent, x.adesc, sizeof x.adesc,
 					               NULL, NULL, NULL, NULL);
 				}
-				if (show && sl && snprintf(f, sizeof f, "%s/claude-%ld/%.*s/%s"
-				    "/tasks/%s.output", root, (long)getuid(), (int)(se - sl),
-				    sl, sid, x.id) < (int)sizeof f && realpath(f, rp))
+				if (show && mon_path(f, root, tp, sid, x.id) == 0 &&
+				    realpath(f, rp))
 					snprintf(x.out, sizeof x.out, "%s", rp);
 			}
 			if (show)
@@ -10825,15 +10856,17 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 		free(mv[k].cmd);
 }
 
+/* claude_shells' Bash tool shells, from the kernel alone; tree[n] is the
+** Claude's proc_tree */
 static int
-claude_shells(long pid, const char *sid, const char *tp, struct shl *sh,
-              int show)
+bash_shells(long pid, const char *sid, const long *tree, int n,
+            struct shl *sh, int show)
 {
 	struct shl x;
-	long tree[PROC_TREE_MAX], pp;
+	long pp;
 	char tail[128], path[PATH_MAX], **v;
 	const char *b;
-	int n = proc_tree(pid, tree, PROC_TREE_MAX), ns = 0, i, j;
+	int ns = 0, i, j;
 	size_t tl = (size_t)snprintf(tail, sizeof tail, "/%s/tasks/", sid), pl;
 
 	for (i = 1; i < n && ns < 64; i++)
@@ -10845,8 +10878,11 @@ claude_shells(long pid, const char *sid, const char *tp, struct shl *sh,
 		                   sizeof vi) != (int)sizeof vi)
 			continue;
 		snprintf(path, sizeof path, "%s", vi.pvip.vip_path);
+		x.dev = (dev_t)vi.pvip.vip_vi.vi_stat.vst_dev;
+		x.ino = (ino_t)vi.pvip.vip_vi.vi_stat.vst_ino;
 #else
 		char fp[64];
+		struct stat st;
 		ssize_t r;
 
 		snprintf(fp, sizeof fp, "/proc/%ld/fd/1", tree[i]);
@@ -10872,6 +10908,12 @@ claude_shells(long pid, const char *sid, const char *tp, struct shl *sh,
 			;
 		if (j < ns || (x.t = proc_started(x.pid)) < 0)
 			continue;	/* a shell's child, or gone */
+#ifndef __APPLE__
+		if (stat(fp, &st) < 0)
+			continue;	/* gone */
+		x.dev = st.st_dev;
+		x.ino = st.st_ino;
+#endif
 		x.pgid = (long)getpgid((pid_t)x.pid);
 		snprintf(x.out, sizeof x.out, "%s", path);
 		x.cmd[0] = x.desc[0] = x.agent[0] = x.adesc[0] = '\0';
@@ -10887,6 +10929,17 @@ claude_shells(long pid, const char *sid, const char *tp, struct shl *sh,
 			sh[j] = sh[j - 1];
 		sh[j] = x;
 	}
+	return ns;
+}
+
+static int
+claude_shells(long pid, const char *sid, const char *tp, struct shl *sh,
+              int show)
+{
+	long tree[PROC_TREE_MAX];
+	int n = proc_tree(pid, tree, PROC_TREE_MAX);
+	int ns = bash_shells(pid, sid, tree, n, sh, show);
+
 	mon_shells(pid, sid, tp, tree, n, sh, &ns, show);
 	return ns;
 }
@@ -10995,7 +11048,6 @@ put_shells(long pid, const char *sid, const char *tp, int show,
 	return ns;
 }
 
-#ifdef HAVE_LIBGHOSTTY_VT
 /* #889: does agent id own a live shell of the Claude at pid, as put_shells
 ** finds the owners for --ls-json's "background"? Nothing printed. */
 static int
@@ -11017,7 +11069,6 @@ shell_agent(long pid, const char *sid, const char *tp, const char *id)
 			return 1;
 	return 0;
 }
-#endif
 
 /* --- "subagents" (#712) ------------------------------------------------
 ** The ended state of subagent `id` (toolUseId tu) last written at mt, from
@@ -27554,6 +27605,409 @@ read_file_main(int argc, char **argv)
 	return xr_read_file(stdout, argv[2 + !strcmp(argv[2], "--json")], cwd);
 }
 
+/* --tail's file for shell id of Claude c. A Bash shell needs the kernel
+** alone; a Monitor's is dch's own path, its folders real but for the first
+** (/tmp is a link on a Mac), so any other link on it shows. */
+static int
+tail_shell(const struct crec *c, const char *tp, const char *id)
+{
+	static struct shl sh[64];
+	long tree[PROC_TREE_MAX];
+	char root[PATH_MAX], rr[PATH_MAX], f[PATH_MAX];
+	struct stat st;
+	int n = proc_tree(c->pid, tree, PROC_TREE_MAX), i;
+	int ns = bash_shells(c->pid, c->sid, tree, n, sh, 0);
+
+	for (i = 0; i < ns; i++)
+		if (!strcmp(sh[i].id, id))
+		{
+			memset(&st, 0, sizeof st);
+			st.st_dev = sh[i].dev;
+			st.st_ino = sh[i].ino;
+			return xr_tail_file(stdout, sh[i].out, &st);
+		}
+	mon_shells(c->pid, c->sid, tp, tree, n, sh, &ns, 0);
+	for (i = 0; i < ns && strcmp(sh[i].id, id); i++)
+		;
+	if (i == ns)
+		return xr_tail_none(stdout);
+	mon_root(c->pid, root);
+	return realpath(root, rr) && mon_path(f, rr, tp, c->sid, id) == 0
+	       ? xr_tail_file(stdout, f, NULL) : xr_tail_none(stdout);
+}
+
+/* --tail's file for subagent id of Claude c: agent-<id>.jsonl in the folder
+** <sid>/subagents beside the transcript tp, no link below tp's own folder.
+** The shells are read only for an agent not listed without them: one that
+** ended long ago is while it owns a live one (#758). */
+static int
+tail_agent(const struct crec *c, const char *tp, const char *id)
+{
+	static struct sag a[SUB_CAND];
+	char ag[1][64], f[PATH_MAX], rp[PATH_MAX];
+	const char *b = strrchr(tp, '/');
+	int ord[SUB_CAND], nag, no, i;
+
+	snprintf(ag[0], sizeof ag[0], "%s", id);
+	for (nag = 0; ; nag++)
+	{
+		no = sub_collect(tp, proc_started(c->pid), a, ord, ag, nag);
+		/* the newest 64, as put_subagents prints */
+		for (i = no - 1; i >= 0 && i >= no - 64 &&
+		     strcmp(a[ord[i]].id, id); i--)
+			;
+		if (i >= 0 && i >= no - 64)
+			break;
+		if (nag || !shell_agent(c->pid, c->sid, tp, id))
+			return xr_tail_none(stdout);
+	}
+	snprintf(f, sizeof f, "%.*s", (int)(b - tp), tp);
+	return realpath(f, rp) && snprintf(f, sizeof f,
+	       "%s/%.*s/subagents/agent-%s.jsonl", rp, (int)strlen(b + 1) - 6,
+	       b + 1, id) < (int)sizeof f
+	       ? xr_tail_file(stdout, f, NULL) : xr_tail_none(stdout);
+}
+
+/* ---- --put-file (#967) ---------------------------------------------- */
+
+/* A file another machine sent, in <tmp>/dch-files-<uid>/<32 hex>/<name>. All
+** work goes through the descriptors of folders that are checked once open,
+** so no name on the way can be swapped for a link. */
+#define PF_ALL (256LL << 20)	/* all such files together */
+#define PF_MIN 4096		/* what a small one counts for */
+#define PF_AGE (7 * 86400)	/* an older folder goes */
+#define PF_LOCK_MS 10000
+#define PF_CHUNK (1u << 20)	/* a write; a signal is seen between two */
+
+static volatile sig_atomic_t pf_sig;
+
+static void
+pf_on_sig(int sig)
+{
+	pf_sig = sig;
+}
+
+/* The refusal for errno e; 1. */
+static int
+pf_no(int e, const char *what)
+{
+	char msg[200];
+
+	snprintf(msg, sizeof msg, "%s: %s", what, strerror(e));
+	return put_no(e == ENOSPC || e == EDQUOT ? "full"
+	              : e == EACCES || e == EPERM || e == ELOOP || e == ENOTDIR
+	              ? "no_permission" : "error", msg);
+}
+
+/* The folder `name` in `at`, made when it is missing (fresh: always, never
+** one that is there), open: a real folder, mine, mode 0700. Else -1 with
+** errno. */
+static int
+pf_dir(int at, const char *name, int fresh)
+{
+	struct stat st;
+	int fd;
+
+	if (mkdirat(at, name, 0700) < 0 && (fresh || errno != EEXIST))
+		return -1;
+	fd = openat(at, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) &&
+	    st.st_uid == getuid() && (st.st_mode & 07777) == 0700)
+		return fd;
+	close(fd);
+	errno = EACCES;
+	return -1;
+}
+
+/* The parent's path: $TMPDIR's when that is absolute, as it is not in every
+** environment dch serve starts in. */
+static void
+pf_place(char p[PATH_MAX + 40])
+{
+	const char *t = getenv("TMPDIR");
+#ifdef __APPLE__
+	char d[PATH_MAX];
+	size_t n;
+
+	if ((!t || t[0] != '/') &&
+	    (n = confstr(_CS_DARWIN_USER_TEMP_DIR, d, sizeof d)) > 0 &&
+	    n <= sizeof d)
+		t = d;
+#endif
+	if (!t || t[0] != '/')
+		t = "/tmp";
+	snprintf(p, PATH_MAX + 40, "%s/dch-files-%ld", t, (long)getuid());
+}
+
+/* Folder `name` of the parent dfd, when it has the shape dch makes: with
+** `now`, removed when it is old and holds one regular file, as old, or
+** nothing; else the size its files count for. Nothing else in it is opened or followed. */
+static long long
+pf_look(int dfd, const char *name, time_t now)
+{
+	char one[NAME_MAX + 1] = "";
+	struct dirent *e;
+	struct stat st, f;
+	long long sum = 0;
+	int fd, n = 0, odd = 0;
+	DIR *d;
+
+	if (strlen(name) != 32 || strspn(name, "0123456789abcdef") != 32 ||
+	    fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) < 0 ||
+	    !S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
+	    (now && st.st_mtime >= now - PF_AGE))
+		return 0;
+	fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	if (!(d = fdopendir(fd)))
+	{
+		close(fd);
+		return 0;
+	}
+	for (errno = 0; (e = readdir(d)); errno = 0)
+	{
+		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+			continue;
+		n++;
+		if (fstatat(fd, e->d_name, &f, AT_SYMLINK_NOFOLLOW) < 0 ||
+		    !S_ISREG(f.st_mode) || strlen(e->d_name) >= sizeof one ||
+		    (now && f.st_mtime >= now - PF_AGE))	/* worked on */
+			odd = 1;
+		else
+		{
+			sum += f.st_size > PF_MIN ? (long long)f.st_size : PF_MIN;
+			strcpy(one, e->d_name);
+		}
+	}
+	/* a listing cut short does not show what else is there */
+	if (now && !errno && !odd && n <= 1 &&
+	    (!n || unlinkat(fd, one, 0) == 0))
+		(void)unlinkat(dfd, name, AT_REMOVEDIR);
+	closedir(d);
+	return sum;
+}
+
+/* Under the lock: the old folders out, then what is left counted, in a
+** second pass, as a listing may skip names while others go. -1: errno. */
+static long long
+pf_sweep(int dfd)
+{
+	int fd = openat(dfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC), k;
+	DIR *d = fd < 0 ? NULL : fdopendir(fd);
+	struct dirent *e;
+	long long sum = 0;
+
+	if (!d)
+	{
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	for (k = 0; k < 2; k++, rewinddir(d))
+	{
+		for (errno = 0; !pf_sig && (e = readdir(d)); errno = 0)
+			if (k)
+				sum += pf_look(dfd, e->d_name, 0);
+			else
+				(void)pf_look(dfd, e->d_name, time(NULL));
+		if (errno && !pf_sig)
+			sum = -1;
+		if (sum < 0)
+			break;
+	}
+	k = errno;
+	closedir(d);
+	errno = k;
+	return sum;
+}
+
+/* b[0..n) as the new file `name` in the open folder hfd: under a name of its
+** own until every byte is in. 0, or -1 with errno (EINTR: a signal), and
+** then nothing of it is left. */
+static int
+pf_write(int hfd, const char *name, const unsigned char *b, size_t n)
+{
+	static const char part[] = ".part";
+	int stop = getenv("DCH_TEST_PUT_STOP") != NULL, e = 0;
+	int fd = openat(hfd, part, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY |
+	                O_CLOEXEC, 0600);
+	size_t off = 0;
+	ssize_t k;
+
+	if (fd < 0)
+		return -1;
+	while (!e && !pf_sig && off < n)
+	{
+		k = write(fd, b + off, n - off < PF_CHUNK ? n - off : PF_CHUNK);
+		if (k > 0)
+			off += (size_t)k;
+		else if (k == 0 || errno != EINTR)
+			e = k ? errno : EIO;
+		if (stop)	/* tests: a signal, or a change, right here */
+			(void)raise(SIGSTOP);
+	}
+	if (close(fd) < 0 && !e)
+		e = errno;
+	if (!e && pf_sig)
+		e = EINTR;
+	if (!e && renameat(hfd, part, hfd, name) < 0)
+		e = errno;
+	if (!e)
+		return 0;
+	(void)unlinkat(hfd, part, 0);
+	errno = e;
+	return -1;
+}
+
+/* b[0..n) into a new folder of the parent dfd, which is locked: the exit
+** status, the answer said. */
+static int
+pf_put(int dfd, const char *name, const unsigned char *b, size_t n)
+{
+	char hex[33], op[PATH_MAX], path[PATH_MAX + 300];
+	long long sum = pf_sweep(dfd);
+	int hfd, e;
+
+	if (pf_sig)
+		return 1;
+	if (sum < 0)
+		return pf_no(errno, "the folder for files");
+	if (sum + (n > PF_MIN ? (long long)n : PF_MIN) > PF_ALL)
+		return put_no("full", "Over 256 MiB of files there");
+	if (ring_secret_hex(hex) < 0)
+		return put_no("error", "No randomness for a name");
+	if ((hfd = pf_dir(dfd, hex, 1)) < 0)
+	{
+		e = errno;
+		if (e != EEXIST)
+			(void)unlinkat(dfd, hex, AT_REMOVEDIR);
+		return pf_no(e, "a new folder");
+	}
+	if (xr_fd_path(hfd, op) < 0)
+		e = EIO;
+	else
+		e = pf_write(hfd, name, b, n) < 0 ? errno : 0;
+	if (!e)
+	{
+		snprintf(path, sizeof path, "%s/%s", op, name);
+		fputs("{\"schema\":1,\"ok\":true,\"path\":", stdout);
+		xr_put_str(stdout, path);
+		printf(",\"size\":%zu}\n", n);
+		if (fflush(stdout) == 0 && !ferror(stdout))
+		{
+			close(hfd);
+			return 0;
+		}
+		/* nobody knows its path: it goes again */
+		fprintf(stderr, "dch: --put-file: the answer could not be "
+		        "written\n");
+		(void)unlinkat(hfd, name, 0);
+	}
+	close(hfd);
+	(void)unlinkat(dfd, hex, AT_REMOVEDIR);
+	return pf_sig || !e ? 1 : pf_no(e, "the file");
+}
+
+/* `--put-file [<host>] <name> --json < file` (#967): with a host the client;
+** without one the file goes into a new private folder here, which is what
+** dch serve runs: a peer's words never name a host (ctl_check). stdin is
+** read whole before anything is touched, so a cut transfer leaves nothing.
+** argv[0]: the verb. */
+static int
+put_file_main(int argc, char **argv)
+{
+	static const int sigs[] = { SIGTERM, SIGINT, SIGHUP };
+	const char *host, *len = getenv("DCH_STDIN_LEN");
+	char *av[4], place[PATH_MAX + 40];
+	struct sigaction sa;
+	long long end;
+	unsigned char *b;
+	size_t n, k;
+	int dfd, rc = 1;
+
+	if (put_words(argc, argv, av, &host) < 0)
+	{
+		fprintf(stderr, "dch: usage: dch --put-file [<host>] <name> "
+		        "--json < file\n");
+		return 1;
+	}
+	if (host)
+		return dch_remote_ctl(host, 3, av, NULL);
+	if (!(b = put_in_read(&n, len)))
+		return 1;
+	umask(077);	/* 0700 and 0600 exactly, whatever it was */
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = pf_on_sig;	/* no SA_RESTART */
+	sigemptyset(&sa.sa_mask);
+	for (k = 0; k < sizeof sigs / sizeof *sigs; k++)
+		sigaction(sigs[k], &sa, NULL);
+	pf_place(place);
+	if ((dfd = pf_dir(AT_FDCWD, place, 0)) < 0)
+		rc = pf_no(errno, place);
+	else
+	{
+		end = now_ms() + env_ms("DCH_PUT_LOCK_MS", PF_LOCK_MS);
+		while ((rc = flock(dfd, LOCK_EX | LOCK_NB)) < 0 && !pf_sig &&
+		       (errno == EWOULDBLOCK || errno == EINTR) &&
+		       now_ms() < end)
+			usleep(20000);
+		if (rc < 0 && !pf_sig)
+			rc = errno == EWOULDBLOCK || errno == EINTR
+			     ? put_no("busy", "Another file is being put here")
+			     : pf_no(errno, place);
+		else if (rc == 0)	/* it sees a signal of just now itself */
+			rc = pf_put(dfd, av[1], b, n);
+		close(dfd);
+	}
+	free(b);
+	if (pf_sig && rc)
+	{
+		signal(pf_sig, SIG_DFL);
+		raise(pf_sig);
+	}
+	return rc;
+}
+
+/* `--tail <session> --shell <id> | --agent <id> --json` (#969): the end of
+** what a shell wrote or of a subagent's transcript, one that --ls-json lists
+** for the session now. The peer names no path. Read only. */
+static int
+tail_main(int argc, char **argv)
+{
+	unsigned char kind[CTL_ARGV_MAX];
+	char why[300], sp[1100], tp[2000];
+	struct cmd_info ci;
+	struct crec c;
+	int k = 2, qc, claude;
+
+	if (ctl_check(argc, argv, CTL_IN_NONE, kind, why, sizeof why) < 0)
+	{
+		fprintf(stderr, "dch: usage: dch --tail <session> --shell <id> | "
+		        "--agent <id> --json\n");
+		return 1;
+	}
+	if (name_routes_remote(argv[1]))
+		return dch_remote_ctl(NULL, argc, argv, NULL);
+	session_sock_path(argv[1], sp, sizeof sp);
+	/* one too busy to take us is live (name_live) */
+	if ((qc = cmd_query(sp, &ci)) == -4 && errno != EAGAIN)
+		return xr_read_no(stdout, "no_session", "No such session");
+	claude = qc == 0 && xr_live_claude(&ci, &c);
+	if (qc == 0)
+		cmd_info_free(&ci);
+	if (!claude)
+		return xr_tail_none(stdout);
+	if (claude_transcript(&c, tp, sizeof tp) != 0)
+		tp[0] = '\0';
+	k += !strcmp(argv[k], "--json");
+	if (!strcmp(argv[k], "--shell"))
+		return tail_shell(&c, *tp ? tp : NULL, argv[k + 1]);
+	return *tp ? tail_agent(&c, tp, argv[k + 1]) : xr_tail_none(stdout);
+}
+
 /* The X-ray view (#175): `dch --xray <n>`, no --json, on this terminal as
 ** the picker runs (the alternate screen, raw), restored on every way out,
 ** a signal's too (picker_sigint). stdout not a terminal: refused, exit 2. */
@@ -31222,7 +31676,7 @@ main_run(int argc, char **argv)
 	       A_REPORT, A_META, A_RESTART, A_AGENT_LIST, A_AGENT_SEND,
 	       A_RESPAWN, A_CMD, A_HISTORY, A_REVIVE, A_SAY, A_VIEW, A_STOPSHELL, A_STOP,
 	       A_PIN, A_UNPIN, A_FORGET, A_FOLLOW, A_PASSIVE, A_GROUPSET, A_GROUPRENAME,
-	       A_PERFLOG, A_PUTIMAGE, A_READFILE }
+	       A_PERFLOG, A_PUTIMAGE, A_READFILE, A_TAIL }
 	    action = argc == 1 ? A_LIST : A_ATTACH;	/* bare dch is dch -l (#590) */
 	char alias_arg[600] = "";
 	int opt_ansi = 0, opt_recent = -1, opt_timeout = 10000, opt_cursor = 0;
@@ -31345,6 +31799,10 @@ main_run(int argc, char **argv)
 		return stop_shell_main(argc - 2, argv + 2);
 	if (argc >= 2 && strcmp(argv[1], "--read-file") == 0)
 		return read_file_main(argc - 1, argv + 1);
+	if (argc >= 2 && strcmp(argv[1], "--tail") == 0)
+		return tail_main(argc - 1, argv + 1);
+	if (argc >= 2 && strcmp(argv[1], "--put-file") == 0)
+		return put_file_main(argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--path-use") == 0)
 		return path_use_main(argc - 2, argv + 2);
 
@@ -31870,15 +32328,23 @@ main_run(int argc, char **argv)
 		}
 		/* argv[1]'s (above), or with --host, or right after --hosts (#960) */
 		else if ((strcmp(a, "--stop-shell") == 0 ||
-		          strcmp(a, "--read-file") == 0) &&
+		          strcmp(a, "--read-file") == 0 ||
+		          strcmp(a, "--tail") == 0) &&
 		         (remote_host || (i == 3 && cskip[1] && !opt_cwd)))
 		{
 			if (!remote_host)
 				return a[2] == 'r' ? read_file_main(argc - i, argv + i)
+				       : a[2] == 't' ? tail_main(argc - i, argv + i)
 				       : stop_shell_main(argc - i - 1, argv + i + 1);
-			action = a[2] == 'r' ? A_READFILE : A_STOPSHELL;
+			action = a[2] == 'r' ? A_READFILE
+			         : a[2] == 't' ? A_TAIL : A_STOPSHELL;
 			break;
 		}
+		/* its host is a word of its own: right after --hosts at most */
+		else if (strcmp(a, "--put-file") == 0)
+			return remote_host || i != 3 || !cskip[1] || opt_cwd
+			       ? put_file_main(1, argv + i)	/* its usage */
+			       : put_file_main(argc - i, argv + i);
 		else if (strcmp(a, "--view-agent") == 0)
 		{
 			/* <name> <id|main> [--json]: the rest of the line */
@@ -32297,7 +32763,7 @@ main_run(int argc, char **argv)
 	     action == A_PIN || action == A_UNPIN || action == A_FORGET ||
 	     action == A_STOP || action == A_SAY || action == A_RESTART ||
 	     action == A_GROUPSET || action == A_VIEW || action == A_STOPSHELL ||
-	     action == A_READFILE))
+	     action == A_READFILE || action == A_TAIL))
 	{
 		int remote = remote_host != NULL, k, cn = 0;
 
@@ -33050,6 +33516,7 @@ main_run(int argc, char **argv)
 	case A_PUTIMAGE:
 	case A_STOPSHELL:
 	case A_READFILE:
+	case A_TAIL:
 		return 1;	/* ran above */
 	case A_PERFLOG:
 		return perf_log_verb(opt_json);

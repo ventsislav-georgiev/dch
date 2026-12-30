@@ -14342,8 +14342,8 @@ rf_nearest(const char *p, char rp[PATH_MAX])
 }
 
 /* The path of the file open at fd */
-static int
-rf_fd_path(int fd, char op[PATH_MAX])
+int
+xr_fd_path(int fd, char *op)
 {
 #ifdef F_GETPATH
 	return fcntl(fd, F_GETPATH, op) == 0 && op[0] == '/' ? 0 : -1;
@@ -14397,7 +14397,7 @@ rf_open(const char *rp, struct stat *st, char op[PATH_MAX],
 	}
 	/* the path first: one link after it means that it was no deleted
 	** file's, which Linux writes as "<path> (deleted)" */
-	named = rf_fd_path(fd, op);
+	named = xr_fd_path(fd, op);
 	if (fstat(fd, st) == 0 && S_ISREG(st->st_mode) && st->st_nlink == 1 &&
 	    named == 0)
 		return fd;
@@ -14460,6 +14460,29 @@ xr_read_no(FILE *f, const char *code, const char *msg)
 	return 1;
 }
 
+/* The answer for text t[n], from the file op: 1, or -1 with errno and
+** nothing written. */
+static int
+rf_put(FILE *f, const char *op, const struct stat *st, int cut,
+       const char *t, size_t n)
+{
+	char *q = malloc(6 * n + 3);
+
+	if (!q || dch_json_quote(q, 6 * n + 3, t) == SIZE_MAX)
+	{
+		free(q);
+		errno = ENOMEM;
+		return -1;
+	}
+	fputs("{\"schema\":1,\"ok\":true,\"path\":", f);
+	xr_put_str(f, op);
+	fprintf(f, ",\"size\":%lld,\"mtime\":%lld,\"cut\":%s,\"text\":%s}\n",
+	        (long long)st->st_size, (long long)st->st_mtime,
+	        cut ? "true" : "false", q);
+	free(q);
+	return 1;
+}
+
 /* The rules on v[n - 1], the newest known path, with those before it: 1
 ** when they refuse it, the answer written. */
 static int
@@ -14474,7 +14497,7 @@ int
 xr_read_file(FILE *f, const char *given, const char *cwd)
 {
 	static struct rf_root w;
-	char p[PATH_MAX], rp[PATH_MAX], op[PATH_MAX], *b, *q = NULL;
+	char p[PATH_MAX], rp[PATH_MAX], op[PATH_MAX], *b;
 	const char *const v[3] = { p, rp, op };
 	const char *code, *msg;
 	struct stat st;
@@ -14511,27 +14534,93 @@ xr_read_file(FILE *f, const char *given, const char *cwd)
 	if (r > 0)
 	{
 		b[n] = '\0';
-		if (!(q = malloc(6 * n + 3)) ||
-		    dch_json_quote(q, 6 * n + 3, b) == SIZE_MAX)
-			r = -1;
+		r = rf_put(f, op, &st, cut, b, n);
 	}
 	e = errno;
 	close(fd);
-	if (r > 0)
-	{
-		fputs("{\"schema\":1,\"ok\":true,\"path\":", f);
-		xr_put_str(f, op);
-		fprintf(f, ",\"size\":%lld,\"mtime\":%lld,\"cut\":%s,\"text\":%s}\n",
-		        (long long)st.st_size, (long long)st.st_mtime,
-		        cut ? "true" : "false", q);
-	}
-	else if (r < 0)
+	if (r < 0)
 		(void)xr_read_no(f, rf_code(e), strerror(e));
-	else
+	else if (!r)
 		(void)xr_read_no(f, "not_text", "Not UTF-8 text");
-	free(q);
 	free(b);
 	return r <= 0;
+}
+
+/* ---- --tail (#969) ---- */
+
+int
+xr_tail_none(FILE *f)
+{
+	return xr_read_no(f, "not_found", "No such shell or subagent now");
+}
+
+int
+xr_tail_file(FILE *f, const char *path, const struct stat *id)
+{
+	char op[PATH_MAX], *b, *u;
+	const char *code, *msg;
+	struct stat st;
+	size_t n = 0, want, k = 0, l, o = 0;
+	ssize_t got = 1;
+	off_t at;
+	int fd, e, r = -1;
+
+	if ((fd = rf_open(path, &st, op, &code, &msg)) < 0)
+	{
+		if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode))
+			return xr_read_no(f, "not_regular", rf_notreg);
+		return !strcmp(code, "not_found") ? xr_tail_none(f)
+		       : xr_read_no(f, code, msg);
+	}
+	/* another file under that name, or a folder of it that is a link, or
+	** made by another user, who can own /tmp/claude-<uid> on a shared host */
+	if (id ? st.st_dev != id->st_dev || st.st_ino != id->st_ino
+	       : strcmp(op, path) != 0 || st.st_uid != getuid())
+	{
+		close(fd);
+		return xr_read_no(f, "not_regular", rf_notreg);
+	}
+	at = st.st_size > (off_t)XR_TAIL_MAX ? st.st_size - (off_t)XR_TAIL_MAX
+	     : 0;
+	want = (size_t)(st.st_size - at);
+	b = malloc(XR_TAIL_MAX + 1);
+	u = malloc(3 * XR_TAIL_MAX + 1);	/* a U+FFFD has 3 bytes */
+	errno = ENOMEM;
+	while (b && u && n < want &&
+	       ((got = pread(fd, b + n, want - n, at + (off_t)n)) > 0 ||
+	        (got < 0 && errno == EINTR)))
+		n += got > 0 ? (size_t)got : 0;
+	if (b && u && got >= 0)
+	{
+		if (at && n)
+		{
+			const char *nl = memchr(b, '\n', n);
+
+			/* one line end, the last byte: the end of a line longer
+			** than the window, which is shown, not "" */
+			if (nl && nl + 1 < b + n)
+				k = (size_t)(nl + 1 - b);
+			else
+				while (k < 3 && k < n &&
+				       ((unsigned char)b[k] & 0xc0) == 0x80)
+					k++;
+		}
+		for (; k < n; k += l ? l : 1)
+		{
+			l = b[k] ? dch_utf8_len((unsigned char *)b + k, n - k) : 0;
+			memcpy(u + o, l ? b + k : "\xef\xbf\xbd", l ? l : 3);
+			o += l ? l : 3;
+		}
+		u[o] = '\0';
+		r = rf_put(f, op, &st, at > 0, u, o);
+	}
+	e = errno;
+	close(fd);
+	if (r < 0)
+		(void)xr_read_no(f, rf_code(e), strerror(e));
+	free(b);
+	free(u);
+	return r < 0;
 }
 
 static int

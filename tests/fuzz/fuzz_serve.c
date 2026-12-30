@@ -272,8 +272,9 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	    kind[0] != CK_VERB ||
 	    (fl & ~(CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_NOCAP |
 	            CTL_GROUP | CTL_MANAGE | CTL_FINISH | CTL_STDIN |
-	            CTL_FILES)) ||
-	    (fl & CTL_STDIN && (strcmp(av[0], "--spawn") ||
+	            CTL_FILES | CTL_TAIL | CTL_PUT)) ||
+	    (fl & CTL_STDIN && ((strcmp(av[0], "--spawn") &&
+	                         strcmp(av[0], "--put-file")) ||
 	                        !(fl & CTL_LONG))) ||
 	    (fl & CTL_NOCAP && strcmp(av[0], "--xray")) ||
 	    (fl & CTL_GROUP && strcmp(av[0], "--spawn")))
@@ -304,6 +305,34 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 		                         !text_ok(av[i], 4096)
 		    : strcmp(av[i], "--json"))
 			abort();
+	/* #969: --tail, a name and one id behind --shell or --agent */
+	if (!!(fl & CTL_TAIL) != !strcmp(av[0], "--tail") ||
+	    (fl & CTL_TAIL && (fl != CTL_TAIL || ac != 5 ||
+	                       kind[1] != CK_NAME)))
+		abort();
+	if (fl & CTL_TAIL)
+	{
+		i = 2 + !strcmp(av[2], "--json");
+		if ((strcmp(av[i], "--shell") && strcmp(av[i], "--agent")) ||
+		    kind[i + 1] != CK_TEXT || !av[i + 1][0] ||
+		    av[i + 1][0] == '-' || strlen(av[i + 1]) > 63 ||
+		    strpbrk(av[i + 1], "/: ") ||
+		    strcmp(av[i == 2 ? 4 : 2], "--json"))
+			abort();
+	}
+	/* #967: --put-file, one name of a file and --json, never a host */
+	if (!!(fl & CTL_PUT) != !strcmp(av[0], "--put-file") ||
+	    (fl & CTL_PUT && (fl != (CTL_PUT | CTL_STDIN | CTL_LONG) || ac != 3)))
+		abort();
+	if (fl & CTL_PUT)
+	{
+		i = 1 + !strcmp(av[1], "--json");
+		if (kind[i] != CK_TEXT || strcmp(av[3 - i], "--json") ||
+		    !av[i][0] || av[i][0] == '-' || strlen(av[i]) > 255 ||
+		    strchr(av[i], '/') || !strcmp(av[i], ".") ||
+		    !strcmp(av[i], "..") || !text_ok(av[i], 255))
+			abort();
+	}
 	for (i = 1; i < ac; i++)
 	{
 		const char *a = av[i];
@@ -434,7 +463,8 @@ LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
 		if (fl < 0 ? av != NULL || !why[0]
 		           : !av || (cwd[0] && cwd[0] != '/') ||
 		             ctl_check(ac, av, nin, kind, why, sizeof why) != fl ||
-		             (fl & CTL_STDIN ? nin < 1 || nin > SAY_IN_MAX
+		             (fl & CTL_STDIN ? nin < 1 || nin > (long long)
+		                               (fl & CTL_PUT ? PUT_MAX : SAY_IN_MAX)
 		                             : nin != CTL_IN_NONE))
 			abort();
 		if (fl >= 0)

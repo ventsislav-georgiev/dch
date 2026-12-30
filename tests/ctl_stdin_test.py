@@ -415,7 +415,7 @@ def main():
                   pr.returncode == -signal.SIGTERM and
                   "cl-wait" in sessions(), (pr.returncode, out, err))
         ops = ["create", "create_group", "ctl", "ctl-cancel", "ctl-files",
-               "ctl-manage", "ctl-stdin", "watch", "xray"]
+               "ctl-manage", "ctl-put", "ctl-stdin", "ctl-tail", "watch", "xray"]
         f = Fake("ctldrop", ops=ops)
         for what, data in (("empty", b""), ("blank", b" \n"),
                            ("a bare /", b"/\n"), ("a NUL", b"a\0b"),
