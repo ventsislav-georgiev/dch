@@ -296,7 +296,7 @@ def main():
         no("the fifth reader at once", [P("b")], "failed")
         check("...without a wait", time.time() - t < 5)
         four[0][0].kill()
-        four[0][0].communicate()
+        four[0][0].communicate(timeout=10)
         no("the fifth, one of them left behind", [P("b")], "failed")
         os.kill(four[0][1], signal.SIGKILL)
         until(lambda: not alive(four[0][1]))
