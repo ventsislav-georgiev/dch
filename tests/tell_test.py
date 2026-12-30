@@ -34,6 +34,27 @@ VOICE = (
     "code, paths or ids. Do not say how the message reached you. If you then "
     "work on, make the first paragraph of your last answer a short spoken "
     "summary too. Text: %s")
+# loaded into dch: the chdir before tell_command's exec takes 2 s
+SLOW = r'''#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <unistd.h>
+#ifdef __APPLE__
+static int slow(const char *p) {
+  if (getenv("TELL_SLOW")) sleep(2);
+  return chdir(p);
+}
+__attribute__((used, section("__DATA,__interpose"))) static struct {
+  const void *a, *b;
+} ip = { (const void *)slow, (const void *)chdir };
+#else
+int chdir(const char *p) {
+  int (*real)(const char *) = (int (*)(const char *))dlsym(RTLD_NEXT, "chdir");
+  if (getenv("TELL_SLOW")) sleep(2);
+  return real(p);
+}
+#endif
+'''
 fails = [0]
 
 
@@ -71,7 +92,7 @@ def fake(env):
         f.write("#!%s\n" % sys.executable + r'''import json, os, sys, time
 q = sys.argv[-1]
 w = q.split("-")
-out = {"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}
+out = {"start": time.time(), "argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}
 if w[0] == "unread":
     os.close(0)
     print("stdout, and stdin unread")
@@ -409,6 +430,21 @@ def late_rows(w):
                                          detail="timeout"), "") and
               len(box.take()) == 1 and 4.9 < took_s < 15 and
               took(w.rec, i) is None, (rc, out, err, took_s))
+    # an exec of 2 s (a first one scanned by the system): a chdir that sleeps
+    so = w.d + "/slow.so"
+    mac = sys.platform == "darwin"
+    r = subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-o", so, "-"] +
+                       ([] if mac else ["-ldl"]), input=SLOW.encode(),
+                       capture_output=True, timeout=60)
+    check("the slow chdir builds", r.returncode == 0, r.stderr)
+    rc, out, err = tell(env, "nc", "exec", TELL_SLOW="1", **{
+        "DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD": so})
+    got = box.take()
+    r = took(w.rec, "exec") or {"start": 0}
+    check("tell_command takes 2 s to start: told before, stored",
+          (rc, out, err) == (0, line("exec", True, OK), "") and
+          len(got) == 1 and got[0][0] < r["start"] - 0.3,
+          (rc, out, err, got and got[0][0], r["start"]))
     # the telling waits 5.5 s of tell_command's 6: its clock stands still
     f = open(w.told + ".lock", "a")
     fcntl.flock(f, fcntl.LOCK_EX)
@@ -523,6 +559,21 @@ def target_rows(w):
               (rc, out, err) == (3, want, "") and not box.take(0) and
               (took(w.rec, "at-" + n) or {"env": {}})["env"].get(
                   "DCH_SESSION") == n, (rc, out, err))
+    ps = subprocess.run(["ps", "-axww", "-o", "pid=,command="],
+                        capture_output=True, text=True,
+                        errors="replace").stdout
+    pid = [int(x.split()[0]) for x in ps.splitlines()
+           if "--master-of %s/dch-%d/ns.sock " % (w.d, os.getuid()) in x]
+    check("the shell's master is found", len(pid) == 1, pid)
+    if len(pid) == 1:
+        os.kill(pid[0], signal.SIGSTOP)
+        try:
+            rc, out, err = tell(env, "ns", "stuck")
+        finally:
+            os.kill(pid[0], signal.SIGCONT)
+        check("a session too busy to answer: stored, failed, not no_session",
+              rc == 3 and out["stored"] is True and
+              out["told"].get("why") == "failed", (rc, out, err))
     keys = cd + "/keys.log"
     check("...nothing typed into the Codex", not os.path.exists(keys) or
           MARK not in open(keys).read())
