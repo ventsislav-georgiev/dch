@@ -880,6 +880,34 @@ qs_rand(long n)
 	return n > 0 ? random() % n : 0;
 }
 
+/* fork(), or with a ptyfd forkpty(), for a child that execs. Until then the
+** child is a copy of this master: our signal handler there would run our exit
+** writes and unlink the live session's socket (#984). So the two it exits on
+** are held over the fork, and the child gets the defaults first; an ignored
+** one stays ignored. On return the mask is the caller's again, in both. */
+static pid_t
+fork_child(int *ptyfd)
+{
+	static const int sigs[] = { SIGINT, SIGTERM };
+	struct sigaction sa;
+	sigset_t held, old;
+	size_t i;
+	pid_t pid;
+
+	sigemptyset(&held);
+	for (i = 0; i < sizeof sigs / sizeof *sigs; i++)
+		sigaddset(&held, sigs[i]);
+	sigprocmask(SIG_BLOCK, &held, &old);
+	pid = !ptyfd ? fork() : forkpty(ptyfd, NULL,
+	    dont_have_tty ? NULL : &the_pty.term, &the_pty.ws);
+	for (i = 0; pid == 0 && i < sizeof sigs / sizeof *sigs; i++)
+		if (sigaction(sigs[i], NULL, &sa) == 0 &&
+		    sa.sa_handler != SIG_IGN)
+			signal(sigs[i], SIG_DFL);
+	sigprocmask(SIG_SETMASK, &old, NULL);
+	return pid;
+}
+
 /* 1 when another master's run holds the machine-wide lock */
 static int
 qs_spawn(void)
@@ -930,7 +958,7 @@ qs_spawn(void)
 		return 1;
 	}
 	qs_queue(dir, 0);
-	if ((pid = fork()) != 0)
+	if ((pid = fork_child(NULL)) != 0)
 	{
 		close(lk);	/* the child's copy of the description keeps the lock */
 		qs_pid = pid > 0 ? pid : 0;
@@ -2077,12 +2105,7 @@ init_pty(char **argv, int statusfd)
 	{
 		struct timespec ts = {0, 50 * 1000 * 1000};
 
-		if (!dont_have_tty)
-			the_pty.pid = forkpty(&the_pty.fd, NULL,
-			    &the_pty.term, &the_pty.ws);
-		else
-			the_pty.pid = forkpty(&the_pty.fd, NULL, NULL,
-			    &the_pty.ws);
+		the_pty.pid = fork_child(&the_pty.fd);
 		if (the_pty.pid >= 0 || tries == 40 ||
 		    (errno != ENXIO && errno != ENOSPC))
 			break;
