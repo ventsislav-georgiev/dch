@@ -262,7 +262,9 @@ def window(c):
            msg("m3", (0, 10 ** 12 - 1, 0, 0, 0)))
     r = [got(n), got(n)]
     check("a line ahead of the clock counts as now, a sum stops at 10^12",
-          r == [models((M1, (3, 10 ** 12, 500, 6000, 70000)))] * 2, r)
+          # 40 more when a 10 minutes began since NOW - 60
+          r[0] == r[1] and r[0] in [models((M1, (3, o, 500, 6000, 70000)))
+                                    for o in (10 ** 12, 10 ** 12 + 40)], r)
 
     c.talk(user())
     r = got(n)
@@ -349,10 +351,11 @@ def files(c):
 
     # nothing new: the same file, a newer time; stale: no key
     ino = os.stat(p).st_ino
-    os.utime(p, (NOW - 590, NOW - 590))
+    t0 = int(time.time())
+    os.utime(p, (t0 - 590, t0 - 590))
     r = usage(n)
     check("read 590 s ago: still there, at says so",
-          r and r["at"] == NOW - 590, r)
+          r and r["at"] == t0 - 590, r)
     os.utime(p, (NOW - 700, NOW - 700))
     r = [usage(n)]
     r.append(got(n))
