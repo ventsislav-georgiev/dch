@@ -43,9 +43,10 @@ MENU = ["  \u276f 1. Resume from summary (instant, recommended)",
         "    2. Resume full session as-is", "", "  " + HINTS]
 OPTS = ["", " \u276f No, exit", "   Yes, I trust it", "", " " + HINTS]
 # F: how long a quoted prompt is up. dch reports one after ASK_STAND_MS (1000
-# ms); a sanitizer build on a slow runner took over 200 ms more to draw the
-# composer. Read here: main() drops every DCH_ variable.
-LATE_MS = 400 if os.environ.get("DCH_TEST_NO_BUDGET") else 800
+# ms); a sanitizer build on a slow runner, and once GitHub's Mac, took over
+# 200 ms more to draw the composer. Read here: main() drops every DCH_ variable.
+LATE_MS = 400 if (os.environ.get("DCH_TEST_NO_BUDGET") or
+                  os.environ.get("CI")) else 800
 OTHER = ["", "  \u276f 1. Go on", "    2. Go back", "", "  " + HINTS]
 
 
@@ -414,37 +415,41 @@ def main():
                   f.get("detail", "") and not typed_new(n))
             drop(n)
             # prompts that never stand long enough: the step limit still ends
-            # it, on the one then up
-            n = "f%sflip" % verb[4:6]
-            if verb == "--revive":
-                plant(n)
-                setctl(n, ask="folder")
-            else:
-                version("1.0.0")
-                spawn(n, "claude", ask="folder", ask_on="resume")
-                until(lambda: "auto mode on" in screen(n), 15)
-                version("2.0.0")
-            p = subprocess.Popen(
-                [DCH, verb, n, "--json"] + (
-                    ["--include-agents"] if verb == "--restart" else []),
-                stdout=subprocess.PIPE, text=True,
-                env=dict(os.environ, DCH_AGENT_STEP_MS="4000"))
-            until(lambda: len(events(n, "start")) == (
-                1 if verb == "--revive" else 2), 20)
-            t0, k = time.time(), 0
-            while p.poll() is None and time.time() - t0 < 10:
-                k += 1
-                setctl(n, ask=("folder", "repository")[k % 2],
-                       ask_on="resume")
-                time.sleep(0.4)
-            took = time.time() - t0
-            out = p.communicate(timeout=30)[0]
-            f = final(subprocess.CompletedProcess([], 0, out, ""))
+            # it, on the one then up. A slow Mac can read the same of the two
+            # twice, a second apart, and miss the other between: again then
+            for i in range(5):
+                n = "f%sflip%d" % (verb[4:6], i)
+                if verb == "--revive":
+                    plant(n)
+                    setctl(n, ask="folder")
+                else:
+                    version("1.0.0")
+                    spawn(n, "claude", ask="folder", ask_on="resume")
+                    until(lambda: "auto mode on" in screen(n), 15)
+                    version("2.0.0")
+                p = subprocess.Popen(
+                    [DCH, verb, n, "--json"] + (
+                        ["--include-agents"] if verb == "--restart" else []),
+                    stdout=subprocess.PIPE, text=True,
+                    env=dict(os.environ, DCH_AGENT_STEP_MS="4000"))
+                until(lambda: len(events(n, "start")) == (
+                    1 if verb == "--revive" else 2), 20)
+                t0, k = time.time(), 0
+                while p.poll() is None and time.time() - t0 < 10:
+                    k += 1
+                    setctl(n, ask=("folder", "repository")[k % 2],
+                           ask_on="resume")
+                    time.sleep(0.4)
+                took = time.time() - t0
+                out = p.communicate(timeout=30)[0]
+                f = final(subprocess.CompletedProcess([], 0, out, ""))
+                safe = f.get("reason") == "prompt" and not typed_new(n)
+                drop(n)
+                if took > 2.5 or not safe:
+                    break
             check("F %s, prompts that keep changing: reported at the step "
-                  "limit (%.1fs), nothing typed (%r)" % (verb, took, f),
-                  2.5 < took < 8 and f.get("reason") == "prompt" and
-                  not typed_new(n))
-            drop(n)
+                  "limit (%.1fs, try %d), nothing typed (%r)" % (
+                      verb, took, i + 1, f), safe and 2.5 < took < 8)
 
         # a claude that ends before its composer: said at once, not after
         # the step limit
