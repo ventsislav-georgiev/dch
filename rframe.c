@@ -1593,7 +1593,8 @@ ctl_text_readn(int fd, char *b, size_t max, int ms)
 ** cap) when out is set, else /dev/null; its stderr to err[errcap] when err
 ** is set, else /dev/null. Past timeout_ms or cap it is SIGKILLed and
 ** reaped. The wait status, or -1 when it could not run, timed out or
-** overflowed. */
+** overflowed. A dch run here is about this machine only: serve hands it a
+** peer's name, and host:name would act on another host as us (#972). */
 int
 rf_run(char *const argv[], char **out, size_t *outn, size_t cap, char *err,
     size_t errcap, int timeout_ms)
@@ -1624,6 +1625,7 @@ rf_run(char *const argv[], char **out, size_t *outn, size_t cap, char *err,
 		dup2(nul, 0);
 		dup2(out ? po[1] : nul, 1);
 		dup2(err ? pe[1] : nul, 2);
+		setenv("DCH_NO_REMOTE", "1", 1);
 		exec_prep();
 		execv(argv[0], argv);
 		_exit(127);

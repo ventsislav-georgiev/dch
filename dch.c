@@ -14788,6 +14788,7 @@ say_print(const char *name, int c, int json)
 	fflush(stdout);
 }
 
+#ifdef HAVE_LIBGHOSTTY_VT
 /* A cleaned one-line '/' or '!' text is typed as keys (the slash menu and
 ** bash mode open only on typed keys); an LF or a tab, the only controls
 ** say_clean leaves, would be a live key there, so either keeps the paste. */
@@ -14797,7 +14798,6 @@ say_raw(const char *t)
 	return (t[0] == '/' || t[0] == '!') && !strpbrk(t, "\n\t");
 }
 
-#ifdef HAVE_LIBGHOSTTY_VT
 /* The gate and the typing, in the child. Busy or with messages queued,
 ** Claude Code queues ours: ag_type counts the text leaving the composer as
 ** sent, whether it started a turn or joined the queue above it. */
