@@ -373,6 +373,7 @@ def files(c):
         "empty": "", "cut": good[:len(good) // 2], "no end": good[:-2],
         "past the end": good + "e\n", "version": good.replace("e 1 ", "e 2 "),
         "source": good.replace("dch-usage 1 0", "dch-usage 1 2"),
+        "marked part": good.replace("usage 1 0 0", "usage 1 0 1"),
         "a NUL": good.replace("p /", "p \0"), "a line": "x 1\n".join(
             good.split("m ", 1)), "word": good.replace("\ns ", "\ns x"),
         "too big": re.sub(r"(\ns \d+ 0 )\d+", r"\g<1>1000000000001", good),
