@@ -28841,7 +28841,7 @@ ld_read(int fd, int lock, const char *path)
 	struct stat st;
 	DIR *d = NULL;
 	size_t at;
-	int n = 0, err = 0;
+	int n = 0, err = 0, dfd = -1;
 
 	ld_hang("open");
 	if (!realpath(path, rp) || !(d = opendir(rp)))
@@ -28868,10 +28868,12 @@ ld_read(int fd, int lock, const char *path)
 	}
 	if (d && n <= LD_ENTRIES)
 		err = later.bad ? ENOMEM : errno;
-	for (at = 0; at < later.n; at += strlen(later.p + at) + 1)
+	if (later.n && (dfd = dirfd(d)) < 0)
+		err = errno;
+	for (at = 0; dfd >= 0 && at < later.n; at += strlen(later.p + at) + 1)
 	{
 		ld_hang("stat");
-		if (fstatat(dirfd(d), later.p + at, &st, 0) == 0 &&
+		if (fstatat(dfd, later.p + at, &st, 0) == 0 &&
 		    S_ISDIR(st.st_mode))
 			ld_say(fd, 'D', later.p + at);
 	}
