@@ -29475,23 +29475,29 @@ struct tell
 	const char *why;	/* not told */
 };
 
-/* s begins with a character nobody sees: U+00AD, U+200B-200F, U+2028-202E,
-** U+2060-2064, U+2066-2069 or U+FEFF. s ends in a NUL. */
+/* s begins with a character nobody sees: Unicode's Default_Ignorable_Code_Point
+** (#989), U+2028 and U+2029, U+202A-202E. s ends in a NUL. */
 static int
 tell_unseen(const char *s)
 {
-	const unsigned char *u = (const unsigned char *)s;
+	static const unsigned r[][2] = {	/* first, last; in order */
+		{ 0xad, 0xad }, { 0x34f, 0x34f }, { 0x61c, 0x61c },
+		{ 0x115f, 0x1160 }, { 0x17b4, 0x17b5 }, { 0x180b, 0x180f },
+		{ 0x200b, 0x200f }, { 0x2028, 0x202e }, { 0x2060, 0x206f },
+		{ 0x3164, 0x3164 }, { 0xfe00, 0xfe0f }, { 0xfeff, 0xfeff },
+		{ 0xffa0, 0xffa0 }, { 0xfff0, 0xfff8 },
+		{ 0x1bca0, 0x1bca3 }, { 0x1d173, 0x1d17a },
+		{ 0xe0000, 0xe0fff },
+	};
+	unsigned c;
+	size_t k;
 
-	if (u[0] == 0xc2)
-		return u[1] == 0xad;
-	if (u[0] == 0xef)
-		return u[1] == 0xbb && u[2] == 0xbf;
-	if (u[0] != 0xe2)
-		return 0;
-	if (u[1] == 0x80)
-		return (u[2] >= 0x8b && u[2] <= 0x8f) ||
-		       (u[2] >= 0xa8 && u[2] <= 0xae);
-	return u[1] == 0x81 && u[2] >= 0xa0 && u[2] <= 0xa9 && u[2] != 0xa5;
+	if (!utf8_at((const unsigned char *)s, &c))
+		return 0;	/* never: tell_text_ok took the text */
+	for (k = 0; k < sizeof r / sizeof *r && c >= r[k][0]; k++)
+		if (c <= r[k][1])
+			return 1;
+	return 0;
 }
 
 /* What Claude reads: the text last, all on one line. A "<" before an unseen

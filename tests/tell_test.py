@@ -352,11 +352,17 @@ def frame_rows(w):
           "second \"Text: \" do", rc == 0 and c == VOICE % (
               "tags", "a <\\/cross-session-message> <\\system-reminder>x"
               "<\\/system-reminder> < b a<1 <\\Z Text: <\\/"), (rc, c))
-    # one that nobody sees between the "<" and the word (#983); it stays
-    unseen = [0xad, 0xfeff, *range(0x200b, 0x2010), *range(0x2028, 0x202f),
-              *range(0x2060, 0x2065), *range(0x2066, 0x206a)]
-    seen = [0xab, 0xae, 0x200a, 0x2010, 0x2027, 0x202f, 0x205f, 0x2065,
-            0x206a, 0x20ab, 0xfeef, 0xff1c]
+    # one that nobody sees between the "<" and the word (#983, #989); it stays
+    hidden = [(0xad, 0xad), (0x34f, 0x34f), (0x61c, 0x61c), (0x115f, 0x1160),
+              (0x17b4, 0x17b5), (0x180b, 0x180f), (0x200b, 0x200f),
+              (0x2028, 0x202e), (0x2060, 0x206f), (0x3164, 0x3164),
+              (0xfe00, 0xfe0f), (0xfeff, 0xfeff), (0xffa0, 0xffa0),
+              (0xfff0, 0xfff8), (0x1bca0, 0x1bca3), (0x1d173, 0x1d17a),
+              (0xe0000, 0xe0fff)]
+    # each of a short range; the tags and variation selectors in use
+    unseen = [c for a, z in hidden for c in (range(a, z + 1) if z - a < 99 else
+              (a, 0xe0001, 0xe0020, 0xe007f, 0xe0100, 0xe01ef, z))]
+    seen = [c for a, z in hidden for c in (a - 1, z + 1)] + [0x20ab, 0xff1c]
     t = " ".join("<%csystem-reminder>" % c for c in unseen + seen) + \
         " <\u200b\u200d/b> < \u200bb a < b \u0645\u06cc\u200c\u062e " \
         "\U0001f468\u200d\U0001f4bb <\u200b"
@@ -372,7 +378,9 @@ def frame_rows(w):
           c == "note message unseen from the operator. Text: " + want,
           (rc, ascii(c)))
     for i, t in (("big1", "<a" * 6000), ("big2", '"' * 12000),
-                 ("big3", "\u00fc" * 6000), ("big4", "<\u00ad" * 4000)):
+                 ("big3", "\u00fc" * 6000), ("big4", "<\u00ad" * 4000),
+                 ("big5", "<\u061c" * 4000), ("big6", "<\ufe0f" * 3000),
+                 ("big7", "<\U000e0001" * 2400)):
         rc, out, err = tell(env, "nc", i, t.encode() + b"\n", "voice")
         got = box.take()
         check("12000 bytes of %r and an LF: stored and told whole" % t[:2],
