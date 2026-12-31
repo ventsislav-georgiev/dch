@@ -40,6 +40,8 @@ usage(FILE *f)
 	    "                   and type a first prompt (dch serve 1.308.0+)\n"
 	    "  dch --put-file <host> <name> --json < file  a file into a new\n"
 	    "                   private folder there, its path back (1.310.0+)\n"
+	    "  dch --host <h> --list-dirs [<path>] --json  the folders in one folder\n"
+	    "                   there (dch serve 1.317.0+ --allow-create)\n"
 	    "  dch --tell host:name --id <id> --kind <kind> - --json < text  a text\n"
 	    "                   into a live Claude's own inbox (1.315.0+)\n"
 	    "  dch --interrupt host:name --json  one Escape to a working Claude,\n"

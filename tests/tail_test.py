@@ -23,6 +23,8 @@ KIB64 = 65536
 FFFD = "\ufffd"
 SIDA = "96996996-9969-4969-8969-969969969969"
 SIDB = "96996996-9969-4969-8969-969969969970"
+SIDC = "96996996-9969-4969-8969-969969969971"
+SIDD = "96996996-9969-4969-8969-969969969972"
 # "@": the session
 BAD = [["@"], ["@", "--json"], ["@", "--shell", "--json"],
        ["@", "--shell", "bsh1"], ["@", "--agent", "aRUN"],
@@ -127,7 +129,7 @@ def main():
         return [x["id"] for x in row(s).get(key) or []]
 
     class Claude:
-        def __init__(self, name, sid):
+        def __init__(self, name, sid, start=None):
             self.name, self.sid = name, sid
             self.ctl = os.path.join(tmp, name + ".ctl")
             os.mkdir(self.ctl)
@@ -151,7 +153,7 @@ def main():
                            "kind": "interactive", "status": "idle",
                            "statusUpdatedAt": 1}, f)
             self.tasks = os.path.join(cdir, "claude-%d" % os.getuid(),
-                                      "-tmp-proj", sid, "tasks")
+                                      "-tmp-proj", start or sid, "tasks")
             self.tp = os.path.join(projects, "-tmp-proj", sid + ".jsonl")
             self.sub = os.path.join(projects, "-tmp-proj", sid, "subagents")
             os.makedirs(self.tasks)
@@ -393,6 +395,38 @@ def main():
                    j.get("code") == "not_found"), j)
         dch("--stop-shell", "tl", "bshL", "--json")
         until(lambda: "bshL" not in listed("shells"))
+        # --- a Claude that switched its conversation (#988): its files stay
+        # in the folder of the one it started as
+        c = Claude("tl3", SIDC, start=SIDD)
+        c.monitor("bmonC", "sleep 600; echo sw")
+        ok("switched, a Monitor alone", "shell", "bmonC", "mon bmonC\n",
+           path=c.out("bmonC"), s="tl3")
+        c.shell("bshC")
+        put(c.out("bshC"), b"sw\n")
+        ok("switched, a shell", "shell", "bshC", "sw\n",
+           path=c.out("bshC"), s="tl3")
+        ok("switched, a Monitor beside it", "shell", "bmonC", "mon bmonC\n",
+           path=c.out("bmonC"), s="tl3")
+        put(c.out("nolist"), b"secret\n")
+        no("switched, a file no shell writes to", "shell", "nolist", s="tl3")
+        c.agent("aBGC", first("aBGC") + jl({
+            "type": "user", "isSidechain": True, "agentId": "aBGC",
+            "timestamp": iso(now + 2), "message": {
+                "role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": "toolu_b",
+                    "content": "running"}]},
+            "toolUseResult": {"backgroundTaskId": "bshC"}}).encode(),
+            fin=now - 1800)
+        check("switched, a subagent that ended long ago and owns the shell",
+              get("agent", "aBGC", "tl3").get("ok") is True,
+              get("agent", "aBGC", "tl3"))
+        with Aside(c.out("bmonC")) as p:
+            os.symlink(secret, p)
+            no("switched, a Monitor's output, a link", "shell", "bmonC",
+               "not_regular", s="tl3")
+            os.unlink(p)
+        dch("-k", "tl3")
+
         with Aside(a.out("bmon1")) as p:
             os.symlink(secret, p)
             no("a Monitor's output, a link", "shell", "bmon1", "not_regular")

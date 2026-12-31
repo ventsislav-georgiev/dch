@@ -55,6 +55,10 @@ dch \- detachable terminal sessions with a headless agent API
 .B \-\-
 .I text...
 .br
+.B dch \-\-list\-dirs
+.RI [ path ]
+.B \-\-json
+.br
 .B dch \-\-read\-file
 .I name path
 .B \-\-json
@@ -3522,6 +3526,42 @@ skips every Claude session
 .RB ( no_screen ).
 Exits 0 when nothing failed, 1 on a usage error or when any session failed.
 .TP
+.BR "\-\-list\-dirs " [ \fIpath\fP "] \-\-json"
+Print the names of the folders in one folder, as one JSON object:
+.BR schema ,
+.BR ok ,
+.B path
+(the real one),
+.B parent
+(null for /),
+.B dirs
+(sorted by bytes, at most 1000),
+.B more
+(true when these are not all: over 1000, a folder of over 100000 entries, or
+one not read to its end) and
+.B skipped
+(folders left out for a name that is not UTF\-8 or has a control or
+text\-direction character).
+.I path
+starts with / or ~/, or is ~; without one it is the home folder. A link to a
+folder is listed like a folder; names that start with a dot are not listed.
+At most 5 s are spent: what was found by then is the answer. Otherwise
+.B ok
+is false with the
+.B code
+.BR not_found ,
+.BR not_dir ,
+.BR no_permission ,
+.B timeout
+(nothing found in the 5 s; a Mac may be asking on its own screen whether dch
+may look there) or
+.B failed
+(also while 4 such readers are at work on the machine).
+Exits 0 with a list, 1 otherwise and on a usage error.
+.BI \-\-host " h"
+before it asks that host, over ctl (dch serve 1.317.0+ with
+.BR \-\-allow\-create ).
+.TP
 .BI \-\-read\-file " name path " \-\-json
 Print one text file that the session names, as one JSON object:
 .BR schema ,
@@ -3703,11 +3743,17 @@ The same id and text again sends nothing and is
 .B ok
 with
 .BR again .
+When the id cannot be noted (a full disk, a read\-only folder), the session is
+told all the same and one line on stderr says that the same id again would
+tell it again.
 Refused from inside a session. Exits 0 when told, now or before, 3 when not,
 2 on a usage error.
 .IR host : name
 goes over ctl (dch serve 1.315.0+), with that host's
-.BR tell_command .
+.BR tell_command ;
+one whose host dch does not know is
+.BR no_session ,
+and its text is not stored, unless a session here has that exact name.
 .TP
 .BI \-\-interrupt " name " \-\-json
 Type one Escape to the session's working Claude Code, never into an open
@@ -4514,6 +4560,11 @@ hello says
 and always lists
 .BR ctl ,
 .BR ctl\-cancel ,
+.B ctl\-dirs
+(dch serve 1.317.0+, only with
+.BR \-\-allow\-create :
+it knows
+.BR \-\-list\-dirs ),
 .B ctl\-files
 (dch serve 1.309.0+: it knows
 .BR \-\-read\-file ),
@@ -4639,6 +4690,7 @@ a session name that passes the attach name check and does not start with
 \-\-read\-file \fIn\fP \fIpath\fP \-\-json
 \-\-tail \fIn\fP \-\-shell|\-\-agent \fIid\fP \-\-json
 \-\-put\-file \fIname\fP \-\-json    (and "stdin":N, ctl\-put; never a host)
+\-\-list\-dirs [\fIpath\fP] \-\-json    (ctl\-dirs, create; never a host)
 \-\-tell \fIn\fP \-\-id \fIid\fP \-\-kind \fIkind\fP \- \-\-json    (and "stdin":N, ctl\-tell)
 \-\-interrupt \fIn\fP \-\-json    (ctl\-interrupt)
 \-\-group\-rename \fIold new\fP \-\-json    (ctl\-groups: a Prosper, never dch serve)
@@ -4679,7 +4731,10 @@ and a (create) verb without
 .B \-\-allow\-create
 .RI ( "creating sessions is off on this host (dch serve \-\-allow\-create)" ;
 .BR \-\-restart :
-.IR "\-\-restart is off on this host (needs dch serve \-\-allow\-create)" ).
+.IR "\-\-restart is off on this host (needs dch serve \-\-allow\-create)" ,
+and
+.B \-\-list\-dirs
+the same).
 For
 .BR \-\-xray ,
 the name comes right after it and the flags follow in any order, each once
@@ -5005,6 +5060,11 @@ for
 one whose hello lacks
 .BR ctl\-files :
 .IR "(needs dch serve 1.309.0+)" ;
+for
+.BR \-\-list\-dirs ,
+one whose hello lacks
+.BR ctl\-dirs :
+.IR "(needs dch serve 1.317.0+ \-\-allow\-create)" ;
 for
 .BR \-\-tail ,
 one whose hello lacks

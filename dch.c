@@ -3688,6 +3688,10 @@ usage(void)
 	    "                                             sequences stay in\n"
 	    "  dch --tail <name> --agent <id> --json      ... of a subagent's\n"
 	    "                                             transcript\n"
+	    "  dch [--host <h>] --list-dirs [<path>] --json\n"
+	    "                                             the folders in one\n"
+	    "                                             folder (home without a\n"
+	    "                                             path), as JSON\n"
 	    "  dch --put-file [<host>] <name> --json < file\n"
 	    "                                             put stdin (32 MiB at\n"
 	    "                                             most) there as <name> in\n"
@@ -10721,6 +10725,52 @@ mon_path(char f[PATH_MAX], const char *root, const char *tp, const char *sid,
 	             < PATH_MAX ? 0 : -1;
 }
 
+/* mon_path's file, or where it is when this Claude switched its
+** conversation (#988: the folder stays the one of its start): in alt, the
+** folder its shells write to (bash_shells, "" none), else in the only
+** folder of any project and conversation that has a file of that id (ids
+** are random), kept in alt. In none: mon_path's, which is not there. */
+static int
+mon_file(char f[PATH_MAX], const char *root, const char *tp, const char *sid,
+         const char *id, char alt[PATH_MAX])
+{
+	char g[PATH_MAX], top[PATH_MAX], pd[PATH_MAX];
+	struct dirent *de;
+	struct stat st;
+	int hits = 0;
+	DIR *d, *e;
+
+	if (mon_path(f, root, tp, sid, id) < 0)
+		return -1;
+	if (!*id || lstat(f, &st) == 0)
+		return 0;
+	if (!*alt && snprintf(top, sizeof top, "%s/claude-%ld", root,
+	                      (long)getuid()) < (int)sizeof top &&
+	    (d = opendir(top)))
+	{
+		while ((de = readdir(d)))
+		{
+			if (de->d_name[0] == '.' || snprintf(pd, sizeof pd, "%s/%s",
+			    top, de->d_name) >= (int)sizeof pd || !(e = opendir(pd)))
+				continue;
+			while ((de = readdir(e)))
+				if (uuid_shaped(de->d_name) && snprintf(g, sizeof g,
+				    "%s/%s/tasks/%s.output", pd, de->d_name, id)
+				    < (int)sizeof g && lstat(g, &st) == 0 && hits++ == 0)
+					snprintf(alt, PATH_MAX, "%.*s",
+					         (int)(strrchr(g, '/') + 1 - g), g);
+			closedir(e);
+		}
+		closedir(d);
+		if (hits > 1)
+			*alt = '\0';
+	}
+	if (*alt && snprintf(g, sizeof g, "%s%s.output", alt, id)
+	    < (int)sizeof g && lstat(g, &st) == 0)
+		memcpy(f, g, sizeof g);
+	return 0;
+}
+
 /* Add the Monitor tasks among the direct children of the Claude at `pid`
 ** (tree[n] its proc_tree) to sh[*ns] (newest first; transcript tp, NULL
 ** none). A child in the Bash tool's wrapper (an `eval '…'` after `-c`)
@@ -10732,13 +10782,14 @@ mon_path(char f[PATH_MAX], const char *root, const char *tp, const char *sid,
 ** child start then pid) when those children and the tool_uses they could
 ** be are as many and each k-th fits the k-th; else a child that fits only
 ** one tool_use no other child fits gets its id, the rest "" (null).
+** alt: bash_shells' folder, for mon_file.
 ** A child no main call fits may be a subagent's (#759): the subagent
 ** files written since 10 s before its start are searched the same way,
 ** their reads charged to SUB_BUDGET, and every child is paired over the
 ** calls of all; a subagent's call sets the row's agent. */
 static void
 mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
-           struct shl *sh, int *ns, int show)
+           struct shl *sh, int *ns, int show, char alt[PATH_MAX])
 {
 	static struct shl x;
 	struct mtu mv[64];
@@ -10894,7 +10945,7 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 					(void)sub_meta(dir, x.agent, x.adesc, sizeof x.adesc,
 					               NULL, NULL, NULL, NULL);
 				}
-				if (show && mon_path(f, root, tp, sid, x.id) == 0 &&
+				if (show && mon_file(f, root, tp, sid, x.id, alt) == 0 &&
 				    realpath(f, rp))
 					snprintf(x.out, sizeof x.out, "%s", rp);
 			}
@@ -10911,46 +10962,117 @@ mon_shells(long pid, const char *sid, const char *tp, const long *tree, int n,
 		free(mv[k].cmd);
 }
 
+/* The path of the file pid has open as fd: 0, or -1. dev and ino are set
+** on a Mac only, where they come with it. */
+static int
+fd_path(long pid, int fd, char path[PATH_MAX], dev_t *dev, ino_t *ino)
+{
+#ifdef __APPLE__
+	struct vnode_fdinfowithpath vi;
+
+	if (proc_pidfdinfo((int)pid, fd, PROC_PIDFDVNODEPATHINFO, &vi,
+	                   sizeof vi) != (int)sizeof vi)
+		return -1;
+	snprintf(path, PATH_MAX, "%s", vi.pvip.vip_path);
+	*dev = (dev_t)vi.pvip.vip_vi.vi_stat.vst_dev;
+	*ino = (ino_t)vi.pvip.vip_vi.vi_stat.vst_ino;
+#else
+	char fp[64];
+	ssize_t r;
+
+	(void)dev, (void)ino;
+	snprintf(fp, sizeof fp, "/proc/%ld/fd/%d", pid, fd);
+	if ((r = readlink(fp, path, PATH_MAX - 1)) <= 0)
+		return -1;
+	path[r] = '\0';
+#endif
+	return 0;
+}
+
+/* The length of <tmp>/claude-<uid>/<project>/<id>/tasks/ in path, a file
+** <task>.output there; 0 for any other path */
+static size_t
+tasks_dir(const char *path)
+{
+	const char *b = strrchr(path, '/'), *p;
+	size_t l = strlen(path), k;
+	char id[37], me[40];
+
+	if (!b || l < 8 || strcmp(path + l - 7, ".output") || b - path < 44 ||
+	    memcmp(b - 6, "/tasks", 6) || b[-43] != '/')
+		return 0;
+	snprintf(id, sizeof id, "%.36s", b - 42);
+	for (p = b - 43; p > path && p[-1] != '/'; p--)
+		;
+	k = (size_t)snprintf(me, sizeof me, "/claude-%ld/", (long)getuid());
+	return uuid_shaped(id) && p < b - 43 && (size_t)(p - path) >= k &&
+	       !memcmp(p - k, me, k) ? (size_t)(b + 1 - path) : 0;
+}
+
+/* #988: the tasks folder that child, a direct child of the Claude at pid
+** with fd 1 on path, shows to be the Claude's own, into alt ("" none yet,
+** "/" when two children show two: neither is taken). Not one the Claude
+** itself writes to: it runs in a shell of another Claude then, and a child
+** can inherit that file. Nor one when the child's fd 2 is on a file of
+** another: Claude Code gives a shell one file for both, so fd 1 was moved
+** (`{ ...; } > f`, f perhaps a nested Claude's). */
+static void
+own_tasks(long pid, long child, const char *path, char alt[PATH_MAX])
+{
+	size_t k = tasks_dir(path), q;
+	char f[PATH_MAX];
+	dev_t dev;
+	ino_t ino;
+
+	if (!k || !strncmp(alt, path, k))
+		return;
+	if (fd_path(pid, 1, f, &dev, &ino) == 0 && tasks_dir(f) == k &&
+	    !memcmp(f, path, k))
+		return;
+	if (fd_path(child, 2, f, &dev, &ino) == 0 && (q = tasks_dir(f)) &&
+	    (q != k || memcmp(f, path, k)))
+		return;
+	snprintf(alt, PATH_MAX, "%.*s", *alt ? 1 : (int)k, *alt ? "/" : path);
+}
+
 /* claude_shells' Bash tool shells, from the kernel alone; tree[n] is the
-** Claude's proc_tree */
+** Claude's proc_tree. A Claude that switched its conversation (/resume)
+** writes on to the folder of its start (#988): with no shell in the current
+** id's, a second walk takes the folder its direct children write to, which
+** a nested Claude's shells do not. alt: that folder, else "". */
 static int
 bash_shells(long pid, const char *sid, const long *tree, int n,
-            struct shl *sh, int show)
+            struct shl *sh, int show, char alt[PATH_MAX])
 {
 	struct shl x;
 	long pp;
-	char tail[128], path[PATH_MAX], **v;
+	char tail[PATH_MAX], path[PATH_MAX], **v;
 	const char *b;
-	int ns = 0, i, j;
+	int ns = 0, i, j, again = 0;
 	size_t tl = (size_t)snprintf(tail, sizeof tail, "/%s/tasks/", sid), pl;
 
+	*alt = '\0';
+walk:
 	for (i = 1; i < n && ns < 64; i++)
 	{
-#ifdef __APPLE__
-		struct vnode_fdinfowithpath vi;
-
-		if (proc_pidfdinfo((int)tree[i], 1, PROC_PIDFDVNODEPATHINFO, &vi,
-		                   sizeof vi) != (int)sizeof vi)
-			continue;
-		snprintf(path, sizeof path, "%s", vi.pvip.vip_path);
-		x.dev = (dev_t)vi.pvip.vip_vi.vi_stat.vst_dev;
-		x.ino = (ino_t)vi.pvip.vip_vi.vi_stat.vst_ino;
-#else
+#ifndef __APPLE__
 		char fp[64];
 		struct stat st;
-		ssize_t r;
-
-		snprintf(fp, sizeof fp, "/proc/%ld/fd/1", tree[i]);
-		if ((r = readlink(fp, path, sizeof path - 1)) <= 0)
-			continue;
-		path[r] = '\0';
 #endif
+
+		if (fd_path(tree[i], 1, path, &x.dev, &x.ino) < 0)
+			continue;
 		pl = strlen(path);
 		if (!(b = strrchr(path, '/')) || !*++b || pl < tl + 8 || strcmp(path + pl - 7, ".output") ||
 		    (size_t)(b - path) < tl || memcmp(b - tl, tail, tl) ||
 		    pl - (size_t)(b - path) - 7 < 1 ||
 		    pl - (size_t)(b - path) - 7 >= sizeof x.id)
+		{
+			if (!again && !ns && tasks_dir(path) &&
+			    proc_ppid(tree[i]) == pid)
+				own_tasks(pid, tree[i], path, alt);
 			continue;
+		}
 		snprintf(x.id, sizeof x.id, "%.*s",
 		         (int)(pl - (size_t)(b - path) - 7), b);
 		/* the shell is the Claude's child: one running `cmd > f` has fd 1
@@ -10964,6 +11086,7 @@ bash_shells(long pid, const char *sid, const long *tree, int n,
 		if (j < ns || (x.t = proc_started(x.pid)) < 0)
 			continue;	/* a shell's child, or gone */
 #ifndef __APPLE__
+		snprintf(fp, sizeof fp, "/proc/%ld/fd/1", tree[i]);
 		if (stat(fp, &st) < 0)
 			continue;	/* gone */
 		x.dev = st.st_dev;
@@ -10984,6 +11107,14 @@ bash_shells(long pid, const char *sid, const long *tree, int n,
 			sh[j] = sh[j - 1];
 		sh[j] = x;
 	}
+	if (!again && (ns || !alt[0] || !alt[1]))
+		*alt = '\0';	/* the current id's folder is its own; or none is */
+	else if (!again)
+	{
+		tl = (size_t)snprintf(tail, sizeof tail, "%s", alt);
+		again = 1;
+		goto walk;
+	}
 	return ns;
 }
 
@@ -10993,9 +11124,10 @@ claude_shells(long pid, const char *sid, const char *tp, struct shl *sh,
 {
 	long tree[PROC_TREE_MAX];
 	int n = proc_tree(pid, tree, PROC_TREE_MAX);
-	int ns = bash_shells(pid, sid, tree, n, sh, show);
+	char alt[PATH_MAX];
+	int ns = bash_shells(pid, sid, tree, n, sh, show, alt);
 
-	mon_shells(pid, sid, tp, tree, n, sh, &ns, show);
+	mon_shells(pid, sid, tp, tree, n, sh, &ns, show, alt);
 	return ns;
 }
 
@@ -23700,8 +23832,8 @@ static int xr_us_codex;
 static int xr_sc_fresh(const struct stat *st, const char *cwd, int live,
                        char *k, size_t cap);
 static void xr_sc_store(size_t n, const char *k, long long until);
-static void xr_side_put(const char *sock, const char *suf, const char *b,
-                        int len);
+static int xr_side_put(const char *sock, const char *suf, const char *b,
+                       int len);
 
 /* #850: a live Claude session's socket: its schedules decode is saved in
 ** <sock>.schedules.state and the next read resumes it; NULL none */
@@ -24210,8 +24342,8 @@ static const char *xr_qs_name;
 ** --questions it reads --schedules quietly, its pending count to
 ** <sock>.schedules */
 
-/* b, len bytes, as <sock><suf>, replaced whole */
-static void
+/* b, len bytes, as <sock><suf>, replaced whole; -1 when it was not */
+static int
 xr_side_put(const char *sock, const char *suf, const char *b, int len)
 {
 	char p[1100], tmp[1200];
@@ -24222,15 +24354,19 @@ xr_side_put(const char *sock, const char *suf, const char *b, int len)
 	    snprintf(p, sizeof p, "%s%s", sock, suf) >= (int)sizeof p ||
 	    snprintf(tmp, sizeof tmp, "%s.%ld", p, (long)getpid()) >=
 	    (int)sizeof tmp)
-		return;
+		return -1;
 	unlink(tmp);
 	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) < 0)
-		return;
+		return -1;
 	if (write(fd, b, (size_t)len) != len || close(fd) != 0 ||
 	    /* gone meanwhile: no sidecar outlives its session */
 	    stat(sock, &st) != 0 || !S_ISSOCK(st.st_mode) ||
 	    rename(tmp, p) != 0)
+	{
 		unlink(tmp);
+		return -1;
+	}
+	return 0;
 }
 
 static void
@@ -28586,6 +28722,22 @@ name_routes_remote(const char *n)
 	return hit && known;
 }
 
+/* After name_routes_remote said no: n is host:name all the same, no local
+** session's or History record's, so its host is none dch knows. */
+static int
+name_host_unknown(const char *n)
+{
+	struct hrec *r;
+	int nr, hit;
+
+	if (!name_is_remote(n))
+		return 0;
+	nr = history_load(&r);
+	hit = !xr_local(n, r, nr);
+	hrec_free(r, nr);
+	return hit;
+}
+
 /* The folder X-ray resolves a relative path of the live session name
 ** against: its Claude's or Codex's, else its program's; "" when not known.
 ** -1 when no such session is up. */
@@ -28639,6 +28791,310 @@ read_file_main(int argc, char **argv)
 	return xr_read_file(stdout, argv[2 + !strcmp(argv[2], "--json")], cwd);
 }
 
+/* ---- --list-dirs (#987) ---------------------------------------------- */
+
+#define LD_MS 5000		/* for all of it */
+#define LD_MAX 1000		/* names in one answer */
+#define LD_ENTRIES 100000	/* of the folder, looked at */
+#define LD_SLOTS 4		/* readers at once on this host */
+
+/* Tests: the reader waits here while $DCH_TEST_DIRS_HANG/<at> exists. */
+static void
+ld_hang(const char *at)
+{
+	const char *d = getenv("DCH_TEST_DIRS_HANG");
+	char p[PATH_MAX];
+
+	while (d && snprintf(p, sizeof p, "%s/%s", d, at) < (int)sizeof p &&
+	       access(p, F_OK) == 0)
+		usleep(20000);
+}
+
+/* One record for the parent, k, s and a NUL: P the folder's real path, D a
+** name in it, M more than LD_ENTRIES, Z the end with an errno or 0. With
+** the parent gone the reader ends here. */
+static void
+ld_say(int fd, char k, const char *s)
+{
+	char b[PATH_MAX + 2];
+	size_t n = (size_t)snprintf(b, sizeof b, "%c%s", k, s) + 1, at = 0;
+	ssize_t w;
+
+	if (n > sizeof b)
+		n = sizeof b;
+	while (at < n)
+		if ((w = write(fd, b + at, n - at)) > 0)
+			at += (size_t)w;
+		else if (errno != EINTR)
+			_exit(1);
+}
+
+/* The reader: every call here can hang for as long as a dead mount does.
+** What a stat alone tells, a link's target or an entry of no known type,
+** comes after all the real folders. */
+static void
+ld_read(int fd, int lock, const char *path)
+{
+	struct sb later = { .lim = 128u << 20 };
+	char rp[PATH_MAX], end[16];
+	struct dirent *e;
+	struct stat st;
+	DIR *d = NULL;
+	size_t at;
+	int n = 0, err = 0, dfd = -1;
+
+	ld_hang("open");
+	if (!realpath(path, rp) || !(d = opendir(rp)))
+		err = errno;
+	else
+		ld_say(fd, 'P', rp);
+	while (d && (errno = 0, e = readdir(d)))
+	{
+		const char *s = e->d_name;
+
+		if (!strcmp(s, ".") || !strcmp(s, ".."))
+			continue;
+		if (++n > LD_ENTRIES)
+		{
+			ld_say(fd, 'M', "");
+			break;
+		}
+		if (s[0] == '.')
+			continue;
+		if (e->d_type == DT_DIR)
+			ld_say(fd, 'D', s);
+		else if (e->d_type == DT_LNK || e->d_type == DT_UNKNOWN)
+			sb_add(&later, s, strlen(s) + 1);
+	}
+	if (d && n <= LD_ENTRIES)
+		err = later.bad ? ENOMEM : errno;
+	if (later.n && (dfd = dirfd(d)) < 0)
+		err = errno;
+	for (at = 0; dfd >= 0 && at < later.n; at += strlen(later.p + at) + 1)
+	{
+		ld_hang("stat");
+		if (fstatat(dfd, later.p + at, &st, 0) == 0 &&
+		    S_ISDIR(st.st_mode))
+			ld_say(fd, 'D', later.p + at);
+	}
+	close(lock);	/* free for whoever asks after this answer */
+	snprintf(end, sizeof end, "%d", err);
+	ld_say(fd, 'Z', end);
+	_exit(0);
+}
+
+/* A lock file of ours, locked: its reader holds it, so it is free again
+** however that one ends. -1 with all LD_SLOTS taken. */
+static int
+ld_slot(void)
+{
+	char p[sizeof sock_dir + 32];
+	int fd, k;
+
+	for (k = 0; k < LD_SLOTS; k++)
+	{
+		snprintf(p, sizeof p, "%s/.dirs.%d.lock", sock_dir, k);
+		fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
+			return fd;
+		if (fd >= 0)
+			close(fd);
+	}
+	return -1;
+}
+
+/* A reader of path in a session of its own, with nothing of ours open but
+** its pipe and its lock: whoever waits for our stdout or stderr to close
+** must not wait for a dead mount. Its pipe's end, or -1. */
+static int
+ld_start(const char *path, pid_t *pid)
+{
+	int p[2], k, nul, lock;
+	long fd, max = sysconf(_SC_OPEN_MAX);
+
+	/* 0 to 2 taken: the reader puts /dev/null there, not over its lock */
+	while ((nul = open("/dev/null", O_RDWR)) >= 0 && nul < 3)
+		;
+	if (nul >= 0)
+		close(nul);
+	if ((lock = ld_slot()) < 0)
+	{
+		(void)xr_read_no(stdout, "failed", errno == EWOULDBLOCK
+		                 ? "Other folders are still being read here, on a "
+		                   "disk that does not answer?" : strerror(errno));
+		return -1;
+	}
+	if (pipe_ce(p) < 0)
+		p[0] = p[1] = -1;
+	*pid = p[0] < 0 ? -1 : fork();
+	if (*pid == 0)
+	{
+		setsid();
+		if ((nul = open("/dev/null", O_RDWR)) < 0)
+			_exit(1);
+		for (k = 0; k < 3; k++)
+			dup2(nul, k);
+		/* a cap of 4096, as exec_prep's */
+		if (max < 0 || max > 4096)
+			max = 4096;
+		for (fd = 3; fd < max; fd++)
+			if (fd != p[1] && fd != lock)
+				close((int)fd);
+		ld_read(p[1], lock, path);
+	}
+	close(lock);
+	if (p[1] >= 0)
+		close(p[1]);
+	if (*pid > 0)
+		return p[0];
+	(void)xr_read_no(stdout, "failed", strerror(errno));
+	if (p[0] >= 0)
+		close(p[0]);
+	return -1;
+}
+
+static int
+ld_cmp(const void *a, const void *b)
+{
+	return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* The answer from the reader's records. eof: it ended, else the time did.
+** What came before a hang or an error is an answer, with "more". */
+static int
+ld_answer(const struct sb *in, int eof)
+{
+	const char **v = malloc(LD_ENTRIES * sizeof *v), *path = NULL;
+	char *s = in->p, *end = in->p + in->n, *e;
+	size_t n = 0, k;
+	int skipped = 0, more = 0, done = 0, err = 0;
+
+	for (; v && s < end && (e = memchr(s, '\0', (size_t)(end - s)));
+	     s = e + 1)
+		if (*s == 'P')
+			path = s + 1;
+		else if (*s == 'M')
+			more = 1;
+		else if (*s == 'Z')
+			done = 1, err = atoi(s + 1);
+		else if (!text_ok(s + 1, PATH_MAX))
+			skipped++;
+		else if (n < LD_ENTRIES)
+			v[n++] = s + 1;
+	if (!v || in->bad)
+		done = 1, err = ENOMEM, path = NULL;
+	if (!done || err)
+	{
+		if (!path || !(n || skipped))
+		{
+			free(v);
+			return !done && !eof
+			       ? xr_read_no(stdout, "timeout", "No answer in time; a "
+			                    "Mac may be asking on its own screen "
+			                    "whether dch may look there")
+			       : !done ? xr_read_no(stdout, "failed", "The reader ended")
+			       : xr_read_no(stdout, err == ENOTDIR ? "not_dir"
+			                    : err == ENOENT || err == ELOOP ||
+			                      err == ENAMETOOLONG ? "not_found"
+			                    : err == EACCES || err == EPERM
+			                    ? "no_permission" : "failed",
+			                    strerror(err));
+		}
+		more = 1;
+	}
+	if (!text_ok(path, PATH_MAX))	/* behind a link: nobody could ask on */
+	{
+		free(v);
+		return xr_read_no(stdout, "failed", "Its real path is not UTF-8 or "
+		                  "holds a control character");
+	}
+	qsort(v, n, sizeof *v, ld_cmp);
+	if (n > LD_MAX)
+	{
+		n = LD_MAX;
+		more = 1;
+	}
+	fputs("{\"schema\":1,\"ok\":true,\"path\":", stdout);
+	xr_put_str(stdout, path);
+	fputs(",\"parent\":", stdout);
+	if (path[1])
+	{
+		char up[PATH_MAX];
+
+		snprintf(up, sizeof up, "%s", path);
+		*(strrchr(up, '/') + (strrchr(up, '/') == up)) = '\0';
+		xr_put_str(stdout, up);
+	}
+	else
+		fputs("null", stdout);
+	fputs(",\"dirs\":[", stdout);
+	for (k = 0; k < n; k++)
+	{
+		if (k)
+			putchar(',');
+		xr_put_str(stdout, v[k]);
+	}
+	printf("],\"more\":%s,\"skipped\":%d}\n", more ? "true" : "false",
+	       skipped);
+	free(v);
+	return 0;
+}
+
+/* `--list-dirs [<path>] --json` (#987): the names of the folders in one
+** folder, the home folder without a path. Read only. host: --host's, else
+** NULL. argv[0]: the verb. */
+static int
+list_dirs_main(const char *host, int argc, char **argv)
+{
+	unsigned char kind[CTL_ARGV_MAX];
+	char why[300], b[4096];
+	const char *given = "~", *home = getenv("HOME");
+	struct sb path = {0}, in = { .lim = 128u << 20 };
+	struct pollfd pf;
+	long long end, left;
+	ssize_t r = -1;
+	pid_t pid = 0;
+	int i;
+
+	if (ctl_check(argc, argv, CTL_IN_NONE, kind, why, sizeof why) < 0)
+	{
+		fprintf(stderr, "dch: usage: dch --list-dirs [<path>] --json, "
+		        "the path from / or ~/\n");
+		return 1;
+	}
+	if (host)
+		return dch_remote_ctl(host, argc, argv, NULL);
+	for (i = 1; i < argc; i++)
+		if (kind[i] == CK_TEXT)
+			given = argv[i];
+	if (given[0] == '~')
+	{
+		if (!home || home[0] != '/')
+			return xr_read_no(stdout, "failed", "HOME is not set");
+		sb_s(&path, home);
+		given++;
+	}
+	sb_s(&path, given);
+	if (path.bad)
+		return xr_read_no(stdout, "failed", strerror(ENOMEM));
+	end = now_ms() + env_ms("DCH_DIRS_MS", LD_MS);
+	pf.fd = ld_start(path.p, &pid);
+	pf.events = POLLIN;
+	free(path.p);
+	if (pf.fd < 0)
+		return 1;
+	while (r && !in.bad && (left = end - now_ms()) > 0)
+		if (poll(&pf, 1, (int)left) > 0 &&
+		    (r = read(pf.fd, b, sizeof b)) > 0)
+			sb_add(&in, b, (size_t)r);
+	/* never waited for: a dead mount may keep even a killed one */
+	if (r && pid > 0)
+		kill(pid, SIGKILL);
+	i = ld_answer(&in, !r);
+	free(in.p);
+	return i;
+}
+
 /* --tail's file for shell id of Claude c. A Bash shell needs the kernel
 ** alone; a Monitor's is dch's own path, its folders real but for the first
 ** (/tmp is a link on a Mac), so any other link on it shows. */
@@ -28647,10 +29103,10 @@ tail_shell(const struct crec *c, const char *tp, const char *id)
 {
 	static struct shl sh[64];
 	long tree[PROC_TREE_MAX];
-	char root[PATH_MAX], rr[PATH_MAX], f[PATH_MAX];
+	char root[PATH_MAX], rr[PATH_MAX], f[PATH_MAX], alt[PATH_MAX];
 	struct stat st;
 	int n = proc_tree(c->pid, tree, PROC_TREE_MAX), i;
-	int ns = bash_shells(c->pid, c->sid, tree, n, sh, 0);
+	int ns = bash_shells(c->pid, c->sid, tree, n, sh, 0, alt);
 
 	for (i = 0; i < ns; i++)
 		if (!strcmp(sh[i].id, id))
@@ -28660,13 +29116,13 @@ tail_shell(const struct crec *c, const char *tp, const char *id)
 			st.st_ino = sh[i].ino;
 			return xr_tail_file(stdout, sh[i].out, &st);
 		}
-	mon_shells(c->pid, c->sid, tp, tree, n, sh, &ns, 0);
+	mon_shells(c->pid, c->sid, tp, tree, n, sh, &ns, 0, alt);
 	for (i = 0; i < ns && strcmp(sh[i].id, id); i++)
 		;
 	if (i == ns)
 		return xr_tail_none(stdout);
 	mon_root(c->pid, root);
-	return realpath(root, rr) && mon_path(f, rr, tp, c->sid, id) == 0
+	return realpath(root, rr) && mon_file(f, rr, tp, c->sid, id, alt) == 0
 	       ? xr_tail_file(stdout, f, NULL) : xr_tail_none(stdout);
 }
 
@@ -29015,10 +29471,34 @@ struct tell
 {
 	const char *name, *id, *kind, *text;
 	int done, again;	/* tell_it ran; told before */
+	int unnoted;		/* told, its id not written */
 	const char *why;	/* not told */
 };
 
-/* What Claude reads: the text last, all on one line. malloc'd, or NULL. */
+/* s begins with a character nobody sees: U+00AD, U+200B-200F, U+2028-202E,
+** U+2060-2064, U+2066-2069 or U+FEFF. s ends in a NUL. */
+static int
+tell_unseen(const char *s)
+{
+	const unsigned char *u = (const unsigned char *)s;
+
+	if (u[0] == 0xc2)
+		return u[1] == 0xad;
+	if (u[0] == 0xef)
+		return u[1] == 0xbb && u[2] == 0xbf;
+	if (u[0] != 0xe2)
+		return 0;
+	if (u[1] == 0x80)
+		return (u[2] >= 0x8b && u[2] <= 0x8f) ||
+		       (u[2] >= 0xa8 && u[2] <= 0xae);
+	return u[1] == 0x81 && u[2] >= 0xa0 && u[2] <= 0xa9 && u[2] != 0xa5;
+}
+
+/* What Claude reads: the text last, all on one line. A "<" before an unseen
+** character gets a backslash, as dch_bridge_notify gives one before a letter
+** or "/": a model may read past the character and see a tag (#983). The
+** character stays: Persian, Indic text and emoji need it. malloc'd, or
+** NULL. */
 static char *
 tell_notice(const struct tell *t)
 {
@@ -29030,13 +29510,23 @@ tell_notice(const struct tell *t)
 		"message reached you. If you then work on, make the first "
 		"paragraph of your last answer a short spoken summary too";
 	size_t n = sizeof voice + strlen(t->text) + 120;
-	char *s = malloc(n);
+	/* one backslash per 3 bytes at most: "<" and U+00AD */
+	size_t room = strlen(t->text) / 3;
+	char *s = malloc(room + n), *p, *o = s;
 
 	if (!s)
 		return NULL;
-	snprintf(s, n, "%s message %s from the operator%s. Text: %s", t->kind,
+	p = s + room;
+	snprintf(p, n, "%s message %s from the operator%s. Text: %s", t->kind,
 	         t->id, strcmp(t->kind, "voice") ? "" : voice, t->text);
-	xr_one_line(s);
+	xr_one_line(p);
+	for (; *p; p++)
+	{
+		*o++ = *p;
+		if (*p == '<' && tell_unseen(p + 1))
+			*o++ = '\\';
+	}
+	*o = '\0';
 	return s;
 }
 
@@ -29084,7 +29574,8 @@ tell_once(struct tell *t, const char *sock, const struct crec *r)
 		if (n)
 			memcpy(b, old + at, n);
 		memcpy(b + n, line, strlen(line));
-		xr_side_put(sock, ".told", b, (int)(n + strlen(line)));
+		t->unnoted = xr_side_put(sock, ".told", b,
+		                         (int)(n + strlen(line))) < 0;
 	}
 	free(old);
 }
@@ -29242,7 +29733,14 @@ tell_main(const char *host, int argc, char **argv)
 	}
 	unsetenv("DCH_STDIN_LEN");	/* not tell_command's */
 	unsetenv("DCH_XRAY_STDIN_MS");
-	stored = tell_store(&t, &res, &why);
+	if (name_host_unknown(t.name))
+	{
+		/* a mistyped host: its text is not for our own store */
+		stored = 0, why = NULL;
+		t.done = 1, t.why = "no_session";
+	}
+	else
+		stored = tell_store(&t, &res, &why);
 	if (!t.done && why && !strcmp(why, "id_taken"))
 		t.why = why;
 	else if (!t.done)
@@ -29265,6 +29763,9 @@ tell_main(const char *host, int argc, char **argv)
 	puts(t.again ? ",\"again\":true}}" : "}}");
 	if (fflush(stdout) != 0 || ferror(stdout))
 		fputs("dch: --tell: the answer could not be written\n", stderr);
+	if (t.unnoted)
+		fputs("dch: --tell: told, but its id could not be noted: the "
+		      "same id again would tell it again\n", stderr);
 	return t.why ? 3 : 0;
 }
 
@@ -33185,6 +33686,8 @@ main_run(int argc, char **argv)
 		return tail_main(argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--put-file") == 0)
 		return put_file_main(argc - 1, argv + 1);
+	if (argc >= 2 && strcmp(argv[1], "--list-dirs") == 0)
+		return list_dirs_main(NULL, argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--tell") == 0)
 		return tell_main(NULL, argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--interrupt") == 0)
@@ -33754,6 +34257,10 @@ main_run(int argc, char **argv)
 			return !opt_cwd && (remote_host || (i == 3 && cskip[1]))
 			       ? interrupt_main(remote_host, argc - i, argv + i)
 			       : interrupt_main(NULL, 1, argv + i);
+		else if (strcmp(a, "--list-dirs") == 0)
+			return !opt_cwd && (remote_host || (i == 3 && cskip[1]))
+			       ? list_dirs_main(remote_host, argc - i, argv + i)
+			       : list_dirs_main(NULL, 1, argv + i);
 		else if (strcmp(a, "--view-agent") == 0)
 		{
 			/* <name> <id|main> [--json]: the rest of the line */

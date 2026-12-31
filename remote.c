@@ -3976,7 +3976,8 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 	/* a reader that closed our stdout ends us with 0, as --follow's does */
 	signal(SIGPIPE, SIG_IGN);
 #endif
-	if (!host && fl & CTL_GROUPS)	/* Windows; dch.c never gets here */
+	/* Windows; dch.c never gets here */
+	if (!host && fl & (CTL_GROUPS | CTL_DIRS))
 	{
 		fprintf(stderr, "dch: %s needs --host <h> before it\n", argv[0]);
 		return 1;
@@ -4123,6 +4124,13 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 	{
 		fprintf(stderr, "dch: %s: does not support %s (needs dch serve "
 		        "1.309.0+)\n", sh, argv[0]);
+		rc = DCH_EXIT_UNSUPPORTED;
+	}
+	else if (fl & CTL_DIRS && !hello_op(p->hello_js, "ctl-dirs"))
+	{
+		/* an older dch serve or one without it: the hello cannot tell */
+		fprintf(stderr, "dch: %s: does not support %s (needs dch serve "
+		        "1.317.0+ --allow-create)\n", sh, argv[0]);
 		rc = DCH_EXIT_UNSUPPORTED;
 	}
 	else if (fl & CTL_TAIL && !hello_op(p->hello_js, "ctl-tail"))

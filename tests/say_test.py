@@ -94,11 +94,11 @@ def main():
         os.rename(os.path.join(fc, n + ".ctl.tmp"),
                   os.path.join(fc, n + ".ctl"))
 
-    def sess(base, *cmd, env=None, **ctl):
+    def sess(base, *cmd, env=None, size="100x30", **ctl):
         n = "%s%s" % (base, TAG)
         names.append(n)
         setctl(n, **ctl)
-        subprocess.run([DCH, "--spawn", n, "--size", "100x30"] + list(cmd),
+        subprocess.run([DCH, "--spawn", n, "--size", size] + list(cmd),
                        capture_output=True, check=True,
                        env=dict(os.environ, **env) if env else None)
         return n
@@ -482,8 +482,14 @@ def main():
                 ("quoted, its rule indented", ["\u23fa so:", "  " + rule] +
                  tip, 1),
                 ("quoted, prose under it", ["\u23fa ok", rule] + tip +
-                 ["  That is the tip."], 1)):
-            cl = sess("scl", "claude", above=above)
+                 ["  That is the tip."], 1),
+                # more rows than dch looks at, all indented: the first of
+                # those is not the screen's first (#983)
+                ("quoted without its rule, under 24 indented rows",
+                 ["\u23fa so:"] + ["  row %d" % k for k in range(24)] + tip,
+                 1)):
+            cl = sess("scl", "claude", above=above, size="100x40"
+                      if len(above) > 20 else "100x30")
             up(cl)
             r = say(cl, "--json", "--", "hi", env=land)
             check("a tip %s: %s" % (what, "sent" if ok else

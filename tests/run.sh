@@ -636,6 +636,7 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
     pyrun "--spawn --say-stdin: a first prompt from stdin (#962)" spawn_say_test.py
     pyrun "--spawn --say-stdin on another host: ctl bytes (#962)" ctl_stdin_test.py
     pyrun "--read-file: one text file of a session, here and on another host (#963)" read_file_test.py
+    pyrun "--list-dirs: the folders in one folder, here and on another host (#987)" list_dirs_test.py
     pyrun "--tail: the end of a shell's output or a subagent's transcript (#969)" tail_test.py
     pyrun "--put-file: a file into a private folder, here and on another host (#967)" put_file_test.py
     pyrun "--say types into Codex: Enter idle, Tab busy, never a dialog (#658)" say_codex_test.py
@@ -1466,6 +1467,8 @@ pyrun "the --xray view repaints after a stop and fg, direct and chord (#255)" xr
 skiprows(){ grep '^  skip ' "$1"; }
 pyrun "the chord's query child exit()s: the client's terminal and marker stay" \
     chord_fork_exit_test.py skiprows
+pyrun "a signal to a child the master forked leaves the session alone (#984)" \
+    master_fork_sig_test.py skiprows
 pyrun "the chord's view over dch -a host:name: the host answers the start-up queries, 0x35 on the wire (#339)" remote_view_query_test.py
 pyrun "the --xray view's o: a local host:name that has ended, a host that answers another name (#232)" xray_view_o_test.py
 pyrun "the --xray answer's claudes and the view's line for it, local and over a loopback dch serve (#256)" xray_claudes_test.py
