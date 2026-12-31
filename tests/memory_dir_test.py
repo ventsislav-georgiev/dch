@@ -275,6 +275,15 @@ def main():
         rcheck("derived name: no call, no flag [got=%r]" % got,
               lambda: (calls() == [] and got == ["--resume", sid] and
               "memory_dir" not in row("u1")))
+        with open(os.path.join(fc, "u1.ctl"), "w") as f:
+            json.dump({"peer": {"name": "Ready check",
+                                "nameSource": "auto"}}, f)
+        time.sleep(1)
+        r, got, fin = restart("u1")
+        rcheck("a title Claude made (auto): no call, no flag [got=%r]" % got,
+              lambda: (row("u1").get("harness_source") == "auto" and
+              calls() == [] and got == ["--resume", sid] and
+              "memory_dir" not in row("u1")))
         run("-k", "u1", timeout=30)
 
         # --- inline JSON merged, the user's key wins, a file skipped --------
@@ -368,6 +377,19 @@ def main():
               c == [["--session", "named", "--dch", "rv", "--cwd", proj]] and
               row("rv").get("memory_dir") == mem)
         run("-k", "rv", timeout=30)
+        for src in ("auto", "derived"):
+            asid, was = str(uuid.uuid4()), len(starts("rv"))
+            with open(os.path.join(recdir, "rv.json"), "w") as f:
+                f.write(json.dumps(dict(rec, agent=dict(
+                    rec["agent"], session_id=asid, name="Ready check",
+                    name_source=src))) + "\n")
+            r = run("--revive", "rv", "--no-message", "--json")
+            got = until(lambda: len(starts("rv")) > was and starts("rv"), 15)
+            c = calls()
+            check("revive: a recorded %s title: no call, no flag [got=%r "
+                  "calls=%r out=%r]" % (src, got, c, r.stdout),
+                  got and got[-1] == ["--resume", asid] and c == [])
+            run("-k", "rv", timeout=30)
         mode("fail")
         rsid = str(uuid.uuid4())
         rec["agent"]["session_id"] = rsid
@@ -375,7 +397,8 @@ def main():
             f.write(json.dumps(rec) + "\n")
         r = run("--revive", "rv", "--no-message", "--json")
         fin = [json.loads(l) for l in r.stdout.splitlines() if '"result"' in l]
-        got = until(lambda: len(starts("rv")) > 1 and starts("rv"), 15)
+        got = until(lambda: starts("rv")[-1:] == [["--resume", rsid]] and
+                    starts("rv"), 15)
         check("revive: a failing command, memory_warn [%r got=%r]" %
               (fin, got), fin and "exit 1" in fin[-1].get("memory_warn", "")
               and got and got[-1] == ["--resume", rsid])

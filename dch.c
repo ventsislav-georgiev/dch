@@ -1191,6 +1191,7 @@ struct slist
 	char **v;       /* real session names (socket basenames) */
 	char **alias;   /* display alias or NULL; parallel to v */
 	char **harness; /* live Claude Code or Codex session name, or NULL */
+	char **hsrc;    /* harness's nameSource as Claude wrote it, or NULL */
 	int n, cap;
 };
 
@@ -1203,9 +1204,11 @@ slist_push(struct slist *l, const char *s)
 		l->v = realloc(l->v, l->cap * sizeof(char *));
 		l->alias = realloc(l->alias, l->cap * sizeof(char *));
 		l->harness = realloc(l->harness, l->cap * sizeof(char *));
+		l->hsrc = realloc(l->hsrc, l->cap * sizeof(char *));
 	}
 	l->alias[l->n] = NULL;
 	l->harness[l->n] = NULL;
+	l->hsrc[l->n] = NULL;
 	l->v[l->n++] = strdup(s);
 }
 
@@ -1218,13 +1221,16 @@ slist_free(struct slist *l)
 		free(l->v[i]);
 		free(l->alias[i]);
 		free(l->harness[i]);
+		free(l->hsrc[i]);
 	}
 	free(l->v);
 	free(l->alias);
 	free(l->harness);
+	free(l->hsrc);
 	l->v = NULL;
 	l->alias = NULL;
 	l->harness = NULL;
+	l->hsrc = NULL;
 	l->n = l->cap = 0;
 }
 
@@ -1249,6 +1255,7 @@ slist_sort(struct slist *l)
 			char *t = l->v[j]; l->v[j] = l->v[j - 1]; l->v[j - 1] = t;
 			t = l->alias[j]; l->alias[j] = l->alias[j - 1]; l->alias[j - 1] = t;
 			t = l->harness[j]; l->harness[j] = l->harness[j - 1]; l->harness[j - 1] = t;
+			t = l->hsrc[j]; l->hsrc[j] = l->hsrc[j - 1]; l->hsrc[j - 1] = t;
 		}
 }
 
@@ -2096,12 +2103,37 @@ dch_visit_claude_records(dch_claude_record_fn visit, void *arg)
 	       : visit_records_in(dir, NULL, visit, arg);
 }
 
+/* A string of a Claude record for a terminal: controls, C1 and bidi
+** controls become one space each (escape injection). In place. */
+static void
+record_clean(char *s)
+{
+	char *o = s;
+
+	for (const unsigned char *c = (unsigned char *)s; *c;)
+	{
+		if (*c < 0x20 || *c == 0x7f) { *o++ = ' '; c++; }
+		else if (c[0] == 0xc2 && c[1] >= 0x80 && c[1] <= 0x9f)
+		{ *o++ = ' '; c += 2; }
+		else if ((c[0] == 0xe2 && c[1] == 0x80 && c[2] >= 0xaa &&
+		          c[2] <= 0xae) ||
+		         (c[0] == 0xe2 && c[1] == 0x81 && c[2] >= 0xa6 &&
+		          c[2] <= 0xa9))
+		{ *o++ = ' '; c += 3; }
+		else *o++ = (char)*c++;
+	}
+	*o = '\0';
+}
+
 /* Best-effort overlay of the Claude Code session name running inside each
 ** dch session. The harness writes ~/.claude/sessions/<pid>.json for every
 ** live claude process; that process's DCH_SESSION env names the dch session
-** exactly, so the join needs no cwd heuristics. Auto-titled harness names
-** ("nameSource":"derived") are skipped — "dch-28" beats no one. Explicit
-** dch aliases still win in the picker. */
+** exactly, so the join needs no cwd heuristics. Names Claude made from the
+** folder ("nameSource":"derived") are skipped — "dch-28" beats no one. A
+** title it made from the first prompt ("auto") is a name to show, with its
+** source beside it (hsrc), but no chosen one: xr_names leaves it out.
+** A source over 31 bytes counts as none. Explicit dch aliases still win in
+** the picker. */
 static int
 load_harness_record(const char *path, const char *body, size_t body_len,
                     void *arg)
@@ -2117,35 +2149,22 @@ load_harness_record(const char *path, const char *body, size_t body_len,
 	if (pid <= 0 || strcmp(endp, ".json")) return 0;
 	/* decoded by the JSON parser: escapes, \" and spaced forms; a \u0000
 	** cuts the C string there */
-	if ((dch_json_string(body, "nameSource", src, sizeof src) == 0 &&
-	     !strcmp(src, "derived")) ||
+	if (dch_json_string(body, "nameSource", src, sizeof src) != 0)
+		src[0] = '\0';
+	if (!strcmp(src, "derived") ||
 	    dch_json_string(body, "name", nm, sizeof nm) != 0 || !nm[0])
 		return 0;
-	/* body < 8192, so the decoded name always fits nm. Controls, C1 and
-	** bidi controls become one space each (terminal escape injection). */
-	{
-		char *o = nm;
-		for (const unsigned char *c = (unsigned char *)nm; *c;)
-		{
-			if (*c < 0x20 || *c == 0x7f) { *o++ = ' '; c++; }
-			else if (c[0] == 0xc2 && c[1] >= 0x80 && c[1] <= 0x9f)
-			{ *o++ = ' '; c += 2; }
-			else if ((c[0] == 0xe2 && c[1] == 0x80 && c[2] >= 0xaa &&
-			          c[2] <= 0xae) ||
-			         (c[0] == 0xe2 && c[1] == 0x81 && c[2] >= 0xa6 &&
-			          c[2] <= 0xa9))
-			{ *o++ = ' '; c += 3; }
-			else *o++ = (char)*c++;
-		}
-		*o = '\0';
-		if (o - nm > 1000) nm[dch_utf8_trim(nm, 1000)] = '\0';
-	}
+	/* body < 8192, so the decoded name always fits nm */
+	record_clean(nm);
+	record_clean(src);
+	if (strlen(nm) > 1000) nm[dch_utf8_trim(nm, 1000)] = '\0';
 	if (proc_dch_session(pid, sess, sizeof sess) != 0) return 0;
 	cn = canon_name(sess, cb, sizeof cb);
 	for (i = 0; i < sl->n; i++)
 		if (!sl->harness[i] && strcmp(sl->v[i], cn) == 0)
 		{
 			sl->harness[i] = strdup(nm);
+			sl->hsrc[i] = src[0] ? strdup(src) : NULL;
 			break;
 		}
 	return 0;
@@ -4092,13 +4111,14 @@ memdir_get(char **v, int n, const char *hint, const char *dname,
 	return dir[0] != '\0';
 }
 
-/* The hint memdir_get takes from a Claude record: its name unless Claude
-** derived it; rec: a dch record, whose name_source must be there */
+/* The hint memdir_get takes from a Claude record: its name unless Claude made
+** it itself ("derived", "auto"); rec: a dch record, whose name_source must be
+** there */
 static const char *
 memdir_hint(const char *name, const char *nsrc, int rec)
 {
-	return name[0] && (!rec || nsrc[0]) && strcmp(nsrc, "derived") != 0
-	       ? name : NULL;
+	return name[0] && (!rec || nsrc[0]) && strcmp(nsrc, "derived") != 0 &&
+	       strcmp(nsrc, "auto") != 0 ? name : NULL;
 }
 
 /* spawn_master's memdir_get hint (--revive's recorded name), and where its
@@ -22940,8 +22960,8 @@ xr_since_one(const char *path, const struct stat *st, int codex,
 }
 
 /* DCH_SESSION_HARNESS and DCH_SESSION_ALIAS: what --ls-json prints as
-** "harness" and "alias" for session ("" when none or not live). Called only
-** when a command is about to run. */
+** "harness" and "alias" for session ("" when none or not live), but no title
+** Claude made itself ("auto"). Called only when a command is about to run. */
 static void
 xr_names(const char *session, char *harness, char *alias, size_t cap)
 {
@@ -22953,7 +22973,8 @@ xr_names(const char *session, char *harness, char *alias, size_t cap)
 	load_aliases(&sl);
 	load_harness_names(&sl);
 	load_codex_names(&sl);
-	snprintf(harness, cap, "%s", sl.harness[0] ? sl.harness[0] : "");
+	if (sl.harness[0] && !(sl.hsrc[0] && !strcmp(sl.hsrc[0], "auto")))
+		snprintf(harness, cap, "%s", sl.harness[0]);
 	snprintf(alias, cap, "%s", sl.alias[0] ? sl.alias[0] : "");
 	slist_free(&sl);
 }
@@ -31456,6 +31477,8 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 	put_json_str(sl->alias[k] ? sl->alias[k] : "");
 	fputs(",\"harness\":", stdout);
 	put_json_str(sl->harness[k] ? sl->harness[k] : "");
+	fputs(",\"harness_source\":", stdout);
+	put_json_str(sl->hsrc[k] ? sl->hsrc[k] : "");
 	{
 		/* #823: the folder its Claude was given */
 		char mp[1300], md[PATH_MAX], cb[256];
