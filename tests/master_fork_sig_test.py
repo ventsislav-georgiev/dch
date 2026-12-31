@@ -159,10 +159,18 @@ def spawn(n, lib, tick="3600000", **kw):
     return (m, kid) if ok else (0, 0)
 
 
+def finish(m):
+    """SIGKILL, unless it ended by itself meanwhile"""
+    try:
+        if alive(m):
+            os.kill(m, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def end(n, m):
     dch("-k", n)
-    if alive(m):    # its socket is gone: -k cannot find it
-        os.kill(m, signal.SIGKILL)
+    finish(m)       # its socket is gone: -k cannot find it
 
 
 def signalled(n, m, what, sig, before):
@@ -294,8 +302,7 @@ def main():
         test_parent(lib)
     finally:
         for m in masters:   # what a row that raised left
-            if alive(m):
-                os.kill(m, signal.SIGKILL)
+            finish(m)
         shutil.rmtree(T, ignore_errors=True)
     print("FAIL: %d check(s)" % fails[0] if fails[0] else "PASS")
     return 1 if fails[0] else 0
