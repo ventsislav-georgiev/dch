@@ -276,6 +276,10 @@ def test_parent(lib):
 
 
 def main():
+    # a shell's background job starts with these ignored, and the master would
+    # hand that on to the programs the rows look at
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
     os.makedirs(ENV["HOME"])
     os.makedirs(FH)
     try:
