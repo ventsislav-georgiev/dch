@@ -43,15 +43,17 @@ check(){ if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (want [$3] got [$2])"; f
 # ends it too. Output goes to a file, not $(...): a leftover child holding
 # that pipe open would hang the suite.
 pypid=
+# what a test that passed left out, from its output $1 (#990)
+skips(){ sed -nE 's/^ *(skip|SKIP):? /       skip /p' "$1"; }
 # $3, if given, is a function run after the row with the test's output file
-# as $1 (a passing test's output is otherwise not shown).
+# as $1 (of a passing test's output only the skip lines are shown).
 pyrun(){
     tpause
     if [ "$pjobs" -gt 1 ]; then pqueue "$@"; tlast=$(date +%s); return; fi
     pyls=$(ls "$SOCKDIR")
     pyexec "$2" >"$TMP/pyout" 2>&1 &
     pypid=$!
-    if wait "$pypid"; then ok "$1"
+    if wait "$pypid"; then ok "$1"; skips "$TMP/pyout"
     elif [ -n "${ASAN_OPTIONS:-}" ]; then
         # sanitizers (#791): reap the failed run, then run the file once more
         pyreap >>"$TMP/pyout" 2>&1; mv "$TMP/pyout" "$TMP/pyout1"
@@ -178,7 +180,7 @@ pdrain(){
         k=$((k + 1)); jd=$RUN/$k
         read -r rc secs <"$jd/rc"
         lb=$(cat "$jd/label") po=$jd/out
-        if [ "$rc" = 0 ]; then ok "$lb"
+        if [ "$rc" = 0 ]; then ok "$lb"; skips "$jd/out"
         elif [ -n "${ASAN_OPTIONS:-}" ]; then
             # sanitizers (#791): rerun it alone in a fresh job dir
             # (pstart sets jd, pslots k: keep both)
@@ -510,7 +512,6 @@ else
     bad "maxrss helper builds"; sed 's/^/       /' "$TMP/maxrss.log"
 fi
 if [ "$MIRROR" = "1" ]; then
-    # pyrun shows a passing test's own skip lines only on failure
     pyrun "xray: a typed shell block, --clear, the ring, the 16 MiB RSS budget, shell caps" xray_shell_test.py
     [ -n "${ASAN_OPTIONS:-}" ] &&
         printf '  skip xray: the 16 MiB RSS budget (sanitizer build)\n'
