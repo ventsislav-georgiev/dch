@@ -329,10 +329,14 @@ def ctl_checks(dch, check, senv, cenv, serve_at, procs, fakes, tmp, hosts):
     spawn = ["--spawn", "@", "--size", "20x2", "--cwd", wd, "--",
              "/bin/sh", "-c", "pwd >> wd.txt; exec /bin/cat"]
     same("--spawn --cwd", *spawn)
-    time.sleep(0.5)
-    with open(os.path.join(wd, "wd.txt")) as f:
-        check("--cwd: both sessions started in it",
-              f.read().split() == [os.path.realpath(wd)] * 2)
+    end, got = time.time() + 15, []
+    while len(got) < 2 and time.time() < end:   # the shells write it
+        time.sleep(0.1)
+        if os.path.exists(os.path.join(wd, "wd.txt")):
+            with open(os.path.join(wd, "wd.txt")) as f:
+                got = f.read().split()
+    check("--cwd: both sessions started in it",
+          got == [os.path.realpath(wd)] * 2, got)
     same("--send -- text", "--send", "@", "--", "say", "-f", "--config")
     same("--run", "--run", "@", "printf", "x")
     same("--keys", "--keys", "@", "Enter", "Tab")

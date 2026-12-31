@@ -359,6 +359,14 @@ def main():
         calls()
 
         # --- --revive: the recorded explicit name ---------------------------
+        def kill_rv():
+            """-k, then its master gone: it writes rv's record as it ends"""
+            run("-k", "rv", timeout=30)
+            m = "--master-of " + os.path.join(sockdir, "rv.sock")
+            until(lambda: m not in subprocess.run(
+                ["ps", "-axww", "-o", "command="], capture_output=True,
+                text=True, errors="replace").stdout, 15)
+
         rsid, now = str(uuid.uuid4()), int(time.time())
         rec = dict(name="rv", sock_dir=sockdir, alias="", cwd=proj,
                    argv=[claude], started=now - 900, updated=now - 30, end="",
@@ -376,7 +384,7 @@ def main():
               got[-1] == ["--settings", J, "--resume", rsid] and
               c == [["--session", "named", "--dch", "rv", "--cwd", proj]] and
               row("rv").get("memory_dir") == mem)
-        run("-k", "rv", timeout=30)
+        kill_rv()
         for src in ("auto", "derived"):
             asid, was = str(uuid.uuid4()), len(starts("rv"))
             with open(os.path.join(recdir, "rv.json"), "w") as f:
@@ -389,7 +397,7 @@ def main():
             check("revive: a recorded %s title: no call, no flag [got=%r "
                   "calls=%r out=%r]" % (src, got, c, r.stdout),
                   got and got[-1] == ["--resume", asid] and c == [])
-            run("-k", "rv", timeout=30)
+            kill_rv()
         mode("fail")
         rsid = str(uuid.uuid4())
         rec["agent"]["session_id"] = rsid
@@ -402,7 +410,7 @@ def main():
         check("revive: a failing command, memory_warn [%r got=%r]" %
               (fin, got), fin and "exit 1" in fin[-1].get("memory_warn", "")
               and got and got[-1] == ["--resume", rsid])
-        run("-k", "rv", timeout=30)
+        kill_rv()
         # --- #827: a Claude typed into a revived shell: its folder goes
         # with it when it exits (the shell stays) ---------------------------
         tsid = str(uuid.uuid4())
