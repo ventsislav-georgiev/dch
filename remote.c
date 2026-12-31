@@ -818,7 +818,8 @@ more_key(struct sb *b, const char *key)
 static char *
 row_more(const struct json_parser *jp, int o)
 {
-	static const char *const str[] = { "harness", "model", "effort" };
+	static const char *const str[] = { "harness", "harness_source", "model",
+	                                   "effort" };
 	static const char *const num[] = { "activity", "agents", "meta_epoch",
 	                                   "questions", "schedules", "shells" };
 	static const char *const grp[] = { "group", "group_manual" };
@@ -829,7 +830,8 @@ row_more(const struct json_parser *jp, int o)
 	int t;
 
 	for (i = 0; i < sizeof str / sizeof *str; i++)
-		if (jstr(jp, o, str[i], s, sizeof s) == 1)
+		/* harness_source at most 31 bytes, as a local row's */
+		if (jstr(jp, o, str[i], s, i == 1 ? 32 : sizeof s) == 1)
 		{
 			more_key(&b, str[i]);
 			sb_q(&b, s);

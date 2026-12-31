@@ -1271,7 +1271,7 @@ dch_agent_json(FILE *f, const struct dch_agent *a)
 	rec_str(f, a->name);
 	fputs(",\"cwd\":", f);
 	rec_str(f, a->cwd);
-	if (a->nsrc[0])	/* #823: Claude's nameSource, "derived" the auto */
+	if (a->nsrc[0])	/* #823: Claude's nameSource, see memdir_hint */
 	{
 		fputs(",\"name_source\":", f);
 		rec_str(f, a->nsrc);
