@@ -3386,7 +3386,7 @@ t_summary_held(void)
 
 	/* the output cap: chapter 1 told, no text before an end_turn that a Stop
 	** hook continued (the first turn_duration shows it): no reply, yet a
-	** copy, as 2; 3 is the source */
+	** copy, as 0 and 2; 3 is the source */
 	snprintf(l, sizeof l, A("%s"), big);
 	begin();
 	line(U("p"));
@@ -3424,12 +3424,12 @@ t_summary_held(void)
 		if (k == 0)
 		{
 			CHECK("summary cap: under it, every text", c.n == 4 &&
-			      n == 3 && p && q && !strstr(b, "\"reply\":"));
-			xr_lim.out = bl + 4108 - 1000;	/* one text over */
+			      n == 4 && p && q && !strstr(b, "\"reply\":"));
+			xr_lim.out = bl + 4108 - 3000;	/* two texts over */
 		}
 		else if (k == 1)
 		{
-			CHECK("summary cap: the copy with no reply_summary goes "
+			CHECK("summary cap: the copies with no reply_summary go "
 			      "first", n == 2 && p && q);
 			xr_lim.out -= 2000;
 		}
