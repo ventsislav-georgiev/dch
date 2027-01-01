@@ -29547,8 +29547,10 @@ tell_notice(const struct tell *t)
 		"misheard: go by the meaning, and ask back when a name or an "
 		"action is unclear or cannot be undone. Before anything else, "
 		"answer in one or two sentences to be read aloud, in the language "
-		"of the message, with no code, paths or ids. Do not say how the "
-		"message reached you. If you then work on, make the first "
+		"of the message, with no code, paths or ids. Write that answer as "
+		"a normal message to the user before your first tool call: what "
+		"stands only in your thinking is not read aloud. Do not say how "
+		"the message reached you. If you then work on, make the first "
 		"paragraph of your last answer a short spoken summary too";
 	size_t n = sizeof voice + strlen(t->text) + 120;
 	/* one backslash per 3 bytes at most: "<" and U+00AD */

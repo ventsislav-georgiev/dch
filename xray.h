@@ -97,6 +97,12 @@ struct xr_chapter
 	char *tell, *reply;
 	uint64_t reply_offset;
 	size_t reply_cut;
+	/* #994: the summarized thinking a tool call or the turn's end followed
+	** while the message still waited for a text: an answer only the
+	** terminal shows. Cut, held and given up as reply is */
+	char *reply_summary;
+	uint64_t reply_summary_offset;
+	size_t reply_summary_cut;
 };
 
 /* The newest XR_CHAPTERS, oldest first from `start` (a ring). `total`
