@@ -452,6 +452,12 @@ def test_reads():
         recs, [("a", "voice", H, None)], env=caps)
     row("the same read whole: the reply", recs,
         [("a", "voice", H, "the reply")])
+    head = ask("start") + run("a1") + step(v("a")) + shown("x")
+    more = head + say("the reply") + run("a3") * 200 + call("a4")
+    row("a read with a hole after the shown thinking: no reply_summary", more,
+        [("a", "voice", H, None)], env=dict(
+            ENV, DCH_XRAY_CAPS="0:0:0:%d:%d" % (len(body_of(head)) + 10,
+                                                3000)))
     caps = dict(ENV, DCH_XRAY_CAPS="0:0:0:%d:%d" %
                 (len(body_of(recs[:1])) + 10, 3000))
     row("a read that begins after the message: no told chapter", recs, [],
