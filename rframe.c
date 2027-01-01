@@ -622,12 +622,14 @@ enum { CT_NONE, CT_ID, CT_GROUP, CT_PATH,	/* one checked word after the name */
 ** or anywhere among the flags (CN_MANY); then only the flags in `opts`;
 ** then, for CT_TEXT, an optional `--` and free text (--send's words,
 ** --keys' keys, --spawn's command), for CT_SAY a required `--` and the
-** text, for CT_ALIAS exactly one word, for CT_ID an agent's or shell's id,
+** text, or --say-stdin in place of both (#997), for CT_ALIAS exactly one
+** word, for CT_ID an agent's or shell's id,
 ** for CT_GROUP a group name or --auto, for CT_PATH a file, for CT_FILE a
 ** file's name, for CT_DIR a folder or nothing. --recent takes
 ** an optional count, --size COLSxROWS, --as a session name, --shell and
 ** --agent an id. in: the most bytes its "stdin" may have, 0 for a verb that
-** reads none; --spawn reads them only with --say-stdin (#962), a row with
+** reads none; --spawn and --say read them only with --say-stdin (#962), a
+** row with
 ** CTL_STDIN always. Nothing else ever runs. */
 static const struct ctl_verb
 {
@@ -653,12 +655,13 @@ static const struct ctl_verb
 	{ "--ls-json",  CN_NONE, CT_NONE,  0, "", 0 },	/* bare, read-only (#778) */
 	{ "--revive",   CN_ONE,  CT_NONE,  CTL_CREATE | CTL_LONG | CTL_JSON,
 	                " --as --no-message --codex-drop-provider"
-	                " --codex-config ", 0 },
+	                " --codex-config --model --effort ", 0 },
 	{ "--pin",      CN_MANY, CT_NONE,  CTL_JSON, "", 0 },
 	{ "--unpin",    CN_MANY, CT_NONE,  CTL_JSON, "", 0 },
 	{ "--forget",   CN_MANY, CT_NONE,  CTL_JSON | CTL_ALL, "", 0 },
 	{ "--stop",     CN_MANY, CT_NONE,  CTL_LONG | CTL_JSON, "", 0 },
-	{ "--say",      CN_ONE,  CT_SAY,   CTL_LONG | CTL_JSON, "", 0 },
+	{ "--say",      CN_ONE,  CT_SAY,   CTL_LONG | CTL_JSON, " --say-stdin ",
+	                SAY_IN_MAX },
 	/* #960, "ctl-manage" in ops; CTL_CREATE alone gates a row */
 	{ "--restart",  CN_ONE,  CT_NONE,  CTL_MANAGE | CTL_CREATE | CTL_LONG |
 	                CTL_FINISH | CTL_JSON | CTL_AGENTS, "", 0 },
@@ -723,6 +726,17 @@ ctl_codex_cfg_ok(const char *s)
 		if (!(n = utf8_at(p, &cp)) || cp_ctl(cp))
 			return 0;
 	return 1;
+}
+
+int
+ctl_model_ok(const char *s)
+{
+	size_t n = 0;
+
+	/* Claude's own lists change: only the shape is checked */
+	while (s[n] > ' ' && s[n] < 0x7f)
+		n++;
+	return n >= 1 && n <= 128 && !s[n] && s[0] != '-';
 }
 
 /* Never in a ctl's argv, but in free text: dch's other modes and help, the
@@ -1173,6 +1187,7 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 	const struct ctl_verb *v;
 	int i = 1, names = 0, json = 0, all = 0, dd = 0, cxn = 0, grp = 0;
 	int sayin = 0;		/* --say-stdin */
+	int model = 0;		/* 1 --model, 2 --effort */
 	int agents = 0, words = 0;	/* --include-agents; the id, group or --auto */
 
 	/* --ls-json alone is the one verb that takes nothing (#778) */
@@ -1347,6 +1362,20 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 				              "no control characters");
 			kind[i] = CK_TEXT;	/* a URL has ':'; see serve.c's relay guard */
 		}
+		else if (!strcmp(a, "--model") || !strcmp(a, "--effort"))
+		{
+			int bit = a[2] == 'm' ? 1 : 2;
+
+			if (model & bit)
+				return ctl_no(why, cap, "%s twice", a);
+			model |= bit;
+			if (++i >= argc || !ctl_model_ok(argv[i]))
+				return ctl_no(why, cap, "%s wants one word of at most "
+				              "128 printable characters, not starting "
+				              "with -", a);
+			/* a ':' is the model's own, no host's: serve.c's relay guard */
+			kind[i] = CK_TEXT;
+		}
 		else if (!strcmp(a, "--as"))
 		{
 			if (++i >= argc)
@@ -1359,8 +1388,10 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 	}
 	for (; i < argc; i++)
 		kind[i] = CK_TEXT;	/* the loop ends here only for text */
-	if (v->tail == CT_SAY && !dd)
-		return ctl_no(why, cap, "%s needs -- before its text", v->verb);
+	if (v->tail == CT_SAY && sayin == dd)
+		return ctl_no(why, cap, dd ? "%s takes its text after -- or with "
+		              "--say-stdin, not both"
+		              : "%s needs -- before its text", v->verb);
 	if (v->tail == CT_SAY && names != 1)
 		return ctl_no(why, cap, "%s takes one session name", v->verb);
 	if (v->names == CN_MANY && !!names == all)
@@ -1398,7 +1429,8 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 	return (v->flags & (CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_MANAGE |
 	                    CTL_FINISH | CTL_FILES | CTL_TAIL | CTL_PUT | CTL_TELL |
 	                    CTL_STDIN | CTL_INTERRUPT | CTL_DIRS)) |
-	       (grp ? CTL_GROUP : 0) | (sayin ? CTL_STDIN | CTL_LONG : 0);
+	       (grp ? CTL_GROUP : 0) | (sayin ? CTL_STDIN | CTL_LONG : 0) |
+	       (sayin && v->tail == CT_SAY ? CTL_SAYIN : 0) | (model ? CTL_MODEL : 0);
 }
 
 int

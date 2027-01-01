@@ -4103,10 +4103,22 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 		        "1.315.0+)\n", sh, argv[0]);
 		rc = DCH_EXIT_UNSUPPORTED;
 	}
+	else if (fl & CTL_SAYIN && !hello_op(p->hello_js, "ctl-say-stdin"))
+	{
+		fprintf(stderr, "dch: %s: does not support --say --say-stdin "
+		        "(needs dch serve 1.320.0+)\n", sh);
+		rc = DCH_EXIT_UNSUPPORTED;
+	}
 	else if (fl & CTL_STDIN && !hello_op(p->hello_js, "ctl-stdin"))
 	{
 		fprintf(stderr, "dch: %s: does not support --say-stdin (needs "
 		        "dch serve 1.308.0+)\n", sh);
+		rc = DCH_EXIT_UNSUPPORTED;
+	}
+	else if (fl & CTL_MODEL && !hello_op(p->hello_js, "ctl-revive-model"))
+	{
+		fprintf(stderr, "dch: %s: does not support --revive --model and "
+		        "--effort (needs dch serve 1.320.0+)\n", sh);
 		rc = DCH_EXIT_UNSUPPORTED;
 	}
 	else if (fl & CTL_GROUP && hello_op(p->hello_js, "create") &&
