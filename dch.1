@@ -1671,6 +1671,29 @@ the anchor of the chapter holding it; one with tool calls has
 (one line: calls per tool, most used first, six then
 .BR "+N more" ;
 an edit tool with its files and added and removed lines);
+a message told to Claude Code with
+.B \-\-tell
+has
+.B reply
+(the first assistant text after it, there while the turn still runs) and,
+when a tool call came before any text,
+.B reply_summary
+(the summary of Claude's thinking before that tool call, which the terminal
+shows too: Claude Code's setting
+.BR showThinkingSummaries ;
+it stays when a
+.B reply
+comes later, and a client may read it aloud when there is none), each cut and
+held as
+.B response
+is, with
+.B _cut
+and
+.B _cut_chars
+after its name, and its line's byte offset in
+.B reply_offset
+and
+.BR reply_summary_offset ;
 .B other_projects
 counts the other sessions with a transcript or a live Codex rollout in
 another project directory

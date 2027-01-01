@@ -2154,6 +2154,7 @@ xr_chapters_free(struct xr_chapters *c)
 		free(x->peer);
 		free(x->tell);
 		free(x->reply);
+		free(x->reply_summary);
 	}
 	free(c->v);
 	memset(c, 0, sizeof *c);
@@ -2165,7 +2166,8 @@ xr_chapter_at(const struct xr_chapters *c, size_t i)
 	return i < c->n ? &c->v[(c->start + i) % XR_CHAPTERS] : NULL;
 }
 
-/* x gives up its response and reply (#978) texts, off resheld. */
+/* x gives up its response, reply (#978) and reply_summary (#994) texts, off
+** resheld. */
 static void
 ch_unheld(struct xr_chapters *c, struct xr_chapter *x)
 {
@@ -2173,9 +2175,12 @@ ch_unheld(struct xr_chapters *c, struct xr_chapter *x)
 		c->resheld -= strlen(x->response) + 1;
 	if (x->reply)
 		c->resheld -= strlen(x->reply) + 1;
+	if (x->reply_summary)
+		c->resheld -= strlen(x->reply_summary) + 1;
 	free(x->response);
 	free(x->reply);
-	x->response = x->reply = NULL;
+	free(x->reply_summary);
+	x->response = x->reply = x->reply_summary = NULL;
 }
 
 /* A new newest chapter, the oldest going past XR_CHAPTERS; NULL without
@@ -2358,6 +2363,7 @@ static const char *const A_STOP[] = { "stop_reason", 0 };
 static const char *const A_CONTENT[] = { "content", 0 };
 static const char *const A_TEXT[] = { "text", 0 };
 static const char *const A_THINK[] = { "thinking", 0 };
+static const char *const A_THINKDISP[] = { "thinkingDisplay", 0 };
 static const char *const A_ID[] = { "id", 0 };
 static const char *const A_NAME[] = { "name", 0 };
 static const char *const A_INPUT[] = { "input", 0 };
@@ -6702,6 +6708,15 @@ struct xr_claude
 	uint64_t tellw;		/* #978: 1 + the ord of the oldest told
 				** chapter still waiting for its reply (each
 				** told one from it on waits too), 0 none */
+	uint64_t sumw;		/* #994: the same for its reply_summary; set
+				** only while tellw is, ended by the first one
+				** given */
+	char *think;		/* the candidate, already cut, else NULL: from
+				** the line at think_off, for the chapters
+				** before think_to (one told later is not
+				** answered by it) */
+	size_t think_cut;
+	uint64_t think_off, think_to;
 	const char *who, *tool;	/* the record's speaker for a mention */
 	const char *read;	/* #517: its read-type call, else NULL */
 	struct pend pend[XR_PENDING + 1];
@@ -6777,6 +6792,7 @@ xr_claude_free(struct xr_claude *d)
 		free(d->calls[k].cmd);
 	free(d->calls);
 	free(d->tl);
+	free(d->think);
 	xr_chapters_free(&d->ch);
 	free(d);
 }
@@ -6794,6 +6810,15 @@ cur(struct xr_claude *d)
 }
 
 static void ch_anchor(struct xr_claude *d, char out[48]);
+
+/* No told chapter waits any more, for a reply or a reply_summary. */
+static void
+tell_over(struct xr_claude *d)
+{
+	d->tellw = d->sumw = 0;
+	free(d->think);
+	d->think = NULL;
+}
 
 /* #615: a turn_duration ends the turn. #620: the first one shows this
 ** transcript marks turn ends: the open run's links an end_turn withheld
@@ -6814,7 +6839,7 @@ turn_end(struct xr_claude *d)
 	/* #978: over with no text: no reply. With no step since the prompt it
 	** is the turn before's, written late, but past an end_turn */
 	if (!d->lead || d->stopped)
-		d->tellw = 0;
+		tell_over(d);
 }
 
 static int ent_hit(struct xr_entries *e, const char *anchor, uint64_t ord);
@@ -6835,7 +6860,7 @@ main_block(struct xr_claude *d, int b, const char *kind, const char *title)
 	    !(d->tell && d->lead && !d->stopped && (x = cur(d)) && x->tell) &&
 	    (d->queued ? d->ended == 1 && !d->durs
 	               : !kind || strcmp(kind, "compact")))
-		d->tellw = 0;
+		tell_over(d);
 	/* #978: a told message is always a chapter of its own */
 	if (!d->turn || (b == B_PROMPT && (!d->lead || d->tell)))
 	{
@@ -6917,8 +6942,13 @@ main_block(struct xr_claude *d, int b, const char *kind, const char *title)
 			d->ch.sumheld += strlen(sum) + 1;
 		}
 		x->peer = d->peer ? strdup(d->peer) : NULL;	/* no memory: none */
-		if (d->tell && (x->tell = strdup(d->tell)) && !d->tellw)
-			d->tellw = d->ch.total;
+		if (d->tell && (x->tell = strdup(d->tell)))
+		{
+			if (!d->tellw)
+				d->tellw = d->ch.total;
+			if (!d->sumw)
+				d->sumw = d->ch.total;
+		}
 		d->titled = 1;
 	}
 	if (b != B_PROMPT && b != B_IMAGE)
@@ -7156,7 +7186,7 @@ resp_clear(struct xr_claude *d)
 }
 
 /* Room for n more bytes held: past XR_RESPONSES the oldest chapters give
-** their response and reply up, both at once. */
+** their response, reply and reply_summary up, all at once. */
 static void
 resp_room(struct xr_claude *d, size_t n)
 {
@@ -7168,14 +7198,24 @@ resp_room(struct xr_claude *d, size_t n)
 			ch_unheld(&d->ch, o);
 }
 
+/* A copy of r into *to, chapter o's. One resp_room went past keeps its offset
+** alone (resord: none before it holds a text). */
+static void
+told_text(struct xr_claude *d, uint64_t o, char **to, const char *r)
+{
+	size_t n = strlen(r) + 1;
+
+	resp_room(d, n);
+	if (o >= d->ch.resord && (*to = strdup(r)))
+		d->ch.resheld += n;
+}
+
 /* #978: r, the text resp_set just took, is the reply of every told chapter
-** still waiting. One resp_room went past keeps its offset alone (resord:
-** none before it holds a text). */
+** still waiting. */
 static void
 reply_set(struct xr_claude *d, const char *r, size_t cut)
 {
 	uint64_t o = d->ch.total - d->ch.n;
-	size_t n = strlen(r) + 1;
 	struct xr_chapter *x;
 
 	for (o = d->tellw - 1 > o ? d->tellw - 1 : o; o < d->ch.total; o++)
@@ -7184,31 +7224,59 @@ reply_set(struct xr_claude *d, const char *r, size_t cut)
 			continue;
 		x->reply_offset = d->off;
 		x->reply_cut = cut;
-		resp_room(d, n);
-		if (o >= d->ch.resord && (x->reply = strdup(r)))
-			d->ch.resheld += n;
+		told_text(d, o, &x->reply, r);
 	}
-	d->tellw = 0;
+	tell_over(d);
 }
 
-/* The main thread's text s[0..n), trimmed, is the open turn's response
-** until a tool runs; past XR_RESPONSES held the oldest give theirs up. */
+/* #994: a main-thread tool call: the candidate is the reply_summary of every
+** told chapter that waited when it was taken; one told since waits on. */
 static void
-resp_set(struct xr_claude *d, const char *s, size_t n)
+sum_set(struct xr_claude *d)
 {
-	struct xr_chapter *x = cur(d);
-	char *r;
-	size_t h, t, k, cut = 0;
+	uint64_t o = d->ch.total - d->ch.n;
+	struct xr_chapter *x;
 
-	/* ASCII space only: trim() walks the whole text (its cost) */
+	for (o = d->sumw - 1 > o ? d->sumw - 1 : o;
+	     o < d->think_to && o < d->ch.total; o++)
+	{
+		if (!(x = ch_ord(&d->ch, o)) || !x->tell)
+			continue;
+		x->reply_summary_offset = d->think_off;
+		x->reply_summary_cut = d->think_cut;
+		told_text(d, o, &x->reply_summary, d->think);
+	}
+	d->sumw = d->think_to < d->ch.total ? d->think_to + 1 : 0;
+	free(d->think);
+	d->think = NULL;
+}
+
+/* *s, *n with no space at either end; ASCII space only: trim() walks the
+** whole text (its cost) */
+static void
+resp_trim(const char **sp, size_t *np)
+{
+	const char *s = *sp;
+	size_t n = *np;
+
 	for (; n && (s[n - 1] == ' ' || (s[n - 1] >= '\t' && s[n - 1] <= '\r'));
 	     n--)
 		;
 	for (; n && (*s == ' ' || (*s >= '\t' && *s <= '\r')); s++, n--)
 		;
-	if (!x || !n)
-		return;
-	h = t = n;
+	*sp = s;
+	*np = n;
+}
+
+/* s[0..n) into old (realloc'd; NULL without memory, old stays): whole up to
+** XR_RESPONSE bytes, else its ends; *cut: the scalars left out */
+static char *
+resp_cut(char *old, const char *s, size_t n, size_t *cut)
+{
+	size_t h = n, t = n, k;
+	char *r;
+
+	*cut = 0;
 	if (n > XR_RESPONSE)	/* head + tail (#451), each cut on a character */
 	{
 		for (h = XR_RESPONSE / 2; h && ((unsigned char)s[h] & 0xc0) == 0x80;
@@ -7218,25 +7286,42 @@ resp_set(struct xr_claude *d, const char *s, size_t n)
 		     t < n && ((unsigned char)s[t] & 0xc0) == 0x80; t++)
 			;
 		for (k = h; k < t; k++)
-			cut += ((unsigned char)s[k] & 0xc0) != 0x80;
+			*cut += ((unsigned char)s[k] & 0xc0) != 0x80;
 	}
-	k = h + (cut ? sizeof "\n…\n" - 1 : 0);
+	k = h + (*cut ? sizeof "\n…\n" - 1 : 0);
+	if (!(r = realloc(old, k + n - t + 1)))
+		return NULL;
+	memcpy(r, s, h);
+	memcpy(r + h, "\n…\n", k - h);
+	memcpy(r + k, s + t, n - t);
+	r[k + n - t] = '\0';
+	return r;
+}
+
+/* The main thread's text s[0..n), trimmed, is the open turn's response
+** until a tool runs; past XR_RESPONSES held the oldest give theirs up. */
+static void
+resp_set(struct xr_claude *d, const char *s, size_t n)
+{
+	struct xr_chapter *x = cur(d);
+	char *r;
+	size_t cut;
+
+	resp_trim(&s, &n);
+	if (!x || !n)
+		return;
 	if (x->response)
 		d->ch.resheld -= strlen(x->response) + 1;
-	if (!(r = realloc(x->response, k + n - t + 1)))
+	if (!(r = resp_cut(x->response, s, n, &cut)))
 	{
 		free(x->response);	/* its bytes are off resheld */
 		x->response = NULL;
 		x->responded = 0;
-		d->tellw = 0;	/* #978: a later text is not the reply */
+		tell_over(d);	/* #978: a later text is not the reply */
 		return;
 	}
 	x->response = NULL;
-	memcpy(r, s, h);
-	memcpy(r + h, "\n…\n", k - h);
-	memcpy(r + k, s + t, n - t);
-	n = k + n - t;
-	r[n] = '\0';
+	n = strlen(r);
 	resp_room(d, n + 1);
 	x->response = r;
 	x->response_offset = d->off;
@@ -9038,7 +9123,22 @@ entry_assistant(struct xr_claude *d, const struct json_parser *p,
 		               !strcmp(t, "redacted_thinking")))
 		{
 			if ((s = k_str(p, i, A_THINK, &n)) && !blank(s, n))
+			{
 				block(d, ag, B_STEP, NULL, NULL);
+				/* #994: the terminal shows it: a candidate */
+				if (!ag && d->sumw && !strcmp(t, "thinking") &&
+				    k_streq(p, 0, A_THINKDISP, "summarized"))
+				{
+					const char *q = s;
+
+					free(d->think);
+					resp_trim(&q, &n);
+					d->think = resp_cut(NULL, q, n,
+					                    &d->think_cut);
+					d->think_off = d->off;
+					d->think_to = d->ch.total;
+				}
+			}
 			free(s);
 		}
 		else if (t && (!strcmp(t, "tool_use") ||
@@ -9055,6 +9155,8 @@ entry_assistant(struct xr_claude *d, const struct json_parser *p,
 			    p->tok[pat].end > p->tok[pat].start)
 				quiet = 1;
 			tool_use(d, ag, id, quiet);
+			if (!ag && d->think)
+				sum_set(d);
 			if (!ag)
 				tl_call(d, p, in, id, name);
 			if (!ag)
@@ -9953,7 +10055,7 @@ read_range(struct xr_claude *d, int fd, uint64_t from, uint64_t to, int mid,
 
 		/* #978: lines went unread before it: a text here may not be the
 		** first since the message */
-		d->tellw = 0;
+		tell_over(d);
 
 		if (pread(fd, &c, 1, (off_t)(from - 1)) != 1)
 			return -1;
@@ -11689,7 +11791,7 @@ resp_src(const struct xr_chapters *ch, size_t k)
 }
 
 /* #296: additive too. The response text alone, and the chapter's own reply
-** (#978), so the cap can leave them out (their offsets and the tool line
+** (#978) and reply_summary (#994), so the cap can leave them out (their offsets and the tool line
 ** stay). */
 static void
 put_response(FILE *m, const struct xr_chapters *ch, size_t k)
@@ -11712,6 +11814,15 @@ put_response(FILE *m, const struct xr_chapters *ch, size_t k)
 		if (c->reply_cut)
 			fprintf(m, ",\"reply_cut\":true,\"reply_cut_chars\":%zu",
 			        c->reply_cut);
+	}
+	if (c && c->reply_summary)
+	{
+		fputs(",\"reply_summary\":", m);
+		xr_put_str(m, c->reply_summary);
+		if (c->reply_summary_cut)
+			fprintf(m, ",\"reply_summary_cut\":true,"
+			        "\"reply_summary_cut_chars\":%zu",
+			        c->reply_summary_cut);
 	}
 }
 
@@ -11754,6 +11865,9 @@ put_chapter(FILE *m, const struct xr_chapters *ch, size_t k, uint64_t i,
 	if (c->reply_offset)
 		fprintf(m, ",\"reply_offset\":%llu",
 		        (unsigned long long)c->reply_offset);
+	if (c->reply_summary_offset)
+		fprintf(m, ",\"reply_summary_offset\":%llu",
+		        (unsigned long long)c->reply_summary_offset);
 	if (c->tools)
 	{
 		fputs(",\"tools\":", m);
@@ -12008,8 +12122,9 @@ xr_print(FILE *f, const struct xr_answer *a)
 	/* 4 MiB: the oldest mid-turn sharers' copies of a response go first
 	** (#619: response_from stays), then the oldest chapters' own responses
 	** (#296: the offset and the tool line stay; a source goes only once
-	** every copy of it has), a chapter's reply with its response (#978: so
-	** a copy beside a reply waits for its chapter's turn), then refs, in
+	** every copy of it has), a chapter's reply and reply_summary with its
+	** response (#978, #994: so a copy beside one waits for its chapter's
+	** turn), then refs, in
 	** drop's order (each a dropped key; the first kept one has no comma),
 	** then the oldest chapters */
 	slack = 4096 + 6 * (strlen(a->session) + strlen(a->session_id) +
@@ -12019,7 +12134,8 @@ xr_print(FILE *f, const struct xr_answer *a)
 	for (r = 0; r < 2; r++)	/* r 0: the sharers' copies, 1: the sources' */
 		for (k = 0; k < n && bl + rl + slack > xr_lim.out; k++)
 			if (rs[k] && (resp_at(a->ch, sel[k]) == sel[k] ||
-			              ((c = xr_chapter_at(a->ch, sel[k])) && c->reply)) == r)
+			              ((c = xr_chapter_at(a->ch, sel[k])) &&
+			               (c->reply || c->reply_summary))) == r)
 			{
 				bl -= rs[k];
 				rs[k] = SIZE_MAX;
@@ -19073,7 +19189,7 @@ bad:
 ** the index (its struct, its entries, their strings, the drop set and the
 ** low words). Raw structs: the file never leaves this host, and the key
 ** holds the build's version and the structs' sizes. */
-#define XR_XRES_VER     2	/* #978: a chapter's tell and reply */
+#define XR_XRES_VER     3	/* #994: a chapter's reply_summary */
 static const char *const xres_kind[] = { "prompt", "command", "compact" };
 
 /* the chapters ch, then the index ix (#896: shared with the decode) */
@@ -19106,6 +19222,7 @@ xres_put(struct sst *k, const struct xr_chapters *ch, const struct xr_index *ix)
 		sst_s(k, x->peer);
 		sst_s(k, x->tell);
 		sst_s(k, x->reply);
+		sst_s(k, x->reply_summary);
 	}
 	sst_put(k, ix, sizeof *ix);
 	for (i = 0; i < ix->n; i++)
@@ -19179,7 +19296,7 @@ xres_get(struct sld *u, struct xr_chapters *ch, struct xr_index *ix)
 
 		sld_raw(u, x, sizeof *x);
 		x->summary = x->response = x->tools = x->peer = NULL;
-		x->tell = x->reply = NULL;
+		x->tell = x->reply = x->reply_summary = NULL;
 		x->kind = "prompt";
 		ch->n++;	/* its strings are freed with ch */
 		kd = sld_i(u, 0, 2);
@@ -19193,6 +19310,7 @@ xres_get(struct sld *u, struct xr_chapters *ch, struct xr_index *ix)
 		x->peer = sld_s(u);
 		x->tell = sld_s(u);
 		x->reply = sld_s(u);
+		x->reply_summary = sld_s(u);
 	}
 	sld_raw(u, &h, sizeof h);
 	if (u->err || h.n > XR_KEYS)
@@ -19308,7 +19426,7 @@ xr_result_key(const char *b, size_t len, char *k, size_t cap)
 ** (its rows by ord, the list, the open creates, the id hash); the
 ** schedules sink (xr_scheds_pack). No end mark: the caller's part follows
 ** (the memory sink's), then its own. */
-#define XR_XDEC_VER     3	/* #978: a chapter's tell and reply */
+#define XR_XDEC_VER     4	/* #994: reply_summary and its candidate */
 
 /* #899: pre of a xr_dec_write's b under key, from its head alone (the
 ** caller reads the rest only when pre still holds): 0, else -1 */
@@ -19373,6 +19491,7 @@ xr_dec_write(FILE *f, const char *key, const uint64_t pre[XR_DEC_PRE],
 		sst_u(&k, pre[i]);
 	sst_put(&k, d, sizeof *d);
 	xres_put(&k, &d->ch, ix);
+	sst_s(&k, d->think);
 	for (i = 0; i < (size_t)d->npend; i++)
 		sst_s(&k, d->pend[i].id);
 	for (i = 0; i < (size_t)d->norder; i++)
@@ -19531,6 +19650,7 @@ xr_dec_unpack(const char *b, size_t len, const char *key, uint64_t pre[XR_DEC_PR
 	memset(&d->ch, 0, sizeof d->ch);
 	d->harness = d->peer = d->peersum = d->who = d->tool = d->read = NULL;
 	d->tell = d->telltitle = NULL;
+	d->think = NULL;
 	d->npend = d->norder = d->nthreads = d->ncalls = 0;
 	d->threads = NULL;
 	memset(&d->rk, 0, sizeof d->rk);
@@ -19547,6 +19667,7 @@ xr_dec_unpack(const char *b, size_t len, const char *key, uint64_t pre[XR_DEC_PR
 	    no > XR_PENDING + 2 || nt < 0 || nt > XR_THREADS || nc < 0 ||
 	    nc > XR_CALLS || xres_get(&u, &d->ch, ix) < 0)
 		goto bad;
+	d->think = sld_s(&u);
 	for (; d->npend < np; d->npend++)
 		if (!(d->pend[d->npend].id = sld_s(&u)))
 			goto bad;
