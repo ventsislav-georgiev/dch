@@ -359,6 +359,9 @@ def test_summary():
     for what, r in (("no thinkingDisplay", shown("x", None)),
                     ("omitted", shown("x", "omitted")),
                     ("blank", shown(" \n")),
+                    ("redacted", [dict(shown("x")[0], message={
+                        "stop_reason": "tool_use", "content": [{
+                            "type": "redacted_thinking", "thinking": "x"}]})]),
                     ("a subagent's", shown("x", isSidechain=True,
                                            agentId="g1"))):
         srow("%s: none" % what, a + r + two, [("a", None, None)])
