@@ -26,7 +26,9 @@ VOICE = ("voice message %s from the operator, transcribed from speech, words "
          "Text: %s")
 CWD = "/home/demo/tell"
 SID = "11111111-2222-4333-8444-555555555978"
-KEYS = ("tell", "reply", "reply_offset", "reply_cut", "reply_cut_chars")
+KEYS = ("tell", "reply", "reply_offset", "reply_cut", "reply_cut_chars",
+        "reply_summary", "reply_summary_offset", "reply_summary_cut",
+        "reply_summary_cut_chars")
 
 
 def origin(body, name=NAME):
@@ -296,6 +298,80 @@ def test_rows():
           c.get("reply_cut_chars") == c.get("response_cut_chars") > 0, c)
 
 
+def shown(text, disp="summarized", **k):
+    """a thinking as the terminal shows it: thinkingDisplay on the line"""
+    o = dict(think(text)[0], thinkingDurationMs=1, **k)
+    return [dict(o, thinkingDisplay=disp) if disp else o]
+
+
+def test_summary():
+    """#994: reply_summary, the shown thinking a tool call followed"""
+    def srow(what, recs, want):
+        """want: (id, reply, reply_summary); its offset is its line"""
+        ch, tp = chapters(recs)
+        t = [c for c in ch if "tell" in c]
+        ok = [(c["tell"]["id"], c.get("reply"), c.get("reply_summary"))
+              for c in t] == want
+        for c in ch:
+            if c.get("reply_summary") and "reply_summary_cut" not in c:
+                ok = ok and line_of(tp, c["reply_summary_offset"])[
+                    "message"]["content"][0]["thinking"].strip() == \
+                    c["reply_summary"]
+            elif "reply_summary" not in c:
+                ok = ok and not [k for k in c if k.startswith("reply_s")]
+        check("summary: " + what, ok, ch)
+        return t
+
+    start = ask("start") + run("a1")
+    a = start + step(v("a"))
+    two = call("t1") + call("t2")
+    srow("the case: at the tool call, the turn still running",
+         a + shown(" Fine so far.\n") + [qop("call-started")] + two,
+         [("a", None, "Fine so far.")])
+    srow("no tool call yet: none", a + shown("Fine."), [("a", None, None)])
+    srow("a text between: the reply alone",
+         a + shown("Fine.") + say("Hi.") + two, [("a", "Hi.", None)])
+    srow("two thinkings: the later",
+         a + shown("one") + shown("two") + two, [("a", None, "two")])
+    srow("later thinking and tools change nothing, a later reply joins it",
+         a + shown("one") + run("t1") + shown("two") + run("t2") +
+         say("Done.", "end_turn") + DUR, [("a", "Done.", "one")])
+    srow("a tool call with no thinking before it does not end the wait",
+         a + run("t1") + shown("one") + run("t2"), [("a", None, "one")])
+    srow("two told before one thinking: both",
+         a + step(v("b")) + shown("one") + two,
+         [("a", None, "one"), ("b", None, "one")])
+    srow("one told between the thinking and the tool call waits for its own",
+         a + shown("one") + step(v("b")) + run("t1") + shown("two") +
+         run("t2"), [("a", None, "one"), ("b", None, "two")])
+    srow("one told after the first's summary gets its own",
+         a + shown("one") + run("t1") + step(v("b")) + shown("two") +
+         run("t2"), [("a", None, "one"), ("b", None, "two")])
+    srow("a compaction between", a + shown("one") + COMPACT + two,
+         [("a", None, "one")])
+    srow("a compaction after", a + shown("one") + run("t1") + COMPACT +
+         shown("two") + run("t2"), [("a", None, "one")])
+    for what, r in (("no thinkingDisplay", shown("x", None)),
+                    ("omitted", shown("x", "omitted")),
+                    ("blank", shown(" \n")),
+                    ("a subagent's", shown("x", isSidechain=True,
+                                           agentId="g1"))):
+        srow("%s: none" % what, a + r + two, [("a", None, None)])
+    srow("a subagent's tool call does not give it",
+         a + shown("x") + [dict(call("s1")[0], isSidechain=True,
+                                agentId="g1")], [("a", None, None)])
+    srow("the turn ended: none", a + shown("x") + DUR + two,
+         [("a", None, None)])
+    srow("a new turn: none", a + shown("x") + ask("new") + two,
+         [("a", None, None)])
+    t = srow("a long one is cut", a + shown("h" + "\U0001f600" * 700 + "t") +
+             two, [("a", None, "h" + "\U0001f600" * 255 + "\n\u2026\n" +
+                    "\U0001f600" * 255 + "t")])
+    check("summary: the scalars left out", t and
+          t[0].get("reply_summary_cut") is True and
+          t[0].get("reply_summary_cut_chars") == 190, t)
+
+
 def test_never():
     """no chapter gets tell but by its record's origin and its body"""
     L32, L33 = "k" * 32, "k" * 33
@@ -492,6 +568,7 @@ def main():
     print("xray_tell_test: %s" % DCH)
     try:
         test_rows()
+        test_summary()
         test_never()
         test_reads()
         test_live()
