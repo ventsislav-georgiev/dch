@@ -616,7 +616,14 @@ in epoch seconds,
 the child records that work), or
 .BR null ;
 while its program is in front it also gives
-.IR state .
+.IR state ,
+unless it says
+.B working
+and Claude Code's own session record says the turn is over and a background
+shell, agent or monitor still runs: then the state is
+.B idle
+with that word as
+.IR state_reason .
 Only local rows have it.
 .I cwd
 is last: the directory the session started in, from its live history

@@ -209,6 +209,96 @@ def main():
                    "program", "permission")
             fresh(rec, {"emit": osc % "clear"})
             until(lambda: row(rec).get("state_source") == "claude", 5)
+            # #995: each word of the program against each of the record. At
+            # a turn's end Claude Code may say "working" on while a shell
+            # runs; the record knows better, and only then
+            def recorded():
+                for f in os.listdir(sdir):
+                    with open(os.path.join(sdir, f)) as fd:
+                        return json.load(fd).get("status")
+
+            def says(n, st, prog, **c):
+                """The record's status and the program's word, both in."""
+                if st:
+                    c["peer"] = dict(status=st, **(
+                        {"waitingFor": "dialog open"} if st == "waiting"
+                        else {}))
+                else:
+                    c["norec"] = True
+                ctl(n, dict(c, emit=osc % (prog or "clear")))
+                word = prog and prog.split(":")[0]
+                check("#995 %s/%s: both in" % (prog, st), until(
+                    lambda: (not st or recorded() == st) and
+                    ((row(n).get("program_status") or {}).get("state")
+                     == word), 8))
+
+            ask = "blocked:kind=permission"
+            for st in "shell", "monitor", "agent", "busy", "waiting", \
+                    "idle", None:
+                bg = st if st in ("shell", "monitor", "agent") else None
+                own = {"busy": ("working", "claude"), None: (
+                    "idle", "screen"), "waiting": (
+                    "blocked", "claude", "dialog open")}.get(
+                        st, ("idle", "claude", bg))
+                for prog, want in (
+                        ("working", own if bg or st == "waiting"
+                         else ("working", "program")),
+                        ("done", own if st == "waiting"
+                         else ("idle", "program", bg)),
+                        (ask, ("blocked", "program", "permission")),
+                        (None, own)):
+                    n = rec if st else norec
+                    says(n, st, prog)
+                    expect("#995 program %s, record %s" % (prog, st), n,
+                           *want)
+            ctl(norec, {"norec": True, "emit": osc % "clear"})
+            # a compaction on the screen is work whatever the record says
+            says(rec, "shell", "working",
+                 above=["✻ Compacting conversation… (5s)"])
+            expect("#995 record shell, compacting", rec, "working",
+                   "program", "compacting")
+
+            # two turns as a follower sees them: one change to idle each, at
+            # the turn's end, none when the shell ends. --wait sees the same
+            def wait(ms):
+                r = run("--wait", rec, "--state", "idle", "--timeout", ms)
+                return r.returncode, r.stdout.strip()
+            says(rec, "busy", "working")
+            fo = os.path.join(tmp, "follow")
+            with open(fo, "w") as f:
+                fp = subprocess.Popen([DCH, "--ls-json", "--follow"],
+                                      stdout=f, cwd=tmp, env=env)
+
+            def seen():
+                with open(fo) as f:
+                    got = [[r["state"] for r in json.loads(l)
+                            if r["name"] == rec][0]
+                           for l in f if l.endswith("\n")]
+                return [s for i, s in enumerate(got)
+                        if not i or got[i - 1] != s]
+            try:
+                want = ["working"]
+                for turn in 1, 2:
+                    until(lambda: seen() == want, 10)
+                    check("#995 turn %d: --wait idle goes on waiting" % turn,
+                          wait("500") == (2, ""))
+                    says(rec, "shell", "working")
+                    check("#995 turn %d over, a shell runs: --wait returns" %
+                          turn, wait("5000") == (0, "idle"))
+                    want.append("idle")
+                    until(lambda: seen() == want, 10)
+                    if turn == 1:
+                        says(rec, "busy", "working")
+                        want.append("working")
+                says(rec, "idle", "done")
+                time.sleep(4.5)         # two looks of the follower
+                check("#995 followed: idle once per turn", seen() == want,
+                      (seen(), want))
+            finally:
+                fp.terminate()
+                fp.wait()
+            ctl(rec, {"emit": osc % "clear"})
+            until(lambda: row(rec).get("program_status") is None, 5)
         ctl(rec, {"busy": True})
         until(lambda: row(rec).get("state") == "working", 5)
         expect("record busy", rec, "working", "claude")
@@ -478,6 +568,14 @@ def main():
                   fresh(mc, {"footer": ["  Opus · ctx 4%d%%" % i]}))
             expect("2 Claudes, A suspended, B in front %d" % i, mc,
                    "idle", "screen")
+        if not lite:    # #995: two records, neither counts
+            check("2 Claudes: the program says working", fresh(mc, {
+                "peer": {"status": "shell"},
+                "emit": "\033]7501;state=working\033\\"}))
+            until(lambda: row(mc).get("state_source") == "program", 5)
+            expect("2 Claudes with a shell, the program working", mc,
+                   "working", "program")
+            fresh(mc, {"emit": "\033]7501;state=clear\033\\"})
         tstp(b)
         run("--send", mc, "fg %1\r")
         time.sleep(1.5)

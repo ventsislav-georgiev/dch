@@ -9373,6 +9373,14 @@ program_state(const char **why)
 	return "blocked";
 }
 
+/* A Claude between turns that still runs this in the background. */
+static int
+crec_bg(const struct crec *rec)
+{
+	return !strcmp(rec->status, "shell") || !strcmp(rec->status, "agent") ||
+	       !strcmp(rec->status, "monitor");
+}
+
 static const char *
 session_state_at(const char *name, int claude, const struct crec *rec,
                  long cx, const char **src, const char **why)
@@ -9432,17 +9440,17 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 	else if (rep)
 		res = rep;
 	/* a Claude with a dialog open (/model) reports idle or working while
-	** its record waits: the record, unless the report says blocked too */
+	** its record waits: the record, unless the report says blocked too.
+	** #995: one whose turn is over may go on reporting working while a
+	** background shell runs: the record too, unless it compacts */
 	else if ((tt = program_state(why)) &&
 	         (!strcmp(tt, "blocked") || !rec ||
-	          strcmp(rec->status, "waiting") != 0))
+	          (strcmp(rec->status, "waiting") != 0 &&
+	           (cmp || strcmp(tt, "working") != 0 || !crec_bg(rec)))))
 	{
 		res = tt, *src = "program";
 		/* the record alone says what an idle Claude still runs */
-		if (rec && !*why && !strcmp(res, "idle") &&
-		    (!strcmp(rec->status, "shell") ||
-		     !strcmp(rec->status, "agent") ||
-		     !strcmp(rec->status, "monitor")))
+		if (rec && !*why && !strcmp(res, "idle") && crec_bg(rec))
 			*why = rec->status;
 	}
 	else if (cx > 0 && (ct = codex_turn(cx)))
@@ -9450,9 +9458,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 	else if (rec && (!strcmp(rec->status, "busy") ||
 	                 !strcmp(rec->status, "waiting") ||
 	                 !strcmp(rec->status, "idle") ||
-	                 !strcmp(rec->status, "shell") ||
-	                 !strcmp(rec->status, "agent") ||
-	                 !strcmp(rec->status, "monitor")))
+	                 crec_bg(rec)))
 	{
 		*src = "claude";
 		if (!strcmp(rec->status, "busy"))
@@ -9465,9 +9471,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 		else
 		{
 			res = "idle";
-			if (!strcmp(rec->status, "shell") ||
-			    !strcmp(rec->status, "agent") ||
-			    !strcmp(rec->status, "monitor"))
+			if (crec_bg(rec))
 				*why = rec->status;
 		}
 	}
