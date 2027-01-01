@@ -6810,6 +6810,7 @@ cur(struct xr_claude *d)
 }
 
 static void ch_anchor(struct xr_claude *d, char out[48]);
+static void sum_set(struct xr_claude *d);
 
 /* No told chapter waits any more, for a reply or a reply_summary. */
 static void
@@ -6836,6 +6837,8 @@ turn_end(struct xr_claude *d)
 			x->cont = 1;
 	d->hold = 0;
 	d->durs = d->ended = 2;
+	if (d->think)	/* #994: all the answer there is */
+		sum_set(d);
 	/* #978: over with no text: no reply. With no step since the prompt it
 	** is the turn before's, written late, but past an end_turn */
 	if (!d->lead || d->stopped)
@@ -7229,8 +7232,9 @@ reply_set(struct xr_claude *d, const char *r, size_t cut)
 	tell_over(d);
 }
 
-/* #994: a main-thread tool call: the candidate is the reply_summary of every
-** told chapter that waited when it was taken; one told since waits on. */
+/* #994: a main-thread tool call or the turn's end: the candidate is the
+** reply_summary of every told chapter that waited when it was taken; one told
+** since waits on. */
 static void
 sum_set(struct xr_claude *d)
 {
@@ -11791,8 +11795,8 @@ resp_src(const struct xr_chapters *ch, size_t k)
 }
 
 /* #296: additive too. The response text alone, and the chapter's own reply
-** (#978) and reply_summary (#994), so the cap can leave them out (their offsets and the tool line
-** stay). */
+** (#978) and reply_summary (#994), so the cap can leave them out (their
+** offsets and the tool line stay). */
 static void
 put_response(FILE *m, const struct xr_chapters *ch, size_t k)
 {
@@ -12124,9 +12128,8 @@ xr_print(FILE *f, const struct xr_answer *a)
 	** (#296: the offset and the tool line stay; a source goes only once
 	** every copy of it has), a chapter's reply and reply_summary with its
 	** response (#978, #994: so a copy beside one waits for its chapter's
-	** turn), then refs, in
-	** drop's order (each a dropped key; the first kept one has no comma),
-	** then the oldest chapters */
+	** turn), then refs, in drop's order (each a dropped key; the first
+	** kept one has no comma), then the oldest chapters */
 	slack = 4096 + 6 * (strlen(a->session) + strlen(a->session_id) +
 	                    (a->project ? strlen(a->project) : 0) +
 	                    (a->project_label ? strlen(a->project_label) : 0));

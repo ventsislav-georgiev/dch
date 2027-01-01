@@ -1676,10 +1676,10 @@ a message told to Claude Code with
 has
 .B reply
 (the first assistant text after it, there while the turn still runs) and,
-when a tool call came before any text,
+when a tool call or the turn's end came before any text,
 .B reply_summary
-(the summary of Claude's thinking before that tool call, which the terminal
-shows too: Claude Code's setting
+(the summary of Claude's thinking before it, which the terminal shows too:
+Claude Code's setting
 .BR showThinkingSummaries ;
 it stays when a
 .B reply

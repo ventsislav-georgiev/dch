@@ -1881,18 +1881,19 @@ The corpus:
     (a file over the range caps). Replies count into the 2 MiB of responses:
     the oldest chapters go first, each with its `response` and `reply` at
     once, and keep both offsets.
-  - `reply_summary` (#994) is beside `tell` when Claude went to work with no
-    `reply` yet: the summary of Claude's thinking that the terminal shows as a
-    paragraph too (Claude Code's setting `showThinkingSummaries`; its records
-    say `"thinkingDisplay":"summarized"`). It is the last one before a
-    main-thread tool call, comes with that tool call's line and stays as it
-    is: later thinking and tools do not change it, and a `reply` that comes
-    later stands beside it. A text before the tool call, the turn's end or a
-    new turn leaves it out, and a thinking with no summary or a subagent's
-    never gives one. A message told after that thinking waits for its own.
-    It is cut (`reply_summary_cut`, `reply_summary_cut_chars`), counted and
-    given up as `reply` is; `reply_summary_offset` is the byte offset of the
-    thinking's line. A client may read it aloud when there is no `reply`.
+  - `reply_summary` (#994) is beside `tell` when Claude went to work, or
+    ended its turn, with no `reply` yet: the summary of Claude's thinking that
+    the terminal shows as a paragraph too (Claude Code's setting
+    `showThinkingSummaries`; its records say `"thinkingDisplay":"summarized"`).
+    It is the last one before a main-thread tool call or the turn's end, comes
+    with that line and stays as it is: later thinking and tools do not change
+    it, and a `reply` that comes later stands beside it. A text before the tool
+    call, or a new turn with no turn end recorded before it, leaves it out, and
+    a thinking with no summary or a subagent's never gives one. A message told
+    after that thinking waits for its own. It is cut (`reply_summary_cut`,
+    `reply_summary_cut_chars`), counted and given up as `reply` is;
+    `reply_summary_offset` is the byte offset of the thinking's line. A client
+    may read it aloud when there is no `reply`.
 - **`refs`.** The refs the corpus mentions (see [Refs](#refs)), at most 2400
   keys, each kind in a room of its own: 300 tickets, 400 issues, 500 pull
   requests, 250 commits, 350 files, 200 URLs and 400 terms, so files,
