@@ -581,7 +581,7 @@ def main():
         # --- over ctl --------------------------------------------------------
         ts()
         p, port, log = serve(e=dict(benv, DCH_TEST_READ_STOP="1"))
-        check("the first log line lists ctl-tail", "ctl-put, ctl-stdin, ctl-tail, "
+        check("the first log line lists ctl-tail", "ctl-say-stdin, ctl-stdin, ctl-tail, "
               "ctl-tell, watch" in text(log), text(log))
 
         def wire(*w):
@@ -635,7 +635,8 @@ def main():
             is True)
         stop(p)
         ops = ["ctl", "ctl-cancel", "ctl-files", "ctl-interrupt",
-               "ctl-manage", "ctl-put", "ctl-stdin", "ctl-tail",
+               "ctl-manage", "ctl-put", "ctl-revive-model", "ctl-say-stdin",
+               "ctl-stdin", "ctl-tail",
                "ctl-tell", "watch", "xray", "xray-recent"]
         f = Fake("ctllist", ops=ops)
         H = ["--hosts", "q=127.0.0.1:%d" % f.port]

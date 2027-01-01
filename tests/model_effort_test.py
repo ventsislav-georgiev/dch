@@ -12,6 +12,8 @@ transcript's newest main assistant entry) is passed; without --model nothing.
      line longer than the first window, an entry older than the launch)
   W  --revive <name> with the flags: each launch form; what the record keeps
      for the next revive; a Codex runs without them and says so
+  H  --revive host:name and --host over dch serve (#997): both flags, one, a
+     model with ':', '/' and [1m]; each bad value and a flag twice refused
   R  --restart --include-agents, no flag, both flags, no flag again: a
      wrapper, and one whose first relaunch hangs (#919's retry)
 
@@ -21,8 +23,10 @@ are temporary and every transcript is made up here.
 Run:  python3 tests/model_effort_test.py        (uses ./dch)
 """
 import isolate  # noqa: F401  first (#930)
-import json, os, shutil, signal, stat, subprocess, sys, tempfile, time
+import json, os, re, shutil, signal, stat, subprocess, sys, tempfile, time
 import traceback, uuid
+from remote_client_test import OWNER, WHOIS
+from serve_lib import fake_ts
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DCH = os.path.abspath(os.environ.get("DCH", os.path.join(HERE, "..", "dch")))
@@ -111,6 +115,7 @@ def main():
     os.makedirs(recdir, mode=0o700)
     os.chdir(proj)
     fails = [0]
+    serve = []
 
     def check(msg, cond, extra=""):
         print("  %s %s%s" % ("ok  " if cond else "FAIL", msg,
@@ -345,6 +350,62 @@ def main():
               NOTE in fin[-1]["detail"], (args, r.stdout, r.stderr))
         run("-k", "wx")
 
+        # --- H: on another host ----------------------------------------------
+        fk = os.path.join(tmp, "fk")
+        os.makedirs(fk)
+        fake_ts(fk)
+        for nm, obj in (("status.json", OWNER), ("whois.json", WHOIS)):
+            with open(os.path.join(fk, nm), "w") as f:
+                json.dump(obj, f)
+        with open(os.path.join(fk, "ip.txt"), "w") as f:
+            f.write("100.100.1.1\n")
+        slog = os.path.join(tmp, "serve.log")
+        with open(slog, "w") as f:
+            serve.append(subprocess.Popen(
+                [DCH, "serve", "--bind", "127.0.0.1", "--port", "0",
+                 "--allow-create"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=f,
+                env=dict(os.environ, DCH_SERVE_TEST_LOOPBACK="1",
+                         PATH=fk + os.pathsep + os.environ["PATH"])))
+        m = until(lambda: re.search(r"listening on 127\.0\.0\.1:(\d+)",
+                                    open(slog).read()), 30)
+        check("H: dch serve listens", m, open(slog).read())
+        hosts = ["--hosts", "srv=127.0.0.1:%s" % (m and m.group(1))]
+        url = "anthropic/x:y.z[1m]"
+        for name, at, given, want in (
+                ("ha", ["--revive", "srv:ha"], F, F),
+                ("hb", ["--host", "srv", "--revive", "hb"],
+                 ["--effort", "max", "--model", url],
+                 ["--model", url, "--effort", "max"]),
+                ("hc", ["--revive", "srv:hc"], ["--model", url],
+                 ["--model", url, "--effort", "high"]),
+                ("hd", ["--revive", "srv:hd"], ["--effort", "low"],
+                 ["--effort", "low"]),
+                ("he", ["--revive", "srv:he"], [], ["--effort", "high"])):
+            sid = plant(name, ["claude", "--chrome"], [entry("high")])
+            r = run(*hosts, *at, *given, "--no-message", "--json")
+            got = argv_of(name)
+            check("H: %s %s: Claude's argv has them" % (at[-1], given),
+                  r.returncode == 0 and got == ["--resume", sid] + want +
+                  ["--chrome"], (got, r.stdout, r.stderr))
+            run("-k", name)
+        plant("hx", ["claude"], [entry("high")])
+        mark = open(slog).read().count("ctl --revive hx")
+        for b in bad + [["--model", "a", "--model", "a"],
+                        ["--effort", "a", "--effort", "b"]]:
+            twice = len(b) == 4
+            r = run(*hosts, "--revive", "srv:hx", "--json", *b)
+            check("H: %r refused here" % (b,), not r.stdout and
+                  r.returncode == (1 if twice else 2) and
+                  ("%s twice" % b[0] if twice else " wants one word")
+                  in r.stderr, (r.returncode, r.stderr))
+        r = run(*hosts, "--host", "srv", "--restart", "hx", "--include-agents",
+                "--json", "--model", "a")
+        check("H: --restart takes none there", r.returncode == 1 and
+              "--model is not allowed" in r.stderr, (r.returncode, r.stderr))
+        check("H: ...and nothing ran there", not starts("hx") and
+              open(slog).read().count("ctl --revive hx") == mark)
+
         # --- R: --restart ----------------------------------------------------
         if run("--build").stdout.strip() == "lite":
             print("  --   dch-lite: no agent restart")
@@ -422,6 +483,9 @@ def main():
         traceback.print_exc()
         fails[0] += 1
     finally:
+        for p in serve:
+            p.terminate()
+            p.wait()
         for s in os.listdir(sockdir) if os.path.isdir(sockdir) else []:
             if s.endswith(".sock"):
                 run("-k", s[:-5])

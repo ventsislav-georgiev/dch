@@ -8,7 +8,10 @@ verb that ends early, reads nothing or not all; silence, and a byte now and
 then; a second request on the same connection each time. Verbs that misbehave
 are a stand-in dch on serve's PATH. Then the client: a fake Claude on the
 host, the first line at once, a refused text, an older host, a refusal and a
-lost link in the transfer, SIGTERM.
+lost link in the transfer, SIGTERM. Then --say --say-stdin (#997), here and on
+another host: what it types, what it refuses, a cut, the text in no argv and
+no environment while it runs, an older host; and --revive with --model and
+--effort to one.
 
 Run:  python3 tests/ctl_stdin_test.py        (uses ./dch)
 """
@@ -103,7 +106,21 @@ def main():
                 ("--say-stdin without --json",
                  ["--spawn", n, "--say-stdin", "--", "sleep", "600"], 5),
                 ("--json without --say-stdin",
-                 ["--spawn", n, "--json", "--", "sleep", "600"], None)):
+                 ["--spawn", n, "--json", "--", "sleep", "600"], None)) + tuple(
+                     ("--say with %s, N %s" % (" ".join(a), size),
+                      ["--say", n] + a, size) for a, size in (
+                         (["--say-stdin", "--json"], None),
+                         (["--say-stdin", "--json"], 0),
+                         (["--say-stdin", "--json"], MAX + 1),
+                         (["--say-stdin"], 5), (["--json"], 5),
+                         (["--json", "--", "x"], 5),
+                         (["--say-stdin", "--json", "--"], 5),
+                         (["--say-stdin", "--json", "--", "x"], 5),
+                         (["n2", "--say-stdin", "--json"], 5))) + tuple(
+                     ("--revive with %r" % (a,), ["--revive", n, "--json"] + a,
+                      None) for o in ("--model", "--effort") for a in (
+                          [o], [o, ""], [o, "-x"], [o, "a b"], [o, "m" * 129],
+                          [o, "\u00e9"], [o, "a", o, "a"])):
             s = conn(port)
             ask(s, n, size=size, a=a)
             r = end(s)
@@ -459,7 +476,8 @@ def main():
                   pr.returncode == -signal.SIGTERM and
                   "cl-wait" in sessions(), (pr.returncode, out, err))
         ops = ["create", "create_group", "ctl", "ctl-cancel", "ctl-files",
-               "ctl-interrupt", "ctl-manage", "ctl-put", "ctl-stdin", "ctl-tail",
+               "ctl-interrupt", "ctl-manage", "ctl-put", "ctl-revive-model", "ctl-say-stdin",
+               "ctl-stdin", "ctl-tail",
                "ctl-tell", "watch", "xray", "xray-recent"]
         f = Fake("ctldrop", ops=ops)
         for what, data in (("empty", b""), ("blank", b" \n"),
@@ -494,6 +512,183 @@ def main():
         check("an older host: exit 6, nothing sent", rc == 6 and not f.bodies
               and err == b"dch: q: does not support --say-stdin (needs dch "
               b"serve 1.308.0+)\n", (rc, err, f.bodies))
+        f.close()
+
+        # --- --say with its text from stdin (#997) --------------------------
+        def dch(e, data, *a, **more):
+            r = subprocess.run([DCH] + list(a), env=dict(e, **more),
+                               input=data, capture_output=True, timeout=90)
+            return r.returncode, r.stdout.decode(), r.stderr.decode()
+
+        def results(out):
+            return {o["name"]: o["result"] for o in map(
+                json.loads, out.splitlines())}
+
+        for n in ("say-a", "say-b"):
+            check("%s is up" % n, start(n) or lite)
+        ok = "skipped" if lite else "ok"
+        want = {"say-a": [], "say-b": []}
+
+        def said():
+            return lite or all(typed(n) == want[n] for n in want)
+
+        hosts = ["--hosts", "q=127.0.0.1:%d" % port]
+        long = "-- long " + "0123456789 " * 500 + "end"
+        for what, e, a, to, data, text_ in (
+                ("here", henv, ["say-a", "--say-stdin", "--json"], ["say-a"],
+                 b"one\n", "one"),
+                ("here, the flags turned", henv,
+                 ["--json", "--say-stdin", "say-a"], ["say-a"],
+                 "l1\nl\u00e92 \u0437\u0434\n\n".encode(),
+                 "l1\nl\u00e92 \u0437\u0434\n"),
+                ("here, two names", henv,
+                 ["say-a", "say-b", "--say-stdin", "--json"],
+                 ["say-a", "say-b"], b"--all -- -x", "--all -- -x"),
+                ("here, --all", henv, ["--all", "--say-stdin", "--json"],
+                 ["say-a", "say-b"], b"to all", "to all"),
+                ("here, over 4 KiB", henv, ["say-a", "--say-stdin", "--json"],
+                 ["say-a"], long.encode(), long),
+                ("host:name", cenv, ["q:say-a", "--say-stdin", "--json"],
+                 ["say-a"], b"-over\nthe wire\r\n", "-over\nthe wire"),
+                ("--host", cenv, ["say-b", "--json", "--say-stdin"],
+                 ["say-b"], long.encode(), long)):
+            pre = [] if e is henv else hosts + (
+                ["--host", "q"] if what == "--host" else [])
+            for n in to:
+                want[n].append(text_)
+            r = dch(e, data, *pre, "--say", *a)
+            res = results(r[1])
+            check("--say from stdin, %s: typed once, its line, exit 0" % what,
+                  (r[0] == 0 or what == "here, --all") and
+                  {n: res.get(n) for n in to} == dict.fromkeys(to, ok) and
+                  (len(res) == len(to) or what == "here, --all") and said(),
+                  (r, typed("say-a")[-1:], typed("say-b")[-1:]))
+
+        both = "its text after -- or with --say-stdin"
+        nojson = "--say-stdin only works with --spawn and --say"
+        for what, a, data, rc, why in (
+                ("empty", [], b"", 1, "no text"),
+                ("blank", [], b" \n\t", 1, "no text"),
+                ("a bare !", [], b"!\n", 1, "a bare !"),
+                ("a NUL", [], b"a\0b", 1, "NUL"),
+                ("not UTF-8", [], b"a\xff", 1, "UTF-8"),
+                ("too long", [], b"x" * (MAX + 1), 1, "over 262144"),
+                ("with a text", ["--", "x"], b"hi", 2, both),
+                ("with a --", ["--"], b"hi", 2, both),
+                ("without --json", None, b"hi", 2, nojson)):
+            for at, e, pre in (("here", henv, ["--say", "say-a"]),
+                               ("host:name", cenv,
+                                hosts + ["--say", "q:say-a"]),
+                               ("--host", cenv, hosts + [
+                                   "--host", "q", "--say", "say-a"])):
+                mark = len(text(log))
+                r = dch(e, data, *pre, "--say-stdin",
+                        *(["--json"] + a if a is not None else []))
+                check("--say-stdin, %s, %s: exit %d, nothing typed or sent" % (
+                    what, at, rc), r[0] == rc and not r[1] and why in r[2] and
+                    said() and " ctl --say" not in text(log)[mark:], r)
+        for a in ([], ["say-a", "--all"]):
+            r = dch(henv, b"hi", "--say", "--say-stdin", "--json", *a)
+            check("--say-stdin with %s: a usage error" % (a or "no name"),
+                  r[0] == 1 and "usage" in r[2] and said(), r)
+        r = dch(henv, b"/clear", "--say", "--all", "--say-stdin", "--json")
+        check("--all with a / text: refused", r[0] == 1 and not r[1] and
+              "not sent to every session" in r[2] and said(), r)
+        for ln, data in (("3", b"hi"), ("1", b"hi")):
+            r = dch(henv, data, "--say", "say-a", "--say-stdin", "--json",
+                    DCH_STDIN_LEN=ln)
+            check("a transfer of %d for %s bytes: refused, nothing typed"
+                  % (len(data), ln), r[0] == 1 and not r[1] and
+                  "cut short" in r[2] and said(), r)
+        for a in (["q:say-a", "q:say-b"], ["--all"]):
+            r = dch(cenv, b"hi", *hosts, "--host", "q", "--say", *a,
+                    "--say-stdin", "--json")
+            check("--say-stdin to a host with %s: refused here" % a,
+                  r[0] == 1 and not r[1] and said(), r)
+        for how in ("cancel", "close", "over"):
+            s = conn(port)
+            mark = len(text(log))
+            ask(s, None, a=["--say", "say-a", "--say-stdin", "--json"],
+                size=2 if how == "over" else 70000)
+            tx(s, b"abc" if how == "over" else b"x" * 69999)
+            if how == "cancel":
+                send(s, 0x34)
+            r = end(s) if how != "close" else None
+            s.close()
+            done = wait(lambda: "ctl done" in text(log)[mark:])
+            check("--say's transfer, %s: nothing typed" % how, done and said()
+                  and (how == "close" or r[0] == {"exit": 2, "why": "input"
+                       if how == "over" else "cancel"} and not r[1]), r)
+
+        # ps, for as long as it runs: every argv and environment
+        flag = "-axwwEo" if sys.platform == "darwin" else "axwwe"
+        for n, e, a in (("say-a", henv, ["--say", "say-a"]),
+                        ("say-b", cenv, hosts + ["--say", "q:say-b"])):
+            secret = "marker-%s-%d" % (n, os.getpid())
+            with open(os.path.join(fc, n + ".ctl"), "w") as f:
+                json.dump({"lag_ms": 5000}, f)
+            time.sleep(0.5)
+            pr = subprocess.Popen([DCH] + a + ["--say-stdin", "--json"],
+                                  env=dict(e, T997="env-shown"),
+                                  stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE)
+            pr.stdin.write(secret.encode())
+            pr.stdin.close()
+            pr.stdin = None
+            seen, shown, hit, runs = 0, 0, [], 0
+            while pr.poll() is None and runs < 2000:
+                ps = subprocess.run(
+                    ["ps", flag] + (["command"] if flag[0] == "-" else []),
+                    capture_output=True, text=True, errors="replace").stdout
+                runs += 1
+                seen += " --say %s --say-stdin" % n in ps
+                shown += "T997=env-shown" in ps
+                hit += [x for x in ps.splitlines() if secret in x]
+            out = pr.communicate()[0].decode()
+            want[n].append(secret)
+            check("the text of --say to %s is in no argv and no environment, "
+                  "ps read %d times" % (n, runs), results(out) == {n: ok} and
+                  said() and not hit and (lite or seen and shown),
+                  (out, runs, seen, shown, hit[:3], typed(n)[-1:]))
+        check("the host's log has the N and none of the text",
+              " --say say-b (stdin %d)" % len(secret) in text(log) and not any(
+                  x in text(log) for x in ("marker-say", "over\n", "0123")),
+              text(log)[-800:])
+
+        # --- hosts without the two ops -------------------------------------
+        for op, a, b, why in (
+                ("ctl-say-stdin", ["--say", "q:x", "--say-stdin", "--json"],
+                 ["--say", "q:x", "--json", "--", "hi"], "--say --say-stdin"),
+                ("ctl-revive-model",
+                 ["--revive", "q:x", "--model", "m", "--json"],
+                 ["--revive", "q:x", "--json"],
+                 "--revive --model and --effort"),
+                ("ctl-revive-model",
+                 ["--revive", "q:x", "--effort", "max", "--json"],
+                 ["--revive", "q:x", "--json"],
+                 "--revive --model and --effort")):
+            f = Fake("ctldrop", ops=[o for o in ops if o != op])
+            at = ["--hosts", "q=127.0.0.1:%d" % f.port]
+            r = dch(cenv, b"hi", *at, *a)
+            check("a host without %s, %s: exit 6, nothing sent" % (op, a[2]),
+                  r == (6, "", "dch: q: does not support %s (needs dch serve "
+                        "1.320.0+)\n" % why) and
+                  {t for t, _ in f.seen} == {0x08}, (r, f.seen))
+            dch(cenv, b"hi", *at, *b)
+            wait(lambda: f.bodies)
+            b[1] = "x"
+            check("...%s without it goes as before" % b[0], f.bodies and
+                  json.loads(f.bodies[0]) == {"argv": b} and
+                  {t for t, _ in f.seen} == {0x08, 0x30}, f.seen)
+            f.close()
+        f = Fake("ctldrop", ops=ops)
+        r = dch(cenv, b"hi\n", "--hosts", "q=127.0.0.1:%d" % f.port, "--say",
+                "q:x", "--say-stdin", "--json")
+        wait(lambda: len(f.seen) >= 3)
+        check("sent as N and 0x38s, once; the link lost: exit 7", r[0] == 7 and
+              [json.loads(b) for b in f.bodies] == [{"argv": [
+                  "--say", "x", "--say-stdin", "--json"], "stdin": 3}] and
+              [b for t, b in f.seen if t == 0x38] == [b"hi\n"], (r, f.seen))
         f.close()
         stop(p)
     finally:

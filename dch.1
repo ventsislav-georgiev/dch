@@ -55,6 +55,12 @@ dch \- detachable terminal sessions with a headless agent API
 .B \-\-
 .I text...
 .br
+.B dch \-\-say
+.RI [ name... ]
+.RB [ \-\-all ]
+.B \-\-say\-stdin \-\-json
+.RI < " text"
+.br
 .B dch \-\-list\-dirs
 .RI [ path ]
 .B \-\-json
@@ -3498,6 +3504,15 @@ the last 8 KB the child wrote since the arm.
 .BI \-\-say " name..." " " [ \-\-json ] " \-\- text..."
 .TQ
 .BR "\-\-say \-\-all " [ \-\-json ] " \-\- \fItext...\fP"
+.TQ
+.BR "\-\-say \fIname...\fP" | "\-\-all \-\-say\-stdin \-\-json < \fItext\fP"
+With
+.B \-\-say\-stdin
+the text is stdin to its end, so ps never shows it, here or on another host;
+it is checked as with
+.B \-\-spawn
+before any session is touched, and no \-\- and no text may follow (exit 2).
+Else the same.
 Type
 .I text
 (the words after the required
@@ -4034,8 +4049,14 @@ conversation runs at another one. They do not change which agents
 .B \-\-restart
 takes: an up to date one needs
 .BR \-f .
-A Codex runs without them and its result says so. Not allowed with a remote
-name.
+A Codex runs without them and its result says so. With
+.B \-\-revive
+.IR host : name
+each is taken at most once (dch serve 1.320.0+ with
+.BR \-\-allow\-create );
+a remote
+.B \-\-restart
+takes neither.
 A revive under another name
 .RB ( \-\-as ,
 or
@@ -4610,6 +4631,18 @@ it knows
 .B ctl\-put
 (dch serve 1.310.0+: it knows
 .BR \-\-put\-file ),
+.B ctl\-revive\-model
+(dch serve 1.320.0+: its
+.B \-\-revive
+takes
+.B \-\-model
+and
+.BR \-\-effort ),
+.B ctl\-say\-stdin
+(dch serve 1.320.0+: its
+.B \-\-say
+takes
+.BR \-\-say\-stdin ),
 .B ctl\-tail
 (dch serve 1.310.0+: it knows
 .BR \-\-tail ),
@@ -4718,10 +4751,11 @@ a session name that passes the attach name check and does not start with
 \-\-spawn \fIn\fP [\-\-size \fIC\fPx\fIR\fP] [\-\-] \fIcmd...\fP    (create, and cwd)
 \-\-spawn \fIn\fP ... \-\-say\-stdin \-\-json [\-\-] \fIcmd...\fP    (and "stdin":N, ctl\-stdin)
 \-\-history \-\-json
-\-\-revive \fIn\fP [\-\-as \fInew\fP] [\-\-no\-message] [\-\-codex\-drop\-provider] [\-\-codex\-config \fIK=V\fP]... \-\-json    (create; never \-\-env or \-\-unset)
+\-\-revive \fIn\fP [\-\-as \fInew\fP] [\-\-no\-message] [\-\-codex\-drop\-provider] [\-\-codex\-config \fIK=V\fP]... [\-\-model \fIm\fP] [\-\-effort \fIe\fP] \-\-json    (create; the last two: ctl\-revive\-model; never \-\-env or \-\-unset)
 \-\-pin|\-\-unpin|\-\-forget \fIn\fP... \-\-json;  \-\-forget \-\-all \-\-json
 \-\-stop \fIn\fP... \-\-json
 \-\-say \fIn\fP \-\-json \-\- \fItext\fP
+\-\-say \fIn\fP \-\-say\-stdin \-\-json    (and "stdin":N, ctl\-say\-stdin)
 \-\-restart \fIn\fP \-\-include\-agents \-\-json    (create)
 \-\-group\-set \fIn\fP \fIgroup\fP|\-\-auto \-\-json
 \-\-stop\-shell \fIn\fP \fIid\fP \-\-json
@@ -5124,6 +5158,19 @@ for
 one whose hello lacks
 .BR ctl\-interrupt :
 .IR "(needs dch serve 1.316.0+)" ;
+for
+.BR "\-\-say \-\-say\-stdin" ,
+one whose hello lacks
+.BR ctl\-say\-stdin ,
+and for
+.B \-\-revive
+with
+.B \-\-model
+or
+.BR \-\-effort ,
+one whose hello lacks
+.BR ctl\-revive\-model :
+.IR "(needs dch serve 1.320.0+)" ;
 for
 .B \-\-group\-rename
 and

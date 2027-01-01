@@ -695,7 +695,8 @@ def serve_rows(h):
         check("...one that passes runs", r == "exit 0" and b == b"\x1b",
               (r, b))
         f = Fake("ctldrop", ops=["ctl", "ctl-cancel", "ctl-files",
-                                 "ctl-manage", "ctl-put", "ctl-stdin",
+                                 "ctl-manage", "ctl-put", "ctl-revive-model",
+                                 "ctl-say-stdin", "ctl-stdin",
                                  "ctl-tail", "ctl-tell", "watch", "xray"])
         conf("old=127.0.0.1:%d" % f.port)
         r = cl.hit("old:" + n)

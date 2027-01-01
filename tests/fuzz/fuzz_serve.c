@@ -276,9 +276,11 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	    (fl & ~(CTL_CREATE | CTL_LONG | CTL_FOREVER | CTL_NOCAP |
 	            CTL_GROUP | CTL_MANAGE | CTL_FINISH | CTL_STDIN |
 	            CTL_FILES | CTL_TAIL | CTL_PUT | CTL_GROUPS |
-	            CTL_TELL | CTL_INTERRUPT | CTL_RECENT | CTL_DIRS)) ||
+	            CTL_TELL | CTL_INTERRUPT | CTL_RECENT | CTL_DIRS |
+	            CTL_SAYIN | CTL_MODEL)) ||
 	    (fl & CTL_STDIN && !(fl & CTL_TELL) &&
 	                       ((strcmp(av[0], "--spawn") &&
+	                         strcmp(av[0], "--say") &&
 	                         strcmp(av[0], "--put-file")) ||
 	                        !(fl & CTL_LONG))) ||
 	    (fl & CTL_NOCAP && strcmp(av[0], "--xray")) ||
@@ -300,6 +302,19 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	                            !strcmp(av[0], "--view-agent")) ||
 	    (fl & CTL_MANAGE && (ac != 4 || kind[1] != CK_NAME)))
 		abort();
+	/* #997: --say takes bytes or a text, never both, and has its flag */
+	if (!!(fl & CTL_SAYIN) != (!strcmp(av[0], "--say") && fl & CTL_STDIN) ||
+	    (fl & CTL_MODEL && strcmp(av[0], "--revive")))
+		abort();
+	for (i = 1; fl & CTL_SAYIN && i < ac; i++)
+		if (kind[i] == CK_TEXT || !strcmp(av[i], "--"))
+			abort();
+	for (i = 1; i + 1 < ac && !strcmp(av[0], "--revive"); i++)
+		if (kind[i] == CK_FLAG && (!strcmp(av[i], "--model") ||
+		                           !strcmp(av[i], "--effort")) &&
+		    (!(fl & CTL_MODEL) || kind[i + 1] != CK_TEXT ||
+		     !ctl_model_ok(av[i + 1])))
+			abort();
 	/* #963: --read-file, a name and a path of one safe line */
 	if (!!(fl & CTL_FILES) != !strcmp(av[0], "--read-file") ||
 	    (fl & CTL_FILES && (fl != CTL_FILES || ac != 4 ||

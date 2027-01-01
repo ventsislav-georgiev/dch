@@ -377,7 +377,7 @@ def main():
         senv = dict(benv, TMPDIR=d, DCH_TEST_PUT_STOP="1")
         sp, port, log = serve(e=senv)
         check("the first log line lists ctl-put", "ctl-manage, ctl-put, "
-              "ctl-stdin" in text(log), text(log))
+              "ctl-revive-model" in text(log), text(log))
 
         def ask(s, size, *w):
             send(s, 0x30, dict({"argv": ["--put-file"] + list(w)},
@@ -578,7 +578,8 @@ def main():
         s.close()
         stop(sp)
         ops = ["ctl", "ctl-cancel", "ctl-files", "ctl-interrupt",
-               "ctl-manage", "ctl-put", "ctl-stdin", "ctl-tail",
+               "ctl-manage", "ctl-put", "ctl-revive-model", "ctl-say-stdin",
+               "ctl-stdin", "ctl-tail",
                "ctl-tell", "watch", "xray", "xray-recent"]
         f = Fake("ctldrop", ops=ops)
         H = ["--hosts", "q=127.0.0.1:%d" % f.port]
