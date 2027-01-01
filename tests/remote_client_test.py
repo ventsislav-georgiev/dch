@@ -329,10 +329,14 @@ def ctl_checks(dch, check, senv, cenv, serve_at, procs, fakes, tmp, hosts):
     spawn = ["--spawn", "@", "--size", "20x2", "--cwd", wd, "--",
              "/bin/sh", "-c", "pwd >> wd.txt; exec /bin/cat"]
     same("--spawn --cwd", *spawn)
-    time.sleep(0.5)
-    with open(os.path.join(wd, "wd.txt")) as f:
-        check("--cwd: both sessions started in it",
-              f.read().split() == [os.path.realpath(wd)] * 2)
+    end, got = time.time() + 15, []
+    while len(got) < 2 and time.time() < end:   # the shells write it
+        time.sleep(0.1)
+        if os.path.exists(os.path.join(wd, "wd.txt")):
+            with open(os.path.join(wd, "wd.txt")) as f:
+                got = f.read().split()
+    check("--cwd: both sessions started in it",
+          got == [os.path.realpath(wd)] * 2, got)
     same("--send -- text", "--send", "@", "--", "say", "-f", "--config")
     same("--run", "--run", "@", "printf", "x")
     same("--keys", "--keys", "@", "Enter", "Tab")
@@ -2862,7 +2866,8 @@ def row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
     full = {"activity": 1700000040, "agents": 0, "block": block,
             "claude_foreground": True, "effort": "high", "group": "Ops",
             "group_manual": "Core",
-            "harness": "a \"title\" \u202e\u0085", "meta": {"prs": {"open": [
+            "harness": "a \"title\" \u202e\u0085", "harness_source": "auto",
+            "meta": {"prs": {"open": [
                 {"url": "https://github.com/o/r/pull/5", "title": "\u202eT"}],
                 "merged": 2}, "f": 1.5e3, "n": None},
             "meta_epoch": 1700000000, "model": "Opus 4.7", "questions": 3,
@@ -2878,7 +2883,8 @@ def row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
         "nulls": (nulls, nulls),
         "allnull": ({k: None for k in keys}, nulls),
         "strs": ({k: "7" for k in keys},
-                 {k: "7" for k in ("harness", "model", "effort", "group",
+                 {k: "7" for k in ("harness", "harness_source", "model",
+                                   "effort", "group",
                                    "group_manual", "state_reason")}),
         "nums": ({k: 7 for k in keys},
                  {k: 7 for k in ("activity", "agents", "meta_epoch",
@@ -2894,6 +2900,10 @@ def row_key_checks(dch, check, senv, cenv, serve_at, fakes, tmp):
                                          "group", "group_manual")}, {}),
         "fits": ({k: "x" * 255 for k in ("harness", "group")},
                  {k: "x" * 255 for k in ("harness", "group")}),
+        "src31": ({"harness": "h", "harness_source": "x" * 31},
+                  {"harness": "h", "harness_source": "x" * 31}),
+        "src32": ({"harness": "h", "harness_source": "x" * 32},
+                  {"harness": "h"}),
         "nogrp": ({"group": "", "group_manual": ""}, {}),
         "ctl": ({"model": "\x1b[2J\x7f\u009b", "group": "\n\u2028"},
                 {"model": "\x1b[2J\x7f\u009b", "group": "\n\u2028"}),

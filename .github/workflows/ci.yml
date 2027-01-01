@@ -1,8 +1,8 @@
 name: CI
 
+# not on master after a merge (operator, 2026-12-31): the pull request ran the
+# same tree, and Nightly runs master once a day
 on:
-  push:
-    branches: [main, master]
   pull_request:
   workflow_dispatch:
 

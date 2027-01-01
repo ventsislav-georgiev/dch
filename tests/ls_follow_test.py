@@ -988,7 +988,8 @@ def main():
                     DCH_REMOTE_EVERY_MS="60000")
         s2.until(lambda x: rem(x, "f") == {"fend": False}, 10)
         r6, val = {"name": "fend"}, {}
-        for k, v in (("harness", "h"), ("model", "m"), ("effort", "low"),
+        for k, v in (("harness", "h"), ("harness_source", "auto"),
+                     ("harness_source", "user"), ("model", "m"), ("effort", "low"),
                      ("activity", 60), ("agents", 1), ("meta_epoch", 5),
                      ("questions", 1), ("schedules", 1), ("shells", 1),
                      ("meta", {"a": 1}), ("meta", {"a": 2}), ("group", None),

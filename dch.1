@@ -560,7 +560,7 @@ are absent when the host sent none. Anywhere else the flag is exit 2.
 .TP
 .B \-\-ls\-json
 List sessions as a JSON array of
-.BR {name,alias,harness,activity_epoch,state,version,agents,meta,meta_epoch,auto_allowed,claude_session_id,transcript_path,claude_foreground,cols,rows,clients,block,program_status,cwd} .
+.BR {name,alias,harness,harness_source,activity_epoch,state,version,agents,meta,meta_epoch,auto_allowed,claude_session_id,transcript_path,claude_foreground,cols,rows,clients,block,program_status,cwd} .
 .I block
 is
 .B null
@@ -574,7 +574,7 @@ A
 row has
 .BR name ", " alias ", " host ", " state ", " stale " and " cwd ,
 and
-.BR agent ", " harness ", " model ", " effort ", " activity ", " meta_epoch ,
+.BR agent ", " harness ", " harness_source ", " model ", " effort ", " activity ", " meta_epoch ,
 .BR agents ", " questions ", " schedules ", " shells
 (a count),
 .BR meta ", " group ", " group_manual ", " block ", " claude_foreground
@@ -701,7 +701,16 @@ it is cleared when the session's program exits.
 The
 .I harness
 field carries the name of the Claude Code or Codex session running inside,
-when one is; the real
+when one is, and
+.I harness_source
+who chose it, as Claude wrote it:
+.B user
+(a person) or
+.B auto
+(Claude made the title itself); it is empty with no
+.IR harness ,
+for a Codex and when Claude did not say.
+The real
 .I name
 and display
 .I alias
@@ -5335,7 +5344,10 @@ or empty),
 .B DCH_SESSION_HARNESS
 (the Claude Code or Codex session name, as
 .BR \-\-ls\-json 's
-.IR harness ),
+.IR harness ,
+but empty for a title Claude made itself:
+.I harness_source
+.BR auto ),
 .B DCH_SESSION_ALIAS
 (its
 .IR alias ;

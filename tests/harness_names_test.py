@@ -9,6 +9,11 @@ Cases:
   - a Codex outside the session's master (the shared app-server daemon)
     carrying its DCH_SESSION      -> no snapshot title for that session (#083)
   - "nameSource":"derived"     -> skipped (auto-titles beat no one)
+  - "harness_source" (#991)    -> the record's nameSource: "user", "auto" (the
+                                  title still shown) or another word, controls
+                                  as spaces; "" for none, over 31 bytes, a
+                                  Codex and a derived title
+  - slist_sort                 -> each name keeps its source
   - dead, malformed, empty and wrong-session records -> skipped
   - resolution overhead        -> budget (mean CPU time over N runs vs empty
                                   HOME, as a multiple of that base run)
@@ -88,6 +93,47 @@ def ls_json(home):
     return {e["name"]: e for e in json.loads(out)}
 
 
+SORT_MAIN = r"""
+int main(void)
+{
+	static const char *const t[][3] = { { "s1", "zeta", "auto" },
+		{ "s2", "Mid", NULL }, { "s3", "alpha", "user" } };
+	struct slist l = {0};
+	int i;
+	for (i = 0; i < 3; i++)
+	{
+		slist_push(&l, t[i][0]);
+		l.harness[i] = strdup(t[i][1]);
+		l.hsrc[i] = t[i][2] ? strdup(t[i][2]) : NULL;
+	}
+	slist_sort(&l);
+	for (i = 0; i < l.n; i++)
+		printf("%s %s %s\n", l.v[i], l.harness[i], l.hsrc[i] ? l.hsrc[i] : "-");
+	slist_free(&l);
+	return 0;
+}
+"""
+
+
+def sorted_list(tmp):
+    """dch.c's own slist code, sorted: no verb prints a sorted list with its
+    sources, so its lines are built alone here."""
+    with open(os.path.join(HERE, "..", "dch.c"), encoding="utf-8") as f:
+        src = f.read()
+    a = src.index("struct slist\n{")
+    b = src.index("/* List active session names")
+    c = os.path.join(tmp, "sort.c")
+    with open(c, "w", encoding="utf-8") as f:
+        f.write("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+                "#include <strings.h>\n" + src[a:b] + SORT_MAIN)
+    r = subprocess.run(["cc", "-D_GNU_SOURCE", "-o", c[:-2], c],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode:
+        return r.stderr
+    return subprocess.run([c[:-2]], capture_output=True, text=True,
+                          timeout=10).stdout
+
+
 def main():
     if not os.access(DCH, os.X_OK):
         print("FAIL: dch not executable at", DCH)
@@ -119,7 +165,9 @@ def main():
         for name in ("hn-named", "hn-derived",
                      "hn-codex-empty", "hn-codex-wrong", "hn-codex-stale",
                      "hn-codex-malformed", "hn-inherited", "hn-esc",
-                     "hn-spaced", "hn-nul", "hn-osc", "hn-bidi", "hn-long"):
+                     "hn-spaced", "hn-nul", "hn-osc", "hn-bidi", "hn-long",
+                     "hn-user", "hn-auto", "hn-word", "hn-src31", "hn-src32",
+                     "hn-srctype", "hn-noname"):
             subprocess.run([DCH, "--spawn", name, "sleep", "60"], check=True)
         # A Codex TUI runs under its session's master: that is what makes
         # its snapshot its own (#083).
@@ -171,6 +219,17 @@ def main():
                 ("hn-nul", r'{"pid":%d,"name":"ab\u0000cd"}'),
                 ("hn-osc", r'{"pid":%d,"name":"t\u001b]0;pwned\u0007\u001b[2Jx"}'),
                 ("hn-bidi", r'{"pid":%d,"name":"a\u202eb\u2067c\u0085d"}'),
+                ("hn-user", '{"pid":%d,"name":"u","nameSource":"user"}'),
+                ("hn-auto", '{"pid":%d,"name":"Ready check",'
+                            '"nameSource":"auto"}'),
+                ("hn-word", r'{"pid":%d,"name":"w",'
+                            r'"nameSource":"a\u001b[2J\u202e\"\u0085"}'),
+                ("hn-src31", '{"pid":%d,"name":"w","nameSource":"' +
+                             "x" * 31 + '"}'),
+                ("hn-src32", '{"pid":%d,"name":"w","nameSource":"' +
+                             "x" * 32 + '"}'),
+                ("hn-srctype", '{"pid":%d,"name":"w","nameSource":["auto"]}'),
+                ("hn-noname", '{"pid":%d,"name":"","nameSource":"auto"}'),
                 ("hn-long", '{"pid":%d,"name":"' + "\u00e9" * 750 + '"}')):
             pe = spawn_env_proc(sess, sess)
             procs.append(pe)
@@ -220,10 +279,37 @@ def main():
               sl.get("hn-codex-inh", {}).get("harness") == "own-codex")
         check("inherited Codex ID on non-Codex process skipped",
               sl.get("hn-inherited", {}).get("harness") == "")
+        # --- "harness_source" (#991) ---
+        def named(n):
+            e = sl.get(n, {})
+            return e.get("harness"), e.get("harness_source")
+        for n, want, msg in (
+                ("hn-user", ("u", "user"), "a name the user chose"),
+                ("hn-auto", ("Ready check", "auto"), "a title Claude made: "
+                 "still the harness"),
+                ("hn-word", ("w", 'a [2J " '), "another word: controls and "
+                 "bidi are spaces"),
+                ("hn-src31", ("w", "x" * 31), "31 bytes"),
+                ("hn-src32", ("w", ""), "32 bytes: none"),
+                ("hn-srctype", ("w", ""), "no string: none"),
+                ("hn-noname", ("", ""), "no name: no source"),
+                ("hn-named", ("my-claude", ""), "no nameSource"),
+                ("hn-derived", ("", ""), "a derived title: neither"),
+                ("hn-codex", ("my-codex", ""), "a Codex does not say")):
+            check("harness_source: %s [%r]" % (msg, named(n)),
+                  named(n) == want)
+        check("harness_source: right after harness in every row",
+              len(sl) > 20 and all(list(e)[2:4] == ["harness",
+                                   "harness_source"] for e in sl.values()))
+        got = sorted_list(tmp)
+        check("a sorted list keeps each name with its source [%r]" % got,
+              got == "s3 alpha user\ns2 Mid -\ns1 zeta auto\n")
         plain = subprocess.run([DCH, "-ls"], env=dict(os.environ, HOME=home),
                                capture_output=True, text=True).stdout
         check("plain list shows Codex title and real name",
               "my-codex (hn-codex)" in plain)
+        check("plain list still shows a title Claude made",
+              "Ready check (hn-auto)" in plain)
         plain_osc = [l for l in plain.splitlines() if "hn-osc" in l]
         check("-ls row for the escape name has no ESC/BEL",
               plain_osc and "\x1b" not in plain_osc[0] and
