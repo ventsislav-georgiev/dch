@@ -2132,6 +2132,8 @@ record_clean(char *s)
 ** folder ("nameSource":"derived") are skipped — "dch-28" beats no one. A
 ** title it made from the first prompt ("auto") is a name to show, with its
 ** source beside it (hsrc), but no chosen one: xr_names leaves it out.
+** Of two records of one session the first read wins, but a "user" one
+** replaces an "auto" one (#993): the folder's order is the disk's.
 ** A source over 31 bytes counts as none. Explicit dch aliases still win in
 ** the picker. */
 static int
@@ -2161,8 +2163,12 @@ load_harness_record(const char *path, const char *body, size_t body_len,
 	if (proc_dch_session(pid, sess, sizeof sess) != 0) return 0;
 	cn = canon_name(sess, cb, sizeof cb);
 	for (i = 0; i < sl->n; i++)
-		if (!sl->harness[i] && strcmp(sl->v[i], cn) == 0)
+		if ((!sl->harness[i] ||
+		     (!strcmp(src, "user") && sl->hsrc[i] &&
+		      !strcmp(sl->hsrc[i], "auto"))) && strcmp(sl->v[i], cn) == 0)
 		{
+			free(sl->harness[i]);
+			free(sl->hsrc[i]);
 			sl->harness[i] = strdup(nm);
 			sl->hsrc[i] = src[0] ? strdup(src) : NULL;
 			break;
@@ -22979,7 +22985,10 @@ xr_names(const char *session, char *harness, char *alias, size_t cap)
 	load_harness_names(&sl);
 	load_codex_names(&sl);
 	if (sl.harness[0] && !(sl.hsrc[0] && !strcmp(sl.hsrc[0], "auto")))
+	{
 		snprintf(harness, cap, "%s", sl.harness[0]);
+		harness[dch_utf8_trim(harness, strlen(harness))] = '\0';
+	}
 	snprintf(alias, cap, "%s", sl.alias[0] ? sl.alias[0] : "");
 	slist_free(&sl);
 }

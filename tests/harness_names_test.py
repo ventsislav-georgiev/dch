@@ -13,6 +13,11 @@ Cases:
                                   title still shown) or another word, controls
                                   as spaces; "" for none, over 31 bytes, a
                                   Codex and a derived title
+  - two records of one session (#993) -> "user" beats "auto" whichever is read
+                                  first; any other pair: the first read
+  - DCH_SESSION_HARNESS of a tasks_command (#993) -> the chosen name of two;
+                                  a name over the buffer ends on a whole
+                                  character
   - slist_sort                 -> each name keeps its source
   - dead, malformed, empty and wrong-session records -> skipped
   - resolution overhead        -> budget (mean CPU time over N runs vs empty
@@ -93,6 +98,24 @@ def ls_json(home):
     return {e["name"]: e for e in json.loads(out)}
 
 
+def command_harness(tmp, home, session):
+    """The DCH_SESSION_HARNESS bytes a tasks_command of `session` gets."""
+    cmd, conf = os.path.join(tmp, "envcmd"), os.path.join(tmp, "envconf")
+    out = os.path.join(tmp, "envout")
+    with open(cmd, "w") as f:
+        f.write('#!/bin/sh\nprintf %%s "$DCH_SESSION_HARNESS" > "%s"\n' % out)
+    os.chmod(cmd, 0o755)
+    with open(conf, "w") as f:
+        f.write("tasks_command = %s\n" % cmd)
+    subprocess.run([DCH, "--xray", session, "--tasks", "--json"],
+                   env=dict(os.environ, HOME=home, DCH_CONFIG=conf),
+                   capture_output=True, timeout=30)
+    with open(out, "rb") as f:
+        got = f.read()
+    os.unlink(out)
+    return got
+
+
 SORT_MAIN = r"""
 int main(void)
 {
@@ -167,7 +190,7 @@ def main():
                      "hn-codex-malformed", "hn-inherited", "hn-esc",
                      "hn-spaced", "hn-nul", "hn-osc", "hn-bidi", "hn-long",
                      "hn-user", "hn-auto", "hn-word", "hn-src31", "hn-src32",
-                     "hn-srctype", "hn-noname"):
+                     "hn-srctype", "hn-noname", "hn-two"):
             subprocess.run([DCH, "--spawn", name, "sleep", "60"], check=True)
         # A Codex TUI runs under its session's master: that is what makes
         # its snapshot its own (#083).
@@ -301,6 +324,43 @@ def main():
         check("harness_source: right after harness in every row",
               len(sl) > 20 and all(list(e)[2:4] == ["harness",
                                    "harness_source"] for e in sl.values()))
+        # --- two records of one session (#993) ---
+        # The folder gives its files in an order of its own, the same while
+        # no file comes or goes: the two swap their text, so each is once
+        # the first one read.
+        two = [spawn_env_proc("hn-two", "hn-two") for _ in range(2)]
+        procs.extend(two)
+        paths = [os.path.join(sessdir, "%d.json" % p.pid) for p in two]
+
+        def both_orders(a, b):
+            got = []
+            for recs in ((a, b), (b, a)):
+                for p, path, (name, src) in zip(two, paths, recs):
+                    j = {"pid": p.pid, "name": name}
+                    if src:
+                        j["nameSource"] = src
+                    with open(path, "w") as f:
+                        json.dump(j, f)
+                e = ls_json(home).get("hn-two", {})
+                got.append(((e.get("harness"), e.get("harness_source")),
+                            command_harness(tmp, home, "hn-two")))
+            return got
+        user, auto = ("picked", "user"), ("Made title", "auto")
+        got = both_orders(user, auto)
+        check("two records: the chosen name beats the automatic one, both "
+              "orders [%r]" % got, got == [(user, b"picked")] * 2)
+        for a, b in ((user, ("plain", "")), (user, ("word", "other")),
+                     (user, ("picked 2", "user")), (auto, ("plain", "")),
+                     (auto, ("word", "other"))):
+            got = [g[0] for g in both_orders(a, b)]
+            check("two records, %r and %r: the first one read [%r]"
+                  % (a[1], b[1], got), sorted(got) == sorted([a, b]))
+        for path in paths:
+            os.unlink(path)
+        got = command_harness(tmp, home, "hn-long")
+        check("a long name ends on a whole character in DCH_SESSION_HARNESS "
+              "[%d bytes, ends %r]" % (len(got), got[-3:]),
+              got == ("\u00e9" * 299).encode())
         got = sorted_list(tmp)
         check("a sorted list keeps each name with its source [%r]" % got,
               got == "s3 alpha user\ns2 Mid -\ns1 zeta auto\n")

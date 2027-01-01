@@ -2941,7 +2941,9 @@ memory_dir_command = ~/bin/my-memory session-dir
   revive or History resume the one the History record keeps with its
   `name_source` (records from before 1.248.0 have none: no name). No
   Claude name: no call and Claude's own folder; there is no fallback to
-  the dch name.
+  the dch name. Since 1.318.0 a folder that was given under a title Claude
+  made itself (`"auto"`) is no longer given; the folder and what it holds
+  stay. To use it again, `/rename` the Claude to that title and relaunch it.
 - **The call.** `<memory_dir_command> --session <claude-name> --dch
   <dch-name> --cwd <absolute cwd>`, split like `tasks_command` (no
   shell), in its own process group, 5 s at most, then SIGTERM and
