@@ -9441,8 +9441,9 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 		res = rep;
 	/* a Claude with a dialog open (/model) reports idle or working while
 	** its record waits: the record, unless the report says blocked too.
-	** #995: one whose turn is over may go on reporting working while a
-	** background shell runs: the record too, unless it compacts */
+	** #995: the turn that starts a background shell ends with "working"
+	** still reported (2.1.355): the record too, unless it compacts. At a
+	** turn's start the record is busy as soon as the program works */
 	else if ((tt = program_state(why)) &&
 	         (!strcmp(tt, "blocked") || !rec ||
 	          (strcmp(rec->status, "waiting") != 0 &&
