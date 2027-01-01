@@ -16,9 +16,9 @@ reads. The test's terminal answers all four, as a terminal would.
       terminal again.
   (w) the frame on a raw connection: 0x35 before any attach is ignored (no
       reply, the next request answered); on an attached connection an
-      unknown type (0x36, empty and with a body), a 0x35 with a body and a
-      0x07 with no 0x35 before it change nothing (the terminal is asked); a
-      flood of 0x35 makes the master answer, the stream stays up (a key
+      unknown type (Prosper's 0x36, 0x37 and 0x39 to 0x3b, empty and with a
+      body), a 0x35 with a body and a 0x07 with no 0x35 before it change
+      nothing (the terminal is asked); a flood of 0x35 makes the master answer, the stream stays up (a key
       reaches the program) and a 0x07 ends it; an attach and a 0x35 in
       one write: the host's dch client lives and the master answers (QA
       1.67.0 LOW-A5).
@@ -360,14 +360,15 @@ def test_wire(port, mirror):
               ready in r.term.seen and
               (mirror or up(d, lambda k: r.s.sendall(frame(0x10, k)),
                             r.pump)), r.term.seen[-300:])
-        r.s.sendall(frame(0x36) + frame(0x36, b"x" * 100) +
+        r.s.sendall(b"".join(frame(t) + frame(t, b"x" * 100) for t in
+                             (0x36, 0x37, 0x39, 0x3a, 0x3b)) +
                     frame(0x35, b"{}"))
         r.pump(1.0)
         mark = len(r.term.seen)
         got = ask(d, 1, r.pump)
-        check("(w) an unknown 0x36 (empty, with a body) and a 0x35 with a "
-              "body on an attached connection: ignored, the terminal is "
-              "asked and answers", r.term.asked(mark) == list(OUTER) and
+        check("(w) Prosper's own 0x36, 0x37, 0x39 to 0x3b (empty, with a "
+              "body) and a 0x35 with a body on an attached connection: "
+              "ignored, the terminal is asked and answers", r.term.asked(mark) == list(OUTER) and
               got == ANSWERS and None not in r.frames,
               (r.term.asked(mark), got, r.frames[-5:]))
         r.s.sendall(frame(0x07))

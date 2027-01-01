@@ -31,9 +31,10 @@
 ** the master answers queries as with no client, the stream stays up. Empty;
 ** the next 0x07 ends it. A serve before it streams it to nowhere. */
 #define RF_VIEW 0x35
-/* 0x36 and 0x37 are kept for Prosper: between its Mac app and its iPhone app
-** only. dch never sends one and drops one it gets, as any type it does not
-** know; give no frame of ours these numbers. */
+/* Kept for Prosper, between its Mac app and its iPhone app only: 0x36, 0x37
+** and, for web pages on the phone, 0x39 to 0x3b. dch never sends one and
+** drops one it gets, as any type it does not know; give no frame of ours
+** these numbers. */
 /* 0x38 (#962, "ctl-stdin" in ops), a client's: bytes for the verb the last
 ** 0x30 runs, at most RF_CTRL_MAX a frame. That 0x30 has "stdin":N, and
 ** exactly N bytes follow it; only a 0x34 may come in between. With no verb
