@@ -845,7 +845,7 @@ Resolution order, per query:
 
 1. A **reported** `done` (see below) always wins — no screen can prove completion.
 2. A **detected** `blocked` beats any reported state except `done`: a live permission prompt on screen is ground truth, and this also rescues sessions whose harness hook died mid-turn and left a stale `working` behind.
-3. Otherwise the reported state; else what the program in front says itself ([program status](#program-status-osc-7501), #939); else, for a Claude Code in the terminal's foreground with a record that has a `status` (2.1.332 has it), that status; else, for a Codex, its rollout's last turn event; else the detected state (with a Claude Code in the terminal's foreground, or one whose process groups cannot be read, its prompt box reads `idle`; with several Claudes under one shell, any one in front counts, and only a single one uses its record; a suspended Claude's last frame left above the shell does not count, #809, #813); else the output heuristic.
+3. Otherwise the reported state; else what the program in front says itself ([program status](#program-status-osc-7501), #939); else, for a Claude Code in the terminal's foreground with a record that has a `status` (2.1.332 has it), that status, which also goes before the program's `working` when it says `shell`, `agent` or `monitor` (the turn is over, #995) and no compaction is on screen; else, for a Codex, its rollout's last turn event; else the detected state (with a Claude Code in the terminal's foreground, or one whose process groups cannot be read, its prompt box reads `idle`; with several Claudes under one shell, any one in front counts, and only a single one uses its record; a suspended Claude's last frame left above the shell does not count, #809, #813); else the output heuristic.
 
 `--ls-json` names the step in `state_source` (`report`, `restart`, `program`, `claude`, `codex`, `title`, `screen`, `output`) and adds `state_reason` (see `--ls-json`). Limits: a Claude Code whose record has no `status` (older versions), a Claude in the background (Ctrl-Z) or two Claudes under one session fall back to the screen, then the output heuristic. A Codex with no mapped thread (see `--xray`), no plain `.jsonl` rollout, or no turn event in the rollout's last 256 KB (a tool output line longer than that) falls back to the screen rules, then the output heuristic. Codex never writes an approval request into its rollout, so a Codex's `blocked` is the screen's (step 2). A thread whose Codex died mid-turn and was resumed has `task_started` last: it reads `working` until its next turn event. Since 1.243.0 (#808) the master mirrors the program's last OSC 0/2 window title to `<sock>.title`, and a Claude's or Codex's title spinner (herdr's rule) is a step (`state_source` `title`). 1.246.0 (#818): the file is written once per pty read and not for a spinner frame alone (leading or trailing), a title keeps only well-formed UTF-8, and `-k` removes `.title`, `.ver` and `.allowed` too. #919: a respawn clears the mirror, and each local `--ls-json` row has `relaunch`, right after `state_reason`: `"relaunching"` from a respawn, or from the start of a Claude or Codex that `--revive` resumes as the session's command (#923), until the new program puts a visible character on screen (the master keeps it in `<sock>.relaunch`), `"never_drew"` when `--restart` relaunched an agent that showed nothing for 60 s, killed and relaunched it once, and the retry showed nothing either, else `null`. A `relaunching` session whose agent is a Claude or Codex is `working` with `state_source` `restart` (any other program, which may stay silent for good, keeps its usual state; a reported `done` and a prompt on screen go first). A `never_drew` session is `blocked` with `state_source` `restart` and the reason in `state_reason`. A Claude or Codex relaunched or revived longer ago than two draw limits and a step limit (`DCH_AGENT_DRAW_MS`, `DCH_AGENT_STEP_MS`; 180 s) that still drew nothing reads `never_drew` too: no dch command watches it any more (the second line of `<sock>.relaunch` is its start time, epoch ms, and `claude` or `codex`). A program that has drawn anything, a prompt say, is never killed for this.
 
@@ -1881,6 +1881,19 @@ The corpus:
     (a file over the range caps). Replies count into the 2 MiB of responses:
     the oldest chapters go first, each with its `response` and `reply` at
     once, and keep both offsets.
+  - `reply_summary` (#994) is beside `tell` when Claude went to work, or
+    ended its turn, with no `reply` yet: the summary of Claude's thinking that
+    the terminal shows as a paragraph too (Claude Code's setting
+    `showThinkingSummaries`; its records say `"thinkingDisplay":"summarized"`).
+    It is the last one before a main-thread tool call or the turn's end, comes
+    with that line and stays as it is: later thinking and tools do not change
+    it, and a `reply` that comes later stands beside it. A text before the tool
+    call, or a new turn with no turn end recorded before it, leaves it out, and
+    a thinking with no summary or a subagent's never gives one. A message told
+    after that thinking waits for its own. It is cut (`reply_summary_cut`,
+    `reply_summary_cut_chars`), counted and given up as `reply` is;
+    `reply_summary_offset` is the byte offset of the thinking's line. A client
+    may read it aloud when there is no `reply`.
 - **`refs`.** The refs the corpus mentions (see [Refs](#refs)), at most 2400
   keys, each kind in a room of its own: 300 tickets, 400 issues, 500 pull
   requests, 250 commits, 350 files, 200 URLs and 400 terms, so files,
@@ -2941,7 +2954,9 @@ memory_dir_command = ~/bin/my-memory session-dir
   revive or History resume the one the History record keeps with its
   `name_source` (records from before 1.248.0 have none: no name). No
   Claude name: no call and Claude's own folder; there is no fallback to
-  the dch name.
+  the dch name. Since 1.318.0 a folder that was given under a title Claude
+  made itself (`"auto"`) is no longer given; the folder and what it holds
+  stay. To use it again, `/rename` the Claude to that title and relaunch it.
 - **The call.** `<memory_dir_command> --session <claude-name> --dch
   <dch-name> --cwd <absolute cwd>`, split like `tasks_command` (no
   shell), in its own process group, 5 s at most, then SIGTERM and
@@ -3263,7 +3278,8 @@ printf 'Ship it after lunch.' | dch --tell api --id m1 --kind voice - --json
   `<kind> message <id> from the operator. Text: <text>`, on one line (each LF
   and tab a space, runs of spaces one). The kind `voice` adds that the text is
   transcribed speech, and asks for a first answer of one or two sentences to be
-  read aloud. A `<` before a letter, a `/` or an invisible character (a zero
+  read aloud, written as a normal message before the first tool call (#994).
+  A `<` before a letter, a `/` or an invisible character (a zero
   width space, a direction mark) gets a backslash after it, so the text cannot
   end the message or look like one of Claude Code's own tags. Claude queues
   the message into a running turn.
@@ -4594,7 +4610,12 @@ build'` the shell and all it runs are one group; there a record counts only
 while a program from before the report still runs, so `build` does not get what
 a killed `agent` said. While a Claude Code's own session
 record says it waits (`dialog open`, for `/model` and the like), only a
-`blocked` report goes before it. Child records never set the state.
+`blocked` report goes before it. While the record says that the turn is over
+and a background shell, agent or monitor still runs, a `working` report does
+not count (Claude Code may go on sending it until the shell ends): the state
+is `idle`, `state_source` `claude`, `state_reason` `shell`, `agent` or
+`monitor` (#995; a compaction on the screen stays `working`), and only
+`program_status` still shows `working`. Child records never set the state.
 
 A program that exits normally clears its report. After a crash or a kill, dch
 cannot always tell that the one that reported is gone, and the report stays the

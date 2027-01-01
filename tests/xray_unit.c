@@ -3210,9 +3210,14 @@ held_of(const struct xr_chapters *c)
 
 		n += x->response ? strlen(x->response) + 1 : 0;
 		n += x->reply ? strlen(x->reply) + 1 : 0;
+		n += x->reply_summary ? strlen(x->reply_summary) + 1 : 0;
 	}
 	return n;
 }
+
+/* #994: a thinking the terminal shows */
+#define SHOWN(t) "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":" \
+	"\"thinking\",\"thinking\":\"" t "\"}]},\"thinkingDisplay\":\"summarized\"}"
 
 /* #978: replies count into XR_RESPONSES, a chapter's go with its response;
 ** the 4 MiB cap drops the plain copies of a response before any reply */
@@ -3338,6 +3343,99 @@ t_tell_held(void)
 		else
 			CHECK("tell cap: then the oldest text and its reply at "
 			      "once, the offsets stay", n == 1 && !p && q &&
+			      strstr(b, "\"why\":\"output\""));
+		free(b);
+		b = NULL;
+	}
+	xr_lim.out = out0;
+	xr_chapters_free(&c);
+}
+
+/* #994: a reply_summary counts into XR_RESPONSES and goes as a reply does;
+** the 4 MiB cap drops the plain copies of a response before one beside it */
+static void
+t_summary_held(void)
+{
+	struct xr_chapters c;
+	struct xr_answer a;
+	const struct xr_chapter *x;
+	char big[2001], l[2200], *b = NULL, *p, *q;
+	size_t k, n, bl = 0, out0 = xr_lim.out;
+	FILE *f;
+
+	memset(big, 's', 2000);
+	big[2000] = '\0';
+	snprintf(l, sizeof l, SHOWN("%s"), big);
+	begin();
+	for (k = 0; k < XR_RESPONSES / 2001 + 10; k++)
+	{
+		line(TELL("a", "x"));
+		line(l);
+		line(RTU("b", "Bash", "{}"));
+	}
+	end(&c);
+	for (k = 0, n = 0; k < c.n; k++)
+		n += xr_chapter_at(&c, k)->reply_summary_offset != 0;
+	x = xr_chapter_at(&c, 9);
+	CHECK("summary: past XR_RESPONSES the oldest chapters give it up, every "
+	      "offset stays, the count held right",
+	      c.n == XR_RESPONSES / 2001 + 10 && n == c.n &&
+	      c.resheld <= XR_RESPONSES && c.resheld == held_of(&c) &&
+	      !x->reply_summary && xr_chapter_at(&c, 10)->reply_summary);
+	xr_chapters_free(&c);
+
+	/* the output cap: chapter 1 told, no text before an end_turn that a Stop
+	** hook continued (the first turn_duration shows it): no reply, yet a
+	** copy, as 0 and 2; 3 is the source */
+	snprintf(l, sizeof l, A("%s"), big);
+	begin();
+	line(U("p"));
+	line(RTU("b", "Bash", "{}"));
+	line(TELL("a", "x"));
+	line(SHOWN("the summary"));
+	line(RTU("c", "Bash", "{}"));
+	line("{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\","
+	     "\"content\":[{\"type\":\"thinking\",\"thinking\":\"x\"}]}}");
+	line("{\"type\":\"attachment\",\"attachment\":{\"type\":"
+	     "\"queued_command\",\"prompt\":\"more\"}}");
+	line(RTU("d", "Bash", "{}"));
+	line("{\"type\":\"attachment\",\"attachment\":{\"type\":"
+	     "\"queued_command\",\"prompt\":\"last\"}}");
+	line(l);
+	line("{\"type\":\"system\",\"subtype\":\"turn_duration\"}");
+	end(&c);
+	memset(&a, 0, sizeof a);
+	a.session = a.session_id = "s";
+	a.corpus = "claude";
+	a.project = a.project_label = "";
+	a.available = a.complete = 1;
+	a.lines = -1;
+	a.ch = &c;
+	for (k = 0; k < 3; k++)
+	{
+		if (!(f = open_memstream(&b, &bl)))
+			break;
+		(void)xr_print(f, &a);
+		fclose(f);
+		for (n = 0, p = b; (p = strstr(p, "\"response\":")); p++)
+			n++;
+		p = strstr(b, "\"reply_summary\":\"the summary\",\"response_offset\":");
+		q = strstr(b, "\"reply_summary_offset\":");
+		if (k == 0)
+		{
+			CHECK("summary cap: under it, every text", c.n == 4 &&
+			      n == 4 && p && q && !strstr(b, "\"reply\":"));
+			xr_lim.out = bl + 4108 - 3000;	/* two texts over */
+		}
+		else if (k == 1)
+		{
+			CHECK("summary cap: the copies with no reply_summary go "
+			      "first", n == 2 && p && q);
+			xr_lim.out -= 2000;
+		}
+		else
+			CHECK("summary cap: then the text and its reply_summary at "
+			      "once, the offset stays", n == 1 && !p && q &&
 			      strstr(b, "\"why\":\"output\""));
 		free(b);
 		b = NULL;
@@ -9127,6 +9225,7 @@ main(int argc, char **argv)
 	t_responses();
 	t_responses_cap();
 	t_tell_held();
+	t_summary_held();
 	t_result_pack();
 	t_dec_pack();
 	t_excl();

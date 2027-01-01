@@ -31,9 +31,11 @@ VOICE = (
     "be misheard: go by the meaning, and ask back when a name or an action is "
     "unclear or cannot be undone. Before anything else, answer in one or two "
     "sentences to be read aloud, in the language of the message, with no "
-    "code, paths or ids. Do not say how the message reached you. If you then "
-    "work on, make the first paragraph of your last answer a short spoken "
-    "summary too. Text: %s")
+    "code, paths or ids. Write that answer as a normal message to the user "
+    "before your first tool call: what stands only in your thinking is not "
+    "read aloud. Do not say how the message reached you. If you then work on, "
+    "make the first paragraph of your last answer a short spoken summary too. "
+    "Text: %s")
 # loaded into dch: the chdir before tell_command's exec takes 2 s
 SLOW = r'''#define _GNU_SOURCE
 #include <dlfcn.h>

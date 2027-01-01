@@ -26,7 +26,9 @@ VOICE = ("voice message %s from the operator, transcribed from speech, words "
          "Text: %s")
 CWD = "/home/demo/tell"
 SID = "11111111-2222-4333-8444-555555555978"
-KEYS = ("tell", "reply", "reply_offset", "reply_cut", "reply_cut_chars")
+KEYS = ("tell", "reply", "reply_offset", "reply_cut", "reply_cut_chars",
+        "reply_summary", "reply_summary_offset", "reply_summary_cut",
+        "reply_summary_cut_chars")
 
 
 def origin(body, name=NAME):
@@ -296,6 +298,99 @@ def test_rows():
           c.get("reply_cut_chars") == c.get("response_cut_chars") > 0, c)
 
 
+# the lines Claude Code writes between a message, a thinking and a tool call
+NOISE = [{"type": t, "timestamp": "2026-12-30T10:00:02.000Z"}
+         for t in ("call-started", "api-request", "api-request-blob")]
+
+
+def shown(text, disp="summarized", stop="tool_use", **k):
+    """a thinking as the terminal shows it: thinkingDisplay on the line"""
+    o = dict(think(text, stop)[0], thinkingDurationMs=1, **k)
+    return [dict(o, thinkingDisplay=disp) if disp else o]
+
+
+def test_summary():
+    """#994: reply_summary, the shown thinking a tool call followed"""
+    def srow(what, recs, want):
+        """want: (id, reply, reply_summary); its offset is its line"""
+        ch, tp = chapters(recs)
+        t = [c for c in ch if "tell" in c]
+        ok = [(c["tell"]["id"], c.get("reply"), c.get("reply_summary"))
+              for c in t] == want
+        for c in ch:
+            if c.get("reply_summary") and "reply_summary_cut" not in c:
+                ok = ok and line_of(tp, c["reply_summary_offset"])[
+                    "message"]["content"][0]["thinking"].strip() == \
+                    c["reply_summary"]
+            elif "reply_summary" not in c:
+                ok = ok and not [k for k in c if k.startswith("reply_s")]
+        check("summary: " + what, ok, ch)
+        return t
+
+    start = ask("start") + run("a1")
+    a = start + step(v("a"))
+    two = call("t1") + call("t2")
+    srow("the case: at the tool call, the turn still running",
+         a + shown(" Fine so far.\n") + [qop("call-started")] + two,
+         [("a", None, "Fine so far.")])
+    srow("no tool call yet: none", a + shown("Fine."), [("a", None, None)])
+    srow("a text between: the reply alone",
+         a + shown("Fine.") + say("Hi.") + two, [("a", "Hi.", None)])
+    srow("two thinkings: the later",
+         a + shown("one") + shown("two") + two, [("a", None, "two")])
+    srow("later thinking and tools change nothing, a later reply joins it",
+         a + shown("one") + run("t1") + shown("two") + run("t2") +
+         say("Done.", "end_turn") + DUR, [("a", "Done.", "one")])
+    srow("a tool call with no thinking before it does not end the wait",
+         a + run("t1") + shown("one") + run("t2"), [("a", None, "one")])
+    srow("two told before one thinking: both",
+         a + step(v("b")) + shown("one") + two,
+         [("a", None, "one"), ("b", None, "one")])
+    srow("one told between the thinking and the tool call waits for its own",
+         a + shown("one") + step(v("b")) + run("t1") + shown("two") +
+         run("t2"), [("a", None, "one"), ("b", None, "two")])
+    srow("one told after the first's summary gets its own",
+         a + shown("one") + run("t1") + step(v("b")) + shown("two") +
+         run("t2"), [("a", None, "one"), ("b", None, "two")])
+    srow("a compaction between", a + shown("one") + COMPACT + two,
+         [("a", None, "one")])
+    srow("a compaction after", a + shown("one") + run("t1") + COMPACT +
+         shown("two") + run("t2"), [("a", None, "one")])
+    for what, r in (("no thinkingDisplay", shown("x", None)),
+                    ("omitted", shown("x", "omitted")),
+                    ("blank", shown(" \n")),
+                    ("redacted", [dict(shown("x")[0], message={
+                        "stop_reason": "tool_use", "content": [{
+                            "type": "redacted_thinking", "thinking": "x"}]})]),
+                    ("a subagent's", shown("x", isSidechain=True,
+                                           agentId="g1"))):
+        srow("%s: none" % what, a + r + two, [("a", None, None)])
+    srow("a subagent's tool call does not give it",
+         a + shown("x") + [dict(call("s1")[0], isSidechain=True,
+                                agentId="g1")], [("a", None, None)])
+    srow("lines of other types all between, as Claude Code writes them",
+         a + NOISE + shown("one") + NOISE + two, [("a", None, "one")])
+    srow("the turn ended with no text: given there, later tools leave it",
+         a + shown("x", stop="end_turn") + DUR + shown("y") + two,
+         [("a", None, "x")])
+    srow("the turn ended after a text: the reply alone",
+         a + shown("x") + say("Hi.", "end_turn") + DUR, [("a", "Hi.", None)])
+    srow("the turn ended, one told since the thinking: that one waits on",
+         a + shown("x") + step(v("b")) + DUR, [("a", None, "x"),
+                                               ("b", None, None)])
+    srow("...and gets its own",
+         a + shown("x") + step(v("b")) + DUR + shown("y") + two,
+         [("a", None, "x"), ("b", None, "y")])
+    srow("a new turn: none", a + shown("x") + ask("new") + two,
+         [("a", None, None)])
+    t = srow("a long one is cut", a + shown("h" + "\U0001f600" * 700 + "t") +
+             two, [("a", None, "h" + "\U0001f600" * 255 + "\n\u2026\n" +
+                    "\U0001f600" * 255 + "t")])
+    check("summary: the scalars left out", t and
+          t[0].get("reply_summary_cut") is True and
+          t[0].get("reply_summary_cut_chars") == 190, t)
+
+
 def test_never():
     """no chapter gets tell but by its record's origin and its body"""
     L32, L33 = "k" * 32, "k" * 33
@@ -360,6 +455,12 @@ def test_reads():
         recs, [("a", "voice", H, None)], env=caps)
     row("the same read whole: the reply", recs,
         [("a", "voice", H, "the reply")])
+    head = ask("start") + run("a1") + step(v("a")) + shown("x")
+    more = head + say("the reply") + run("a3") * 200 + call("a4")
+    row("a read with a hole after the shown thinking: no reply_summary", more,
+        [("a", "voice", H, None)], env=dict(
+            ENV, DCH_XRAY_CAPS="0:0:0:%d:%d" % (len(body_of(head)) + 10,
+                                                3000)))
     caps = dict(ENV, DCH_XRAY_CAPS="0:0:0:%d:%d" %
                 (len(body_of(recs[:1])) + 10, 3000))
     row("a read that begins after the message: no told chapter", recs, [],
@@ -462,8 +563,96 @@ def test_live():
                   [("v9", "Halfway there.")], s)
         finally:
             late.stop()
+        # #994: an answer in the shown thinking alone
+        is_s = lambda o: o.get("chapter", {}).get("tell", {}).get("id") == "s1"
+        k = len(fl.got)
+        add(result("a3") + step(v("s1", "sum")) + NOISE + shown("Looking."))
+        a = fl.wait(is_s, frm=k)
+        time.sleep(1.2)
+        check("follow: no reply_summary while no tool call came", a and
+              not [o for o in fl.objs(k) if "reply_summary" in json.dumps(o)],
+              fl.objs(k))
+        k = len(fl.got)
+        t0 = time.time()
+        add(NOISE + call("s2"))
+        b = fl.wait(lambda o: is_s(o) and "reply_summary" in o["chapter"],
+                    frm=k)
+        dt = next((t for t, o in fl.got[k:] if b and o is b[0]), 1e12) - t0
+        check("follow: the reply_summary comes as the chapter's delta, the "
+              "turn still running", b and "reply" not in b[0]["chapter"] and
+              b[0]["chapter"]["reply_summary"] == "Looking." and
+              "reset" not in fl.kinds(k), fl.objs(k))
+        check("follow: within 1 s of the tool call's line (%.0f ms)" %
+              (dt * 1000), dt < (3 if SANITIZED else 1), dt)
+        k = len(fl.got)
+        add(result("s2") + say("Found it.") + call("s3"))
+        b = fl.wait(lambda o: is_s(o) and "reply" in o["chapter"], frm=k)
+        check("follow: a later reply joins it", b and
+              b[0]["chapter"]["reply"] == "Found it." and
+              b[0]["chapter"]["reply_summary"] == "Looking.", fl.objs(k))
+        k = len(fl.got)
+        add(result("s3") + step(v("s4", "end")) +
+            shown("All done.", stop="end_turn") + DUR)
+        b = fl.wait(lambda o: o.get("chapter", {}).get("tell", {}).get("id")
+                    == "s4" and "reply_summary" in o["chapter"], frm=k)
+        check("follow: the turn's end gives it too", b and
+              b[0]["chapter"]["reply_summary"] == "All done.", fl.objs(k))
+        has = lambda ch: [(c["tell"]["id"], c.get("reply"),
+                           c.get("reply_summary")) for c in ch if "tell" in c]
+        want = [("v9", "Halfway there.", None), ("s1", "Found it.",
+                "Looking."), ("s4", None, "All done.")]
+        r = dch("--xray", n, "--recent", "--json")
+        check("--recent --json has both keys", r.returncode == 0 and
+              has(json.loads(r.stdout)["chapters"]) == want, r.stdout)
+        for what, extra in (("starts late", ()), ("is --recent",
+                                                  ["--recent"])):
+            late = Follow(n, extra=extra)
+            try:
+                s = late.wait(lambda o: "snapshot" in o)
+                check("a follow that %s shows both keys" % what, s and
+                      has(s[0]["snapshot"]["chapters"]) == want, s)
+                if extra:
+                    k = len(late.got)
+                    add(ask("go") + run("a3") + step(v("s5", "more")) +
+                        shown("On it.") + call("s6"))
+                    b = late.wait(lambda o: o.get("chapter", {}).get(
+                        "reply_summary") == "On it.", frm=k)
+                    check("--recent --follow: the delta has it", b and
+                          b[0]["chapter"]["tell"]["id"] == "s5",
+                          late.objs(k))
+                    add(result("s6") + say("ok") + run("a3") + call("a3"))
+            finally:
+                late.stop()
     finally:
         fl.stop()
+
+    # #994: saved at every line border of the case, then the rest
+    case = (ask("start") + run("c1") + step(v("c", "cut")) + NOISE +
+            shown("First.") + step(v("d", "cut 2")) + NOISE + call("c2") +
+            result("c2") + shown("Second.") + call("c3") + result("c3") +
+            say("Read aloud.") + step(v("e", "cut 3")) +
+            shown("Third.", stop="end_turn") + DUR)
+    bad, warm = [], 0
+    rm()
+    add(case, "w")
+    cold, _ = one()
+    for k in range(1, len(case)):
+        rm()
+        add(case[:k], "w")
+        one()
+        add(case[k:])
+        a, pa = one()
+        warm += pa.get("bytes") == len(body_of(case[k:]))
+        if a != cold:
+            bad.append((k, a))
+    check("saved decode cut at each of %d line borders: the cold answer" %
+          (len(case) - 1), not bad and warm == len(case) - 1 and
+          [(c["tell"]["id"], c.get("reply"), c.get("reply_summary"))
+           for c in json.loads(cold)["chapters"] if "tell" in c] ==
+          [("c", "Read aloud.", "First."), ("d", "Read aloud.", "Second."),
+           ("e", None, "Third.")], (bad, warm, cold))
+    check("the saved result: the same answer", one()[0] == cold, cold)
+    add(ask("start") + run("a1") + call("a3"), "w")
 
     # saved with the message waiting, then the reply's line, then more
     rm()
@@ -492,6 +681,7 @@ def main():
     print("xray_tell_test: %s" % DCH)
     try:
         test_rows()
+        test_summary()
         test_never()
         test_reads()
         test_live()

@@ -2132,6 +2132,8 @@ record_clean(char *s)
 ** folder ("nameSource":"derived") are skipped — "dch-28" beats no one. A
 ** title it made from the first prompt ("auto") is a name to show, with its
 ** source beside it (hsrc), but no chosen one: xr_names leaves it out.
+** Of two records of one session the first read wins, but a "user" one
+** replaces an "auto" one (#993): the folder's order is the disk's.
 ** A source over 31 bytes counts as none. Explicit dch aliases still win in
 ** the picker. */
 static int
@@ -2161,8 +2163,12 @@ load_harness_record(const char *path, const char *body, size_t body_len,
 	if (proc_dch_session(pid, sess, sizeof sess) != 0) return 0;
 	cn = canon_name(sess, cb, sizeof cb);
 	for (i = 0; i < sl->n; i++)
-		if (!sl->harness[i] && strcmp(sl->v[i], cn) == 0)
+		if ((!sl->harness[i] ||
+		     (!strcmp(src, "user") && sl->hsrc[i] &&
+		      !strcmp(sl->hsrc[i], "auto"))) && strcmp(sl->v[i], cn) == 0)
 		{
+			free(sl->harness[i]);
+			free(sl->hsrc[i]);
 			sl->harness[i] = strdup(nm);
 			sl->hsrc[i] = src[0] ? strdup(src) : NULL;
 			break;
@@ -9373,6 +9379,14 @@ program_state(const char **why)
 	return "blocked";
 }
 
+/* A Claude between turns that still runs this in the background. */
+static int
+crec_bg(const struct crec *rec)
+{
+	return !strcmp(rec->status, "shell") || !strcmp(rec->status, "agent") ||
+	       !strcmp(rec->status, "monitor");
+}
+
 static const char *
 session_state_at(const char *name, int claude, const struct crec *rec,
                  long cx, const char **src, const char **why)
@@ -9432,17 +9446,18 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 	else if (rep)
 		res = rep;
 	/* a Claude with a dialog open (/model) reports idle or working while
-	** its record waits: the record, unless the report says blocked too */
+	** its record waits: the record, unless the report says blocked too.
+	** #995: the turn that starts a background shell ends with "working"
+	** still reported (2.1.355): the record too, unless it compacts. At a
+	** turn's start the record is busy as soon as the program works */
 	else if ((tt = program_state(why)) &&
 	         (!strcmp(tt, "blocked") || !rec ||
-	          strcmp(rec->status, "waiting") != 0))
+	          (strcmp(rec->status, "waiting") != 0 &&
+	           (cmp || strcmp(tt, "working") != 0 || !crec_bg(rec)))))
 	{
 		res = tt, *src = "program";
 		/* the record alone says what an idle Claude still runs */
-		if (rec && !*why && !strcmp(res, "idle") &&
-		    (!strcmp(rec->status, "shell") ||
-		     !strcmp(rec->status, "agent") ||
-		     !strcmp(rec->status, "monitor")))
+		if (rec && !*why && !strcmp(res, "idle") && crec_bg(rec))
 			*why = rec->status;
 	}
 	else if (cx > 0 && (ct = codex_turn(cx)))
@@ -9450,9 +9465,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 	else if (rec && (!strcmp(rec->status, "busy") ||
 	                 !strcmp(rec->status, "waiting") ||
 	                 !strcmp(rec->status, "idle") ||
-	                 !strcmp(rec->status, "shell") ||
-	                 !strcmp(rec->status, "agent") ||
-	                 !strcmp(rec->status, "monitor")))
+	                 crec_bg(rec)))
 	{
 		*src = "claude";
 		if (!strcmp(rec->status, "busy"))
@@ -9465,9 +9478,7 @@ session_state_at(const char *name, int claude, const struct crec *rec,
 		else
 		{
 			res = "idle";
-			if (!strcmp(rec->status, "shell") ||
-			    !strcmp(rec->status, "agent") ||
-			    !strcmp(rec->status, "monitor"))
+			if (crec_bg(rec))
 				*why = rec->status;
 		}
 	}
@@ -22974,7 +22985,10 @@ xr_names(const char *session, char *harness, char *alias, size_t cap)
 	load_harness_names(&sl);
 	load_codex_names(&sl);
 	if (sl.harness[0] && !(sl.hsrc[0] && !strcmp(sl.hsrc[0], "auto")))
+	{
 		snprintf(harness, cap, "%s", sl.harness[0]);
+		harness[dch_utf8_trim(harness, strlen(harness))] = '\0';
+	}
 	snprintf(alias, cap, "%s", sl.alias[0] ? sl.alias[0] : "");
 	slist_free(&sl);
 }
@@ -29533,8 +29547,10 @@ tell_notice(const struct tell *t)
 		"misheard: go by the meaning, and ask back when a name or an "
 		"action is unclear or cannot be undone. Before anything else, "
 		"answer in one or two sentences to be read aloud, in the language "
-		"of the message, with no code, paths or ids. Do not say how the "
-		"message reached you. If you then work on, make the first "
+		"of the message, with no code, paths or ids. Write that answer as "
+		"a normal message to the user before your first tool call: what "
+		"stands only in your thinking is not read aloud. Do not say how "
+		"the message reached you. If you then work on, make the first "
 		"paragraph of your last answer a short spoken summary too";
 	size_t n = sizeof voice + strlen(t->text) + 120;
 	/* one backslash per 3 bytes at most: "<" and U+00AD */
