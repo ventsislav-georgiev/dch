@@ -1,0 +1,7 @@
+--revive
+a
+--model
+x/y:z[1m]
+--effort
+max
+--json

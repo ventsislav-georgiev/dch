@@ -31,9 +31,10 @@
 ** the master answers queries as with no client, the stream stays up. Empty;
 ** the next 0x07 ends it. A serve before it streams it to nowhere. */
 #define RF_VIEW 0x35
-/* 0x36 and 0x37 are kept for Prosper: between its Mac app and its iPhone app
-** only. dch never sends one and drops one it gets, as any type it does not
-** know; give no frame of ours these numbers. */
+/* Kept for Prosper, between its Mac app and its iPhone app only: 0x36, 0x37
+** and, for web pages on the phone, 0x39 to 0x3b. dch never sends one and
+** drops one it gets, as any type it does not know; give no frame of ours
+** these numbers. */
 /* 0x38 (#962, "ctl-stdin" in ops), a client's: bytes for the verb the last
 ** 0x30 runs, at most RF_CTRL_MAX a frame. That 0x30 has "stdin":N, and
 ** exactly N bytes follow it; only a 0x34 may come in between. With no verb
@@ -140,6 +141,8 @@ int rf_run(char *const argv[], char **out, size_t *outn, size_t cap,
 #define CTL_INTERRUPT 131072	/* needs "ctl-interrupt" in ops (#981) */
 #define CTL_DIRS 262144		/* needs "ctl-dirs" in ops, there only with
 				** --allow-create (#987) */
+#define CTL_SAYIN 524288	/* needs "ctl-say-stdin" in ops (#997) */
+#define CTL_MODEL 1048576	/* needs "ctl-revive-model" in ops (#997) */
 #define CTL_ARGV_MAX 1024
 enum { CK_VERB = 1, CK_FLAG, CK_VALUE, CK_NAME, CK_TEXT };
 /* nin: the request's "stdin" N, CTL_IN_NONE without one, CTL_IN_LATER for a
@@ -171,6 +174,9 @@ unsigned char *put_in_read(size_t *n, const char *len);
 /* #696: s is a --codex-config K=V: K of [A-Za-z0-9_.-]+, '=', at most
 ** 1024 bytes, no control character. 1 or 0. */
 int ctl_codex_cfg_ok(const char *s);
+/* --model's or --effort's value (#922): one word of 1 to 128 printable
+** ASCII characters, no leading '-'. 1 or 0. */
+int ctl_model_ok(const char *s);
 /* X-ray's value rules (spec #832 3.1), one copy for dch --xray and the ctl
 ** allowlist: --scope's enum; a --chapter anchor, [A-Za-z0-9:_.-]{1,128};
 ** --budget-ms as ASCII digits only (no sign, no 0x, no wrap), its value

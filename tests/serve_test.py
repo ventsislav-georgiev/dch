@@ -978,7 +978,7 @@ def main():
               "with --allow-create", info.get("ops")
               == ["create", "create_group", "ctl", "ctl-cancel",
                   "ctl-dirs", "ctl-files", "ctl-interrupt", "ctl-manage", "ctl-put",
-                  "ctl-stdin", "ctl-tail", "ctl-tell",
+                  "ctl-revive-model", "ctl-say-stdin", "ctl-stdin", "ctl-tail", "ctl-tell",
                   "watch", "xray", "xray-recent"])
         send(s, 0x08, {"proto": "2.0"})
         t, pl = frame(s)
@@ -1840,7 +1840,8 @@ def main():
               "(ctl, xray are)",
               info.get("ops") == ["ctl", "ctl-cancel", "ctl-files",
                                       "ctl-interrupt", "ctl-manage",
-                                      "ctl-put", "ctl-stdin",
+                                      "ctl-put", "ctl-revive-model",
+                                      "ctl-say-stdin", "ctl-stdin",
                                       "ctl-tail", "ctl-tell", "watch",
                                   "xray", "xray-recent"])
         check("device_id is stable across runs", info["device_id"] == dev1)

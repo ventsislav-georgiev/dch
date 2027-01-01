@@ -3536,6 +3536,10 @@ usage(void)
 	    "                   (its dch serve 1.202.0+ --allow-create)\n"
 	    "  dch --spawn host:name --say-stdin --json <cmd> < text  a first prompt\n"
 	    "                   there (its dch serve 1.308.0+ --allow-create)\n"
+	    "  dch --say host:name --say-stdin --json < text  --say's text from\n"
+	    "                   stdin there too, in no argv (dch serve 1.320.0+)\n"
+	    "  dch --revive host:name ... [--model <m>] [--effort <e>] --json\n"
+	    "                   (its dch serve 1.320.0+ --allow-create)\n"
 	    "  dch --scrollback <n>  with an attach: the last n lines of the\n"
 	    "                   session's scrollback first (DCH_REPLAY_SCROLLBACK)\n"
 	    "  dch --passive    with an attach: attach passive, a silent extra that\n"
@@ -3674,6 +3678,8 @@ usage(void)
 	    "                                             --effort: the one it last\n"
 	    "                                             ran at\n"
 	    "  dch --say <name>...|--all [--json] -- <text...>\n"
+	    "  dch --say <name>...|--all --say-stdin --json < text\n"
+	    "                                             (stdin: not seen in ps)\n"
 	    "                                             type a message into\n"
 	    "                                             each session's Claude\n"
 	    "                                             Code at an empty\n"
@@ -15412,9 +15418,9 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 	return bad ? 1 : 0;
 }
 
-/* --spawn --say-stdin (#962): the first prompt, read whole and checked
-** before anything starts, or NULL with why on stderr. DCH_STDIN_LEN is how
-** many bytes dch serve was told of: another raw count is a cut transfer. */
+/* --say-stdin (#962, #997): --spawn's first prompt or --say's text, read whole
+** and checked before anything starts, or NULL with why on stderr. DCH_STDIN_LEN
+** is how many bytes dch serve was told of: another raw count is a cut transfer. */
 static char *
 first_read(void)
 {
@@ -33749,7 +33755,7 @@ main_run(int argc, char **argv)
 	oargv = calloc((size_t)argc + 1, sizeof *oargv);
 	cskip = calloc((size_t)argc + 1, 1);
 	int opt_block = 0;	/* --spawn --block... (#927) */
-	int opt_sayin = 0;	/* --spawn --say-stdin (#962) */
+	int opt_sayin = 0;	/* --spawn's (#962) and --say's --say-stdin (#997) */
 	const char *opt_cwd = NULL;
 	const char *put_host = NULL;	/* --put-image's (#951) */
 	const char *opt_group = NULL;	/* --spawn --group, --group-set's (#714) */
@@ -34246,15 +34252,17 @@ main_run(int argc, char **argv)
 		}
 		else if (strcmp(a, "--say") == 0)
 		{
-			/* <name>... or --all, maybe --json, then a required
-			** `--` and the text; the names are packed into
-			** argv[say_at...] in place. */
+			/* <name>... or --all, maybe --json, then `--` and the
+			** text, or --say-stdin and neither (#997); the names are
+			** packed into argv[say_at...] in place. */
 			action = A_SAY;
 			for (say_at = ++i; i < argc && strcmp(argv[i], "--") != 0; i++)
 				if (strcmp(argv[i], "--all") == 0)
 					opt_all = 1;
 				else if (strcmp(argv[i], "--json") == 0)
 					opt_json = 1;
+				else if (strcmp(argv[i], "--say-stdin") == 0)
+					opt_sayin = 1;
 				else if (cx_word_refused(argv[i]))
 					return 2;
 				else if (argv[i][0] == '-' || argv[i][0] == '\0')
@@ -34265,13 +34273,20 @@ main_run(int argc, char **argv)
 				}
 				else
 					argv[say_at + say_n++] = argv[i];
-			if (i == argc || opt_all == !!say_n)
+			if (opt_sayin && i < argc)
+			{
+				fprintf(stderr, "dch: --say takes its text after -- or "
+				        "with --say-stdin, not both\n");
+				return 2;
+			}
+			if ((i == argc && !opt_sayin) || opt_all == !!say_n)
 			{
 				fprintf(stderr, "dch: usage: dch --say <name>... "
-				        "| --all [--json] -- <text...>\n");
+				        "| --all [--json] -- <text...>, or --say-stdin "
+				        "--json < text\n");
 				return 1;
 			}
-			i++;
+			i += !opt_sayin;
 			break;
 		}
 		/* argv[1]'s (above), or with --host, or right after --hosts (#960) */
@@ -34483,13 +34498,7 @@ main_run(int argc, char **argv)
 		}
 		else if (strcmp(a, "--model") == 0 || strcmp(a, "--effort") == 0)
 		{
-			/* Claude's own lists change: only the shape is checked */
-			const char *c = ++i < argc ? argv[i] : "";
-
-			while (*c > ' ' && *c < 0x7f)
-				c++;
-			if (i >= argc || !argv[i][0] || argv[i][0] == '-' || *c ||
-			    c - argv[i] > 128)
+			if (++i >= argc || !ctl_model_ok(argv[i]))
 			{
 				fprintf(stderr, "dch: %s wants one word of at most 128 "
 				        "printable characters, not starting with -\n", a);
@@ -34687,10 +34696,10 @@ main_run(int argc, char **argv)
 		fprintf(stderr, "dch: %s\n", dch_block_bad(&spawn_block));
 		return 2;
 	}
-	if (opt_sayin && (action != A_SPAWN || !opt_json))
+	if (opt_sayin && ((action != A_SPAWN && action != A_SAY) || !opt_json))
 	{
-		fprintf(stderr, "dch: --say-stdin only works with --spawn, and "
-		        "needs --json\n");
+		fprintf(stderr, "dch: --say-stdin only works with --spawn and "
+		        "--say, and needs --json\n");
 		return 2;
 	}
 	if (opt_cwd && action != A_SPAWN)
@@ -35487,11 +35496,17 @@ main_run(int argc, char **argv)
 		return perf_log_verb(opt_json);
 	case A_SAY:
 	{
-		int rc = do_say_verb(opt_all ? NULL : argv + say_at, say_n,
-		                     inner_argv, inner_argc, opt_json);
+		char *in = NULL;	/* --say-stdin's text: never in an argv */
+		int rc;
 		char sp[1100];
 		struct stat st;
 
+		if (opt_sayin && !(in = first_read()))
+			return 1;
+		rc = do_say_verb(opt_all ? NULL : argv + say_at, say_n,
+		                 in ? &in : inner_argv, in ? 1 : inner_argc,
+		                 opt_json);
+		free(in);
 		/* #894: one live local session's ring, else the machine's */
 		if (pl_slow(xr_pf_main))
 		{
