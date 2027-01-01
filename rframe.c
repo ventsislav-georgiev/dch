@@ -628,8 +628,8 @@ enum { CT_NONE, CT_ID, CT_GROUP, CT_PATH,	/* one checked word after the name */
 ** file's name, for CT_DIR a folder or nothing. --recent takes
 ** an optional count, --size COLSxROWS, --as a session name, --shell and
 ** --agent an id. in: the most bytes its "stdin" may have, 0 for a verb that
-** reads none; --spawn and --say read them only with --say-stdin (#962), a
-** row with
+** reads none; --spawn and --say read them only with --say-stdin (#962,
+** #997), a row with
 ** CTL_STDIN always. Nothing else ever runs. */
 static const struct ctl_verb
 {

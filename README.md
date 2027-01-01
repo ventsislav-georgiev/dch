@@ -437,7 +437,7 @@ dch --revive ... [--codex-drop-provider] [--codex-config K=V]...  # a Codex resu
 dch --revive ... [--model <m>] [--effort <e>]    # resume Claude with these; no --effort: its last one
 dch --pin|--unpin <name>... [--json]            # keep a record past the 30-day prune, or stop
 dch --forget <name>... [-f]|--all [--json]      # delete ended sessions' records
-dch --say <name>...|--all --say-stdin --json < text  # the same, the text from stdin: ps never shows it
+dch --say <name>...|--all --say-stdin --json < text  # the next one with its text from stdin: ps never shows it
 dch --say <name>...|--all [--json] -- <text...>  # message each Claude Code or Codex, busy too (queued), never over a prompt
 dch --view-agent <name> <id|main> [--json]      # switch a Claude Code's main view to one subagent (via /tasks; one waiting on its shells via the agents panel) or back to main (via the agents panel)
 dch --stop <name>...|--all [--json]             # pause Claude/Codex, end the session; --revive wakes it
