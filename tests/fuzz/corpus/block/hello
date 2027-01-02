@@ -1,0 +1,9 @@
+1{"v":1,"hello":{"type":"review","title":"T","about":"a","beside":"api","session":"","state":{"holder":{"kind":"person"}},"rev":3,"visible":"session","sessions":[{"name":"s1","pid":1,"start_us":5000000}],"remote":true,"methods":[{"name":"reply","effect":"write","params":{}}],"events":[{"n":4,"kind":"c","at":1,"data":{}}],"acks":{"s1":4}}}
+1{"v":1,"op":"close"}
+{"reply":1,"error":{"code":"refused","message":"no"}}
+1{"v":1,"op":"close"}
+{"reply":2,"result":true}
+{"state":{},"rev":4}
+{"title":"x"}
+{"shown":true}
+{"methods":[]}

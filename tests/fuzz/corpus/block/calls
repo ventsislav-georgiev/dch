@@ -1,0 +1,7 @@
+0
+1{"v":1,"op":"describe"}
+1{"v":1,"op":"call","method":"w","params":{"a":1},"request_id":"x","if_rev":1}
+2{"v":1,"op":"call","method":"w","params":{"a":1},"request_id":"x"}
+{"reply":1,"result":{"ok":true},"rev":2}
+1{"v":1,"op":"call","method":"w","params":{"a":1},"request_id":"x","if_rev":1}
+8
