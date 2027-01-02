@@ -556,6 +556,7 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
     pyrun "a stopped master with a full backlog hangs no verb (#265)" stuck_master_test.py
     pyrun "a block: its state is the last --report, its marker outlives restart, respawn, revive (#927)" block_state_test.py
     pyrun "a block session: no X-ray ring, no questions count; what each --all verb does to it (#1002)" block_session_test.py
+    pyrun "--block provide: the helper behind a block, its bounds, its readers, its end (#998)" block_provide_test.py
     pyrun "the callers of --block: one JSON line always, lost answers, list, new (#999)" block_cli_test.py
     pyrun "master self-heals a deleted socket" socket_heal_test.py
     pyrun "native agent bridge public CLI and wire protocol" agent_bridge_test.py
