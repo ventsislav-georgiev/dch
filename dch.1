@@ -127,6 +127,17 @@ dch \- detachable terminal sessions with a headless agent API
 .B dch \-\-agent\-send
 .I peer message...
 .br
+.B dch
+.RB [ \-\-host
+.IR h ]
+.B \-\-block
+.BR list " | " describe " | " call " | " act " | " wait " | " close " | " new
+.RI [ args ...]
+.br
+.B dch \-\-block
+.BR types " | " skill " | " provide
+.RI [ id ]
+.br
 .B dch \-\-config
 .RI [ key
 .RI [ value \fR|\fP\fB\-\-unset\fP]]
@@ -1271,7 +1282,7 @@ a request with \(dqstdin\(dq:N has N bytes after it in 0x38 frames
 in ops). A link lost after the text was sent exits 7: the session may run and
 have the prompt, so do not send it again by itself.
 .IP
-A block\(aqs state is only what
+The state of a session marked as a block is only what
 .B \-\-report
 says, else idle. Its screen and output are not read. A report goes when the
 program that was running ends. The history record keeps the mark as
@@ -1279,6 +1290,23 @@ program that was running ends. The history record keeps the mark as
 and
 .B \-\-revive
 makes it a block again.
+It keeps no X\-ray ring, and its questions and schedules are not counted.
+.B \-\-say
+never types into it and
+.B \-\-stop \-\-all
+leaves it running;
+.BI \-\-stop " name"
+and
+.B \-kl
+end it.
+.B \-\-restart \-\-all
+treats it as any session. With
+.BR auto_allow ,
+or
+.BR "\-\-restart \-\-all \-\-include\-agents" ,
+dch still reaches a Claude inside it. This mark makes no block that
+.B \-\-block list
+shows.
 .TP
 .BI \-\-xray " name"
 The X\-ray view: a full\-screen view of session
@@ -3849,6 +3877,146 @@ inside a session. Exits 0 when sent, 3 when not, 2 on a usage error.
 .IR host : name
 goes over ctl (dch serve 1.316.0+).
 .TP
+.BI "\-\-block " "verb " [ args... ]
+Use, start or offer a block: a live object that a person and agents share, a
+review page for example. A program stands behind it, its provider, and the
+block ends when that program ends. It is no dch session and needs none.
+.RS
+.TP
+.B list
+The blocks there are.
+.TP
+.BI describe " id"
+Its state, its methods with the
+.B effect
+of each, its
+.BR instance .
+.TP
+.BI call " id method " "\fR[\fP" json "\fR|\fP" \- "\fR] [\fP" options "\fR]\fP"
+Run a method with the effect read or write. The params are one JSON object of
+at most 256 KiB;
+.B \-
+reads them from stdin, so that ps never shows them.
+.TP
+.BI act " id method " "\fR[\fP" json "\fR|\fP" \- "\fR] [\fP" options "\fR]\fP"
+The same for a method with the effect outside: something leaves the block, a
+message that is sent for example. The wrong one of the two is the error
+.BR wrong_effect ,
+and nothing happens.
+.TP
+.BI wait " id " "\fR[\fP" "\-\-since " n " \-\-instance " i "\fR] [\fP" "\-\-as " reader "\fR] [\fP" "\-\-timeout " s "\fR]\fP"
+The events there are, at most 100
+.RB ( more
+says there are more), else the next one. The timeout is 1 to 86400 s, default
+none.
+.B \-\-since
+marks the events up to
+.I n
+as read; without it you get what this reader has not marked. A reader is the
+session, or
+.B \-\-as
+in it. A newer wait of the same reader ends the older with
+.BR superseded .
+.TP
+.BI close " id " "\fR[\fP" "\-\-instance " i "\fR]\fP"
+Ask the program to end the block.
+.TP
+.BI new " type " "\fR[\fP" json "\fR|\fP" \- "\fR] [\fP" "\-\-beside " session "\fR] [\fP" "\-\-title " text "\fR]\fP"
+Start the program
+.IR ~/.config/dch/blocks/type
+(the folder is beside the config file) and print the id and the instance of
+its block. The program and the folder must be yours or root's, and not
+writable by others. It gets the params on stdin and
+.BR DCH_BLOCK_ID ,
+.BR DCH_BLOCK_TYPE ,
+.B DCH_BLOCK_TITLE
+and
+.BR DCH_BLOCK_BESIDE .
+It must stay in the foreground, and its block must answer within 10 s, else it
+is ended and the error is
+.BR not_delivered ,
+with the end of its output in
+.BR log .
+Its output is in
+.IR id.log
+in the folder of the blocks: the socket folder's path with
+.I .blocks
+after it.
+.TP
+.B types
+What
+.B new
+can start here.
+.TP
+.B skill
+How an agent uses blocks, as text.
+.TP
+.BR provide " [\fIid\fP]"
+For a program that offers a block: lines of JSON on its stdin and stdout, the
+first within 10 s. The README has a whole example. The id is the argument,
+else
+.BR DCH_BLOCK_ID ,
+else the type and a number. The block lives as long as stdin stays open.
+.RE
+.IP
+Options of call and act:
+.BI \-\-request\-id " r" \fR,\fP
+.BI \-\-if\-rev " n"
+(only when the state still has this
+.BR rev ,
+else
+.BR conflict ),
+.BI \-\-instance " i"
+(only when the id is still that block, else
+.BR instance ;
+pass it with every act),
+.BI \-\-as " reader"
+and
+.BI \-\-timeout " s"
+(1 to 600, default 30).
+.IP
+All but skill and provide print one line of JSON,
+.B {\(dqresult\(dq:...}
+or
+.BR {\(dqerror\(dq:{\(dqcode\(dq:\(dq...\(dq,\(dqmessage\(dq:\(dq...\(dq}} .
+Exits 0 with a result, 1 with an error, 2 on wrong usage (nothing was sent),
+3 when a wait timed out.
+.B not_delivered
+means the program never got it: it is safe to send again.
+.B unknown
+means it may have happened: read the state first, and send the same command
+again only with
+.B \-\-request\-id
+and the
+.B request_id
+from the error, from the same session. Then it is not done twice while the
+block lives. After close or new, which take no request id, look at list.
+.IP
+A block that says
+.B \(dqvisible\(dq:\(dqsession\(dq
+is there only for the sessions it names; for others it is
+.BR not_found .
+This is a rule of these commands, not a wall: another program of the same user
+can get around it. A Codex that runs through a shared app\-server counts as no
+session.
+.IP
+On another host (dch serve 1.321.0+):
+.BI "dch \-\-host " h " \-\-block list"
+and
+.IB h : id
+in place of the id; not for types, skill and provide. new needs
+.B \-\-allow\-create
+there. Also exits 4 when refused, 6 when the host does not know it or has new
+off, 7 with no link; the JSON line then says not_delivered or unknown.
+.IP
+When an event that asks for it is taken by no wait within 10 s, the live
+Claude in the session the block stands beside gets one message in its own
+inbox, never typed on the screen and with nothing of the content: the id, the
+number of new entries and the command that reads them. The provider must run
+with the
+.B CLAUDE_CONFIG_DIR
+of that session.
+.TP
 .BI \-\-stop " name..." " " [ \-\-json ]
 .TQ
 .BR "\-\-stop \-\-all " [ \-\-json ]
@@ -4625,6 +4793,12 @@ and always lists
 .BR \-\-allow\-create :
 it knows
 .BR \-\-list\-dirs ),
+.B ctl\-block
+and
+.B ctl\-block\-act
+(dch serve 1.321.0+: it knows
+.BR \-\-block ;
+the second is for its act),
 .B ctl\-files
 (dch serve 1.309.0+: it knows
 .BR \-\-read\-file ),
@@ -4766,6 +4940,10 @@ a session name that passes the attach name check and does not start with
 \-\-list\-dirs [\fIpath\fP] \-\-json    (ctl\-dirs, create; never a host)
 \-\-tell \fIn\fP \-\-id \fIid\fP \-\-kind \fIkind\fP \- \-\-json    (and "stdin":N, ctl\-tell)
 \-\-interrupt \fIn\fP \-\-json    (ctl\-interrupt)
+\-\-block list;  \-\-block describe|close \fIid\fP [\-\-instance \fIi\fP, close]    (ctl\-block)
+\-\-block wait \fIid\fP \-\-timeout \fIs\fP [\-\-since \fIn\fP \-\-instance \fIi\fP] [\-\-as \fIr\fP]    (1 to 45 s)
+\-\-block call|act \fIid method\fP [\-] [\fIoptions\fP]    (act: ctl\-block\-act; \-: and "stdin":N)
+\-\-block new \fItype\fP [\-] [\-\-beside \fIs\fP] [\-\-title \fIt\fP]    (create)
 \-\-group\-rename \fIold new\fP \-\-json    (ctl\-groups: a Prosper, never dch serve)
 \-\-group\-edit \fIname\fP \-\-add|\-\-delete|\-\-pattern \fIregex\fP|\-\-color \fIc\fP \-\-json    (the same)
 \-\-xray \fIn\fP \-\-json [\-\-follow|\-\-clear|\-\-chapter \fIanchor\fP]
@@ -5158,6 +5336,13 @@ for
 one whose hello lacks
 .BR ctl\-interrupt :
 .IR "(needs dch serve 1.316.0+)" ;
+for
+.BR \-\-block ,
+one whose hello lacks
+.B ctl\-block
+or, for act,
+.BR ctl\-block\-act :
+.IR "(needs dch serve 1.321.0+)" ;
 for
 .BR "\-\-say \-\-say\-stdin" ,
 one whose hello lacks
@@ -5705,6 +5890,10 @@ or, for
 1.55.0+);
 7 the host is unreachable.
 .PP
+.BR \-\-block :
+0 a result, 1 an error, 2 wrong usage, 3 a wait that timed out; on another
+host also 4, 6 and 7 as above.
+.PP
 .BR \-\-put\-image :
 0 the host answered: done; 1 bad usage, an unknown host,
 nothing on standard input, a host with a newer protocol or an error the host
@@ -5886,6 +6075,17 @@ How long
 .B /exit
 may take to end Claude, and the relaunch to show its composer (default
 60000).
+.TP
+.B DCH_BLOCK_ID
+The block's id when
+.B "\-\-block provide"
+gets none.
+.B "\-\-block new"
+sets it for the program it starts, with
+.BR DCH_BLOCK_TYPE ,
+.B DCH_BLOCK_TITLE
+and
+.BR DCH_BLOCK_BESIDE .
 .TP
 .B DCH_DEBUG
 Trace to a file (path, or 1 for
