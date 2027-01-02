@@ -50,7 +50,9 @@
 ** within the verb's limit (ctl_check), has exactly N bytes after it in 0x38
 ** frames. They go to the verb's stdin, a pipe closed after the last one;
 ** what it has not taken is held here, so a 0x34 or a close is seen at once.
-** It has N in DCH_STDIN_LEN, so it can tell a cut text from a whole one. More
+** It has N in DCH_STDIN_LEN, so it can tell a cut text from a whole one
+** (not --block, #1000: a cut object is none, and its new starts a program
+** that would inherit it; --block has DCH_BLOCK_REMOTE=1 instead). More
 ** than N, a 0x38 for a verb that takes none, or an exit 0 before the verb took
 ** all N, is the why "input"; a client that sends nothing or a verb that takes
 ** nothing for CTL_IN_MS is "timeout". A 0x30 while bytes are still due is
