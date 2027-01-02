@@ -11,8 +11,8 @@ which sockets it removes; new, with programs that answer, end, or say nothing.
 Run:  python3 tests/block_cli_test.py        (uses ./dch)
 """
 import isolate  # noqa: F401  first (#930)
-import concurrent.futures, glob, json, os, shutil, signal, socket, subprocess
-import sys, tempfile, threading, time
+import concurrent.futures, fcntl, glob, json, os, shutil, signal, socket
+import subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DCH = os.environ.get("DCH") or os.path.join(ROOT, "dch")
@@ -453,6 +453,17 @@ def lists():
     open(DIR + "/b00.log", "w").close()
     r = dch("list")
     by = {b["id"]: b for b in r.result["blocks"]} if r.result else {}
+    again = socket.socket(socket.AF_UNIX)
+    again.bind(DIR + "/locked")
+    again.close()
+    with open(DIR + "/.ids", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        q = dch("list")
+    check("list: a dead socket stays while a helper holds the lock",
+          q.rc == 0 and os.path.exists(DIR + "/locked") and
+          "locked" not in {b["id"] for b in q.result["blocks"]}, q)
+    dch("list")
+    check("... and goes with the next list", not os.path.exists(DIR + "/locked"))
     check("list: silent ones are timeout, all together in 500 ms",
           by.get("mute") == {"id": "mute", "error": "timeout"} and
           "mute2" in by and r.secs < 2, r)
@@ -645,10 +656,13 @@ def news():
     with open(T + "/precious", "w") as f:
         f.write("keep")
     os.symlink(T + "/precious", DIR + "/shown-1.log")
-    os.utime(DIR + "/shown-1.log", (1, 1), follow_symlinks=False)
-    with open(DIR + "/hidden-1.log", "w") as f:
+    now = int(time.time())
+    with open(DIR + "/.ids", "a") as f:     # as a helper writes it
+        f.write("%d hidden-1\n%d hidden-2\n%d hidden-22\n" % (
+            now - 3700, now - 3500, now))
+    with open(DIR + "/hidden-1.log", "w") as f:     # its id is free again
         f.write("old")
-    os.utime(DIR + "/hidden-1.log", (1, 1))
+
     r, q = dch("new", "shown"), dch("new", "hidden")
     check("new: shown true and false as the block says",
           (r.result or {}).get("shown") is True and
@@ -662,6 +676,13 @@ def news():
           open(T + "/precious").read() == "keep", r)
     dch("close", "shown-1")
     dch("close", "hidden-1")
+    r = dch("new", "hidden")
+    check("new: an id a helper gave out in the last hour is passed over",
+          (r.result or {}).get("id") == "hidden-3", r)
+    dch("close", "hidden-3")
+    check("new: the ids it gives out are where helpers look", all(
+        any(w[1:] == [i] and abs(int(w[0]) - now) < 300 for w in map(
+            str.split, open(DIR + "/.ids"))) for i in ("ok-1", "hidden-3")))
     r = dch("new", "private")
     check("new: a block its starter may not see is started all the same",
           r.rc == 0 and r.result == {"id": "private-1", "instance": "",

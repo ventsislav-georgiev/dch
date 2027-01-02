@@ -948,16 +948,48 @@ list_row(struct sb *b, const struct peer *p)
 	dch_json_free(&jp);
 }
 
+/* The lock that helpers and we take for what is in the folder: its file also
+** has the ids given out, "<epoch> <id>\n" each (blockd.c). The fd, or -1 when
+** it cannot be had within ms. */
+static int
+ids_lock(const char *dir, int ms)
+{
+	char p[1200];
+	long long end = now_ms() + ms;
+	int fd;
+
+	snprintf(p, sizeof p, "%s/.ids", dir);
+	if ((fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0)
+		return -1;
+	while (flock(fd, LOCK_EX | LOCK_NB) < 0)
+	{
+		if ((errno != EWOULDBLOCK && errno != EINTR) || now_ms() >= end)
+		{
+			close(fd);
+			return -1;
+		}
+		poll(NULL, 0, 10);
+	}
+	return fd;
+}
+
 /* The socket of a block that is gone, when it is still the one we asked and
-** still nobody's. */
-static void
-reap(const struct peer *p)
+** still nobody's. With the lock, a new helper cannot take its place meanwhile;
+** without, it stays for the next list (-1). */
+static int
+reap(const struct peer *p, const char *dir)
 {
 	struct stat st;
 
+	int lock = ids_lock(dir, 200);
+
+	if (lock < 0)
+		return -1;
 	if (lstat(p->path, &st) == 0 && S_ISSOCK(st.st_mode) &&
 	    st.st_dev == p->dev && st.st_ino == p->ino && sock_dead(p->path))
 		unlink(p->path);
+	close(lock);
+	return 0;
 }
 
 static int
@@ -967,7 +999,7 @@ list_main(void)
 	struct peer *v = NULL;
 	char dir[1100], **id = NULL;
 	long long end = now_ms() + LIST_MS;
-	int i, n = 0, some = 0, rc;
+	int i, n = 0, some = 0, held = 0, rc;
 
 	if ((rc = folder(dir, sizeof dir, 0)) < 0)
 		return 1;
@@ -987,8 +1019,8 @@ list_main(void)
 	sb_s(&out, "{\"result\":{\"blocks\":[");
 	for (i = 0; i < n; i++)
 	{
-		if (v[i].how == H_DEAD)
-			reap(&v[i]);
+		if (v[i].how == H_DEAD && !held)
+			held = reap(&v[i], dir) < 0;
 		if (v[i].how != H_DEAD && v[i].how != H_NONE &&
 		    !(v[i].how == H_ERROR && !strcmp(v[i].code, "not_found")))
 		{
@@ -1102,38 +1134,67 @@ types_main(void)
 	return rc;
 }
 
-/* A free id <type>-<n> into p, and its new, empty log, which also keeps the
-** id from being given out again for an hour. The log's fd, or -1. */
+/* Whether the file's text s gave out id within the last hour. */
+static int
+ids_has(const char *s, const char *id)
+{
+	long long now = (long long)time(NULL), at;
+	size_t n = strlen(id);
+	char *e;
+
+	for (; s && *s; s = (s = strchr(s, '\n')) ? s + 1 : NULL)
+	{
+		at = strtoll(s, &e, 10);
+		if (*e == ' ' && !strncmp(e + 1, id, n) && e[1 + n] == '\n' &&
+		    now - at < ID_HOLD_S)
+			return 1;
+	}
+	return 0;
+}
+
+/* A free id <type>-<n> into p, given out from now on, and its new, empty
+** log: the log's fd, or -1. */
 static int
 new_id(struct peer *p, const char *dir, const char *type)
 {
-	char id[BLOCK_ID_MAX + 1], log[1200];
+	char id[BLOCK_ID_MAX + 1], log[1200], line[BLOCK_ID_MAX + 32];
+	struct sb ids = { 0 };
 	struct stat st;
-	int lock = open(dir, O_RDONLY | O_CLOEXEC), fd = -1, n;
+	int lock = ids_lock(dir, 5000), fd = -1, n;
+	ssize_t r;
 
 	if (lock < 0)
 		return -1;
-	while (flock(lock, LOCK_EX) < 0)
-		if (errno != EINTR)
-			goto out;
-	for (n = 1; n < 100000 && fd < 0; n++)
+	while (sb_room(&ids, 4096) == 0 &&
+	       (r = read(lock, ids.p + ids.n, 4096)) > 0)
+		ids.n += (size_t)r;
+	if (ids.bad)
+		goto out;
+	ids.p[ids.n] = '\0';
+	for (n = 1; n < 100000; n++)
 	{
 		snprintf(id, sizeof id, "%s-%d", type, n);
 		if (peer_init(p, dir, id) < 0)
+			goto out;
+		if (!ids_has(ids.p, id) && lstat(p->path, &st) < 0 &&
+		    errno == ENOENT)
 			break;
-		if (lstat(p->path, &st) == 0 || errno != ENOENT)
-			continue;
-		snprintf(log, sizeof log, "%s/%s.log", dir, id);
-		if (lstat(log, &st) == 0 &&
-		    (time(NULL) - st.st_mtime < ID_HOLD_S || unlink(log) < 0))
-			continue;
-		fd = open(log, O_RDWR | O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW |
-		               O_CLOEXEC, 0600);
-		if (fd < 0)
-			break;
-		fchmod(fd, 0600);
+	}
+	if (n == 100000)
+		goto out;
+	snprintf(log, sizeof log, "%s/%s.log", dir, id);
+	unlink(log);
+	if ((fd = open(log, O_RDWR | O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW |
+	                    O_CLOEXEC, 0600)) < 0)
+		goto out;
+	n = snprintf(line, sizeof line, "%lld %s\n", (long long)time(NULL), id);
+	if (pwrite(lock, line, (size_t)n, (off_t)ids.n) != n)
+	{
+		close(fd);
+		fd = -1;
 	}
 out:
+	free(ids.p);
 	close(lock);
 	return fd;
 }
