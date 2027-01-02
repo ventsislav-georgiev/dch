@@ -209,6 +209,7 @@ static unsigned long xagent_gen;	/* the mirror's gen at that one */
 static struct rlimit core_orig;	/* RLIMIT_CORE before core_off() */
 static int core_saved;
 static void xray_agent(pid_t agent, int n);
+static void xray_check(void);
 /* DCH_NO_REPLAY=1: don't repaint an attaching client from the mirror. Escape
 ** hatch for a program whose own WINCH repaint is enough and that dislikes
 ** seeing its screen handed back to it. Resolved once at master start. */
@@ -1883,7 +1884,10 @@ rec_init(int resumed)
 			rec_started = v;
 		/* #927: the sidecar is gone, the record still has the marker */
 		if (!block.type[0] && dch_block_parse(body, "block", &block) == 0)
+		{
 			block_write();
+			xray_check();
+		}
 	}
 	else if (!resumed)
 	{
@@ -3418,11 +3422,12 @@ xray_setup(void)
 		dch_vt_capture(&xring);
 }
 
-/* After dch_vt_init: no mirror (lite, DCH_NO_VT, failure), no ring. */
+/* After dch_vt_init: no mirror (lite, DCH_NO_VT, failure), no ring; nor for a
+** block (#1002), whose screen nobody reads. */
 static void
 xray_check(void)
 {
-	if (!dch_vt_enabled() && xring.cap)
+	if ((!dch_vt_enabled() || block.type[0]) && xring.cap)
 		ring_free(&xring);
 }
 
@@ -6262,13 +6267,13 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 	dch_vt_on_status(ps_report);
 	if (resume.valid)
 	{
+		block_init(1);	/* first: a block adopts no ring */
 		master_adopt();
 		/* The fd rode across the exec; bind_socket() never ran in
 		** this image, so nothing has recorded the node as ours yet.
 		** It is still the one the previous image bound (a restart
 		** never rebinds), so a plain stat() here is exactly right. */
 		record_sock_identity();
-		block_init(1);
 	}
 	else
 	{
@@ -6471,6 +6476,7 @@ master_process(int s, char **argv, int waitattach, int statusfd)
 			xray_probe(XRAY_AGENT_MS, 0);
 		if (n_xsubs && XRAY_AGENT_MS - ms_since(&xagent_at) < wait_ms)
 			wait_ms = XRAY_AGENT_MS - ms_since(&xagent_at);
+		if (!block.type[0])	/* a block runs no agent (#1002) */
 		{
 			long q = qs_tick();	/* #755 */
 
