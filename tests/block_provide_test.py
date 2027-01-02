@@ -1518,19 +1518,18 @@ def wakes(two):
     b.say({"event": ev(1)})
     time.sleep(0.6)
     check("an event without wake tells nobody", not said(), said())
+    t0 = t = time.time()
     b.say({"event": ev(2, wake=True)}, {"event": ev(3, wake=True)})
-    t = time.time()
     until(said)
     check("one not delivered in 10 s: told once, with the count",
           said() == ["--block nudge two %s 3" % b.id] and
           time.time() - t > 0.2, said())
     b.ask({"op": "wait"})
-    t = time.time()
     b.say({"event": ev(4, wake=True)})
     until(lambda: len(said()) > 1)
-    took = time.time() - t
+    took = time.time() - t0     # the first one left 0.3 s after t0 or later
     check("...after a wait again, but not within a minute of the last",
-          said()[1:] == ["--block nudge two %s 1" % b.id] and took > 0.9,
+          said()[1:] == ["--block nudge two %s 1" % b.id] and took > 2.0,
           (said(), took))
     b.say({"event": ev(5, wake=True)})
     time.sleep(2.3)
