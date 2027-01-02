@@ -1195,8 +1195,24 @@ ctl_num(const char *s, long long lo, long long hi, long long *v)
 	return *v >= lo && *v <= hi;
 }
 
-/* [a-z][a-z0-9_.-]{0,63}: it goes to an argv and the log */
-static int
+int
+block_id_ok(const char *id)
+{
+	size_t n = strspn(id, "abcdefghijklmnopqrstuvwxyz0123456789_-");
+
+	return n && n <= BLOCK_ID_MAX && !id[n] && id[0] != '_' && id[0] != '-';
+}
+
+int
+block_name_ok(const char *s, int at)
+{
+	size_t n = strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	                  "0123456789._-@");
+
+	return n && n <= BLOCK_NAME_MAX && !s[n] && (at || !strchr(s, '@'));
+}
+
+int
 block_method_ok(const char *s)
 {
 	return s[0] >= 'a' && s[0] <= 'z' && block_name_ok(s, 0) &&
@@ -1204,7 +1220,7 @@ block_method_ok(const char *s)
 	       strlen(s);
 }
 
-static int
+int
 block_type_ok(const char *s)
 {
 	size_t n = strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789-");
@@ -1224,9 +1240,9 @@ block_link(const char *s)
 /* The words of a --block as they go over the wire: the verb, its id (new's
 ** type), call's and act's method, "-" when params follow as stdin's bytes,
 ** then options, each once. wait has its --timeout always, 1 to
-** BLOCK_LINK_S: a client chains them, each with its --link. What an unknown word says is in no
-** message (serve logs them): it may be params. The checked words are
-** CK_TEXT, as "serve" is a fine id. */
+** BLOCK_LINK_S: a client chains them, each with its --link. What an unknown
+** word says is in no message (serve logs them): it may be params. The checked
+** words are CK_TEXT, as "serve" is a fine id. */
 static int
 ctl_block(int argc, char *const argv[], unsigned char *kind, char *why,
           size_t cap)

@@ -339,6 +339,18 @@ def offers():
           d.sync()["result"]["instance"] == "life2", d.first)
     d.p.kill()
     d.p.wait()
+    s = socket.socket(socket.AF_UNIX)
+    s.bind(os.path.join(DIR, "held"))
+    d = Block(args=["held"])
+    check("a socket that is held but refuses (not listening yet): exists, and "
+          "it stays", code(d.first) == "exists" and
+          os.path.lexists(os.path.join(DIR, "held")), d.first)
+    s.close()
+    d.stop()
+    d = Block(args=["held"])
+    check("...and once nobody holds it the id is free", d.id == "held",
+          d.first)
+    d.stop()
     won = []
     for _ in range(6):
         two = [Block(args=["named"], ready=False) for _ in range(2)]
