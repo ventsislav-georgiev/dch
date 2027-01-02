@@ -1117,6 +1117,7 @@ def made_by():
     b.say({"events": [ev(4, by=me), ev(5), ev(6, by=me), ev(7), ev(8, by=me),
                       ev(9, by=me)]})
     b.sync()
+    b.get(lambda m: m.get("delivered", {}).get("n") == 3)   # of before
     with b.cv:
         b.lines.clear()
     r = b.ask(dict(w, since=3))
