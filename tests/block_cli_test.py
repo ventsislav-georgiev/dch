@@ -16,6 +16,7 @@ import subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DCH = os.environ.get("DCH") or os.path.join(ROOT, "dch")
+LINUX = sys.platform == "linux"
 T = tempfile.mkdtemp(prefix="dch999-", dir="/tmp")
 DIR = T + "/s.blocks"
 CONF = T + "/conf"
@@ -53,6 +54,9 @@ class R:
 
 def dch(*args, stdin=b"", env=None, raw=False, **kw):
     t0 = time.monotonic()
+    if LINUX:       # its kernel takes no argument over 128 KiB
+        for a in [a for a in args if len(a) >= 131072]:
+            args, stdin = [x if x is not a else "-" for x in args], a.encode()
     p = subprocess.run([DCH, "--block"] + list(args), input=stdin,
                        env=dict(ENV, **(env or {})), capture_output=True,
                        timeout=60, **kw)
@@ -201,6 +205,8 @@ def usage():
               r.error.get("message") and not r.err, r)
     for name, args, stdin in (("an argument", [big], b""),
                               ("stdin", ["-"], big.encode())):
+        if args == [big] and LINUX:
+            continue
         r = dch("call", "u", "m", *args, stdin=stdin)
         check("usage: params over 256 KiB in %s: too_big" % name,
               r.rc == 2 and r.code == "too_big", r)
@@ -325,7 +331,7 @@ def broken():
     both("a NUL in it", b'{"result":1}\0\n')
     both("bytes that are not UTF-8", b'{"result":"\xff"}\n')
     both("more than the limit", b'{"result":"' + b"z" * (4 * 1024 * 1024 + 5000))
-    big = '{"t":"%s"}' % ("x" * 200000)
+    big = '{"t":"%s"}' % ("x" * 262000)   # more than a socket holds
     both("hung up before the request was whole", b"", False, True, (big,))
     f = Fake("b", b"z" * (4 * 1024 * 1024 + 5000), False)
     r = dch("describe", "b")
@@ -341,8 +347,11 @@ def broken():
         c.close()
         ps[0].send_signal(signal.SIGCONT)
     f = Fake("b", refuse, False)
-    ps.append(subprocess.Popen([DCH, "--block", "call", "b", "m", big],
-                               env=ENV, stdout=subprocess.PIPE))
+    with open(T + "/big", "w+") as fb:
+        fb.write(big)
+        fb.seek(0)
+        ps.append(subprocess.Popen([DCH, "--block", "call", "b", "m", "-"],
+                                   env=ENV, stdin=fb, stdout=subprocess.PIPE))
     started.set()
     out = ps[0].communicate(timeout=30)[0]
     check("a busy that came with the hang-up is heard", b"busy" in out, out)
@@ -398,7 +407,7 @@ def clocks():
         time.sleep(q["timeout_ms"] / 1000 + 0.7)
         return err("unknown", request_id="from-helper")
     h = Fake("h", late)
-    big = '{"t":"%s"}' % ("x" * 200000)
+    big = '{"t":"%s"}' % ("x" * 262000)   # more than a socket holds
     with concurrent.futures.ThreadPoolExecutor(8) as ex:
         j = [ex.submit(dch, *a) for a in (
             ("call", "s", "m", "--timeout", "1", "--request-id", "r9"),

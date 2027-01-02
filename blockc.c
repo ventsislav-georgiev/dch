@@ -1417,7 +1417,7 @@ block_main(int argc, char **argv)
 		if (!strcmp(verb, "types"))
 			return types_main();
 		fputs(skill, stdout);
-		return fflush(stdout) ? 1 : 0;
+		return fflush(stdout) || ferror(stdout) ? 1 : 0;
 	}
 	return usage_bad("dch --block list | describe | call | act | wait | close "
 	                 "| new | types | skill | provide");
