@@ -997,6 +997,38 @@ gone when stdin of `provide` is closed or the program ends. An event with
 `"wake":true` asks for the message below. A program that saves its events also
 gives an `instance` of its own in the hello and keeps it over its restarts.
 
+Only `type` is required in the hello. Besides the keys above it takes:
+
+| key | |
+|---|---|
+| `events`, `acks` | After a restart: the saved events, and the last number each reader has read, `{"api":4}` |
+| `visible`, `sessions` | Who sees it, [below](#who-sees-a-block) |
+| `remote` | Whether other hosts count, below |
+
+After `ready` the program can write these at any time:
+
+| line | |
+|---|---|
+| `{"state":{...},"rev":5}`, `{"title":"..."}`, `{"methods":[...]}`, `{"sessions":[...]}` | The new value |
+| `{"event":{"n":5,"kind":"comment","data":{...},"wake":true}}` | `n` goes up by at least 1. The newest 1000 events and 4 MiB are kept |
+| `{"reply":12,"result":...,"rev":6}` or `{"reply":12,"error":{"code":"...","message":"..."}}` | The answer to call or close 12 |
+| `{"shown":true}` | Whether the person can see it now |
+| `{"closed_for_reads":{"code":"busy","message":"..."}}`, then `{"closed_for_reads":null}` | The person has it: `describe` has no state and a new `wait` gets this error, until it is null. Calls still come |
+
+An object `"holder":{"kind":"person"}` in `state` (or `"agent"`, with a
+`session`) says who works in the block. `list` shows it.
+
+The helper writes these:
+
+| line | |
+|---|---|
+| `{"call":12,"method":"add","effect":"write","params":{...},"request_id":"...","caller":{...},"timeout_ms":30000}` | Do it, then `reply`. Decide by `caller.master` who it is, never by a name |
+| `{"close":13,"caller":{...}}` | Somebody ran `close`. Result `true`: then end within 10 s. An error refuses |
+| `{"late":12}` | The caller of call 12 was told `unknown`. Your reply is kept for a retry |
+| `{"gone":12}` | Nobody waits for call 12 any more |
+| `{"delivered":{"reader":"api","n":4}}`, `{"read":{"reader":"api","n":4}}` | A reader got events up to 4, or has read them |
+| `{"error":{...}}` | Instead of `ready`: there is no block |
+
 From dch 1.322.0 a program can also use these:
 
 - **Events that belong together.** `{"events":[{...},{...}]}` adds 1 to 100
@@ -1042,9 +1074,12 @@ Its output goes to `<id>.log` in the folder of the blocks, which is the socket
 folder's path with `.blocks` after it, such as `/tmp/dch-501.blocks`. `new`
 removes the logs there whose block is gone and that did not change for a day.
 
-**Who sees a block.** Every program of your user, unless the hello says
+<a id="who-sees-a-block"></a>**Who sees a block.** Every program of your user, unless the hello says
 `"visible":"session"`. Then only the sessions in its `sessions` list do; for
-all others `list` leaves it out and the rest says `not_found`. This is a rule
+all others `list` leaves it out and the rest says `not_found`. An entry is
+`{"name":"api","pid":812,"start_us":1735800000123456}`: the session's `dch`
+process (its master) and the time it started, both as `caller.master` of a
+call has them. `name` is only for people. This is a rule
 of dch's commands, not a wall: another program of the same user can get around
 it. A Codex that runs through a shared app-server counts as no session, so it
 does not see such a block.
@@ -1066,7 +1101,8 @@ taken by no `wait` within 10 s, dch sends one message to the Claude in that
 session: `Block notes-1 has 2 new entries for you. Read them with: dch --block
 wait notes-1.`, and then that `describe` and `skill` say how to answer. It goes to Claude's own inbox and is never typed on the screen.
 It holds nothing of the block's content. The next one comes only after a
-`wait`, and at most once a minute. The provider must run with the same
+`wait`, and at most once a minute. When no Claude was there to take it, the
+next such event tries again. The provider must run with the same
 `CLAUDE_CONFIG_DIR` as the session, else the message does not arrive. A Codex
 gets none.
 

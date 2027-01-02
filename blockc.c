@@ -128,7 +128,7 @@ static const char skill[] =
 	"| `gap` | Events were dropped. Read the state again, then wait with `--since <last_event>` from the error. |\n"
 	"| `superseded` | A newer wait of the same reader took over. Do not start another. |\n"
 	"| `timeout` | Nothing came. Wait again, while you still need it. |\n"
-	"| `busy` | Somebody has it (`holder`), or too much at once. Wait for an event, or try again later, not in a loop. |\n"
+	"| `busy` | Somebody has it (`holder`), or too much at once. A `wait` ends with this too, so do something else and try again later, not in a loop. |\n"
 	"| `too_big` | Over a limit: send less, or ask for less. |\n"
 	"| `not_delivered` | It never got there. Send it once more; the same again: look at `list`. After `new`, read `log`. |\n"
 	"| `unknown` | It may have happened. Read the state to find out. To send it again use the same command with `--request-id` from the error: then it is done once. After `close` or `new` look at `list`: the block may be there. |\n"
@@ -1229,12 +1229,16 @@ new_failed(pid_t pid, int log, int gone)
 	char tail[LOG_TAIL + 1], msg[128];
 	struct stat st;
 	off_t from = 0;
+	long long end;
 	ssize_t r;
 	int s = 0, k = 0;
 
+	/* the whole group: its first process may be a wrapper that is gone. Until
+	** we reap that one the number is no other group's. */
 	kill(-pid, SIGTERM);
-	if (!ended(pid, 1000))
-		kill(-pid, SIGKILL);
+	for (end = now_ms() + 1000; now_ms() < end && kill(-pid, 0) == 0;)
+		poll(NULL, 0, 10);
+	kill(-pid, SIGKILL);
 	while (waitpid(pid, &s, 0) < 0 && errno == EINTR)
 		;
 	if (!gone)

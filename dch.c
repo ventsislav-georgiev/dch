@@ -2367,8 +2367,9 @@ dch_caller_of(long pid, char *out, size_t cap, long *mpid, long long *mstart,
 
 			b = b ? b + 1 : a[2];
 			n = strlen(b);
-			if (n > 5 && !strcmp(b + n - 5, ".sock") && n - 5 < cap &&
-			    dch_start_us(pid) == first)
+			up = dch_start_us(pid);
+			if (n > 5 && !strcmp(b + n - 5, ".sock") && n - 5 < cap && up &&
+			    up - first <= DCH_START_SLOP && first - up <= DCH_START_SLOP)
 			{
 				memcpy(out, b, n - 5);
 				out[n - 5] = 0;
