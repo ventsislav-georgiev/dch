@@ -1569,6 +1569,12 @@ def wakes(two):
           said() == ["--block nudge two %s 3" % b.id], said())
     b.stop()
     os.unlink(log)
+    b = Block(beside="two", ten=300, argv0=wrap, acks={"two": 1},
+              events=[ev(1, wake=True)])
+    time.sleep(0.6)
+    check("read before the helper started: told to nobody", not said(),
+          said())
+    b.stop()
     b = Block(beside="two", ten=300, argv0=wrap)
     w = {"op": "wait", "remote": True, "instance": "life1"}
     c = b.conn(dict(w, since=0))
