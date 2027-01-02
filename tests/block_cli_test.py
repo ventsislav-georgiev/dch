@@ -430,6 +430,7 @@ def lists():
                    Fake("full", err("busy")),
                    Fake("odd", {"result": {"type": 5, "title": None,
                                            "last_event": "x"}}),
+                   Fake("held", {"result": {"holder": {"kind": "agent"}}}),
                    Fake("read", {"result": {"closed_for_reads": {
                        "code": "busy", "holder": {"kind": "person"}}}})]
     dead = socket.socket(socket.AF_UNIX)
@@ -478,6 +479,8 @@ def lists():
                             "holder": None, "last_event": None}, by.get("odd"))
     check("list: the holder while reads are closed",
           by.get("read", {}).get("holder") == {"kind": "person"}, by)
+    check("list: the holder as the helper gives it",
+          by.get("held", {}).get("holder") == {"kind": "agent"}, by)
     check("list: one that is not ours to see is left out",
           "hide" not in by and os.path.exists(DIR + "/hide"), by)
     check("list: a socket nobody has is left out and removed",

@@ -940,7 +940,9 @@ list_row(struct sb *b, const struct peer *p)
 	member(b, &jp, r, "provider_pid", JSON_PRIMITIVE, 20, "null");
 	member(b, &jp, r >= 0 ? 0 : -1, "rev", JSON_PRIMITIVE, 20, "null");
 	s = jcont(&jp, r, "state", JSON_OBJECT);
-	if (s < 0)		/* the person has it */
+	if (jcont(&jp, r, "holder", JSON_OBJECT) >= 0)
+		s = r;		/* the helper says it itself */
+	else if (s < 0)		/* the person has it */
 		s = jcont(&jp, r, "closed_for_reads", JSON_OBJECT);
 	member(b, &jp, s, "holder", JSON_OBJECT, 1024, "null");
 	member(b, &jp, r, "last_event", JSON_PRIMITIVE, 20, "null");
