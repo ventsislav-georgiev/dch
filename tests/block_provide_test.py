@@ -382,8 +382,8 @@ def offers():
     b = Block(title="T", methods=M)
     st = os.lstat(b.path)
     check("ready with id and instance, as the first line",
-          b.first == {"ready": {"v": 1, "id": "review-1",
-                                "instance": "life1"}}, b.first)
+          b.first == {"ready": {"v": 1, "id": "review-1", "instance": "life1",
+                                "can": ["events", "by", "waiting"]}}, b.first)
     check("a socket of this user alone, in a folder of this user alone",
           stat.S_ISSOCK(st.st_mode) and not st.st_mode & 0o077 and
           stat.S_IMODE(os.stat(DIR).st_mode) == 0o700, oct(st.st_mode))
@@ -1558,7 +1558,7 @@ def wakes(two):
     os.unlink(log)
     b = Block(beside="two", ten=300, argv0=wrap)
     b.say({"events": [ev(1, wake=True, by="two"),
-                      ev(2, wake=True, by="two/x")]})
+                      ev(2, by="two")]})
     time.sleep(0.6)
     check("made by the session beside: it is not told", not said(), said())
     b.say({"events": [ev(3), ev(4, wake=True, by="twofold"), ev(5)]})
@@ -1566,6 +1566,13 @@ def wakes(two):
     time.sleep(0.4)
     check("one line with one wake in it: told once, its own not counted",
           said() == ["--block nudge two %s 3" % b.id], said())
+    b.stop()
+    os.unlink(log)
+    b = Block(beside="two", ten=300, argv0=wrap)
+    b.say({"event": ev(1, wake=True, by="two/x")})
+    until(said)
+    check("made by another agent in that session: it is told",
+          said() == ["--block nudge two %s 1" % b.id], said())
     b.stop()
     os.unlink(log)
     b = Block(beside="two", ten=300, argv0=wrap, acks={"two": 1},

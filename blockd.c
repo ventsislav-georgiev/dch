@@ -1955,14 +1955,12 @@ unoffer(void)
 
 /* ---- the pointer ------------------------------------------------------ */
 
-/* No reader has had it, and the session beside did not make it. */
+/* No reader has had it, and the session beside did not make it. An agent in
+** that session with a name of its own (<session>/<as>) is another one. */
 static int
 for_beside(const struct event *e)
 {
-	size_t n = strlen(h.b.beside);
-
-	return !e->given && !(e->by && !strncmp(e->by, h.b.beside, n) &&
-	                      (!e->by[n] || e->by[n] == '/'));
+	return !e->given && !own(e, h.b.beside);
 }
 
 /* May the session beside be told? With visible: session only when its live
@@ -2274,7 +2272,8 @@ provider_lines(const char *want)
 				sb_s(&b, h.id);
 				sb_s(&b, "\",\"instance\":\"");
 				sb_s(&b, h.instance);
-				sb_s(&b, "\"}}");
+				/* what a provider can use that 1.321.0 had not */
+				sb_s(&b, "\",\"can\":[\"events\",\"by\",\"waiting\"]}}");
 				tell(&b);
 				free(b.p);
 			}

@@ -1009,7 +1009,10 @@ From dch 1.322.0 a program can also use these:
 - **Who made an event.** `"by":"<reader>"` in an event names the reader whose
   call made it: `caller.reader` of that call. A `wait` of that reader passes it
   over, all others get it. It sends no message to the session next to the block
-  when that session made it.
+  when that session made it; an agent there with `--as <name>` is another one.
+
+`ready` then has `"can":["events","by","waiting"]`. Without `can`, dch is 1.321
+and has none of these.
 
 Skip a line of the helper that you do not know: newer versions add some. A dch
 from before 1.321.0 knows no blocks: `dch --block provide` ends with an exit
