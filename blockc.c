@@ -36,11 +36,13 @@ static const char skill[] =
 	"\n"
 	"    dch --block list\n"
 	"    dch --block types\n"
-	"    dch --block new <type> '<json>' --beside \"$DCH_SESSION\" --title \"<what it is for>\"\n"
+	"    dch --block new <type> '<json>' --title \"<what it is for>\"\n"
 	"\n"
 	"- `list` has every block you may see, `beside` is the session it stands next to, `holder` is who has it now.\n"
 	"- `types` is what can be started here. `new` answers with the `id` and the `instance`; keep both.\n"
 	"  `shown` true: the person can see it. False or null: tell the person that it is there and how to open it.\n"
+	"- It stands beside your own session, and that session hears when nobody takes what the person did. Another one:\n"
+	"  `--beside <session>`; none: `--beside -`.\n"
 	"- Use a block that is already there for the same thing before you start another.\n"
 	"- On another host: `<h>:<id>` in place of the id, and `dch --host <h> --block list` or `new`. Exit 4: the host refused;\n"
 	"  6, code `unsupported`: it cannot do this, do not retry; 7: the link was lost, the code says if it may have happened.\n"
@@ -86,8 +88,11 @@ static const char skill[] =
 	"   This marks the events as read, and without it you get the same ones again. Do it even when `more` is true: the rest\n"
 	"   comes at once.\n"
 	"3. Then work through `events`, in order of `n`. `kind` and `data` are the type's own; its `about` explains them.\n"
-	"4. When it ends with an error, look in the table below. Do not start a new wait after `superseded`, `gone` or\n"
-	"   `not_found`.\n"
+	"4. When it ends with an error, look in the table below. Do not start a new wait after `superseded` or\n"
+	"   `not_found`, and after `gone` only when the block is there again.\n"
+	"\n"
+	"What you did yourself in the block may be missing in `events`; `last` has counted it. So always use `last`, not the\n"
+	"last `n`.\n"
 	"\n"
 	"Only one wait for each reader: a second one ends the first. Two agents in one session, or one that only watches, add\n"
 	"`--as <name>`, always the same name.\n"
@@ -127,7 +132,7 @@ static const char skill[] =
 	"| `too_big` | Over a limit: send less, or ask for less. |\n"
 	"| `not_delivered` | It never got there. Send it once more; the same again: look at `list`. After `new`, read `log`. |\n"
 	"| `unknown` | It may have happened. Read the state to find out. To send it again use the same command with `--request-id` from the error: then it is done once. After `close` or `new` look at `list`: the block may be there. |\n"
-	"| `gone` | The block ended. Tell the person if you still needed it. |\n"
+	"| `gone` | The block ended. Look once at `list`: the same id with the same `instance` is there again when its program was started again; wait again with the same `--since`. Else it is over: tell the person if you still needed it. |\n"
 	"| `refused` | The block does not do this; the message says why. Do not try another way around it. |\n"
 	"| `needs_person` | The person has to do something first. Say what, and wait. |\n"
 	"| any other | The type's own. Its message and its `about` explain it. |\n";
@@ -139,6 +144,7 @@ static const char skill[] =
 #define CLOSE_MS 15000		/* close: the provider has 10 s to answer */
 #define NEW_MS 10000		/* new: until the block answers */
 #define LOG_TAIL 400
+#define OLD_LOG_S 86400		/* new: a log that nobody needs any more */
 
 /* ---- the one line on stdout ------------------------------------------ */
 
@@ -1086,6 +1092,40 @@ types_main(void)
 	return rc;
 }
 
+/* <id>.log of a block that is gone, a file of ours that did not change for a
+** day. */
+static int
+is_old_log(const char *dir, const char *name)
+{
+	char id[BLOCK_ID_MAX + 1], p[1400];
+	size_t n = strlen(name);
+	struct stat st;
+
+	if (n < 5 || n - 4 > BLOCK_ID_MAX || strcmp(name + n - 4, ".log"))
+		return 0;
+	copy_str(id, n - 3, name);
+	return block_id_ok(id) &&
+	       snprintf(p, sizeof p, "%s/%s", dir, name) < (int)sizeof p &&
+	       lstat(p, &st) == 0 && S_ISREG(st.st_mode) &&
+	       st.st_uid == geteuid() && st.st_mtime < time(NULL) - OLD_LOG_S &&
+	       snprintf(p, sizeof p, "%s/%s", dir, id) < (int)sizeof p &&
+	       lstat(p, &st) < 0 && errno == ENOENT;
+}
+
+/* With the lock: no block of that id comes meanwhile. */
+static void
+drop_old_logs(const char *dir)
+{
+	char p[1400], **v;
+	int i, n;
+
+	v = names(dir, is_old_log, &n);
+	for (i = 0; i < n; i++)
+		if (snprintf(p, sizeof p, "%s/%s", dir, v[i]) < (int)sizeof p)
+			unlink(p);
+	names_free(v, n);
+}
+
 /* A free id <type>-<n> into p, given out from now on, and its new, empty
 ** log: the log's fd, or -1. */
 static int
@@ -1098,6 +1138,7 @@ new_id(struct peer *p, const char *dir, const char *type)
 
 	if (lock < 0)
 		return -1;
+	drop_old_logs(dir);
 	block_ids(lock, &ids);
 	if (ids.bad)
 		goto out;
@@ -1245,7 +1286,15 @@ new_main(int argc, char **argv)
 			return usage_bad("--title takes at most 120 characters, no "
 			                 "control characters");
 	}
-	if (o.v[O_BESIDE])
+	if (!o.v[O_BESIDE])
+	{
+		/* over a host the parents are its serve, and no session of ours */
+		if (is_remote() || dch_session_here((long)getpid(), m.beside,
+		                                    sizeof m.beside) != 0 ||
+		    dch_block_bad(&m))
+			m.beside[0] = 0;
+	}
+	else if (strcmp(o.v[O_BESIDE], "-"))
 	{
 		copy_str(m.beside, sizeof m.beside, o.v[O_BESIDE]);
 		if (strlen(o.v[O_BESIDE]) >= sizeof m.beside || dch_block_bad(&m))
@@ -1287,6 +1336,10 @@ new_main(int argc, char **argv)
 		setenv("DCH_BLOCK_TYPE", m.type, 1);
 		setenv("DCH_BLOCK_BESIDE", m.beside, 1);
 		setenv("DCH_BLOCK_TITLE", m.title, 1);
+		if (dch_exe && dch_exe[0] == '/')
+			setenv("DCH_BLOCK_DCH", dch_exe, 1);
+		else
+			unsetenv("DCH_BLOCK_DCH");
 		/* it runs in no session, and for nobody on another host */
 		unsetenv("DCH_SESSION");
 		unsetenv("DCH_BLOCK_REMOTE");

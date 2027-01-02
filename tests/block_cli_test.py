@@ -753,6 +753,126 @@ def news():
           until(lambda: not alive(rep("mute-1")["pid"])), r)
 
 
+def started_by():
+    """new: whose session it stands beside, which dch it is told of, and the
+    old logs it removes. The type ends at once: its output is in the error."""
+    types = CONF + "/blocks"
+    with open(types + "/says", "w") as f:
+        f.write('#!/bin/sh\necho "[$DCH_BLOCK_BESIDE][$DCH_BLOCK_DCH]"\n')
+    os.chmod(types + "/says", 0o755)
+
+    def says(out):
+        try:
+            return json.loads(out)["error"]["log"].strip()[1:-1].split("][")
+        except (ValueError, KeyError):
+            return out
+    sh = "d() { n=$1; shift; env DCH_SESSION=other \"$@\" > %s/o$n; }; " % T
+    new = '"%s" --block new says' % os.path.abspath(DCH)
+    runs = ["%s", "%s --beside -", "%s --beside api",
+            "DCH_BLOCK_REMOTE=1 %s", "DCH_SOCKET_DIR=" + T + "/o %s"]
+    for i, r in enumerate(runs):
+        sh += "d %d %s; " % (i, r % new)
+    sh += "echo > %s/odone; exec sleep 600" % T
+    other = dict(ENV, DCH_SOCKET_DIR=T + "/o")
+    # its name is taken in the other folder too, by another session
+    for e, s in ((other, "exec sleep 600"), (ENV, sh)):
+        subprocess.run([DCH, "--spawn", "mine", "--", "sh", "-c", s], env=e,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       check=True)
+    until(lambda: os.path.exists(T + "/odone"), 40)
+    got = []
+    for i in range(len(runs)):
+        try:
+            got.append(says(open(T + "/o%d" % i).read())[0])
+        except OSError as x:
+            got.append(repr(x))
+    for e in (other, ENV):
+        subprocess.run([DCH, "-k", "mine"], env=e, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL)
+    for i, (what, want) in enumerate((
+            ("in a session, without --beside: the session of its parents, "
+             "whatever DCH_SESSION says", "mine"),
+            ("... --beside -: none", ""), ("... --beside api: that", "api"),
+            ("... for another host: none", ""),
+            ("... of another socket folder: none, also when its name is there",
+             ""))):
+        check("new " + what, got[i] == want, got)
+    r = says(dch("new", "says", env={"DCH_SESSION": "mine"}).out)
+    check("new in no session: none, DCH_SESSION alone is none", r[0] == "", r)
+
+    d, real = os.path.split(os.path.realpath(DCH))
+    rs = [says(subprocess.run(a + ["--block", "new", "says"], cwd=c,
+                              env=dict(ENV, DCH_BLOCK_DCH="/stale", PATH=p),
+                              capture_output=True).stdout)[1]
+          for a, c, p in (([os.path.abspath(DCH)], T, "/bin:/usr/bin"),
+                          (["./" + real], d, "/bin:/usr/bin"),
+                          ([real], T, d + ":/bin:/usr/bin"))]
+    check("new: DCH_BLOCK_DCH is the whole path of this dch, however it was "
+          "started", all(x.startswith("/") and os.path.samefile(x, DCH)
+                         for x in rs), rs)
+
+    day, now = 86400, time.time()
+    with open(T + "/target", "w") as f:
+        f.write("keep")
+
+    def put(name, age, kind="file"):
+        p = DIR + "/" + name
+        if kind == "link":
+            os.symlink(T + "/target", p)
+        elif kind == "dir":
+            os.mkdir(p)
+        elif kind == "fifo":
+            os.mkfifo(p)
+        else:
+            open(p, "w").close()
+        os.utime(p, (now - age, now - age), follow_symlinks=False)
+    os.utime(T + "/target", (now - 9 * day, now - 9 * day))
+    gone = ["old-1.log", "a.log", "x" * 48 + ".log"]
+    keep = [("old-2.log", day - 600, "file"), ("old-3.log", -day, "file"),
+            ("live-1.log", 2 * day, "file"), ("dead-1.log", 2 * day, "file"),
+            ("file-1.log", 2 * day, "file"), ("link-1.log", 2 * day, "link"),
+            ("dir-1.log", 2 * day, "dir"), ("fifo-1.log", 2 * day, "fifo"),
+            ("Big-1.log", 2 * day, "file"), ("-old.log", 2 * day, "file"),
+            (".log", 2 * day, "file"), ("a.b.log", 2 * day, "file"),
+            ("y" * 49 + ".log", 2 * day, "file"),
+            ("old-4.logs", 2 * day, "file"), ("old-5", 2 * day, "file"),
+            ("old-6.txt", 2 * day, "file")]
+    for n in gone:
+        put(n, day + 600)
+    for n, age, kind in keep:
+        put(n, age, kind)
+    put("file-1", 2 * day)
+    live = Fake("live-1", silent)
+    s = socket.socket(socket.AF_UNIX)   # a helper that was killed
+    s.bind(DIR + "/dead-1")
+    s.close()
+
+    def there(names):
+        return [n for n in names if os.path.lexists(DIR + "/" + n)]
+    with open(DIR + "/.ids", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        p = subprocess.Popen([DCH, "--block", "new", "says"], env=ENV,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        # it is at the lock: its params are written, a file without a name
+        time.sleep(1)
+        held = there(gone)
+    p.communicate(timeout=30)
+    check("new: an old log goes only under the lock", held == gone, held)
+    check("... and then those of blocks that are gone, a day old",
+          not there(gone), there(gone))
+    names = [n for n, _, _ in keep]
+    check("... not: a newer one, one from tomorrow, of a block whose socket or "
+          "file is there, a link, a folder, a pipe, another name",
+          there(names) == names, set(names) - set(there(names)))
+    check("... and what the link names is as it was",
+          open(T + "/target").read() == "keep")
+    live.end()
+    for n in names + ["file-1", "dead-1"]:
+        p = DIR + "/" + n
+        os.rmdir(p) if os.path.isdir(p) and not os.path.islink(p) \
+            else os.unlink(p)
+
+
 def texts():
     p = dch("skill", raw=True)
     s = p.stdout.decode()
@@ -771,6 +891,11 @@ def texts():
         x in s for x in ("`<h>:<id>`", "`dch --host <h> --block list`",
                          "Exit 4", "6, code `unsupported`", "7: the link",
                          "After `close` or `new` look at `list`")))
+    check("skill: beside by itself, last and not the last n, and gone", all(
+        x in s for x in ("beside your own session", "`--beside -`",
+                         "always use `last`", "Look once at `list`: the same "
+                         "id with the same `instance`",
+                         "the same `--since`")) and "$DCH_SESSION" not in s)
     p = subprocess.run([DCH, "-h"], env=ENV, capture_output=True, text=True)
     check("dch -h names every verb", all(
         "--block " + v in p.stdout for v in
@@ -797,6 +922,7 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(1) as ex:
             slow = ex.submit(clocks)    # mostly waits
             news()
+            started_by()
             slow.result()
         texts()
         check("every answer on stdout was one line of JSON", not odd, odd)
