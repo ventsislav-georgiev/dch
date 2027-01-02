@@ -5,26 +5,7 @@
 
 #include <dirent.h>
 #include <poll.h>
-#include <sys/file.h>
 #include <time.h>
-
-#define NAMECH "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
-
-int
-block_id_ok(const char *id)
-{
-	size_t n = strspn(id, "abcdefghijklmnopqrstuvwxyz0123456789_-");
-
-	return n && n <= BLOCK_ID_MAX && !id[n] && id[0] != '_' && id[0] != '-';
-}
-
-int
-block_name_ok(const char *s, int at)
-{
-	size_t n = strspn(s, at ? NAMECH "@" : NAMECH);
-
-	return n && n <= BLOCK_NAME_MAX && !s[n];
-}
 
 int
 block_dir(char *out, size_t cap, int create)
@@ -61,6 +42,8 @@ static const char skill[] =
 	"- `types` is what can be started here. `new` answers with the `id` and the `instance`; keep both.\n"
 	"  `shown` true: the person can see it. False or null: tell the person that it is there and how to open it.\n"
 	"- Use a block that is already there for the same thing before you start another.\n"
+	"- On another host: `<h>:<id>` in place of the id, and `dch --host <h> --block list` or `new`. Exit 4: the host refused;\n"
+	"  6, code `unsupported`: it cannot do this, do not retry; 7: the link was lost, the code says if it may have happened.\n"
 	"\n"
 	"## Learn it first\n"
 	"\n"
@@ -143,7 +126,7 @@ static const char skill[] =
 	"| `busy` | Somebody has it (`holder`), or too much at once. Wait for an event, or try again later, not in a loop. |\n"
 	"| `too_big` | Over a limit: send less, or ask for less. |\n"
 	"| `not_delivered` | It never got there. Send it once more; the same again: look at `list`. After `new`, read `log`. |\n"
-	"| `unknown` | It may have happened. Read the state to find out. To send it again use the same command with `--request-id` from the error: then it is done once. After `close` the block may still be there: look at `list`. |\n"
+	"| `unknown` | It may have happened. Read the state to find out. To send it again use the same command with `--request-id` from the error: then it is done once. After `close` or `new` look at `list`: the block may be there. |\n"
 	"| `gone` | The block ended. Tell the person if you still needed it. |\n"
 	"| `refused` | The block does not do this; the message says why. Do not try another way around it. |\n"
 	"| `needs_person` | The person has to do something first. Say what, and wait. |\n"
@@ -155,7 +138,6 @@ static const char skill[] =
 #define ASK_MS 10000		/* describe */
 #define CLOSE_MS 15000		/* close: the provider has 10 s to answer */
 #define NEW_MS 10000		/* new: until the block answers */
-#define ID_HOLD_S 3600		/* an id is not given out again so soon */
 #define LOG_TAIL 400
 
 /* ---- the one line on stdout ------------------------------------------ */
@@ -238,10 +220,13 @@ usage_bad(const char *msg)
 
 /* ---- arguments ------------------------------------------------------- */
 
-enum { O_RID, O_REV, O_AS, O_TIMEOUT, O_SINCE, O_INST, O_BESIDE, O_TITLE, O_N };
+enum { O_RID, O_REV, O_AS, O_TIMEOUT, O_SINCE, O_INST, O_BESIDE, O_TITLE,
+       O_LINK,		/* not for a person: one link of a wait over a host */
+       O_N };
 #define BIT(o) (1 << (o))
 static const char *const opt_name[O_N] = { "--request-id", "--if-rev", "--as",
-	"--timeout", "--since", "--instance", "--beside", "--title" };
+	"--timeout", "--since", "--instance", "--beside", "--title",
+	"--link" };
 
 struct opts
 {
@@ -256,15 +241,6 @@ number(const char *s)
 	size_t n = strspn(s, "0123456789");
 
 	return n && n <= 18 && !s[n] ? strtoll(s, NULL, 10) : -1;
-}
-
-/* [a-z][a-z0-9_.-]{0,63} */
-static int
-method_ok(const char *s)
-{
-	size_t n = strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789_.-");
-
-	return n && n <= BLOCK_NAME_MAX && !s[n] && s[0] >= 'a' && s[0] <= 'z';
 }
 
 /* argv[0..argc), all options, of those in `may`: NULL, or what is wrong, in
@@ -308,6 +284,8 @@ options(struct opts *o, int argc, char **argv, int may, long long maxsecs)
 		return "--since takes a whole number";
 	if (o->v[O_SINCE] && !o->v[O_INST])
 		return "--since needs --instance, from the same answer";
+	if (o->v[O_LINK] && !block_link(o->v[O_LINK]))
+		return "--link is not <32 hex>.<n>";
 	if ((v = o->v[O_TIMEOUT]) &&
 	    ((o->secs = number(v)) < 1 || o->secs > maxsecs))
 	{
@@ -448,14 +426,19 @@ unix_connect(const char *path, int type)
 	return -1;
 }
 
-/* Whether no process has the socket at path any more. A refused stream is no
-** proof: one that is bound and does not listen yet, or (macOS) has a full
-** backlog, refuses too. A datagram socket is refused only by a dead one; one
-** that is held answers EPROTOTYPE, whatever its state. */
-static int
+/* A refused stream is no proof: one that is bound and does not listen yet, or
+** (macOS) has a full backlog, refuses too. A datagram socket is refused only
+** by a dead one; one that is held answers EPROTOTYPE, whatever its state. */
+int
 sock_dead(const char *path)
 {
-	int fd = unix_connect(path, SOCK_DGRAM), e = errno;
+	struct sockaddr_un un;
+	int fd, e;
+
+	if (strlen(path) >= sizeof un.sun_path)
+		return 0;	/* cut, it would be another one */
+	fd = unix_connect(path, SOCK_DGRAM);
+	e = errno;
 
 	if (fd >= 0)
 		close(fd);
@@ -680,6 +663,11 @@ request(struct sb *b, const char *op, const char *method, const char *par,
 		sb_s(b, ",\"as\":");
 		sb_q(b, o->v[O_AS]);
 	}
+	if (o && o->v[O_LINK])
+	{
+		sb_s(b, ",\"link\":");
+		sb_q(b, o->v[O_LINK]);
+	}
 	/* over a host it would be the session of that host's own serve */
 	if (!is_remote() && c && *c && strlen(c) < 256)
 	{
@@ -795,7 +783,7 @@ ask_main(int argc, char **argv)
 		return usage_bad("not a block's id: 1 to 48 of a-z 0-9 _ -");
 	if (calls)
 	{
-		if (argc < 3 || !method_ok(argv[2]))
+		if (argc < 3 || !block_method_ok(argv[2]))
 			return usage_bad("which method? 1 to 64 of a-z 0-9 _ . -, a "
 			                 "letter first; see: dch --block describe <id>");
 		method = argv[2];
@@ -806,7 +794,7 @@ ask_main(int argc, char **argv)
 	              calls ? BIT(O_RID) | BIT(O_REV) | BIT(O_INST) | BIT(O_AS) |
 	                      BIT(O_TIMEOUT)
 	              : waits ? BIT(O_SINCE) | BIT(O_INST) | BIT(O_AS) |
-	                        BIT(O_TIMEOUT)
+	                        BIT(O_TIMEOUT) | BIT(O_LINK)
 	              : closes ? BIT(O_INST) : 0, calls ? 600 : 86400);
 	if (bad)
 		return usage_bad(bad);
@@ -950,31 +938,6 @@ list_row(struct sb *b, const struct peer *p)
 	dch_json_free(&jp);
 }
 
-/* The lock that helpers and we take for what is in the folder: its file also
-** has the ids given out, "<epoch> <id>\n" each (blockd.c). The fd, or -1 when
-** it cannot be had within ms. */
-static int
-ids_lock(const char *dir, int ms)
-{
-	char p[1200];
-	long long end = now_ms() + ms;
-	int fd;
-
-	snprintf(p, sizeof p, "%s/.ids", dir);
-	if ((fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0)
-		return -1;
-	while (flock(fd, LOCK_EX | LOCK_NB) < 0)
-	{
-		if ((errno != EWOULDBLOCK && errno != EINTR) || now_ms() >= end)
-		{
-			close(fd);
-			return -1;
-		}
-		poll(NULL, 0, 10);
-	}
-	return fd;
-}
-
 /* The socket of a block that is gone, when it is still the one we asked and
 ** still nobody's. With the lock, a new helper cannot take its place meanwhile;
 ** without, it stays for the next list (-1). */
@@ -982,7 +945,7 @@ static int
 reap(const struct peer *p, const char *dir)
 {
 	struct stat st;
-	int lock = ids_lock(dir, 200);
+	int lock = block_lock(dir, 200);
 
 	if (lock < 0)
 		return -1;
@@ -1093,23 +1056,11 @@ type_bad(const char *dir, const char *type, int *none)
 }
 
 static int
-type_name_ok(const char *s)
-{
-	struct dch_block b;
-
-	memset(&b, 0, sizeof b);
-	if (strlen(s) >= sizeof b.type || s[0] == '-')
-		return 0;	/* an id cannot start with - */
-	copy_str(b.type, sizeof b.type, s);
-	return !dch_block_bad(&b);
-}
-
-static int
 is_type(const char *dir, const char *name)
 {
 	int none;
 
-	return type_name_ok(name) && !type_bad(dir, name, &none);
+	return block_type_ok(name) && !type_bad(dir, name, &none);
 }
 
 static int
@@ -1135,24 +1086,6 @@ types_main(void)
 	return rc;
 }
 
-/* Whether the file's text s gave out id within the last hour. */
-static int
-ids_has(const char *s, const char *id)
-{
-	long long now = (long long)time(NULL), at;
-	size_t n = strlen(id);
-	char *e;
-
-	for (; s && *s; s = (s = strchr(s, '\n')) ? s + 1 : NULL)
-	{
-		at = strtoll(s, &e, 10);
-		if (*e == ' ' && !strncmp(e + 1, id, n) && e[1 + n] == '\n' &&
-		    now - at < ID_HOLD_S)
-			return 1;
-	}
-	return 0;
-}
-
 /* A free id <type>-<n> into p, given out from now on, and its new, empty
 ** log: the log's fd, or -1. */
 static int
@@ -1161,23 +1094,19 @@ new_id(struct peer *p, const char *dir, const char *type)
 	char id[BLOCK_ID_MAX + 1], log[1200], line[BLOCK_ID_MAX + 32];
 	struct sb ids = { 0 };
 	struct stat st;
-	int lock = ids_lock(dir, 5000), fd = -1, n;
-	ssize_t r;
+	int lock = block_lock(dir, 5000), fd = -1, n;
 
 	if (lock < 0)
 		return -1;
-	while (sb_room(&ids, 4096) == 0 &&
-	       (r = read(lock, ids.p + ids.n, 4096)) > 0)
-		ids.n += (size_t)r;
+	block_ids(lock, &ids);
 	if (ids.bad)
 		goto out;
-	ids.p[ids.n] = '\0';
 	for (n = 1; n < 100000; n++)
 	{
 		snprintf(id, sizeof id, "%s-%d", type, n);
 		if (peer_init(p, dir, id) < 0)
 			goto out;
-		if (!ids_has(ids.p, id) && lstat(p->path, &st) < 0 &&
+		if (!block_ids_has(&ids, id) && lstat(p->path, &st) < 0 &&
 		    errno == ENOENT)
 			break;
 	}
@@ -1189,7 +1118,7 @@ new_id(struct peer *p, const char *dir, const char *type)
 	                    O_CLOEXEC, 0600)) < 0)
 		goto out;
 	n = snprintf(line, sizeof line, "%lld %s\n", (long long)time(NULL), id);
-	if (pwrite(lock, line, (size_t)n, (off_t)ids.n) != n)
+	if (lseek(lock, 0, SEEK_END) < 0 || write(lock, line, (size_t)n) != n)
 	{
 		close(fd);
 		fd = -1;
@@ -1299,7 +1228,7 @@ new_main(int argc, char **argv)
 	long long end;
 	pid_t pid;
 
-	if (argc < 2 || !type_name_ok(argv[1]))
+	if (argc < 2 || !block_type_ok(argv[1]))
 		return usage_bad("which type? 1 to 32 of a-z 0-9 -; see: dch "
 		                 "--block types");
 	if (argc > 2 && strncmp(argv[2], "--", 2))

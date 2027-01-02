@@ -420,6 +420,18 @@ def offers():
           d.sync()["result"]["instance"] == "life2", d.first)
     d.p.kill()
     d.p.wait()
+    s = socket.socket(socket.AF_UNIX)
+    s.bind(os.path.join(DIR, "held"))
+    d = Block(args=["held"])
+    check("a socket that is held but refuses (not listening yet): exists, and "
+          "it stays", code(d.first) == "exists" and
+          os.path.lexists(os.path.join(DIR, "held")), d.first)
+    s.close()
+    d.stop()
+    d = Block(args=["held"])
+    check("...and once nobody holds it the id is free", d.id == "held",
+          d.first)
+    d.stop()
     won = []
     for _ in range(6):
         two = [Block(args=["named"], ready=False) for _ in range(2)]
@@ -895,6 +907,70 @@ def waits():
     b.stop()
 
 
+def links():
+    print("-- the links of a wait over a host")
+    b = Block(methods=M, events=[ev(1)])
+    w = {"op": "wait", "remote": True, "since": 1, "instance": "life1"}
+
+    def lk(c, n, **kw):
+        return dict(w, link="%s.%d" % (c * 32, n), **kw)
+
+    old, other = b.conn(lk("a", 1)), b.conn(lk("c", 1, **{"as": "x"}))
+    old.quiet(0.1), other.quiet(0.1)
+    new = b.conn(w)
+    check("a wait without a link ends a chain's link",
+          code(old.end()) == "superseded" and new.quiet())
+    r = b.ask(lk("a", 2))
+    check("...that chain's next link: superseded, and ends nobody",
+          code(r) == "superseded" and new.quiet() and other.quiet(0.02), r)
+    two = b.conn(lk("b", 1))
+    check("link 1 of a new chain takes over",
+          code(new.end()) == "superseded" and two.quiet())
+    r = b.ask(lk("a", 3))
+    check("...a later link of the older one does not",
+          code(r) == "superseded" and two.quiet(), r)
+    two.close()
+    b.sync()
+    r = [code(b.ask(lk("b", n, timeout_ms=30))) for n in (2, 3, 4)]
+    check("a chain goes on over its links", r == ["timeout"] * 3, r)
+    r = b.ask(lk("a", 4))
+    check("...the old one is superseded also while nobody waits",
+          code(r) == "superseded", r)
+    b.say({"event": ev(2)})
+    b.sync()
+    r = b.ask(lk("a", 5, since=2))
+    check("...and acknowledges nothing", code(r) == "superseded" and
+          not (b.sync() and [m for m in b.has("read")
+                             if m["read"]["n"] == 2]), (r, b.has("read")))
+    r = b.ask(lk("b", 5))
+    check("...the newest one gets the event", ns(r) == [2], r)
+    two = b.conn(lk("b", 6, since=2))
+    two.quiet(0.1)
+    r = [b.ask(dict(w, link=v)) for v in (
+        "a" * 32, "a" * 32 + ".", "a" * 32 + ".0", "a" * 31 + ".1",
+        "a" * 33 + ".1", "A" * 32 + ".1", "g" * 32 + ".1", "a" * 32 + ".1x",
+        "a" * 32 + ".-1", "a" * 32 + "." + "1" * 19, "a" * 32 + "-1",
+        "a" * 32 + ".1" + " " * 99, "", 5, None)]
+    check("a malformed link: bad_request, and ends nobody",
+          [code(x) for x in r] == ["bad_request"] * len(r) and two.quiet(), r)
+    other.close(), two.close()
+    b.stop()
+    b = Block(events=[ev(1)], acks={"remote:-": 1})
+    c = b.conn(lk("a", 7))
+    check("a new helper, where nobody waited yet, takes a later link as the "
+          "first", c.quiet())
+    r = b.ask(lk("b", 2))
+    check("...then another chain's later link is superseded",
+          code(r) == "superseded" and c.quiet(), r)
+    c.close()
+    for i in range(1025):   # past the 1024 readers that are kept
+        b.ask(lk("a", 1, since=0, **{"as": "r%d" % i}))
+    r = b.ask(lk("b", 2, since=0, **{"as": "late"}))
+    check("a reader in a forgotten one's place has no chain of it",
+          ns(r) == [1], r)
+    b.stop()
+
+
 def agents():
     """Callers in a session, in another of the same name, in none."""
     print("-- who calls, who sees it")
@@ -1319,7 +1395,7 @@ def ends():
 def main():
     os.chdir(T)
     try:
-        for f in (offers, describes, calls, waits, ends):
+        for f in (offers, describes, calls, waits, links, ends):
             if f.__name__ in (ONLY or f.__name__):
                 f()
         if "agents" in (ONLY or "agents"):

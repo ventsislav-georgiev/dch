@@ -86,6 +86,7 @@ struct reader
 {
 	char name[READER_CAP];
 	long long ack, given, used;	/* ack -1: none yet */
+	char chain[33];		/* its newest wait's, "-" of none, "" no wait yet */
 };
 
 static struct
@@ -211,15 +212,6 @@ code_ok(const char *s)
 	return n && n <= 32 && !s[n];
 }
 
-/* [a-z][a-z0-9_.-]{0,63} */
-static int
-method_ok(const char *s)
-{
-	size_t n = strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789_.-");
-
-	return n && n <= BLOCK_NAME_MAX && !s[n] && s[0] >= 'a' && s[0] <= 'z';
-}
-
 static int
 instance_ok(const char *s)
 {
@@ -330,6 +322,7 @@ reader_of(const char *name)
 	copy_str(old->name, sizeof old->name, name);
 	old->ack = -1;
 	old->given = 0;
+	old->chain[0] = 0;
 	old->used = ++h.tick;
 	return old;
 }
@@ -677,7 +670,7 @@ do_call(struct conn *c, const struct json_parser *jp, int act, long long ms,
 	long long want = -1, now = now_ms();
 	int t, r, i, n = 0;
 
-	if (jstr(jp, 0, "method", name, sizeof name) != 1 || !method_ok(name))
+	if (jstr(jp, 0, "method", name, sizeof name) != 1 || !block_method_ok(name))
 	{
 		fail(c, "bad_request", "method: [a-z][a-z0-9_.-]{0,63}");
 		return;
@@ -887,7 +880,8 @@ do_wait(struct conn *c, const struct json_parser *jp, long long ms)
 {
 	struct reader *r;
 	struct conn *old = NULL;
-	long long since = 0;
+	long long since = 0, nth = 0;
+	char link[64] = "-";
 	int i, s, n = 0;
 
 	if ((s = jint(jp, 0, "since", &since)) < 0 || (s && since < 0))
@@ -905,7 +899,20 @@ do_wait(struct conn *c, const struct json_parser *jp, long long ms)
 		fail(c, "bad_request", "since is after the last event");
 		return;
 	}
+	if ((i = jstr(jp, 0, "link", link, sizeof link)) != 0 &&
+	    (i < 0 || !(nth = block_link(link))))
+	{
+		fail(c, "bad_request", "link is not <32 hex>.<n>");
+		return;
+	}
+	link[32] = 0;		/* the chain alone */
 	r = reader_of(c->reader);
+	if (nth > 1 && r->chain[0] && strcmp(r->chain, link) != 0)
+	{
+		fail(c, "superseded", "a newer wait of this reader took over: "
+		     "do not start another");
+		return;
+	}
 	if (s && since > r->ack)
 	{
 		r->ack = since;
@@ -927,6 +934,7 @@ do_wait(struct conn *c, const struct json_parser *jp, long long ms)
 		answer_sb(c, &b);
 		return;
 	}
+	memcpy(r->chain, link, sizeof r->chain);
 	for (i = 0; i < CONNS; i++)
 		if (h.c[i].st == C_WAIT && !strcmp(h.c[i].reader, c->reader))
 			fail(&h.c[i], "superseded", "a newer wait of this reader took "
@@ -1239,7 +1247,7 @@ set_methods(const struct json_parser *jp, int o)
 		if (n == METHODS)
 			why = "more than 128 methods";
 		else if (jstr(jp, i, "name", m[n].name, sizeof m[n].name) != 1 ||
-		         !method_ok(m[n].name))
+		         !block_method_ok(m[n].name))
 			why = "a method's name is [a-z][a-z0-9_.-]{0,63}";
 		else if (p == -2)
 			why = "params twice in a method";
@@ -1643,42 +1651,8 @@ block_lock(const char *dir, int ms)
 	return fd;
 }
 
-/* Is somebody there? 1 yes, 0 no: a dead helper's. macOS refuses a full
-** backlog with the same error, so it is asked again. */
-static int
-sock_live(const char *path)
-{
-	struct sockaddr_un un;
-	int i, s, r;
-
-	memset(&un, 0, sizeof un);
-	un.sun_family = AF_UNIX;
-	if (strlen(path) >= sizeof un.sun_path)
-		return 1;
-	strcpy(un.sun_path, path);
-	for (i = 0; i < 4; i++)
-	{
-		if (i)
-			(void)poll(NULL, 0, 50);
-		if ((s = socket(AF_UNIX, SOCK_STREAM, 0)) < 0 || nonblock(s) < 0)
-		{
-			if (s >= 0)
-				close(s);
-			return 1;
-		}
-		r = connect(s, (struct sockaddr *)&un, sizeof un) == 0 ||
-		    (errno != ECONNREFUSED && errno != ENOENT);
-		close(s);
-		if (r)
-			return 1;
-	}
-	return 0;
-}
-
-/* The ids given out in the last hour, "<epoch> <id>\n" each, without the
-** older ones. */
-static void
-ids_read(int fd, struct sb *b)
+void
+block_ids(int fd, struct sb *b)
 {
 	static char buf[1 << 20];
 	long long now = (long long)time(NULL), t;
@@ -1700,8 +1674,8 @@ ids_read(int fd, struct sb *b)
 	}
 }
 
-static int
-ids_has(const struct sb *b, const char *id)
+int
+block_ids_has(const struct sb *b, const char *id)
 {
 	char k[BLOCK_ID_MAX + 3];
 
@@ -1721,7 +1695,8 @@ path_taken(void)
 		return 1;
 	if (lstat(h.path, &st) != 0)
 		return errno != ENOENT;
-	if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid() || sock_live(h.path))
+	if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid() ||
+	    !sock_dead(h.path))
 		return 1;
 	return unlink(h.path) != 0;
 }
@@ -1747,7 +1722,7 @@ offer(const char *want)
 		return "the blocks' folder is not this user's alone";
 	if ((lock = block_lock(h.dir, 5000)) < 0)
 		return "the blocks' folder is locked";
-	ids_read(lock, &ids);
+	block_ids(lock, &ids);
 	if (want)
 	{
 		copy_str(h.id, sizeof h.id, want);
@@ -1761,7 +1736,7 @@ offer(const char *want)
 		for (n = 1; ; n++)
 		{
 			snprintf(h.id, sizeof h.id, "%s-%d", h.b.type, n);
-			if (!ids_has(&ids, h.id) && !path_taken())
+			if (!block_ids_has(&ids, h.id) && !path_taken())
 				break;
 			if (n == 99999)
 			{

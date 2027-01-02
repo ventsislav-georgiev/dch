@@ -1195,8 +1195,24 @@ ctl_num(const char *s, long long lo, long long hi, long long *v)
 	return *v >= lo && *v <= hi;
 }
 
-/* [a-z][a-z0-9_.-]{0,63}: it goes to an argv and the log */
-static int
+int
+block_id_ok(const char *id)
+{
+	size_t n = strspn(id, "abcdefghijklmnopqrstuvwxyz0123456789_-");
+
+	return n && n <= BLOCK_ID_MAX && !id[n] && id[0] != '_' && id[0] != '-';
+}
+
+int
+block_name_ok(const char *s, int at)
+{
+	size_t n = strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	                  "0123456789._-@");
+
+	return n && n <= BLOCK_NAME_MAX && !s[n] && (at || !strchr(s, '@'));
+}
+
+int
 block_method_ok(const char *s)
 {
 	return s[0] >= 'a' && s[0] <= 'z' && block_name_ok(s, 0) &&
@@ -1204,7 +1220,7 @@ block_method_ok(const char *s)
 	       strlen(s);
 }
 
-static int
+int
 block_type_ok(const char *s)
 {
 	size_t n = strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789-");
@@ -1212,21 +1228,31 @@ block_type_ok(const char *s)
 	return n && n <= 32 && !s[n] && s[0] != '-';
 }
 
+long long
+block_link(const char *s)
+{
+	long long n;
+
+	return strspn(s, "0123456789abcdef") == 32 && s[32] == '.' &&
+	       ctl_num(s + 33, 1, LLONG_MAX, &n) ? n : 0;
+}
+
 /* The words of a --block as they go over the wire: the verb, its id (new's
 ** type), call's and act's method, "-" when params follow as stdin's bytes,
 ** then options, each once. wait has its --timeout always, 1 to
-** BLOCK_LINK_S: a client chains them. What an unknown word says is in no
-** message (serve logs them): it may be params. The checked words are
-** CK_TEXT, as "serve" is a fine id. */
+** BLOCK_LINK_S: a client chains them, each with its --link. What an unknown
+** word says is in no message (serve logs them): it may be params. The checked
+** words are CK_TEXT, as "serve" is a fine id. */
 static int
 ctl_block(int argc, char *const argv[], unsigned char *kind, char *why,
           size_t cap)
 {
 	enum { O_RID = 1, O_REV = 2, O_INST = 4, O_AS = 8, O_TMO = 16,
-	       O_SINCE = 32, O_BESIDE = 64, O_TITLE = 128 };
+	       O_SINCE = 32, O_BESIDE = 64, O_TITLE = 128, O_LINK = 256 };
 	static const char *const opt[] = { "--request-id", "--if-rev",
 	                                   "--instance", "--as", "--timeout",
-	                                   "--since", "--beside", "--title" };
+	                                   "--since", "--beside", "--title",
+	                                   "--link" };
 	static const struct
 	{
 		const char *verb;
@@ -1237,7 +1263,7 @@ ctl_block(int argc, char *const argv[], unsigned char *kind, char *why,
 		{ "call", 2, 1, O_RID | O_REV | O_INST | O_AS | O_TMO, CTL_LONG },
 		{ "act", 2, 1, O_RID | O_REV | O_INST | O_AS | O_TMO,
 		  CTL_LONG | CTL_BLOCK_ACT },
-		{ "wait", 1, 0, O_SINCE | O_INST | O_AS | O_TMO, 0 },
+		{ "wait", 1, 0, O_SINCE | O_INST | O_AS | O_TMO | O_LINK, 0 },
 		{ "close", 1, 0, O_INST, 0 },
 		{ "new", 1, 1, O_BESIDE | O_TITLE, CTL_CREATE },
 	};
@@ -1299,6 +1325,10 @@ ctl_block(int argc, char *const argv[], unsigned char *kind, char *why,
 				return ctl_no(why, cap, "--timeout wants 1 to %d "
 				              "seconds", bv[b].params ? 600
 				              : BLOCK_LINK_S);
+			break;
+		case O_LINK:
+			if (!block_link(argv[i]))
+				return ctl_no(why, cap, "--link is not <32 hex>.<n>");
 			break;
 		case O_BESIDE:
 			if (ctl_name(argv[i], why, cap) < 0)

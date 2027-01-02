@@ -4476,21 +4476,44 @@ dch_remote_block_at(int argc, char **argv)
 	return 0;
 }
 
+/* 32 hex digits nobody else has: 0, or the exit with its error said. */
+static int
+blk_hex(char out[33])
+{
+	unsigned char r[16];
+	int i;
+
+	if (dch_random_bytes(r, sizeof r) < 0)
+		return blk_no(1, "not_delivered", NULL, "", "no random bytes for "
+		              "an id");
+	for (i = 0; i < 16; i++)
+		snprintf(out + 2 * i, 3, "%02x", r[i]);
+	return 0;
+}
+
 int
 dch_remote_block(const char *host, int argc, char **argv)
 {
-	unsigned char kind[24], rnd[16];
+	unsigned char kind[24];
 	char *av[24], hb[DCH_RHOST_MAX], tmo[24], why[300], *par = NULL;
+	char chain[33], lnk[56];
 	const char *as = getenv("DCH_SESSION"), *e;
 	struct blk b = { .verb = argc > 0 ? argv[0] : "", .av = av };
 	struct rhost h;
 	int i, n = 1, words, call, wait, rid = 0, has_as = 0, rc;
-	long long left = 0, secs = 0, link = BLOCK_LINK_S, end, t;
+	long long left = 0, secs = 0, link = BLOCK_LINK_S, nth = 0, end, t;
 
 	call = !strcmp(b.verb, "call") || !strcmp(b.verb, "act");
 	wait = !strcmp(b.verb, "wait");
+	if (!strcmp(b.verb, "types") || !strcmp(b.verb, "skill") ||
+	    !strcmp(b.verb, "provide"))
+	{
+		snprintf(why, sizeof why, "--block %s is local only: run it on "
+		         "that host", b.verb);
+		return blk_no(2, "bad_request", NULL, "", why);
+	}
 	words = call ? 2 : strcmp(b.verb, "list") != 0;
-	/* 5 options of 2 words are the most a verb takes; 4 words are ours */
+	/* 5 options of 2 words are the most a verb takes; 6 words are ours */
 	if (argc < 1 + words || argc > 16)
 		return blk_no(2, "bad_request", NULL, "", argc > 16
 		              ? "too many words" : "--block on another host wants a "
@@ -4561,11 +4584,8 @@ dch_remote_block(const char *host, int argc, char **argv)
 	/* close's and new's is for the error line alone */
 	if (!rid && (call || !strcmp(b.verb, "close") || !strcmp(b.verb, "new")))
 	{
-		if (dch_random_bytes(rnd, sizeof rnd) < 0)
-			return blk_no(1, "not_delivered", NULL, "", "no random "
-			              "bytes for a request id");
-		for (i = 0; i < (int)sizeof rnd; i++)
-			snprintf(b.rid + 2 * i, 3, "%02x", rnd[i]);
+		if ((rc = blk_hex(b.rid)))
+			return rc;
 		if (call)
 		{
 			av[n++] = "--request-id";
@@ -4576,6 +4596,11 @@ dch_remote_block(const char *host, int argc, char **argv)
 	{
 		if ((e = getenv("DCH_BLOCK_LINK_S")))	/* tests only */
 			(void)ctl_num(e, 1, BLOCK_LINK_S, &link);
+		if ((rc = blk_hex(chain)))
+			return rc;
+		snprintf(lnk, sizeof lnk, "%s.1", chain);
+		av[n++] = "--link";
+		av[n++] = lnk;
 		snprintf(tmo, sizeof tmo, "%lld", link);
 		av[n++] = "--timeout";
 		av[n++] = tmo;
@@ -4606,7 +4631,8 @@ dch_remote_block(const char *host, int argc, char **argv)
 	/* wait: links of at most 45 s, until something came or the person's own
 	** time is over. Without --since each starts after the last number this
 	** reader acknowledged and with it at the same one, so what comes between
-	** two links, or is lost with one, is in the next. */
+	** two links, or is lost with one, is in the next. --link has the chain
+	** and the link's number: an old chain's next link ends no newer wait. */
 	end = left ? now_ms() + left * 1000 : 0;
 	for (;;)
 	{
@@ -4617,6 +4643,7 @@ dch_remote_block(const char *host, int argc, char **argv)
 			if (end && (end - t + 999) / 1000 < link)
 				secs = end - t > 0 ? (end - t + 999) / 1000 : 1;
 			snprintf(tmo, sizeof tmo, "%lld", secs);
+			snprintf(lnk, sizeof lnk, "%s.%lld", chain, ++nth);
 			b.ms = secs * 1000;
 		}
 		if ((rc = blk_once(&h, &b, end)) >= 0)
