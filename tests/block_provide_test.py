@@ -687,6 +687,14 @@ def calls():
     b.serve(result="x" * ((4 << 20) + 1))
     r = c.end()
     check("a result over 4 MiB: too_big", code(r) == "too_big", r)
+    c = b.conn(call("w", "big2"))
+    m = b.get("call")
+    b.write(json.dumps({"reply": m["call"], "result": "\x7f" * 800000},
+                       ensure_ascii=False).encode() + b"\n")
+    r = c.end()
+    check("...also when only its escapes make it that: it was done",
+          code(r) == "too_big" and "was done" in r["error"]["message"] and
+          b.ask(call("w", "big2")) == r and not b.has("call"), r)
     b.say({"reply": 999, "result": 1})
     check("a reply to an unknown number is ignored", "result" in b.sync())
 
@@ -1212,7 +1220,8 @@ def wakes(two):
     log = os.path.join(T, "nudges")
     wrap = os.path.join(T, "wrap")
     with open(wrap, "w") as f:
-        f.write('#!/bin/sh\necho "$*" >> "%s"\n' % log)
+        f.write('#!/bin/sh\necho "$*" >> "%s"\n[ ! -e "%s/noclaude" ]\n' %
+                (log, T))
     os.chmod(wrap, 0o755)
 
     def said():
@@ -1262,6 +1271,51 @@ def wakes(two):
     b.say({"sessions": [dict(pid=two["pid"], start_us=two["start_us"])]})
     until(said)
     check("...in the set: told", len(said()) == 1, said())
+    b.stop()
+    os.unlink(log)
+    b = Block(beside="two", ten=100, argv0=wrap)
+    b.say({"event": ev(1, wake=True)})
+    until(said)
+    b.say({"closed_for_reads": {"code": "busy", "message": "you"}})
+    b.sync()
+    r = b.ask({"op": "wait"})
+    b.say({"event": ev(2, wake=True)})
+    time.sleep(0.9)
+    check("closed: the wait it asked for is refused, and nobody is told",
+          code(r) == "busy" and len(said()) == 1, (r, said()))
+    b.say({"closed_for_reads": None})
+    until(lambda: len(said()) > 1)
+    check("...open again: told again", said()[1:] ==
+          ["--block nudge two %s 2" % b.id], said())
+    b.stop()
+    os.unlink(log)
+    open(T + "/noclaude", "w").close()
+    b = Block(beside="two", ten=100, argv0=wrap)
+    b.say({"event": ev(1, wake=True)})
+    until(said)
+    time.sleep(1.5)
+    check("no Claude there: not tried again by itself", len(said()) == 1,
+          said())
+    os.unlink(T + "/noclaude")
+    b.say({"event": ev(2, wake=True)})
+    until(lambda: len(said()) > 1)
+    b.say({"event": ev(3, wake=True)})
+    time.sleep(1.2)
+    check("...the next event tries again, and that one was heard",
+          said()[1:] == ["--block nudge two %s 2" % b.id], said())
+    b.stop()
+
+
+def escapes():
+    print("-- an event that only its escapes make too big")
+    b = Block()
+    for n, d in ((1, "\x7f" * 800000), (1, "a")):
+        b.write(json.dumps({"event": ev(n, data=d)},
+                           ensure_ascii=False).encode() + b"\n")
+    r = b.ask({"op": "wait"})
+    check("it is refused as a line, and holds up no reader",
+          [e["data"] for e in r["result"]["events"]] == ["a"] and
+          "an event over 4 MiB" in b.errs(), (str(r)[:200], b.errs()[:200]))
     b.stop()
 
 
@@ -1403,7 +1457,7 @@ def ends():
 def main():
     os.chdir(T)
     try:
-        for f in (offers, describes, calls, waits, links, ends):
+        for f in (offers, describes, calls, waits, links, escapes, ends):
             if f.__name__ in (ONLY or f.__name__):
                 f()
         if "agents" in (ONLY or "agents"):

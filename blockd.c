@@ -123,6 +123,8 @@ static struct
 	char path[PATH_MAX];
 	long long wake_due, woke, given;	/* given: to any reader */
 	int told;		/* 1: no wake until a wait; 2: until sessions change */
+	pid_t nudge;		/* the run that tells */
+	long long asked, tried;	/* the newest event then; of one that failed */
 	long long hello_due, accept_at;
 	long long ten;		/* the contract's 10 s, in ms */
 	const char *code;	/* of a hello that failed */
@@ -201,6 +203,21 @@ sb_clean(struct sb *b, const char *s, size_t n)
 		}
 	}
 	sb_add(b, s + from, n - from);
+}
+
+/* b as its callers get it, so that its size is the one they see; b->bad when
+** that is over lim. */
+static void
+sb_final(struct sb *b, size_t lim)
+{
+	struct sb o = { 0 };
+
+	o.lim = lim;
+	if (!b->bad)
+		sb_clean(&o, b->p, b->n);
+	o.bad |= b->bad;
+	free(b->p);
+	*b = o;
 }
 
 /* [a-z_]{1,32} */
@@ -924,6 +941,8 @@ do_wait(struct conn *c, const struct json_parser *jp, long long ms)
 		fail(c, "gone", "the block is ending");
 		return;
 	}
+	h.told = 0;	/* also when it is closed: tell them once it is not */
+	h.tried = 0;
 	if (h.closed && nth < 2)	/* a later link is a wait that is there */
 	{
 		struct sb b = { 0 };
@@ -953,7 +972,6 @@ do_wait(struct conn *c, const struct json_parser *jp, long long ms)
 	c->seq = ++h.tick;
 	c->since = s ? since : r->ack;
 	c->due = ms ? now_ms() + ms : 0;
-	h.told = 0;
 	(void)wait_serve(c);
 }
 
@@ -988,7 +1006,6 @@ ev_add(const struct json_parser *jp, int t)
 		return "an event needs a kind: 1 to 64 of A-Z a-z 0-9 . _ -";
 	if (jint(jp, t, "at", &at) < 0 || dch_json_field(jp, t, "data") == -2)
 		return "a bad at or data of an event";
-	b.lim = BLOCK_RESULT_MAX;
 	sb_s(&b, "{\"n\":");
 	sb_ll(&b, n);
 	sb_s(&b, ",\"kind\":\"");
@@ -998,6 +1015,7 @@ ev_add(const struct json_parser *jp, int t)
 	sb_s(&b, ",\"data\":");
 	sb_tok(&b, jp, dch_json_field(jp, t, "data"));
 	sb_s(&b, "}");
+	sb_final(&b, BLOCK_RESULT_MAX);
 	if (b.bad)
 	{
 		free(b.p);
@@ -1422,8 +1440,6 @@ provider_reply(const struct json_parser *jp)
 		snprintf(m, sizeof m, ",\"request_id\":\"%s\"", k->rid);
 		sb_error(&b, "unknown", "the provider's answer cannot be read", m);
 	}
-	else if (ok && jp->tok[r].end - jp->tok[r].start > BLOCK_RESULT_MAX)
-		sb_error(&b, "too_big", "it was done, its result is over 4 MiB", "");
 	else
 	{
 		sb_s(&b, ok ? "{\"result\":" : "{\"error\":");
@@ -1432,6 +1448,15 @@ provider_reply(const struct json_parser *jp)
 			sb_rev(&b, h.rev);
 		else
 			sb_s(&b, "}");
+		sb_final(&b, BLOCK_REPLY_MAX - 1);
+		if (b.bad || (ok && jp->tok[r].end - jp->tok[r].start >
+		              BLOCK_RESULT_MAX))
+		{
+			free(b.p);
+			memset(&b, 0, sizeof b);
+			sb_error(&b, "too_big", ok ? "it was done, its result is over "
+			         "4 MiB" : "its error is over 4 MiB", "");
+		}
 	}
 	k->done = 1;
 	for (i = 0; i < CONNS; i++)
@@ -1818,6 +1843,18 @@ wake_ok(void)
 	return 0;
 }
 
+/* The nudge ended with s. Nobody was told when that is not 0: the next event
+** with wake tries again, and not these. */
+static void
+nudged(int s)
+{
+	h.nudge = 0;
+	if (s == 0 || h.told != 1)
+		return;
+	h.told = 0;
+	h.tried = h.asked;
+}
+
 static void
 wake(void)
 {
@@ -1833,8 +1870,11 @@ wake(void)
 		k += h.ev[i].n > h.given;
 	snprintf(n, sizeof n, "%d", k);
 	h.told = 1;
+	h.asked = h.last;
 	h.woke = now_ms();
-	if (fork() == 0)	/* one that fails: no wake, as with no Claude there */
+	if ((h.nudge = fork()) < 0)
+		nudged(-1);
+	if (h.nudge == 0)
 	{
 		if ((fd = open("/dev/null", O_RDWR)) < 0 || dup2(fd, 0) < 0 ||
 		    dup2(fd, 1) < 0 || dup2(fd, 2) < 0)
@@ -1851,14 +1891,16 @@ wake_arm(long long now)
 {
 	int i;
 
-	if (!h.b.beside[0] || h.b.beside[0] == '-' || h.told || h.closed)
+	if (!h.b.beside[0] || h.b.beside[0] == '-' || h.told || h.closed ||
+	    h.nudge)
 	{
 		h.wake_due = 0;
 		return;
 	}
 	if (h.wake_due)
 		return;
-	for (i = h.nev - 1; i >= 0 && h.ev[i].n > h.given; i--)
+	for (i = h.nev - 1; i >= 0 && h.ev[i].n > h.given &&
+	     h.ev[i].n > h.tried; i--)
 		if (h.ev[i].wake)
 		{
 			h.wake_due = now + h.ten;
@@ -1882,6 +1924,7 @@ static long long
 on_time(long long now)
 {
 	long long next = 0;
+	pid_t pid;
 	int i;
 
 	if (h.close_no && !h.end_due && now >= h.close_due)
@@ -1917,10 +1960,15 @@ on_time(long long now)
 	if (h.accept_at <= now)
 		h.accept_at = 0;
 	sooner(&next, h.accept_at);
+	if (h.nudge && (pid = waitpid(h.nudge, &i, WNOHANG)) != 0 &&
+	    !(pid < 0 && errno == EINTR))
+		nudged(pid < 0 ? -1 : i);
 	wake_arm(now);
 	if (h.wake_due && now >= h.wake_due)
 		wake();
 	sooner(&next, h.wake_due);
+	if (h.nudge)
+		sooner(&next, now + 100);	/* it takes 4 s at most */
 	return next;
 }
 
@@ -2344,8 +2392,9 @@ block_provide_main(int argc, char **argv)
 	sa.sa_handler = on_sig;
 	for (i = 0; i < 3; i++)
 		sigaction(sigs[i], &sa, NULL);
-	sa.sa_handler = SIG_IGN;	/* of a child: no zombie */
+	sa.sa_handler = SIG_IGN;
 	sigaction(SIGPIPE, &sa, NULL);
+	sa.sa_handler = SIG_DFL;	/* ignored, it would hide how the nudge ended */
 	sigaction(SIGCHLD, &sa, NULL);
 	fl = fcntl(1, F_GETFL, 0);
 	if (fl >= 0)

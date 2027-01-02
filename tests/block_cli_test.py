@@ -624,6 +624,11 @@ def news():
          "i=$((i+1)); done; echo ended >&2; exit 3\n")
     prog("killed", "#!/bin/sh\nkill -9 $$\n")
     prog("leaves", "#!/bin/sh\nsleep 50 & echo $! > %s/left\n" % T)
+    prog("stays", "#!%s\nimport os, signal, time\n"
+         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+         "if os.fork():\n    time.sleep(.5)\n    os._exit(7)\n"
+         "open('%s/stays', 'w').write(str(os.getpid()))\n"
+         "time.sleep(30)\n" % (sys.executable, T))
     prog("noexec", "\x01\x02 nothing that runs\n")
     prog("plain", body, 0o644)
     prog("wide", body, 0o775)
@@ -636,7 +641,7 @@ def news():
     check("types: programs of ours and links to them, nothing else",
           r.result == {"types": sorted([
               "ok", "shown", "hidden", "private", "deaf", "mute", "fails",
-              "killed", "leaves", "noexec", "link"])}, r)
+              "killed", "leaves", "stays", "noexec", "link"])}, r)
     def started():      # the helpers of clocks() come and go
         return set(os.listdir(DIR)) - {"s", "n", "h"}
     before = started()
@@ -756,6 +761,11 @@ def news():
     left = int(open(T + "/left").read())
     check("new: what a failed start left running is ended",
           r.code == "not_delivered" and until(lambda: not alive(left)), r)
+    r = dch("new", "stays")
+    left = int(open(T + "/stays").read())
+    check("new: ...also what does not listen to SIGTERM, its starter gone",
+          r.code == "not_delivered" and "with 7" in r.error["message"] and
+          until(lambda: not alive(left), 3), r)
     r = dch("new", "mute")
     check("new: one that never answers: not_delivered after 10 s, and ended",
           r.code == "not_delivered" and 9 < r.secs < 25 and
