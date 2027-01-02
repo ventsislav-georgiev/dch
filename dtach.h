@@ -537,6 +537,9 @@ const char *dch_block_json(const struct dch_block *b);
 
 /* The dch session pid runs in, by its parents: 0, or -1 for none. */
 int dch_session_of(long pid, char *out, size_t cap);
+/* The live Claude in front in a session of this socket dir: 1, 0 none, -1 the
+** session does not answer. */
+int dch_session_claude(const char *name, long *pid, char *sid, size_t cap);
 
 /* The session socket dir, once main() has computed it. */
 const char *dch_sock_dir(void);

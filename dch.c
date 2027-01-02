@@ -29715,6 +29715,30 @@ tell_it(void *arg)
 	close(fd);
 }
 
+/* The live Claude in front in session name: 1, its pid and conversation id;
+** 0 for none (no session, a shell, Codex); -1 when the session is there and
+** does not answer. */
+int
+dch_session_claude(const char *name, long *pid, char *sid, size_t cap)
+{
+	struct cmd_info ci;
+	struct crec r;
+	char path[1100];
+	long cx = 0;
+	int ag;
+
+	session_sock_path(name, path, sizeof path);
+	if (cmd_query(path, &ci) != 0)
+		return name_live(name) ? -1 : 0;
+	ag = ci.pid > 0 ? agent_front(ci.pid, &r, &cx) : 0;
+	cmd_info_free(&ci);
+	if (ag <= 0)
+		return 0;
+	*pid = r.pid;
+	snprintf(sid, cap, "%s", r.sid);
+	return 1;
+}
+
 /* tell_command with the kind and the id as its last words, the text on its
 ** stdin, as answer_command is run; the told session's values, not ours. One
 ** that has not ended after TELL_STORE_MS does not hold the telling back.
