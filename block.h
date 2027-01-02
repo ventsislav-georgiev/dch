@@ -1,0 +1,31 @@
+#ifndef DCH_BLOCK_H
+#define DCH_BLOCK_H
+#include <stddef.h>
+
+/* `dch --block` (README "Blocks"): blocks a provider program serves through
+** its helper, `dch --block provide` (blockd.c); every other verb is a caller
+** (blockc.c). One unix socket per block, <sock dir>.blocks/<id>, one JSON
+** line each way per connection. */
+#define BLOCK_V 1
+#define BLOCK_ID_MAX 48
+#define BLOCK_PARAMS_MAX (256 * 1024)	/* a call's params, as JSON */
+#define BLOCK_REQ_MAX (BLOCK_PARAMS_MAX + 4096)
+#define BLOCK_RESULT_MAX (4 * 1024 * 1024)
+#define BLOCK_REPLY_MAX (BLOCK_RESULT_MAX + 4096)
+#define BLOCK_NAME_MAX 64	/* method, reader, request id, instance */
+
+/* `dch --block <verb>...`; argv[0] is the verb. */
+int block_main(int argc, char **argv);
+/* argv[0] is "provide" (blockd.c) or "nudge" (blockn.c). */
+int block_provide_main(int argc, char **argv);
+int block_nudge_main(int argc, char **argv);
+
+/* The blocks' folder into out; create: made 0700 when it is not there. 0, or
+** -1 when it does not fit or is not a folder of this user alone. */
+int block_dir(char *out, size_t cap, int create);
+/* [a-z0-9][a-z0-9_-]{0,47} */
+int block_id_ok(const char *id);
+/* 1 to BLOCK_NAME_MAX of A-Z a-z 0-9 . _ - and, when at, @. */
+int block_name_ok(const char *s, int at);
+
+#endif

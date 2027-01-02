@@ -17,6 +17,7 @@
 #include "xmem.h"
 #include "xcmd.h"
 #include "pathuse.h"
+#include "block.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -2306,6 +2307,40 @@ codex_detached(long pid, void *arg)
 			       strcmp(v, c->sess) != 0;
 	}
 	return 1;
+}
+
+/* The dch session pid runs in, by its parents and never by DCH_SESSION, which
+** a shared Codex daemon carries over from another session: 0 and its name in
+** out, -1 for none. */
+int
+dch_session_of(long pid, char *out, size_t cap)
+{
+	int d;
+
+	for (d = 0; d < 64 && pid > 1; d++, pid = proc_ppid(pid))
+	{
+		char **a = proc_argv(pid);
+		int ok = 0;
+
+		if (a && a[0] && a[1] && a[2] && !strcmp(a[1], "--master-of"))
+		{
+			const char *b = strrchr(a[2], '/');
+			size_t n;
+
+			b = b ? b + 1 : a[2];
+			n = strlen(b);
+			if (n > 5 && !strcmp(b + n - 5, ".sock") && n - 5 < cap)
+			{
+				memcpy(out, b, n - 5);
+				out[n - 5] = 0;
+				ok = 1;
+			}
+			free(a);
+			return ok ? 0 : -1;
+		}
+		free(a);
+	}
+	return -1;
 }
 
 /* 1 when a detached Codex (above) carries sess/marker: its snapshots would
@@ -33745,6 +33780,8 @@ main_run(int argc, char **argv)
 		return interrupt_main(NULL, argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--path-use") == 0)
 		return path_use_main(argc - 2, argv + 2);
+	if (argc >= 2 && strcmp(argv[1], "--block") == 0)
+		return block_main(argc - 2, argv + 2);
 
 	/* A remote control verb (#114) is sent as typed, less --host, --hosts
 	** and --cwd (cskip): argv as it was, since --say and its kin pack it. */

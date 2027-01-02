@@ -535,6 +535,9 @@ int dch_block_file(const char *path, struct dch_block *b);
 /* b as JSON, in a static buffer. */
 const char *dch_block_json(const struct dch_block *b);
 
+/* The dch session pid runs in, by its parents: 0, or -1 for none. */
+int dch_session_of(long pid, char *out, size_t cap);
+
 /* The session socket dir, once main() has computed it. */
 const char *dch_sock_dir(void);
 /* `dch serve` (#073): Prosper's remote frames 1.0, serve.c. */
