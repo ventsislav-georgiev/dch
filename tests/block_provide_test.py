@@ -62,6 +62,50 @@ os.rename(sys.argv[1] + ".new", sys.argv[1])
 while True:
     threading.Thread(target=one, args=(l.accept()[0],), daemon=True).start()
 """
+# Connects to <dir>/up<i> the moment the name is there, for i in turn, and writes
+# what the first connect to a name that exists gave: 0, or the errno.
+POLL = r"""
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+int main(int c, char **v) { (void)c; alarm(120);
+for (int i = 0, n = atoi(v[2]); i < n; i++) {
+  struct sockaddr_un a; int s, r; memset(&a, 0, sizeof a); a.sun_family = AF_UNIX;
+  snprintf(a.sun_path, sizeof a.sun_path, "%s/up%d", v[1], i);
+  s = socket(AF_UNIX, SOCK_STREAM, 0);
+  puts("on"); fflush(stdout);
+  do r = connect(s, (struct sockaddr *)&a, sizeof a) ? errno : 0;
+  while (r == ENOENT);
+  close(s); printf("%d ", r); puts(""); fflush(stdout); }
+return 0; }
+"""
+# Loaded into the helper: a SIGTERM just before its first poll() with a caller
+# there, after it looked whether to stop. Four other fds are in each poll.
+SIGNAL = r"""
+#include <poll.h>
+#include <signal.h>
+#include <unistd.h>
+static void hit(nfds_t n) { static int did;
+if (n > 4 && !did) { did = 1; kill(getpid(), SIGTERM); } }
+#ifdef __APPLE__
+static int my_poll(struct pollfd *p, nfds_t n, int ms) { hit(n); return poll(p, n, ms); }
+__attribute__((used, section("__DATA,__interpose"))) static struct {
+  const void *to, *from; } ip[] = { { (const void *)my_poll, (const void *)poll } };
+#else
+#include <sys/syscall.h>
+#include <time.h>
+static int real(struct pollfd *p, nfds_t n, int ms) {
+struct timespec t = { ms / 1000, ms % 1000 * 1000000L };
+return syscall(SYS_ppoll, p, n, ms < 0 ? 0 : &t, 0, 0); }
+int poll(struct pollfd *p, nfds_t n, int ms) { hit(n); return real(p, n, ms); }
+int __poll_chk(struct pollfd *p, nfds_t n, int ms, size_t z) {
+(void)z; hit(n); return real(p, n, ms); }
+#endif
+"""
 # a Codex app-server that runs a command, as the shared daemon does
 CODEX = r"""
 #include <sys/wait.h>
@@ -185,12 +229,43 @@ class Block:
         self.say(dict({"reply": m["call"]}, **(kw or {"result": "r"})))
         return m
 
+    def ended(self):
+        """Its exit code, when it ends within 5 s."""
+        until(lambda: self.p.poll() is not None, 5)
+        return self.p.poll()
+
     def stop(self):
         try:
             self.p.stdin.close()
         except OSError:
             pass
         return self.p.wait(15)
+
+    def tried(self, req, **answer):
+        """Asks; (the reply, whether the provider was asked). When it was, it
+        answers with this."""
+        def asked():
+            return self.has("call") or self.has("close")
+        c = self.conn(req)
+        until(lambda: asked() or not c.quiet(0.05))
+        m = asked()
+        if m:
+            m = self.get(lambda x: x in m)
+            self.say(dict({"reply": m.get("call") or m["close"]},
+                          **(answer or {"result": "asked"})))
+        return c.end(), bool(m)
+
+    def lives(self):
+        """It answers, and its process is there."""
+        try:
+            return "result" in self.sync() and self.p.poll() is None
+        except OSError:
+            return False
+
+    def told(self, key):
+        """The first line of this kind, when it comes within 5 s."""
+        until(lambda: self.has(key), 5)
+        return (self.has(key) and self.get(key)) or None
 
     def errs(self):
         self.err.seek(0)
@@ -206,11 +281,12 @@ class Conn:
             self.s.sendall(path.encode() + b"\n")
         if req is not None:
             raw = json.dumps(dict({"v": 1}, **req)).encode() + b"\n"
+        self.sent = True
         if raw:
             try:
                 self.s.sendall(raw)
             except OSError:     # the answer is there all the same
-                pass
+                self.sent = False
 
     def bytes(self):
         b = b""
@@ -244,6 +320,11 @@ class Conn:
             return True
         finally:
             self.s.settimeout(20)
+
+    def soon(self):
+        """Its answer, when it comes within 5 s."""
+        until(lambda: not self.quiet(0.05), 5)
+        return None if self.quiet(0.05) else self.end()
 
     def close(self):
         self.s.close()
@@ -358,6 +439,20 @@ def offers():
     c.stop()
     b = Block(args=["named"])
     b.stop()
+    prog, n = os.path.join(T, "poll"), 60
+    with open(prog + ".c", "w") as f:
+        f.write(POLL)
+    subprocess.run(["cc", "-O1", "-o", prog, prog + ".c"], check=True)
+    p = subprocess.Popen([prog, DIR, str(n)], stdout=subprocess.PIPE)
+    got = []
+    for i in range(n):
+        p.stdout.readline()     # it looks for the name already
+        b = Block(args=["up%d" % i])
+        got.append(int(p.stdout.readline() or -1))
+        b.stop()
+    p.wait()
+    check("who connects the moment the name is there is never refused, %d "
+          "starts" % n, got == [0] * n, got)
 
     print("-- a hello that is refused: one error line, exit 1, no socket")
     many = [{"name": "m%d" % i} for i in range(129)]
@@ -408,9 +503,11 @@ def offers():
     b = Block(args=["a", "b"], ready=False)
     check("two ids: usage, exit 2", code(b.get(lambda m: True)) ==
           "bad_request" and b.p.wait(10) == 2)
-    b = Block(raw=b"", ten=200)
-    check("no first line in 10 s: timeout", code(b.first) == "timeout" and
-          b.p.wait(10) == 1, b.first)
+    b = Block(raw=b"", ten=200, ready=False)
+    r = b.told("error")
+    check("no first line in 10 s: timeout", r and code(r) == "timeout" and
+          b.p.wait(10) == 1, r)
+    b.stop()
     b = Block(raw=b"", ready=False)
     b.p.stdin.close()
     check("the provider ends before it", code(b.get(lambda m: True)) ==
@@ -491,8 +588,9 @@ def describes():
     r = b.ask({"v": 2, "op": "describe"})
     check("v 2: bad_request with v 1", code(r) == "bad_request" and
           r["error"]["v"] == 1, r)
-    r = b.ask(call(params={"a": "x" * 262144}))
-    check("params over 256 KiB: too_big", code(r) == "too_big", r)
+    r = b.tried(call(params={"a": "x" * 262144}))
+    check("params over 256 KiB: too_big, not sent", code(r[0]) == "too_big"
+          and not r[1], r)
     r = b.ask(None, raw=b'{"a":"' + b"x" * 2000000 + b'"}\n')
     check("a line over the most: too_big, heard by who still writes",
           code(r) == "too_big", r)
@@ -541,24 +639,26 @@ def calls():
           code(r) == "wrong_effect", r)
     for what, q in (("other params", call("w", "a1", params={})),
                     ("another method", call("r", "a1"))):
-        r = b.ask(q)
-        check("the same id with %s: bad_request" % what,
-              code(r) == "bad_request" and not b.has("call"), r)
-    r = b.ask(call("w", "a3", if_rev=3))
-    check("an old if_rev: conflict with rev", code(r) == "conflict" and
-          r["error"]["rev"] == 4, r)
+        r = b.tried(q)
+        check("the same id with %s: bad_request, not sent" % what,
+              code(r[0]) == "bad_request" and not r[1], r)
+    r = b.tried(call("w", "a3", if_rev=3))
+    check("an old if_rev: conflict with rev, not sent", code(r[0]) ==
+          "conflict" and r[0]["error"]["rev"] == 4 and not r[1], r)
     for m_, op, want in (("o", "call", "outside"), ("none", "call", "outside"),
                          ("w", "act", "write"), ("r", "act", "read")):
-        r = b.ask(call(m_, op=op))
-        check("%s of %s: wrong_effect" % (op, m_), code(r) == "wrong_effect"
-              and r["error"]["effect"] == want, r)
+        r = b.tried(call(m_, op=op))
+        check("%s of %s: wrong_effect, not sent" % (op, m_), code(r[0]) ==
+              "wrong_effect" and r[0]["error"]["effect"] == want and
+              not r[1], r)
     r = b.ask(call("nope"))
     check("method_not_found", code(r) == "method_not_found", r)
     for op in ("call", "act", "close"):
-        r = b.ask(dict(call("o" if op == "act" else "w", op=op),
-                       instance="old"))
-        check("another life, %s: instance" % op, code(r) == "instance" and
-              r["error"]["instance"] == "life1", r)
+        r = b.tried(dict(call("o" if op == "act" else "w", op=op),
+                         instance="old"), error={"code": "asked"})
+        check("another life, %s: instance, not sent" % op, code(r[0]) ==
+              "instance" and r[0]["error"]["instance"] == "life1" and
+              not r[1], r)
     check("...and none of them came to the provider", not b.lines, b.lines)
     c = b.conn(call("o", instance="life1"))
     m = b.serve(error={"code": "my_own", "message": "no", "holder": {"k": 1}})
@@ -613,44 +713,40 @@ def calls():
     m = b.get("call")
     check("no answer in time: unknown with the id, the provider hears late",
           code(r) == "unknown" and r["error"]["request_id"] == "l1" and
-          b.get("late") == {"late": m["call"]}, r)
+          b.told("late") == {"late": m["call"]}, r)
     c = b.conn(call("w", "l1"))
     c.quiet(0.1)
     b.say({"reply": m["call"], "result": 9})
     r = c.end()
     check("...a retry gets the late answer, sent once",
           r.get("result") == 9 and not b.has("call"), r)
-    c = b.conn(call("r", "rd"))
-    b.serve(result=1)
-    c.end()
-    c = b.conn(call("r", "rd"))
-    b.serve(result=2)
+    b.tried(call("r", "rd"), result=1)
+    r = b.tried(call("r", "rd"), result=2)
     check("a read is not kept: the provider is asked again",
-          c.end().get("result") == 2)
+          r == ({"result": 2, "rev": 4}, True), r)
     for i in range(257):
         c = b.conn(call("w", "k%d" % i))
         b.serve(result=i)
         c.end()
     r = b.ask(call("w", "k1"))
     check("the last 256 replies are kept", r.get("result") == 1, r)
-    c = b.conn(call("w", "k0"))
-    b.serve(result="again")
-    check("...not the one before", c.end().get("result") == "again")
+    r = b.tried(call("w", "k0"), result="again")
+    check("...not the one before", r[1] and r[0]["result"] == "again", r)
     for i in range(3):
         c = b.conn(call("w", "h%d" % i))
         b.serve(result="x" * (3 << 19))
         c.end()
-    c = b.conn(call("w", "h0"))
-    b.serve(result="again")
-    r = b.ask(call("w", "h2"))
-    check("...and not past 4 MiB", c.end().get("result") == "again" and
-          len(r.get("result", "")) == 3 << 19)
+    a = b.tried(call("w", "h0"), result="again")
+    r = b.tried(call("w", "h2"))
+    check("...and not past 4 MiB", a[1] and a[0]["result"] == "again" and
+          not r[1] and len(r[0].get("result", "")) == 3 << 19, a)
 
     print("-- limits")
     cs = [b.conn(call("w", "u%d" % i)) for i in range(32)]
     ms = [b.get("call") for _ in cs]
-    r = b.ask(call("w", "u32"))
-    check("32 calls under way, the next is busy", code(r) == "busy", r)
+    r = b.tried(call("w", "u32"))
+    check("32 calls under way, the next is busy, not sent", code(r[0]) ==
+          "busy" and not r[1], r)
     c = b.conn(call("w", "u0"))
     check("...but not a retry of one", c.quiet())
     b.say(*[{"reply": m["call"], "result": 0} for m in ms])
@@ -725,7 +821,7 @@ def waits():
     c.quiet(0.1), x.quiet(0.1)
     c2 = b.conn(w)
     check("a newer wait of the same reader takes over, no other's",
-          code(c.end()) == "superseded" and x.quiet() and c2.quiet())
+          code(c.soon()) == "superseded" and x.quiet() and c2.quiet())
     c2.close()
     b.sync()
     with b.cv:
@@ -741,7 +837,7 @@ def waits():
     c = b.conn(dict(w, since=5, instance="life1", **{"as": "m8"}))
     rem = b.conn(dict(w, since=5, instance="life1", remote=True))
     check("a ninth wait of a session ends the oldest, a remote one none",
-          code(many[0].end()) == "superseded" and c.quiet(0.05) and
+          code(many[0].soon()) == "superseded" and c.quiet(0.05) and
           all(x.quiet(0.02) for x in many[1:]) and rem.quiet(0.02))
     b.say({"closed_for_reads": {"code": "busy", "message": "you",
                                 "holder": {"kind": "person"}}},
@@ -918,7 +1014,7 @@ def agents():
     c1 = b.conn(call("w", "on"), s1)
     m = b.get("call")
     b.say({"sessions": []})
-    r1, r2 = w1.end(), c1.end()
+    r1, r2 = w1.soon(), c1.soon()
     check("a session goes out of the set: its wait is gone, its call unknown",
           code(r1) == "gone" and code(r2) == "unknown" and
           b.get("late") == {"late": m["call"]}, (r1, r2))
@@ -986,22 +1082,22 @@ def closes():
     r = [c.end(), c2.end()]
     check("the provider refuses it: both who asked hear why, the block stays",
           [code(x) for x in r] == ["refused"] * 2 and not b.has("close") and
-          "result" in b.sync() and m["caller"]["pid"] == os.getpid(), r)
+          b.lives() and m["caller"]["pid"] == os.getpid(), r)
     c = b.conn({"op": "close"})
     m = b.get("close")
     r = c.end()
     check("no answer in 10 s: unknown, and the block stays",
           code(r) == "unknown" and r["error"]["request_id"] and
-          b.get("late") == {"late": m["close"]} and "result" in b.sync() and
-          b.p.poll() is None, r)
+          b.told("late") == {"late": m["close"]} and b.lives(), r)
     b.say({"reply": m["close"], "result": True})
+    check("...also after a yes that comes too late", b.lives())
     c = b.conn({"op": "close"})
     m = b.get("close")
     c.close()
     check("who asked leaves: gone", b.get("gone") == {"gone": m["close"]})
     time.sleep(0.7)
     check("...and a yes after the 10 s ends nothing",
-          "result" in b.sync() and b.p.poll() is None)
+          b.lives())
     wa, ca = b.conn({"op": "wait"}), b.conn(call("w", "cc"))
     b.get("call")
     c = b.conn({"op": "close"})
@@ -1011,8 +1107,8 @@ def closes():
     check("...a new call is gone, not sent", code(r) == "gone" and
           not b.has("call"), r)
     t = time.time()
-    rc = b.p.wait(10)
-    r = [c.end(), wa.end(), ca.end()]
+    rc = b.ended()
+    r = [x.soon() for x in (c, wa, ca)]
     check("...the provider does not end: the helper does after 10 s",
           rc == 0 and time.time() - t > 0.2 and
           not os.path.lexists(b.path), rc)
@@ -1099,6 +1195,17 @@ def ends():
         check("%s: no socket, everybody hears it" % s.name, rc == 0 and
               not os.path.lexists(b.path) and r == ["unknown", "gone",
                                                     "gone"], (rc, r))
+    so = os.path.join(T, "early.so")
+    with open(so + ".c", "w") as f:
+        f.write(SIGNAL)
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", so, so + ".c"], check=True)
+    b = Block(env={"DYLD_INSERT_LIBRARIES" if MAC else "LD_PRELOAD": so})
+    c = b.conn()    # says nothing: no other fd ends that poll()
+    rc = b.ended()
+    check("SIGTERM between its look at the flag and its poll() ends it",
+          rc == 0, rc)
+    c.close()
+    b.stop()
     prov = subprocess.Popen(
         [sys.executable, "-c", "import subprocess, sys, time\n"
          "p = subprocess.Popen([sys.argv[1], '--block', 'provide', 'kp'],"
@@ -1153,6 +1260,11 @@ def ends():
     check("...nor with a wait without a time", spent(b.p.pid) == u,
           (u, spent(b.p.pid)))
     w.close()
+    b.sync()
+    u = spent(b.p.pid)
+    time.sleep(1)
+    check("...nor after who waited has left", spent(b.p.pid) == u,
+          (u, spent(b.p.pid)))
     b.stop()
 
     b = Block(methods=M)
@@ -1164,6 +1276,9 @@ def ends():
         c = b.conn(call("w", "n%d" % i, params={"a": "x" * 260000},
                         timeout_ms=100 if i < 31 else 30000))
         cs.append(c)
+        if not c.sent:
+            r = "its helper takes no lines"
+            break
         if i < 31:
             continue
         if not c.quiet(0.15):
@@ -1184,15 +1299,15 @@ def ends():
     check("19 bad lines, a good one, 19 more: it lives",
           "result" in b.sync() and b.errs().count("\n") == 38, b.errs()[-300:])
     b.write(b"junk\n")
-    check("20 in a row end it", b.p.wait(10) == 1 and
+    check("20 in a row end it", b.ended() == 1 and
           not os.path.lexists(b.path))
     b = Block(methods=M)
     b.say({"a": 1}, {"title": "a", "shown": True}, {"title": "x" * 200},
           {"shown": 1}, {"event": {"n": 1}}, {"state": [1]},
           {"closed_for_reads": {"code": "busy"}}, {"sessions": [1]},
           {"methods": [{"name": "X"}]}, {"reply": "1"})
-    b.write(b'{"state":"' + b"x" * (5 << 20))
-    b.write(b'"}\n{"shown":false}\n')
+    b.write(b" " * (5 << 20))   # its end alone would be a good line
+    b.write(b'{"title":"tail"}\n{"shown":false}\n')
     r = b.sync()
     check("each bad line is skipped with one line on stderr, also one over "
           "4 MiB", b.errs().count("skipped") == 11 and
