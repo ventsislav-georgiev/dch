@@ -601,7 +601,7 @@ def news():
     for n in ("ok", "shown", "hidden", "private", "deaf", "mute"):
         prog(n, body)
     prog("fails", "#!/bin/sh\ni=0; while [ $i -lt 99 ]; do echo \u017c${i}\u017c; "
-         "i=$((i+1)); done; echo end >&2; exit 3\n")
+         "i=$((i+1)); done; echo ended >&2; exit 3\n")
     prog("killed", "#!/bin/sh\nkill -9 $$\n")
     prog("leaves", "#!/bin/sh\nsleep 50 & echo $! > %s/left\n" % T)
     prog("noexec", "\x01\x02 nothing that runs\n")
@@ -723,7 +723,7 @@ def news():
     tail = r.error.get("log", "")
     check("new: a program that ends: not_delivered at once, with its end",
           r.rc == 1 and r.code == "not_delivered" and r.secs < 8 and
-          "3" in r.error["message"] and tail.endswith("98\u017c\nend\n") and
+          "3" in r.error["message"] and tail.endswith("98\u017c\nended\n") and
           380 < len(tail.encode()) <= 400 and "\ufffd" not in tail, r)
     r = dch("new", "killed")
     check("new: ... by a signal", r.code == "not_delivered" and
