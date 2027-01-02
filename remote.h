@@ -72,6 +72,11 @@ int dch_remote_attach(const char *host, const char *name);
 ** dch serve's ctl op, its output onto ours: the remote dch's exit status
 ** (0-3), else 1 (bad request, refused, unknown host), 4, 6 or 7. */
 int dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd);
+/* dch --block <verb>... on another host (#1000, block.h): argv[0] is the
+** verb; host NULL: the id is <h>:<id>, which _at tells. Its one JSON line on
+** stdout, an error of ours too; the exit status as the README has it. */
+int dch_remote_block(const char *host, int argc, char **argv);
+int dch_remote_block_at(int argc, char **argv);
 /* dch --host <h> --ls-json (#959) takes nothing else: its usage error said,
 ** 2. _bad: main's whole argv has --ls-json first, a --host on either side of
 ** it and an argument that is neither (--remote, --follow, an unknown flag):

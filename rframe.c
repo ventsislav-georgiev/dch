@@ -12,6 +12,7 @@
 #include "dtach.h"
 #endif
 #include "rframe.h"
+#include "block.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -691,6 +692,8 @@ static const struct ctl_verb
 	** their forms; dch serve refuses both (ctl_request) */
 	{ "--group-rename", CN_NONE, CT_NONE, CTL_GROUPS | CTL_JSON, "", 0 },
 	{ "--group-edit", CN_NONE, CT_NONE, CTL_GROUPS | CTL_JSON, "", 0 },
+	/* #1000, "ctl-block" in ops: ctl_block has its forms */
+	{ "--block",    CN_NONE, CT_NONE,  CTL_BLOCK, "", BLOCK_PARAMS_MAX },
 };
 
 static const struct ctl_verb *
@@ -1179,6 +1182,149 @@ ctl_groups(int argc, char *const argv[], unsigned char *kind, char *why,
 #define DIRS_BAD "%s takes --json and at most one path: /..., ~ or ~/..., 1 " \
                  "to 4096 bytes, no control characters"
 
+/* ---- --block (#1000, block.h): a block's verbs ------------------------- */
+
+int
+ctl_num(const char *s, long long lo, long long hi, long long *v)
+{
+	size_t n = strspn(s, "0123456789");
+
+	if (!n || n > 18 || s[n])
+		return 0;
+	*v = strtoll(s, NULL, 10);
+	return *v >= lo && *v <= hi;
+}
+
+/* [a-z][a-z0-9_.-]{0,63}: it goes to an argv and the log */
+static int
+block_method_ok(const char *s)
+{
+	return s[0] >= 'a' && s[0] <= 'z' && block_name_ok(s, 0) &&
+	       strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789_.-") ==
+	       strlen(s);
+}
+
+static int
+block_type_ok(const char *s)
+{
+	size_t n = strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789-");
+
+	return n && n <= 32 && !s[n] && s[0] != '-';
+}
+
+/* The words of a --block as they go over the wire: the verb, its id (new's
+** type), call's and act's method, "-" when params follow as stdin's bytes,
+** then options, each once. wait has its --timeout always, 1 to
+** BLOCK_LINK_S: a client chains them. What an unknown word says is in no
+** message (serve logs them): it may be params. The checked words are
+** CK_TEXT, as "serve" is a fine id. */
+static int
+ctl_block(int argc, char *const argv[], unsigned char *kind, char *why,
+          size_t cap)
+{
+	enum { O_RID = 1, O_REV = 2, O_INST = 4, O_AS = 8, O_TMO = 16,
+	       O_SINCE = 32, O_BESIDE = 64, O_TITLE = 128 };
+	static const char *const opt[] = { "--request-id", "--if-rev",
+	                                   "--instance", "--as", "--timeout",
+	                                   "--since", "--beside", "--title" };
+	static const struct
+	{
+		const char *verb;
+		int words, params, opts, flags;
+	} bv[] = {
+		{ "list", 0, 0, 0, 0 },
+		{ "describe", 1, 0, 0, 0 },
+		{ "call", 2, 1, O_RID | O_REV | O_INST | O_AS | O_TMO, CTL_LONG },
+		{ "act", 2, 1, O_RID | O_REV | O_INST | O_AS | O_TMO,
+		  CTL_LONG | CTL_BLOCK_ACT },
+		{ "wait", 1, 0, O_SINCE | O_INST | O_AS | O_TMO, 0 },
+		{ "close", 1, 0, O_INST, 0 },
+		{ "new", 1, 1, O_BESIDE | O_TITLE, CTL_CREATE },
+	};
+	size_t b, k;
+	long long v;
+	int i, had = 0, in = 0;
+
+	for (b = 0; b < sizeof bv / sizeof *bv; b++)
+		if (!strcmp(argv[1], bv[b].verb))
+			break;
+	if (b == sizeof bv / sizeof *bv)
+		return ctl_no(why, cap, "--block takes list, describe, call, "
+		              "act, wait, close or new on another host");
+	if (argc < 2 + bv[b].words)
+		return ctl_no(why, cap, "--block %s needs %s", bv[b].verb,
+		              bv[b].words == 2 ? "an id and a method"
+		              : bv[b].params ? "a type" : "an id");
+	kind[1] = CK_FLAG;
+	if (bv[b].words && (bv[b].flags & CTL_CREATE ? !block_type_ok(argv[2])
+	                                             : !block_id_ok(argv[2])))
+		return ctl_no(why, cap, bv[b].flags & CTL_CREATE
+		              ? "bad type: 1 to 32 of a-z 0-9 -" : "bad block id: "
+		              "1 to 48 of a-z 0-9 _ -, the first no _ or -");
+	if (bv[b].words == 2 && !block_method_ok(argv[3]))
+		return ctl_no(why, cap, "bad method: 1 to 64 of a-z 0-9 _ . -, "
+		              "the first a letter");
+	for (i = 2; i < 2 + bv[b].words; i++)
+		kind[i] = CK_TEXT;
+	if (bv[b].params && i < argc && !strcmp(argv[i], "-"))
+	{
+		kind[i++] = CK_FLAG;
+		in = 1;
+	}
+	for (; i < argc; i++)
+	{
+		for (k = 0; k < sizeof opt / sizeof *opt; k++)
+			if (bv[b].opts & 1 << k && !strcmp(argv[i], opt[k]))
+				break;
+		if (k == sizeof opt / sizeof *opt)
+			return ctl_no(why, cap, "--block %s has a word it does "
+			              "not take", bv[b].verb);
+		if (had & 1 << k)
+			return ctl_no(why, cap, "%s twice", opt[k]);
+		had |= 1 << k;
+		kind[i] = CK_FLAG;
+		if (++i >= argc)
+			return ctl_no(why, cap, "%s needs a value", opt[k]);
+		kind[i] = CK_TEXT;
+		switch (1 << k)
+		{
+		case O_REV:
+		case O_SINCE:
+			if (!ctl_num(argv[i], 0, LLONG_MAX, &v))
+				return ctl_no(why, cap, "%s wants a number", opt[k]);
+			break;
+		case O_TMO:
+			if (!ctl_num(argv[i], 1, bv[b].params ? 600
+			                         : BLOCK_LINK_S, &v))
+				return ctl_no(why, cap, "--timeout wants 1 to %d "
+				              "seconds", bv[b].params ? 600
+				              : BLOCK_LINK_S);
+			break;
+		case O_BESIDE:
+			if (ctl_name(argv[i], why, cap) < 0)
+				return -1;
+			kind[i] = CK_NAME;	/* no ':': serve.c's relay guard */
+			break;
+		case O_TITLE:
+			if (!text_ok(argv[i], 120))
+				return ctl_no(why, cap, "--title takes at most 120 "
+				              "characters, no control characters");
+			break;
+		default:
+			if (!block_name_ok(argv[i], 1 << k == O_AS) ||
+			    (1 << k == O_INST && strchr(argv[i], '.')))
+				return ctl_no(why, cap, "%s wants 1 to 64 of A-Z a-z "
+				              "0-9 _ -%s", opt[k], 1 << k == O_AS
+				              ? " . @" : 1 << k == O_RID ? " ." : "");
+		}
+	}
+	if (had & O_SINCE && !(had & O_INST))
+		return ctl_no(why, cap, "--since needs --instance");
+	if (!strcmp(bv[b].verb, "wait") && !(had & O_TMO))
+		return ctl_no(why, cap, "--block wait needs --timeout here");
+	return CTL_BLOCK | bv[b].flags | (in ? CTL_STDIN : 0);
+}
+
 /* ctl_check but for its N */
 static int
 ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
@@ -1204,6 +1350,8 @@ ctl_argv(int argc, char *const argv[], unsigned char *kind, char *why,
 	kind[0] = CK_VERB;
 	if (v->flags & CTL_GROUPS)
 		return ctl_groups(argc, argv, kind, why, cap);
+	if (v->flags & CTL_BLOCK)
+		return ctl_block(argc, argv, kind, why, cap);
 	if (v->names == CN_ONE && v->tail != CT_SAY)
 	{
 		if (ctl_name(argv[1], why, cap) < 0)

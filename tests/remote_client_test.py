@@ -1235,7 +1235,7 @@ def requests_checks(dch, check, senv, cenv, serve_at, fakes, tmp, slog):
     rq = Requests(xenv, "srv:xq1")
     ready = rq.line()
     check("requests: the ready line carries the host's ops",
-          ready == b'{"schema":1,"ready":{"ops":["ctl","ctl-cancel",'
+          ready == b'{"schema":1,"ready":{"ops":["ctl","ctl-block","ctl-block-act","ctl-cancel",'
           b'"ctl-files","ctl-interrupt","ctl-manage","ctl-put","ctl-revive-model","ctl-say-stdin","ctl-stdin","ctl-tail","ctl-tell","watch",'
           b'"xray","xray-recent"]}}', ready)
     c0 = conns()

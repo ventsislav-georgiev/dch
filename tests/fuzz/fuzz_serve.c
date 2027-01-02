@@ -277,8 +277,8 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	            CTL_GROUP | CTL_MANAGE | CTL_FINISH | CTL_STDIN |
 	            CTL_FILES | CTL_TAIL | CTL_PUT | CTL_GROUPS |
 	            CTL_TELL | CTL_INTERRUPT | CTL_RECENT | CTL_DIRS |
-	            CTL_SAYIN | CTL_MODEL)) ||
-	    (fl & CTL_STDIN && !(fl & CTL_TELL) &&
+	            CTL_SAYIN | CTL_MODEL | CTL_BLOCK | CTL_BLOCK_ACT)) ||
+	    (fl & CTL_STDIN && !(fl & (CTL_TELL | CTL_BLOCK)) &&
 	                       ((strcmp(av[0], "--spawn") &&
 	                         strcmp(av[0], "--say") &&
 	                         strcmp(av[0], "--put-file")) ||
@@ -385,6 +385,41 @@ ctl_inv(int ac, char **av, const unsigned char *kind, int fl)
 	     (fl != CTL_INTERRUPT || ac != 3 || kind[1] != CK_NAME ||
 	      strcmp(av[2], "--json"))))
 		abort();
+	/* #1000: --block, no word that could be params; act has its own op, new
+	** is behind the create gate, wait has its short timeout */
+	if (!!(fl & CTL_BLOCK) != !strcmp(av[0], "--block") ||
+	    (fl & CTL_BLOCK_ACT && !(fl & CTL_BLOCK)))
+		abort();
+	if (fl & CTL_BLOCK)
+	{
+		int in = 0, tmo = 0, two = !strcmp(av[1], "call") ||
+		                           !strcmp(av[1], "act");
+		long long v;
+
+		if (!!(fl & CTL_BLOCK_ACT) != !strcmp(av[1], "act") ||
+		    !!(fl & CTL_CREATE) != !strcmp(av[1], "new") ||
+		    !!(fl & CTL_LONG) != two || ac < 2 + two ||
+		    (fl & ~(CTL_BLOCK | CTL_BLOCK_ACT | CTL_CREATE | CTL_LONG |
+		            CTL_STDIN)) ||
+		    (strcmp(av[1], "list") && (ac < 3 || strlen(av[2]) > 48 ||
+		                               strpbrk(av[2], ":/. {\n"))) ||
+		    (two && (strlen(av[3]) > 64 || av[3][0] < 'a' ||
+		             av[3][0] > 'z' || strpbrk(av[3], ":/ {\n"))))
+			abort();
+		for (i = 2; i < ac; i++)
+			if (kind[i] == CK_FLAG && !strcmp(av[i], "-"))
+				in++;
+			else if (kind[i] == CK_FLAG &&
+			         !strcmp(av[i], "--timeout"))
+				tmo = ctl_num(av[i + 1], 1, two ? 600 : 45, &v);
+			else if (kind[i] == CK_FLAG && strncmp(av[i], "--", 2))
+				abort();
+			else if (kind[i] != CK_FLAG && !text_ok(av[i], 255))
+				abort();
+		if (in != !!(fl & CTL_STDIN) ||
+		    (!strcmp(av[1], "wait") && !tmo))
+			abort();
+	}
 	/* #975: a group's verbs, no session in them, --json last */
 	if (!!(fl & CTL_GROUPS) != (!strcmp(av[0], "--group-rename") ||
 	                            !strcmp(av[0], "--group-edit")) ||

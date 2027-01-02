@@ -50,6 +50,8 @@ usage(FILE *f)
 	    "                   into a live Claude's own inbox (1.315.0+)\n"
 	    "  dch --interrupt host:name --json  one Escape to a working Claude,\n"
 	    "                   never into an open prompt (1.316.0+)\n"
+	    "  dch --block describe|call|act|wait|close <h>:<id> ...  a block there,\n"
+	    "                   and with --host <h> before it list and new (1.321.0+)\n"
 	    "  dch --host <h> --group-rename <old> <new> --json\n"
 	    "  dch --host <h> --group-edit <name> --add|--delete|--pattern <re>|\n"
 	    "                   --color <#rrggbb|none> --json  change a group of the\n"
@@ -439,6 +441,8 @@ main(int argc, char **argv)
 	}
 	if (i < argc && !strcmp(argv[i], "--xray"))
 		return xray(host, argc - i, argv + i);
+	if (i < argc && !strcmp(argv[i], "--block"))
+		return dch_remote_block(host, argc - i - 1, argv + i + 1);
 	if (i < argc)
 		return dch_remote_ctl(host, argc - i, argv + i, cwd);
 	if (action == A_NONE)
