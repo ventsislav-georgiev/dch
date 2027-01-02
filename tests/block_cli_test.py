@@ -808,8 +808,8 @@ def started_by():
                           (["./" + real], d, "/bin:/usr/bin"),
                           ([real], T, d + ":/bin:/usr/bin"))]
     check("new: DCH_BLOCK_DCH is the whole path of this dch, however it was "
-          "started", all(x.startswith("/") and os.path.samefile(x, DCH)
-                         for x in rs), rs)
+          "started", all(x.startswith("/") and os.path.realpath(x) ==
+                         os.path.realpath(DCH) for x in rs), rs)
 
     day, now = 86400, time.time()
     with open(T + "/target", "w") as f:
