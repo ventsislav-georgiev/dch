@@ -1,0 +1,9 @@
+1{"v":1,"op":"wait","since":1,"instance":"i"}
+1{"v":1,"op":"wait","since":1,"instance":"i","as":"b"}
+{"events":[{"n":5,"kind":"comment","by":"s1","wake":true},{"n":6,"kind":"k","by":"s1/b"},{"n":7,"kind":"k","by":"remote:-"}]}
+0{"v":1,"op":"wait","remote":true}
+{"events":[{"n":8,"kind":"k"},{"n":8,"kind":"k"}]}
+{"event":{"n":9,"kind":"k","by":"remote:-"}}
+9
+1{"v":1,"op":"wait","since":7,"instance":"i","timeout_ms":9}
+8

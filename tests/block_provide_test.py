@@ -1084,6 +1084,117 @@ def who_waits():
           code(c.end()) == "gone" and b.end and not b.has("waiting"), b.lines)
 
 
+def made_by():
+    print("-- who made an event")
+    b = Block(methods=M, events=[ev(1)])
+    c = b.conn(call("r"))
+    me = b.serve()["caller"]["session"] or "-"
+    c.end()
+    w = {"op": "wait", "instance": "life1"}
+    x = {"as": "x"}
+    c, y = b.conn(dict(w, since=1)), b.conn(dict(w, since=1, **x))
+    c.quiet(0.1), y.quiet(0.1)
+    b.say({"event": ev(2, by=me)})
+    r = y.end()
+    check("its own event does not end its wait, another's it does",
+          c.quiet() and ns(r) == [2] and r["result"]["last"] == 2, r)
+    check("...nobody hears that it was delivered to who made it",
+          [b.get("delivered")] + b.has("delivered") ==
+          [{"delivered": {"reader": me + "/x", "n": 2}}], b.lines)
+    b.say({"event": ev(3, by=me + "/x")})
+    r = c.end()
+    check("...the next one does, without the own before it; last is its n",
+          ns(r) == [3] and r["result"]["events"] == [ev(3)] and
+          r["result"]["last"] == 3, r)
+    b.say({"events": [ev(4, by=me), ev(5), ev(6, by=me), ev(7), ev(8, by=me),
+                      ev(9, by=me)]})
+    b.sync()
+    with b.cv:
+        b.lines.clear()
+    r = b.ask(dict(w, since=3))
+    check("among others': left out, and last counts those at the end too",
+          ns(r) == [5, 7] and r["result"]["last"] == 9 and
+          r["result"]["more"] is False, r)
+    check("...delivered is the last one it got",
+          b.told("delivered") == {"delivered": {"reader": me, "n": 7}},
+          b.lines)
+    r = b.ask(dict(w, since=5))
+    check("...a since in the middle", ns(r) == [7] and
+          r["result"]["last"] == 9, r)
+    b.sync()
+    with b.cv:
+        b.lines.clear()
+    c = b.conn(dict(w, since=7))
+    check("only its own behind since: it waits",
+          c.quiet() and b.told("waiting") is not None)
+    c2 = b.conn(w)
+    c.end()
+    check("...and without since, after what it acknowledged, too", c2.quiet())
+    r = b.ask(dict(w, since=9, timeout_ms=1))
+    b.sync()
+    check("since last acknowledges its own: read says so", code(r) ==
+          "timeout" and [m["read"]["n"] for m in b.has("read")] == [7, 9],
+          b.has("read"))
+    r = b.ask(dict(w, since=3, **x))
+    check("the other reader gets them all", ns(r) == [4, 5, 6, 7, 8, 9], r)
+    # waits while more of its own pass than are kept
+    c, z = b.conn(dict(w, since=9)), b.conn(dict(w, since=9, **x))
+    c.quiet(0.1)
+    for i in range(12):
+        b.say({"events": [ev(10 + i * 100 + n, by=me) for n in range(100)]})
+    b.sync()
+    q = c.quiet()
+    b.say({"event": ev(5000)})
+    r = c.end()
+    check("1200 of its own pass while it waits: no gap, the next one comes",
+          q and ns(r) == [5000], r)
+    z.end()
+    r = b.ask(dict(w, since=9, **x))
+    check("...a gap for a since before the kept ones", code(r) == "gap", r)
+    # one answer: 100 of others and 1 MiB, its own not counted
+    b.say({"events": [ev(5001 + n, **({"by": me} if n % 2 else {}))
+                      for n in range(100)]},
+          {"events": [ev(5101 + n, **({"by": me} if n % 2 else {}))
+                      for n in range(100)]},
+          {"event": ev(5201, by=me)})
+    r = b.ask(dict(w, since=5000))
+    check("100 of others are one answer, its own behind them passed",
+          ns(r) == list(range(5001, 5201, 2)) and
+          r["result"]["last"] == 5201 and not r["result"]["more"], r)
+    b.say({"event": ev(5202)})
+    r = b.ask(dict(w, since=5000))
+    check("...with one more: more, and last is before it", len(ns(r)) == 100
+          and r["result"]["last"] == 5201 and r["result"]["more"], r)
+    b.say({"events": [ev(6001, data="x" * 700000),
+                      ev(6002, data="x" * 700000, by=me), ev(6003)]},
+          {"event": ev(6004, data="x" * 700000)})
+    r = b.ask(dict(w, since=5202))
+    check("its own takes nothing of the 1 MiB", ns(r) == [6001, 6003] and
+          r["result"]["last"] == 6003 and r["result"]["more"], (
+              ns(r), r.get("result", {}).get("last")))
+    bad = ["", "/x", "a/", "a/b/c", "a/ b", "-x", "a\nb", "a/" + "b" * 65, 1,
+           None, "a" * 400, ["a"]]
+    for v in bad:
+        b.say({"event": ev(7000, by=v)})
+    r = b.sync()["result"]["last_event"]
+    check("by that is no reader's name: a bad line", r == 6004 and
+          b.errs().count("by is a reader") == len(bad), (r, b.errs()))
+    good = ["-", "-/a", "api", "my api/x@y.z", "remote:-", "remote:phone"]
+    for i, v in enumerate(good):
+        b.say({"event": ev(7001 + i, by=v)})
+    r = b.sync()["result"]["last_event"]
+    check("...each form of one is taken", r == 7006, (r, b.errs()))
+    c = b.conn(dict(w, since=7005, remote=True, **{"as": "phone"}))
+    z = b.conn(dict(w, since=7005, remote=True, **{"as": "pad"}))
+    check("...over a host as well", ns(z.end()) == [7006] and c.quiet())
+    b.stop()
+    c.end()
+    b = Block(events=[ev(1, by=me), ev(2), ev(3, by=me)], acks={me: 0})
+    r, q = b.ask(w), b.ask(dict(w, **x))
+    check("events of the hello have it too", ns(r) == [2] and
+          r["result"]["last"] == 3 and ns(q) == [1, 2, 3], (r, q))
+    b.stop()
+
 def links():
     print("-- the links of a wait over a host")
     b = Block(methods=M, events=[ev(1)])
@@ -1272,6 +1383,7 @@ def agents():
           not b.has("close") and not b.has("read"), b.lines)
     w1 = b.conn({"op": "wait", "since": 1, "instance": "life1"}, s1)
     w1.quiet(0.1)
+    on = b.told("waiting")
     c1 = b.conn(call("w", "on"), s1)
     m = b.get("call")
     b.say({"sessions": []})
@@ -1279,6 +1391,10 @@ def agents():
     check("a session goes out of the set: its wait is gone, its call unknown",
           code(r1) == "gone" and code(r2) == "unknown" and
           b.get("late") == {"late": m["call"]}, (r1, r2))
+    off = b.told("waiting")
+    check("...and the provider hears that it waits no more", (on, off) == tuple(
+        {"waiting": {"reader": "one", "on": x}} for x in (True, False)),
+        (on, off))
     b.say({"reply": m["call"], "result": "late"})
     r = b.ask(call("w", "known"), s1)
     check("...and its kept reply is not_found", r == want, r)
@@ -1440,6 +1556,34 @@ def wakes(two):
     until(said)
     check("...in the set: told", len(said()) == 1, said())
     b.stop()
+    os.unlink(log)
+    b = Block(beside="two", ten=300, argv0=wrap)
+    b.say({"events": [ev(1, wake=True, by="two"),
+                      ev(2, wake=True, by="two/x")]})
+    time.sleep(0.6)
+    check("made by the session beside: it is not told", not said(), said())
+    b.say({"events": [ev(3), ev(4, wake=True, by="twofold"), ev(5)]})
+    until(said)
+    time.sleep(0.4)
+    check("one line with one wake in it: told once, its own not counted",
+          said() == ["--block nudge two %s 3" % b.id], said())
+    b.stop()
+    os.unlink(log)
+    b = Block(beside="two", ten=300, argv0=wrap)
+    w = {"op": "wait", "remote": True, "instance": "life1"}
+    c = b.conn(dict(w, since=0))
+    c.quiet(0.1)
+    b.say({"event": ev(1, wake=True, by="remote:-")})
+    for n in range(2, 6):
+        b.say({"event": ev(n)})
+        c.end()
+        c = b.conn(dict(w, since=n))
+        time.sleep(0.15)
+    check("passed over by who made it, others delivered: still told",
+          until(lambda: said() == ["--block nudge two %s 1" % b.id], 5),
+          said())
+    c.close()
+    b.stop()
 
 
 def ends():
@@ -1580,7 +1724,7 @@ def ends():
 def main():
     os.chdir(T)
     try:
-        for f in (offers, describes, calls, waits, together, who_waits, links,
+        for f in (offers, describes, calls, waits, together, who_waits, made_by, links,
                   ends):
             if f.__name__ in (ONLY or f.__name__):
                 f()

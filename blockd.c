@@ -74,7 +74,8 @@ struct event
 	long long n;
 	char *js;
 	size_t len;
-	int wake;
+	char *by;		/* the reader that made it, NULL: not said */
+	int wake, given;	/* given: a reader has had it */
 };
 
 struct method
@@ -124,7 +125,7 @@ static struct
 	int lfd, sig[2];
 	struct stat sock;
 	char path[PATH_MAX];
-	long long wake_due, woke, given;	/* given: to any reader */
+	long long wake_due, wake_n, woke;	/* wake_n: the event it is for */
 	int told;		/* 1: no wake until a wait; 2: until sessions change */
 	long long hello_due, accept_at;
 	long long ten;		/* the contract's 10 s, in ms */
@@ -389,6 +390,28 @@ reader_of(const char *name)
 	return old;
 }
 
+/* Did this reader make the event? Then its waits pass it over. */
+static int
+own(const struct event *e, const char *reader)
+{
+	return e->by && !strcmp(e->by, reader);
+}
+
+/* This reader has had what is there up to n, but what it made itself. */
+static void
+gave(const char *reader, long long n)
+{
+	int i;
+
+	for (i = 0; i < h.nev && h.ev[i].n <= n; i++)
+		if (!own(&h.ev[i], reader))
+		{
+			h.ev[i].given = 1;
+			if (h.ev[i].n == h.wake_n)
+				h.wake_due = 0;	/* another has its own time */
+		}
+}
+
 /* A `wait` gave its reader everything up to n. */
 static void
 delivered(const char *reader, long long n)
@@ -400,11 +423,7 @@ delivered(const char *reader, long long n)
 		r->given = n;
 		tell_reader("delivered", reader, n);
 	}
-	if (n > h.given)
-	{
-		h.given = n;
-		h.wake_due = 0;	/* a newer one has its own time */
-	}
+	gave(reader, n);
 }
 
 /* Sends what it can of c's answer; the whole of it ends c. */
@@ -889,7 +908,7 @@ wait_serve(struct conn *c)
 	long long since = c->since < 0 ? h.trimmed : c->since;
 	struct sb b = { 0 };
 	size_t bytes = 0;
-	int i, k;
+	int i, k = 0;
 
 	if (h.closed)
 		return 0;
@@ -905,22 +924,30 @@ wait_serve(struct conn *c)
 	}
 	for (i = 0; i < h.nev && h.ev[i].n <= since; i++)
 		;
+	/* its own alone: passed, so that they can be trimmed while it waits */
+	for (; i < h.nev && own(&h.ev[i], c->reader); i++)
+		if (c->since >= 0)
+			c->since = h.ev[i].n;
 	if (i == h.nev)
 		return 0;
 	sb_s(&b, "{\"result\":{\"instance\":\"");
 	sb_s(&b, h.instance);
 	sb_s(&b, "\",\"events\":[");
-	for (k = 0; i < h.nev && k < WAIT_EVENTS &&
-	     (!k || bytes + h.ev[i].len <= WAIT_BYTES); i++, k++)
+	for (; i < h.nev; since = h.ev[i++].n)
 	{
-		if (k)
+		if (own(&h.ev[i], c->reader))
+			continue;
+		if (k == WAIT_EVENTS ||
+		    (k && bytes + h.ev[i].len > WAIT_BYTES))
+			break;
+		if (k++)
 			sb_s(&b, ",");
 		sb_add(&b, h.ev[i].js, h.ev[i].len);
 		bytes += h.ev[i].len;
 		c->deliver = h.ev[i].n;
 	}
 	sb_s(&b, "],\"last\":");
-	sb_ll(&b, c->deliver);
+	sb_ll(&b, since);	/* what it made itself counts as passed */
 	sb_s(&b, i < h.nev ? ",\"more\":true}" : ",\"more\":false}");
 	sb_rev(&b, h.rev);
 	answer_sb(c, &b);
@@ -1029,6 +1056,7 @@ ev_trim(void)
 	{
 		h.trimmed = h.ev[k].n;
 		h.evbytes -= h.ev[k].len;
+		free(h.ev[k].by);
 		free(h.ev[k++].js);
 	}
 	h.nev -= k;
@@ -1036,13 +1064,26 @@ ev_trim(void)
 		memmove(h.ev, h.ev + k, (size_t)h.nev * sizeof *h.ev);
 }
 
+/* A reader as a wait has it: <session> or - or remote:<as>, then /<as>. */
+static int
+reader_ok(const char *s)
+{
+	char a[READER_CAP], *as;
+
+	copy_str(a, sizeof a, s);
+	if ((as = strchr(a, '/')))
+		*as++ = '\0';
+	return (name_ok(a) || !strcmp(a, "-")) && (!as || block_name_ok(as, 1));
+}
+
 /* Object t as the event *e after number last; nothing of the block changes. */
 static const char *
 ev_make(const struct json_parser *jp, int t, long long last, struct event *e)
 {
 	long long n, at = (long long)time(NULL);
-	char kind[RID_CAP];
+	char kind[RID_CAP], by[READER_CAP];
 	struct sb b = { 0 };
+	int r;
 
 	if (jp->tok[t].kind != JSON_OBJECT || jint(jp, t, "n", &n) != 1 ||
 	    n <= last || n > (1LL << 53))
@@ -1051,6 +1092,8 @@ ev_make(const struct json_parser *jp, int t, long long last, struct event *e)
 		return "an event needs a kind: 1 to 64 of A-Z a-z 0-9 . _ -";
 	if (jint(jp, t, "at", &at) < 0 || dch_json_field(jp, t, "data") == -2)
 		return "a bad at or data of an event";
+	if ((r = jstr(jp, t, "by", by, sizeof by)) < 0 || (r && !reader_ok(by)))
+		return "by is a reader, as in the caller of a call";
 	b.lim = BLOCK_RESULT_MAX;
 	sb_s(&b, "{\"n\":");
 	sb_ll(&b, n);
@@ -1067,6 +1110,11 @@ ev_make(const struct json_parser *jp, int t, long long last, struct event *e)
 		return "an event over 4 MiB";
 	}
 	memset(e, 0, sizeof *e);
+	if (r && !(e->by = strdup(by)))
+	{
+		free(b.p);
+		return "out of memory";
+	}
 	e->n = n;
 	e->js = b.p;
 	e->len = b.n;
@@ -1530,6 +1578,7 @@ hello(const struct json_parser *jp, int o)
 	struct sb b = { 0 };
 	const char *why;
 	char see[16];
+	long long top = 0;
 	int t, i, r;
 
 	h.code = "bad_request";
@@ -1589,17 +1638,21 @@ hello(const struct json_parser *jp, int o)
 			return "acks are numbers by reader";
 		rd = reader_of(name);
 		rd->ack = rd->given = n;
-		if (n > h.given)
-			h.given = n;
+		gave(name, n);
+		if (n > top)
+			top = n;
 	}
 	/* read to there, and the events up to it are not all kept: numbers go on
 	 * after it, and who is behind hears gap */
-	if (h.given > h.last)
+	if (top > h.last)
 	{
 		while (h.nev)
-			free(h.ev[--h.nev].js);
+		{
+			free(h.ev[--h.nev].by);
+			free(h.ev[h.nev].js);
+		}
 		h.evbytes = 0;
-		h.last = h.trimmed = h.given;
+		h.last = h.trimmed = top;
 	}
 	return NULL;
 }
@@ -1634,7 +1687,10 @@ events_line(const struct json_parser *jp)
 			n++;
 	for (k = 0; k < n; k++)
 		if (why)
+		{
+			free(e[k].by);
 			free(e[k].js);
+		}
 		else
 			ev_put(&e[k]);
 	if (!why)
@@ -1899,6 +1955,16 @@ unoffer(void)
 
 /* ---- the pointer ------------------------------------------------------ */
 
+/* No reader has had it, and the session beside did not make it. */
+static int
+for_beside(const struct event *e)
+{
+	size_t n = strlen(h.b.beside);
+
+	return !e->given && !(e->by && !strncmp(e->by, h.b.beside, n) &&
+	                      (!e->by[n] || e->by[n] == '/'));
+}
+
 /* May the session beside be told? With visible: session only when its live
 ** master is one of them. */
 static int
@@ -1931,11 +1997,13 @@ wake(void)
 	int i, k = 0, fd;
 
 	h.wake_due = 0;
+	for (i = 0; i < h.nev; i++)
+		k += for_beside(&h.ev[i]);
+	if (!k)
+		return;		/* the one it was for is trimmed by now */
 	h.told = 2;
 	if (!wake_ok())
 		return;
-	for (i = 0; i < h.nev; i++)
-		k += h.ev[i].n > h.given;
 	snprintf(n, sizeof n, "%d", k);
 	h.told = 1;
 	h.woke = now_ms();
@@ -1963,9 +2031,10 @@ wake_arm(long long now)
 	}
 	if (h.wake_due)
 		return;
-	for (i = h.nev - 1; i >= 0 && h.ev[i].n > h.given; i--)
-		if (h.ev[i].wake)
+	for (i = 0; i < h.nev; i++)
+		if (h.ev[i].wake && for_beside(&h.ev[i]))
 		{
+			h.wake_n = h.ev[i].n;
 			h.wake_due = now + h.ten;
 			if (h.woke && h.wake_due < h.woke + 6 * h.ten)
 				h.wake_due = h.woke + 6 * h.ten;
