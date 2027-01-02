@@ -1331,6 +1331,8 @@ ctl_block(int argc, char *const argv[], unsigned char *kind, char *why,
 				return ctl_no(why, cap, "--link is not <32 hex>.<n>");
 			break;
 		case O_BESIDE:
+			if (!strcmp(argv[i], "-"))
+				break;	/* none: no name, and never one */
 			if (ctl_name(argv[i], why, cap) < 0)
 				return -1;
 			kind[i] = CK_NAME;	/* no ':': serve.c's relay guard */

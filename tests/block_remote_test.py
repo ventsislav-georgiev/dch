@@ -152,7 +152,8 @@ def main():
                  "45"], ["close", "b"],
                 ["close", "b", "--instance", "i"], ["new", "review"],
                 ["new", "review", "--beside", "api", "--title",
-                 "a: title\u00e9"]]
+                 "a: title\u00e9"], ["new", "review", "--beside", "-"],
+                ["new", "review", "--beside", "-", "--title", "t"]]
         for a in good:
             n = len(ran())
             r = raw(port, ["--block"] + a)
@@ -290,6 +291,10 @@ def main():
                   "api", "--title", "T"],
                  ["new", "review", "-", "--beside", "api", "--title", "T"],
                  '{"in":2}\n'),
+                (["--host", "q", "--block", "new", "review", "--beside", "-",
+                  "{}", "--title", "T"],
+                 ["new", "review", "-", "--beside", "-", "--title", "T"],
+                 "{}"),
                 (["--block", "wait", "q:b"], ["wait", "b", "--link", "RID.1",
                                               "--timeout", "45"], ""),
                 (["--block", "wait", "q:b", "--timeout", "7"],

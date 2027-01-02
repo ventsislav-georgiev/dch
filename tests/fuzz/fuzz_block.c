@@ -31,7 +31,10 @@ reset(void)
 	for (i = 0; i < CALLS + KEPT; i++)
 		free(h.call[i].out);
 	for (i = 0; i < h.nev; i++)
+	{
+		free(h.ev[i].by);
 		free(h.ev[i].js);
+	}
 	free(h.about);
 	free(h.state);
 	free(h.methods);
@@ -98,7 +101,18 @@ check(void)
 				MUST(k == i || strcmp(h.c[k].reader, c->reader));
 			}
 		MUST(n <= WAITERS);
+		/* who waits is known to the provider, and is not forgotten */
+		for (k = n = 0; k < h.nrd && c->st == C_WAIT; k++)
+			n += h.rd[k].on && !strcmp(h.rd[k].name, c->reader);
+		MUST(n == (c->st == C_WAIT));
 	}
+	/* twice, 2 s apart: nobody stays one who waits */
+	for (i = 0; i < h.nrd; i++)
+		h.rd[i].off_at = 0;
+	(void)waiting_due(1);
+	(void)waiting_due(1 + h.ten);
+	for (i = 0; i < h.nrd; i++)
+		MUST(h.rd[i].on == waiting(h.rd[i].name));
 	lines(h.to.p, h.to.n, 0);
 	h.to.n = h.off = 0;
 	for (i = 0; i < h.nev; i++)

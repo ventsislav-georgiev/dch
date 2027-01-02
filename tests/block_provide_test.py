@@ -382,8 +382,8 @@ def offers():
     b = Block(title="T", methods=M)
     st = os.lstat(b.path)
     check("ready with id and instance, as the first line",
-          b.first == {"ready": {"v": 1, "id": "review-1",
-                                "instance": "life1"}}, b.first)
+          b.first == {"ready": {"v": 1, "id": "review-1", "instance": "life1",
+                                "can": ["events", "by", "waiting"]}}, b.first)
     check("a socket of this user alone, in a folder of this user alone",
           stat.S_ISSOCK(st.st_mode) and not st.st_mode & 0o077 and
           stat.S_IMODE(os.stat(DIR).st_mode) == 0o700, oct(st.st_mode))
@@ -915,6 +915,295 @@ def waits():
     b.stop()
 
 
+def together():
+    print("-- events that belong together")
+    b = Block(methods=M, events=[ev(1)])
+    w = {"op": "wait", "instance": "life1"}
+    c = b.conn(dict(w, since=1))
+    x = b.conn(dict(w, since=1, **{"as": "x"}))
+    c.quiet(0.1), x.quiet(0.1)
+    b.say({"events": [ev(2), ev(3), ev(7)]})
+    r = [c.end(), x.end()]
+    check("three in one line: each waiter wakes once and has all three",
+          [ns(y) for y in r] == [[2, 3, 7]] * 2 and
+          r[0]["result"]["last"] == 7 and not r[0]["result"]["more"], r)
+    c = b.conn(dict(w, since=7))
+    c.quiet(0.1)
+    bad = [[], {}, 1, None, [ev(8), ev(8)], [ev(9), ev(8)], [ev(7), ev(8)],
+           [ev(8), {"n": 9}], [ev(8), 9], [ev(8), ev(9, kind="a b")],
+           [ev(n) for n in range(8, 109)]]
+    for v in bad:
+        b.say({"events": v})
+    b.say({"events": [ev(8)], "event": ev(8)})
+    r = b.sync()["result"]
+    check("one bad event, none, 101, not a list, two things: a bad line, and "
+          "nothing of it is there", c.quiet() and r["last_event"] == 7 and
+          b.errs().count("skipped") == len(bad) + 1, (r, b.errs()))
+    b.say({"events": [ev(n) for n in range(8, 108)]})
+    r = c.end()
+    check("...100 are one answer", ns(r) == list(range(8, 108)) and
+          not r["result"]["more"], r)
+    for i in range(10):
+        b.say({"events": [ev(n + 200 + i * 100) for n in range(100)]})
+    r = b.sync()["result"]
+    check("1000 are kept over lines of many", (
+        r["first_event"], r["last_event"]) == (200, 1199), r)
+    c = b.conn(dict(w, since=1199))
+    c.quiet(0.1)
+    b.say({"events": [ev(2000 + n, data="x" * 300000) for n in range(13)]})
+    r = c.end()
+    check("more than 1 MiB in one line: as much as one answer has, and more",
+          ns(r) == [2000, 2001, 2002] and r["result"]["more"] and
+          r["result"]["last"] == 2002, ns(r))
+    # 80 events without at and data, short on the wire: 4 MiB only when kept
+    pad = (4 * 1048576 + 3900 - 80 * 34) // 80
+    c = b.conn(dict(w, since=2012))
+    c.quiet(0.1)
+    line = json.dumps({"events": [
+        {"n": 3000 + n, "kind": "k", "data": "y" * pad}
+        for n in range(80)]}, separators=(",", ":"))
+    b.write(line.encode() + b"\n") if len(line) <= 4 * 1048576 + 4096 else 0
+    r, d = c.end(), b.sync()["result"]
+    check("a line whose end pushes out its own first event: gap, never a hole",
+          code(r) == "gap" and 3000 < d["first_event"] < 3010 and
+          d["last_event"] == 3079 and
+          r["error"]["first_event"] == d["first_event"], (len(line), r, d))
+    b.stop()
+    b = Block()
+    c = b.conn({"op": "wait"})
+    c.quiet(0.1)
+    b.say({"closed_for_reads": {"code": "busy", "message": "m"}},
+          {"events": [ev(1), ev(2)]})
+    b.sync()
+    q = c.quiet()
+    b.say({"closed_for_reads": None})
+    check("closed for reads: they wait, and come together",
+          q and ns(c.end()) == [1, 2])
+    b.stop()
+
+
+def who_waits():
+    print("-- the provider hears who waits")
+    b = Block(methods=M, events=[ev(1)])
+    c = b.conn(call("r"))
+    me = b.serve()["caller"]["session"] or "-"
+    c.end()
+    w = {"op": "wait", "since": 1, "instance": "life1"}
+
+    def line(name, on):
+        return {"waiting": {"reader": name, "on": on}}
+
+    def off(*names):
+        """These stop, in any order, and nobody else."""
+        got = [b.told("waiting") for _ in names]
+        return sorted(map(str, got)) == sorted(
+            str(line(n, False)) for n in names) and not b.has("waiting")
+
+    b.ask({"op": "wait"})
+    b.say({"closed_for_reads": {"code": "busy", "message": "m"}})
+    b.sync()
+    b.ask(w)
+    b.say({"closed_for_reads": None})
+    b.ask(dict(w, since=9))
+    b.sync()
+    check("answered at once, by an event, as closed or as wrong: nothing said",
+          not b.has("waiting"), b.lines)
+    c = b.conn(w)
+    check("a wait begins to wait: on", b.told("waiting") == line(me, True))
+    c2 = b.conn(w)
+    r = code(c.end())
+    b.say({"event": ev(2)})
+    c2.end()
+    c = b.conn(dict(w, since=2))
+    c.quiet(0.1)
+    time.sleep(2.3)
+    check("replaced, answered and there again within 2 s: nothing said",
+          r == "superseded" and c.quiet(0.02) and not b.has("waiting"),
+          b.lines)
+    t = time.time()
+    b.say({"event": ev(3)})
+    c.end()
+    check("answered, and nobody comes again: off, after 2 s", off(me) and
+          1.9 < time.time() - t < 4, (time.time() - t, b.lines))
+    b.sync()
+    u = spent(b.p.pid)
+    time.sleep(1)
+    check("...and then not one wakeup", spent(b.p.pid) == u,
+          (u, spent(b.p.pid)))
+    w["since"] = 3
+    c = b.conn(w)
+    check("...it waits again: on again", b.told("waiting") == line(me, True))
+    c.close()
+    check("its caller left: off", off(me), b.lines)
+    b.ask(dict(w, timeout_ms=20))
+    check("timed out: on and off", b.told("waiting") == line(me, True) and
+          off(me), b.lines)
+
+    def lk(n, **kw):
+        return dict(w, remote=True, link="a" * 32 + ".%d" % n, **kw)
+    r = [code(b.ask(lk(n, timeout_ms=900))) for n in (1, 2, 3)]
+    b.say({"closed_for_reads": {"code": "busy", "message": "m"}})
+    r += [code(b.ask(lk(n, timeout_ms=900))) for n in (4, 5)]
+    b.say({"closed_for_reads": None})
+    b.sync()
+    check("the links of a chain: on once, also while closed for reads",
+          r == ["timeout"] * 5 and b.told("waiting") == line("remote:-", True)
+          and not b.has("waiting"), (r, b.lines))
+    check("...and off when no next one comes", off("remote:-"), b.lines)
+    nine = []
+    for i in range(9):
+        nine.append(b.conn(dict(w, **{"as": "n%d" % i})))
+        b.get(lambda m: m == line("%s/n%d" % (me, i), True))
+    check("a ninth wait ends the oldest: off for that one alone",
+          code(nine[0].end()) == "superseded" and off(me + "/n0"), b.lines)
+    t = time.time()
+    b.say({"event": ev(4)})
+    [c.end() for c in nine[1:]]
+    check("eight that end together", off(*[me + "/n%d" % i
+                                           for i in range(1, 9)]), b.lines)
+    # 1024 readers are kept; these are answered at once
+    stays = b.conn(dict(w, since=4, **{"as": "stays"}))
+    b.get("waiting")
+    left = b.conn(dict(w, since=4, **{"as": "left"}))
+    b.get("waiting")
+    left.close()
+    b.sync()
+    with b.cv:
+        b.lines.clear()
+    t = time.time()
+    for i in range(0, 1040, 40):
+        cs = [b.conn(dict(w, since=0, **{"as": "f%d" % k}))
+              for k in range(i, i + 40)]
+        [c.end() for c in cs]
+    t = time.time() - t
+    check("who left and is forgotten: off all the same (%.1f s)" % t,
+          off(me + "/left"), b.has("waiting"))
+    b.say({"event": ev(5)})
+    r = stays.end()
+    c = b.conn({"op": "wait", "as": "stays"})
+    check("who waits is not forgotten, nor what it read",
+          ns(r) == [5] and ns(c.end()) == [5], r)
+    off(me + "/stays")
+    c = b.conn(dict(w, since=5))
+    b.get("waiting")
+    b.stop()
+    until(lambda: b.end)
+    check("the helper ends: the wait is gone, the end of its lines says it",
+          code(c.end()) == "gone" and b.end and not b.has("waiting"), b.lines)
+
+
+def made_by():
+    print("-- who made an event")
+    b = Block(methods=M, events=[ev(1)])
+    c = b.conn(call("r"))
+    me = b.serve()["caller"]["session"] or "-"
+    c.end()
+    w = {"op": "wait", "instance": "life1"}
+    x = {"as": "x"}
+    c, y = b.conn(dict(w, since=1)), b.conn(dict(w, since=1, **x))
+    c.quiet(0.1), y.quiet(0.1)
+    b.say({"event": ev(2, by=me)})
+    r = y.end()
+    check("its own event does not end its wait, another's it does",
+          c.quiet() and ns(r) == [2] and r["result"]["last"] == 2, r)
+    check("...nobody hears that it was delivered to who made it",
+          [b.get("delivered")] + b.has("delivered") ==
+          [{"delivered": {"reader": me + "/x", "n": 2}}], b.lines)
+    b.say({"event": ev(3, by=me + "/x")})
+    r = c.end()
+    check("...the next one does, without the own before it; last is its n",
+          ns(r) == [3] and r["result"]["events"] == [ev(3)] and
+          r["result"]["last"] == 3, r)
+    b.say({"events": [ev(4, by=me), ev(5), ev(6, by=me), ev(7), ev(8, by=me),
+                      ev(9, by=me)]})
+    b.sync()
+    b.get(lambda m: m.get("delivered", {}).get("n") == 3)   # of before
+    with b.cv:
+        b.lines.clear()
+    r = b.ask(dict(w, since=3))
+    check("among others': left out, and last counts those at the end too",
+          ns(r) == [5, 7] and r["result"]["last"] == 9 and
+          r["result"]["more"] is False, r)
+    check("...delivered is the last one it got",
+          b.told("delivered") == {"delivered": {"reader": me, "n": 7}},
+          b.lines)
+    r = b.ask(dict(w, since=5))
+    check("...a since in the middle", ns(r) == [7] and
+          r["result"]["last"] == 9, r)
+    b.sync()
+    with b.cv:
+        b.lines.clear()
+    c = b.conn(dict(w, since=7))
+    check("only its own behind since: it waits",
+          c.quiet() and b.told("waiting") is not None)
+    c2 = b.conn(w)
+    c.end()
+    check("...and without since, after what it acknowledged, too", c2.quiet())
+    r = b.ask(dict(w, since=9, timeout_ms=1))
+    b.sync()
+    check("since last acknowledges its own: read says so", code(r) ==
+          "timeout" and [m["read"]["n"] for m in b.has("read")] == [7, 9],
+          b.has("read"))
+    r = b.ask(dict(w, since=3, **x))
+    check("the other reader gets them all", ns(r) == [4, 5, 6, 7, 8, 9], r)
+    # waits while more of its own pass than are kept
+    c, z = b.conn(dict(w, since=9)), b.conn(dict(w, since=9, **x))
+    c.quiet(0.1)
+    for i in range(12):
+        b.say({"events": [ev(10 + i * 100 + n, by=me) for n in range(100)]})
+    b.sync()
+    q = c.quiet()
+    b.say({"event": ev(5000)})
+    r = c.end()
+    check("1200 of its own pass while it waits: no gap, the next one comes",
+          q and ns(r) == [5000], r)
+    z.end()
+    r = b.ask(dict(w, since=9, **x))
+    check("...a gap for a since before the kept ones", code(r) == "gap", r)
+    # one answer: 100 of others and 1 MiB, its own not counted
+    b.say({"events": [ev(5001 + n, **({"by": me} if n % 2 else {}))
+                      for n in range(100)]},
+          {"events": [ev(5101 + n, **({"by": me} if n % 2 else {}))
+                      for n in range(100)]},
+          {"event": ev(5201, by=me)})
+    r = b.ask(dict(w, since=5000))
+    check("100 of others are one answer, its own behind them passed",
+          ns(r) == list(range(5001, 5201, 2)) and
+          r["result"]["last"] == 5201 and not r["result"]["more"], r)
+    b.say({"event": ev(5202)})
+    r = b.ask(dict(w, since=5000))
+    check("...with one more: more, and last is before it", len(ns(r)) == 100
+          and r["result"]["last"] == 5201 and r["result"]["more"], r)
+    b.say({"events": [ev(6001, data="x" * 700000),
+                      ev(6002, data="x" * 700000, by=me), ev(6003)]},
+          {"event": ev(6004, data="x" * 700000)})
+    r = b.ask(dict(w, since=5202))
+    check("its own takes nothing of the 1 MiB", ns(r) == [6001, 6003] and
+          r["result"]["last"] == 6003 and r["result"]["more"], (
+              ns(r), r.get("result", {}).get("last")))
+    bad = ["", "/x", "a/", "a/b/c", "a/ b", "-x", "a\nb", "a/" + "b" * 65, 1,
+           {"k": 1}, "a" * 400, ["a"]]
+    for v in bad:
+        b.say({"event": ev(7000, by=v)})
+    r = b.sync()["result"]["last_event"]
+    check("by that is no reader's name: a bad line", r == 6004 and
+          b.errs().count("by is a reader") == len(bad), (r, b.errs()))
+    good = [None, "-", "-/a", "api", "my api/x@y.z", "remote:-", "remote:phone"]
+    for i, v in enumerate(good):
+        b.say({"event": ev(7001 + i, by=v)})
+    r = b.sync()["result"]["last_event"]
+    check("...each form of one is taken, null is nobody", r == 7007, (r, b.errs()))
+    c = b.conn(dict(w, since=7006, remote=True, **{"as": "phone"}))
+    z = b.conn(dict(w, since=7006, remote=True, **{"as": "pad"}))
+    check("...over a host as well", ns(z.end()) == [7007] and c.quiet())
+    b.stop()
+    c.end()
+    b = Block(events=[ev(1, by=me), ev(2), ev(3, by=me)], acks={me: 0})
+    r, q = b.ask(w), b.ask(dict(w, **x))
+    check("events of the hello have it too", ns(r) == [2] and
+          r["result"]["last"] == 3 and ns(q) == [1, 2, 3], (r, q))
+    b.stop()
+
 def links():
     print("-- the links of a wait over a host")
     b = Block(methods=M, events=[ev(1)])
@@ -1103,6 +1392,7 @@ def agents():
           not b.has("close") and not b.has("read"), b.lines)
     w1 = b.conn({"op": "wait", "since": 1, "instance": "life1"}, s1)
     w1.quiet(0.1)
+    on = b.told("waiting")
     c1 = b.conn(call("w", "on"), s1)
     m = b.get("call")
     b.say({"sessions": []})
@@ -1110,6 +1400,10 @@ def agents():
     check("a session goes out of the set: its wait is gone, its call unknown",
           code(r1) == "gone" and code(r2) == "unknown" and
           b.get("late") == {"late": m["call"]}, (r1, r2))
+    off = b.told("waiting")
+    check("...and the provider hears that it waits no more", (on, off) == tuple(
+        {"waiting": {"reader": "one", "on": x}} for x in (True, False)),
+        (on, off))
     b.say({"reply": m["call"], "result": "late"})
     r = b.ask(call("w", "known"), s1)
     check("...and its kept reply is not_found", r == want, r)
@@ -1234,19 +1528,18 @@ def wakes(two):
     b.say({"event": ev(1)})
     time.sleep(0.6)
     check("an event without wake tells nobody", not said(), said())
+    t0 = t = time.time()
     b.say({"event": ev(2, wake=True)}, {"event": ev(3, wake=True)})
-    t = time.time()
     until(said)
     check("one not delivered in 10 s: told once, with the count",
           said() == ["--block nudge two %s 3" % b.id] and
           time.time() - t > 0.2, said())
     b.ask({"op": "wait"})
-    t = time.time()
     b.say({"event": ev(4, wake=True)})
     until(lambda: len(said()) > 1)
-    took = time.time() - t
+    took = time.time() - t0     # the first one left 0.3 s after t0 or later
     check("...after a wait again, but not within a minute of the last",
-          said()[1:] == ["--block nudge two %s 1" % b.id] and took > 0.9,
+          said()[1:] == ["--block nudge two %s 1" % b.id] and took > 2.0,
           (said(), took))
     b.say({"event": ev(5, wake=True)})
     time.sleep(2.3)
@@ -1271,6 +1564,49 @@ def wakes(two):
     b.say({"sessions": [dict(pid=two["pid"], start_us=two["start_us"])]})
     until(said)
     check("...in the set: told", len(said()) == 1, said())
+    b.stop()
+    os.unlink(log)
+    b = Block(beside="two", ten=300, argv0=wrap)
+    b.say({"events": [ev(1, wake=True, by="two"),
+                      ev(2, by="two")]})
+    time.sleep(0.6)
+    check("made by the session beside: it is not told", not said(), said())
+    b.say({"events": [ev(3), ev(4, wake=True, by="twofold"), ev(5)]})
+    until(said)
+    time.sleep(0.4)
+    check("one line with one wake in it: told once, its own not counted",
+          said() == ["--block nudge two %s 3" % b.id], said())
+    b.stop()
+    os.unlink(log)
+    b = Block(beside="two", ten=300, argv0=wrap)
+    b.say({"event": ev(1, wake=True, by="two/x")})
+    until(said)
+    check("made by another agent in that session: it is told",
+          said() == ["--block nudge two %s 1" % b.id], said())
+    b.stop()
+    os.unlink(log)
+    b = Block(beside="two", ten=300, argv0=wrap, acks={"two": 1},
+              events=[ev(1, wake=True)])
+    time.sleep(0.6)
+    check("read before the helper started: told to nobody", not said(),
+          said())
+    b.stop()
+    b = Block(beside="two", ten=300, argv0=wrap)
+    w = {"op": "wait", "remote": True, "instance": "life1"}
+    c = b.conn(dict(w, since=0))
+    c.quiet(0.1)
+    b.say({"event": ev(1, wake=True, by="remote:-")})
+    n = 1
+    while not said() and n < 60:
+        n += 1
+        b.say({"event": ev(n)})
+        c.end()
+        c = b.conn(dict(w, since=n))
+        time.sleep(0.15)
+    check("passed over by who made it, others delivered meanwhile: told in "
+          "its own time", said()[:1] == ["--block nudge two %s 1" % b.id],
+          said())
+    c.close()
     b.stop()
     os.unlink(log)
     b = Block(beside="two", ten=100, argv0=wrap)
@@ -1304,6 +1640,16 @@ def wakes(two):
     check("...the next event tries again, and that one was heard",
           said()[1:] == ["--block nudge two %s 2" % b.id], said())
     b.stop()
+    os.unlink(log)
+    b = Block(beside="two", ten=100, argv0=wrap)
+    b.say({"event": ev(1, wake=True)})
+    n = b.sync()["result"]["last_event"]
+    c = b.conn({"op": "wait", "since": n, "instance": "life1"})
+    time.sleep(0.5)
+    check("read by a describe, then a wait from there: told nothing",
+          not said() and c.quiet(), said())
+    c.close()
+    b.stop()
 
 
 def escapes():
@@ -1316,6 +1662,16 @@ def escapes():
     check("it is refused as a line, and holds up no reader",
           [e["data"] for e in r["result"]["events"]] == ["a"] and
           "an event over 4 MiB" in b.errs(), (str(r)[:200], b.errs()[:200]))
+    b.stop()
+    b = Block(raw=json.dumps({"v": 1, "hello": {
+        "type": "review", "instance": "life1", "events": [
+            ev(4), ev(5, data="\x7f" * 800000), ev(6, by=""),
+            ev(7, by=None)]}},
+        ensure_ascii=False).encode() + b"\n")
+    r = b.ask({"op": "wait", "since": 4, "instance": "life1"})
+    check("saved in the hello: left out, the others are there",
+          [e["n"] for e in r["result"]["events"]] == [7] and
+          b.errs().count("left out") == 2, (str(r)[:200], b.errs()[:200]))
     b.stop()
 
 
@@ -1457,7 +1813,8 @@ def ends():
 def main():
     os.chdir(T)
     try:
-        for f in (offers, describes, calls, waits, links, escapes, ends):
+        for f in (offers, describes, calls, waits, together, who_waits, made_by, links,
+                  escapes, ends):
             if f.__name__ in (ONLY or f.__name__):
                 f()
         if "agents" in (ONLY or "agents"):

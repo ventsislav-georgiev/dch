@@ -2406,6 +2406,26 @@ dch_session_of(long pid, char *out, size_t cap)
 	return dch_caller_of(pid, out, cap, &m, &s, &sh);
 }
 
+int
+dch_session_here(long pid, char *out, size_t cap)
+{
+	char p[PATH_MAX], **a;
+	struct stat here, its;
+	long long s;
+	long m;
+	int sh, ok;
+
+	if (dch_caller_of(pid, out, cap, &m, &s, &sh) != 0)
+		return -1;
+	a = proc_argv(m);
+	ok = a && a[0] && a[1] && a[2] && a[2][0] == '/' &&
+	     snprintf(p, sizeof p, "%s/%s.sock", dch_sock_dir(), out) <
+	     (int)sizeof p && stat(a[2], &its) == 0 && stat(p, &here) == 0 &&
+	     its.st_dev == here.st_dev && its.st_ino == here.st_ino;
+	free(a);
+	return ok ? 0 : -1;
+}
+
 /* 1 when a detached Codex (above) carries sess/marker: its snapshots would
 ** bind or name a thread this session's TUI may not be running, so callers
 ** refuse instead (#083). Sticky per marker, since the snapshots it wrote

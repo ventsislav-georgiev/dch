@@ -479,7 +479,7 @@ dch --block describe <id>                       # one block's state and methods
 dch --block call|act <id> <method> [<json>|-]   # run a method (act: one whose effect is outside)
 dch --block wait <id> [--since <n> --instance <i>]  # its next events, as soon as there are any
 dch --block close <id> [--instance <i>]         # end it
-dch --block new <type> [<json>|-] [--beside <session>] [--title <text>]  # start one
+dch --block new <type> [<json>|-] [--beside <session>|-] [--title <text>]  # start one
 dch --block types                               # what new can start
 dch --block skill                               # how an agent uses blocks, as text
 dch --block provide [<id>]                      # for a program that offers a block
@@ -609,7 +609,7 @@ someone is watching is invisible to them.
 | `--interrupt <n> --json` | One Escape to `<n>`'s working Claude Code, never into an open prompt, question or menu: the session's dch process looks at its screen and types in one step. One JSON line, `{"session":"api","ok":true}` or `"ok":false` with a `why`. See [Stopping a working Claude](#stopping-a-working-claude---interrupt). `host:<n>` (or `--host`) goes over ctl | 0 sent, 3 not sent, 2 usage; `host:<n>` also 1, 4, 6, 7 |
 | `--agent-list [--json]` | List the native Claude peers, read from Claude Code's own session records, bridged Codex sessions included (see [Native Claude and Codex messages](#native-claude-and-codex-messages)). `--json`: `[{"name","session_id"}]`. | 0 ok, 1 registry ambiguous or too large |
 | `--agent-send <peer> <message...>` | Send one native message to the peer of that exact name, from inside a bridged Codex session only. | 0 written, 1 refused / ambiguous / timed out / not in a bridged Codex session |
-| `--block list` \| `describe <id>` \| `call <id> <method> [<json>\|-] [options]` \| `act ...` \| `wait <id> [--since <n> --instance <i>] [--as <reader>] [--timeout <s>]` \| `close <id> [--instance <i>]` \| `new <type> [<json>\|-] [--beside <session>] [--title <text>]` \| `types` \| `skill` \| `provide [<id>]` | Use, start or offer a block, a live object that you and agents share (see [Blocks](#blocks)). The options of `call` and `act`: `--request-id <r>`, `--if-rev <n>`, `--instance <i>`, `--as <reader>`, `--timeout <s>`. One line of JSON on stdout, but for `skill` (text) and `provide` (a dialogue). On another host (1.321.0): `dch --host <h> --block ...`, or `<h>:<id>` as the id; not for `types`, `skill` and `provide`. | 0 result, 1 error, 2 usage, 3 `wait` timed out; on another host also 4, 6, 7 ([codes](#remote-hosts)) |
+| `--block list` \| `describe <id>` \| `call <id> <method> [<json>\|-] [options]` \| `act ...` \| `wait <id> [--since <n> --instance <i>] [--as <reader>] [--timeout <s>]` \| `close <id> [--instance <i>]` \| `new <type> [<json>\|-] [--beside <session>\|-] [--title <text>]` \| `types` \| `skill` \| `provide [<id>]` | Use, start or offer a block, a live object that you and agents share (see [Blocks](#blocks)). The options of `call` and `act`: `--request-id <r>`, `--if-rev <n>`, `--instance <i>`, `--as <reader>`, `--timeout <s>`. One line of JSON on stdout, but for `skill` (text) and `provide` (a dialogue). On another host (1.321.0): `dch --host <h> --block ...`, or `<h>:<id>` as the id; not for `types`, `skill` and `provide`. | 0 result, 1 error, 2 usage, 3 `wait` timed out; on another host also 4, 6, 7 ([codes](#remote-hosts)) |
 | `--put-image <host> [--json]` | Put the image on stdin (32 MiB at most) on a remote host's clipboard (see [Remote hosts](#remote-hosts)). | 0 done, 1 error, 4 refused, 6 the host takes no images, 7 unreachable, 8 too large |
 
 ### Machine-readable output
@@ -898,7 +898,7 @@ dch session is needed for it.
 
 ```sh
 dch --block types                                       # what can be started here
-dch --block new notes --title "Release 2.0" --beside api   # start one: its id and instance
+dch --block new notes --title "Release 2.0"              # start one: its id and instance
 dch --block list                                        # the blocks there are
 dch --block describe notes-1                            # its state, its methods, its instance
 dch --block call notes-1 add '{"text":"bump the version"}'
@@ -940,7 +940,8 @@ of JSON, `{"result":...}` or `{"error":{"code":"...","message":"..."}}`:
   as read; it needs `--instance`. Without it, you get what this reader has
   not marked. A reader is the session, or `--as <name>` in it, for a second
   agent. One `wait` for each reader: a newer one ends the older with
-  `superseded`.
+  `superseded`. What a reader did itself can be missing in its `events`; `last`
+  counts it, so pass `last` on, not the `n` of the last event.
 - **Send again or not.** `not_delivered`: the program never got it, so it is
   safe to send again. `unknown`: the program got it and no answer came, so it
   may have happened. Read the state first. To send it again, use the same
@@ -951,8 +952,9 @@ of JSON, `{"result":...}` or `{"error":{"code":"...","message":"..."}}`:
   or `new` (on another host), look at `list`.
 - **Other errors.** `not_found`, `method_not_found`, `bad_request`, `busy`,
   `too_big`, `refused`, `needs_person`, `gap` (old events were dropped: read
-  the state again), `gone` (the block ended while you waited) and the
-  program's own. `dch --block skill` says what to do with each.
+  the state again), `gone` (the block ended while you waited; the
+  same id with the same `instance` in `list` is the same block, started again:
+  wait again with the same `--since`) and the program's own. `dch --block skill` says what to do with each.
 
 **For a program that offers a block.** The program starts `dch --block
 provide` and talks with it in lines of JSON: it writes to its stdin and reads
@@ -1027,6 +1029,29 @@ The helper writes these:
 | `{"delivered":{"reader":"api","n":4}}`, `{"read":{"reader":"api","n":4}}` | A reader got events up to 4, or has read them |
 | `{"error":{...}}` | Instead of `ready`: there is no block |
 
+From dch 1.322.0 a program can also use these:
+
+- **Events that belong together.** `{"events":[{...},{...}]}` adds 1 to 100
+  events at once. A `wait` ends once and has them all. One bad event, and none
+  of them is added.
+- **Who waits.** The helper writes `{"waiting":{"reader":"api","on":true}}`
+  when a reader begins to wait, and `"on":false` when nobody has waited as this
+  reader for 2 s. An agent that waits again sooner changes nothing. When the
+  helper ends, nobody waits any more; no line says so.
+- **Who made an event.** `"by":"<reader>"` in an event names the reader whose
+  call made it: `caller.reader` of that call. Leave it out, or null, for what
+  the person did. A `wait` of that reader passes it
+  over, all others get it. It sends no message to the session next to the block
+  when that session made it; an agent there with `--as <name>` is another one.
+
+`ready` then has `"can":["events","by","waiting"]`. Without `can`, dch is 1.321
+and has none of these.
+
+Skip a line of the helper that you do not know: newer versions add some. A dch
+from before 1.321.0 knows no blocks: `dch --block provide` ends with an exit
+above 0 and no line of JSON on stdout. Then go on without a block, and do not
+try again.
+
 **Types.** `dch --block new notes` runs the file `~/.config/dch/blocks/notes`
 (the folder `blocks` beside the [config file](#config-file)). A type's name is
 1 to 32 of `a-z`, `0-9` and `-`. The file must be executable. The file and the
@@ -1035,12 +1060,20 @@ save it there and `chmod 755` it. The file gets:
 
 - the params on stdin, one JSON object (`{}` when none were given);
 - `DCH_BLOCK_ID`, `DCH_BLOCK_TYPE`, and `DCH_BLOCK_TITLE` and
-  `DCH_BLOCK_BESIDE` (empty when not given) in its environment.
+  `DCH_BLOCK_BESIDE` (empty when there is none) in its environment;
+- `DCH_BLOCK_DCH`, the whole path of the dch that started it (1.322.0). Use it
+  for `provide`: the `dch` in `PATH` can be another version.
+
+Without `--beside`, a `new` that runs in a session puts the block beside that
+session (1.322.0). dch finds it by the parents of the command, not by
+`DCH_SESSION`. `--beside -` means none. Over a host there is none unless you
+name one.
 
 It must stay in the foreground, and its block must answer within 10 s; else
 `new` ends it and says `not_delivered`, with the end of its output in `log`.
 Its output goes to `<id>.log` in the folder of the blocks, which is the socket
-folder's path with `.blocks` after it, such as `/tmp/dch-501.blocks`.
+folder's path with `.blocks` after it, such as `/tmp/dch-501.blocks`. `new`
+removes the logs there whose block is gone and that did not change for a day.
 
 <a id="who-sees-a-block"></a>**Who sees a block.** Every program of your user, unless the hello says
 `"visible":"session"`. Then only the sessions in its `sessions` list do; for
@@ -1055,7 +1088,8 @@ does not see such a block.
 **On another host.** `dch --host mini --block list`, then `dch --block call
 mini:notes-1 add '{"text":"hi"}'`. The id takes the host's name before it;
 `list` and `new` take `--host`. `types`, `skill` and `provide` are local only.
-The host needs dch serve 1.321.0, and `new` needs its `--allow-create`. The
+The host needs dch serve 1.321.0 (1.322.0 for `--beside -`), and `new` needs
+its `--allow-create`. The
 params go as bytes: no command line over there has them. Exit 4: the host
 refused. 6: it does not know blocks, or `new` is off. 7: no link. The JSON line
 is there too: after a 7 its `code` is `not_delivered` or `unknown`, as above.
@@ -1063,7 +1097,7 @@ A provider can keep its block off other hosts (`"remote":false`; with
 `visible: session` that is the default).
 
 **The message to the Claude next to it.** A block can stand beside a session
-(`--beside`, or `beside` in the hello). When an event with `"wake":true` is
+(`new` in a session, `--beside`, or `beside` in the hello). When an event with `"wake":true` is
 taken by no `wait` within 10 s, dch sends one message to the Claude in that
 session: `Block notes-1 has 2 new entries for you. Read them with: dch --block
 wait notes-1.`, and then that `describe` and `skill` say how to answer. It goes to Claude's own inbox and is never typed on the screen.
@@ -4096,7 +4130,7 @@ later does nothing to a running session.
 | `DCH_PAUSE_MSG`, `DCH_RESUME_MSG`, `DCH_AGENT_*_MS` | client | see the table | Agent pause/resume text and timeouts of `--include-agents` and `--stop` ([table](#restarting-claude-code-agents)). |
 | `DCH_REVIVE_MSG` | client | built in | The carry-on message `--revive` types ([Bringing sessions back](#bringing-sessions-back)). |
 | `DCH_LOGIN_ENV`, `DCH_LOGIN_ENV_MS` | client | on, `10000` | `--revive` takes your login shell's environment; `0` skips it. |
-| `DCH_BLOCK_ID` | `--block provide` | unset | The block's id when `provide` gets none. `--block new` sets it for the program it starts, with `DCH_BLOCK_TYPE`, `DCH_BLOCK_TITLE` and `DCH_BLOCK_BESIDE`, which dch itself does not read ([Blocks](#blocks)). |
+| `DCH_BLOCK_ID` | `--block provide` | unset | The block's id when `provide` gets none. `--block new` sets it for the program it starts, with `DCH_BLOCK_TYPE`, `DCH_BLOCK_TITLE`, `DCH_BLOCK_BESIDE` and `DCH_BLOCK_DCH`, which dch itself does not read ([Blocks](#blocks)). |
 | `DCH_DEBUG` | client and master | unset | A path: append a trace there; `1`: `/tmp/dch.<uid>.trace`. The file is created `0600`, refused if a symlink, FIFO, hard-linked or not ours, and holds no typed input. |
 | `XDG_STATE_HOME` | client and master | `~/.local/state` | Where [history records](#bringing-sessions-back) live, and the X-ray view's `a` choice (`dch/xray-view`). |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | client | `~/.claude`, `~/.codex` | Where dch looks for Claude's and Codex's session records and titles. |
@@ -5202,7 +5236,7 @@ for a local session named that way.
 | `--tell` | `--tell <n> --id <id> --kind <kind> - --json`, each once; needs `ctl-tell` in `ops`, `"stdin":N` with N 1 to 12001 (the text and one newline); `<id>` and `<kind>`: 1 to 32 of `A-Z a-z 0-9 . _ -`, not starting with `-`. The host checks all three again. The log has N and the session, never the text. Not behind `--allow-create`, as `--answer` | 60 s |
 | `--interrupt` | `--interrupt <n> --json`, exactly; needs `ctl-interrupt` in `ops`. Not behind `--allow-create`, as `--keys` | 60 s |
 | `--block` | `--block list`, `describe <id>`, `close <id> [--instance <i>]`, `wait <id> --timeout <s> [--since <n> --instance <i>] [--as <reader>] [--link <32 hex>.<n>]` with 1 to 45 seconds (dch asks again for a longer one, with the same hex and the next `n`, from 1, so that an old wait never ends a newer one); need `ctl-block` in `ops` (dch serve 1.321.0+) | 60 s |
-| `--block` with params | `--block call <id> <method> [-] [--request-id <r>] [--if-rev <n>] [--instance <i>] [--as <reader>] [--timeout <s>]`; `act` the same, needs `ctl-block-act`; `new <type> [-] [--beside <session>] [--title <text>]`, needs `--allow-create`, 60 s. The `-` says that params follow as bytes: `"stdin":N` with N 1 to 262144. An id with `:` is refused. The log has the verb, the id or type, the method and N, never the params | 660 s |
+| `--block` with params | `--block call <id> <method> [-] [--request-id <r>] [--if-rev <n>] [--instance <i>] [--as <reader>] [--timeout <s>]`; `act` the same, needs `ctl-block-act`; `new <type> [-] [--beside <session>\|-] [--title <text>]`, needs `--allow-create`, 60 s. The `-` says that params follow as bytes: `"stdin":N` with N 1 to 262144. An id with `:` is refused. The log has the verb, the id or type, the method and N, never the params | 660 s |
 | `--group-rename` | `--group-rename <old> <new> --json`, exactly; needs `ctl-groups` in `ops`. `dch serve` does not list it and refuses the verb as an unknown one: it never writes groups, a Prosper on the host would write over them | 60 s |
 | `--group-edit` | `--group-edit <name> --add --json`, `--group-edit <name> --pattern <regex> --json`, `--group-edit <name> --color <#rrggbb\|none> --json`, `--group-edit <name> --delete --json`, exactly; as `--group-rename` | 60 s |
 | `--xray` | `--xray <n> --json [--clear \| --chapter <anchor>]` | 60 s |
