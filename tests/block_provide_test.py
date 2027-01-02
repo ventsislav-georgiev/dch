@@ -953,6 +953,14 @@ def links():
         "a" * 32 + ".1" + " " * 99, "", 5, None)]
     check("a malformed link: bad_request, and ends nobody",
           [code(x) for x in r] == ["bad_request"] * len(r) and two.quiet(), r)
+    b.say({"closed_for_reads": {"code": "busy", "message": "you"}})
+    b.sync()
+    go = b.conn(lk("b", 7, since=2))
+    check("closed for reads: a chain waits on, a new one gets the error",
+          go.quiet() and code(b.ask(lk("d", 1, since=2))) == "busy" and
+          go.quiet(0.05))
+    b.say({"event": ev(3)}, {"closed_for_reads": None})
+    check("...and open again it gets the event", ns(go.end()) == [3])
     other.close(), two.close()
     b.stop()
     b = Block(events=[ev(1)], acks={"remote:-": 1})

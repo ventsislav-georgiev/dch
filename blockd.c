@@ -924,7 +924,7 @@ do_wait(struct conn *c, const struct json_parser *jp, long long ms)
 		fail(c, "gone", "the block is ending");
 		return;
 	}
-	if (h.closed)
+	if (h.closed && nth < 2)	/* a later link is a wait that is there */
 	{
 		struct sb b = { 0 };
 
