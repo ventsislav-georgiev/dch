@@ -1039,7 +1039,8 @@ From dch 1.322.0 a program can also use these:
   reader for 2 s. An agent that waits again sooner changes nothing. When the
   helper ends, nobody waits any more; no line says so.
 - **Who made an event.** `"by":"<reader>"` in an event names the reader whose
-  call made it: `caller.reader` of that call. A `wait` of that reader passes it
+  call made it: `caller.reader` of that call. Leave it out, or null, for what
+  the person did. A `wait` of that reader passes it
   over, all others get it. It sends no message to the session next to the block
   when that session made it; an agent there with `--as <name>` is another one.
 

@@ -1182,20 +1182,20 @@ def made_by():
           r["result"]["last"] == 6003 and r["result"]["more"], (
               ns(r), r.get("result", {}).get("last")))
     bad = ["", "/x", "a/", "a/b/c", "a/ b", "-x", "a\nb", "a/" + "b" * 65, 1,
-           None, "a" * 400, ["a"]]
+           {"k": 1}, "a" * 400, ["a"]]
     for v in bad:
         b.say({"event": ev(7000, by=v)})
     r = b.sync()["result"]["last_event"]
     check("by that is no reader's name: a bad line", r == 6004 and
           b.errs().count("by is a reader") == len(bad), (r, b.errs()))
-    good = ["-", "-/a", "api", "my api/x@y.z", "remote:-", "remote:phone"]
+    good = [None, "-", "-/a", "api", "my api/x@y.z", "remote:-", "remote:phone"]
     for i, v in enumerate(good):
         b.say({"event": ev(7001 + i, by=v)})
     r = b.sync()["result"]["last_event"]
-    check("...each form of one is taken", r == 7006, (r, b.errs()))
-    c = b.conn(dict(w, since=7005, remote=True, **{"as": "phone"}))
-    z = b.conn(dict(w, since=7005, remote=True, **{"as": "pad"}))
-    check("...over a host as well", ns(z.end()) == [7006] and c.quiet())
+    check("...each form of one is taken, null is nobody", r == 7007, (r, b.errs()))
+    c = b.conn(dict(w, since=7006, remote=True, **{"as": "phone"}))
+    z = b.conn(dict(w, since=7006, remote=True, **{"as": "pad"}))
+    check("...over a host as well", ns(z.end()) == [7007] and c.quiet())
     b.stop()
     c.end()
     b = Block(events=[ev(1, by=me), ev(2), ev(3, by=me)], acks={me: 0})
@@ -1640,6 +1640,16 @@ def wakes(two):
     check("...the next event tries again, and that one was heard",
           said()[1:] == ["--block nudge two %s 2" % b.id], said())
     b.stop()
+    os.unlink(log)
+    b = Block(beside="two", ten=100, argv0=wrap)
+    b.say({"event": ev(1, wake=True)})
+    n = b.sync()["result"]["last_event"]
+    c = b.conn({"op": "wait", "since": n, "instance": "life1"})
+    time.sleep(0.5)
+    check("read by a describe, then a wait from there: told nothing",
+          not said() and c.quiet(), said())
+    c.close()
+    b.stop()
 
 
 def escapes():
@@ -1655,12 +1665,13 @@ def escapes():
     b.stop()
     b = Block(raw=json.dumps({"v": 1, "hello": {
         "type": "review", "instance": "life1", "events": [
-            ev(4), ev(5, data="\x7f" * 800000), ev(6)]}},
+            ev(4), ev(5, data="\x7f" * 800000), ev(6, by=""),
+            ev(7, by=None)]}},
         ensure_ascii=False).encode() + b"\n")
     r = b.ask({"op": "wait", "since": 4, "instance": "life1"})
     check("saved in the hello: left out, the others are there",
-          [e["n"] for e in r["result"]["events"]] == [6] and
-          "left out" in b.errs(), (str(r)[:200], b.errs()[:200]))
+          [e["n"] for e in r["result"]["events"]] == [7] and
+          b.errs().count("left out") == 2, (str(r)[:200], b.errs()[:200]))
     b.stop()
 
 

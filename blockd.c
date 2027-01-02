@@ -1022,6 +1022,7 @@ do_wait(struct conn *c, const struct json_parser *jp, long long ms)
 	if (s && since > r->ack)
 	{
 		r->ack = since;
+		gave(c->reader, since);	/* also what it read by a describe */
 		if (since)
 			tell_reader("read", c->reader, since);
 	}
@@ -1094,7 +1095,9 @@ reader_ok(const char *s)
 	return (name_ok(a) || !strcmp(a, "-")) && (!as || block_name_ok(as, 1));
 }
 
+/* A provider saves its events, also one that these refused. */
 static const char ev_big[] = "an event over 4 MiB";
+static const char ev_by[] = "by is a reader, as in the caller of a call";
 
 /* Object t as the event *e after number last; nothing of the block changes. */
 static const char *
@@ -1112,8 +1115,9 @@ ev_make(const struct json_parser *jp, int t, long long last, struct event *e)
 		return "an event needs a kind: 1 to 64 of A-Z a-z 0-9 . _ -";
 	if (jint(jp, t, "at", &at) < 0 || dch_json_field(jp, t, "data") == -2)
 		return "a bad at or data of an event";
-	if ((r = jstr(jp, t, "by", by, sizeof by)) < 0 || (r && !reader_ok(by)))
-		return "by is a reader, as in the caller of a call";
+	r = jnull(jp, t, "by") ? 0 : jstr(jp, t, "by", by, sizeof by);
+	if (r < 0 || (r && !reader_ok(by)))
+		return ev_by;
 	sb_s(&b, "{\"n\":");
 	sb_ll(&b, n);
 	sb_s(&b, ",\"kind\":\"");
@@ -1644,10 +1648,11 @@ hello(const struct json_parser *jp, int o)
 	{
 		struct event e;
 
-		if ((why = ev_make(jp, i, h.last, &e)) == ev_big)
+		why = ev_make(jp, i, h.last, &e);
+		if (why == ev_big || why == ev_by)
 		{
-			/* refused when it was new, and saved by the provider */
-			fprintf(stderr, "dch: block: %s is left out\n", ev_big);
+			fprintf(stderr, "dch: block: a saved event is left out: %s\n",
+			        why);
 			continue;
 		}
 		if (why)
