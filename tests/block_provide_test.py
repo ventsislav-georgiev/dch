@@ -1580,7 +1580,9 @@ def wakes(two):
     c = b.conn(dict(w, since=0))
     c.quiet(0.1)
     b.say({"event": ev(1, wake=True, by="remote:-")})
-    for n in range(2, 12):
+    n = 1
+    while not said() and n < 60:
+        n += 1
         b.say({"event": ev(n)})
         c.end()
         c = b.conn(dict(w, since=n))
