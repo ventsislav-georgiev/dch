@@ -88,6 +88,8 @@ struct reader
 	char name[READER_CAP];
 	long long ack, given, used;	/* ack -1: none yet */
 	char chain[33];		/* its newest wait's, "-" of none, "" no wait yet */
+	int on;			/* the provider heard that it waits */
+	long long off_at;	/* nobody waits: when it hears that too */
 };
 
 static struct
@@ -302,10 +304,66 @@ conn_free(struct conn *c)
 	c->fd = -1;
 }
 
+/* Does a wait of this reader stand? */
+static int
+waiting(const char *reader)
+{
+	int i;
+
+	for (i = 0; i < CONNS; i++)
+		if (h.c[i].st == C_WAIT && !strcmp(h.c[i].reader, reader))
+			return 1;
+	return 0;
+}
+
+/* {"waiting":{"reader":"..","on":..}}, when the provider does not know it. */
+static void
+tell_waiting(struct reader *r, int on)
+{
+	struct sb b = { 0 };
+
+	r->off_at = 0;
+	if (r->on == on)
+		return;
+	r->on = on;
+	sb_s(&b, "{\"waiting\":{\"reader\":");
+	sb_q(&b, r->name);
+	sb_s(&b, on ? ",\"on\":true}}" : ",\"on\":false}}");
+	tell(&b);
+	free(b.p);
+}
+
+/* However a wait ended, its reader is looked at here, before the next poll:
+** nobody waits for 2 s, and the provider hears it. Returns the next time one
+** is due, 0 for none. */
+static long long
+waiting_due(long long now)
+{
+	long long next = 0;
+	int i;
+
+	for (i = 0; i < h.nrd; i++)
+	{
+		struct reader *r = &h.rd[i];
+
+		if (!r->on)
+			continue;
+		if (waiting(r->name))
+			r->off_at = 0;
+		else if (!r->off_at)
+			r->off_at = now + h.ten / 5;
+		else if (now >= r->off_at)
+			tell_waiting(r, 0);
+		if (r->off_at && (!next || r->off_at < next))
+			next = r->off_at;
+	}
+	return next;
+}
+
 static struct reader *
 reader_of(const char *name)
 {
-	struct reader *old = &h.rd[0];
+	struct reader *old = NULL;
 	int i;
 
 	for (i = 0; i < h.nrd; i++)
@@ -315,11 +373,14 @@ reader_of(const char *name)
 			h.rd[i].used = ++h.tick;
 			return &h.rd[i];
 		}
-		if (h.rd[i].used < old->used)
+		/* who waits is not forgotten; that is at most CONNS of them */
+		if ((!old || h.rd[i].used < old->used) &&
+		    !(h.rd[i].on && waiting(h.rd[i].name)))
 			old = &h.rd[i];
 	}
-	if (h.nrd < READERS)
-		old = &h.rd[h.nrd++];
+	if (h.nrd < READERS || !old)
+		old = &h.rd[h.nrd < READERS ? h.nrd++ : 0];
+	tell_waiting(old, 0);
 	copy_str(old->name, sizeof old->name, name);
 	old->ack = -1;
 	old->given = 0;
@@ -955,7 +1016,8 @@ do_wait(struct conn *c, const struct json_parser *jp, long long ms)
 	c->since = s ? since : r->ack;
 	c->due = ms ? now_ms() + ms : 0;
 	h.told = 0;
-	(void)wait_serve(c);
+	if (!wait_serve(c))
+		tell_waiting(r, 1);
 }
 
 static void
@@ -1953,6 +2015,7 @@ on_time(long long now)
 		if (c->st != C_FREE)
 			sooner(&next, c->due);
 	}
+	sooner(&next, waiting_due(now));
 	if (h.close_no)
 		sooner(&next, h.end_due ? h.end_due : h.close_due);
 	if (!h.ready)

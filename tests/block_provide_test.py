@@ -974,6 +974,116 @@ def together():
     b.stop()
 
 
+def who_waits():
+    print("-- the provider hears who waits")
+    b = Block(methods=M, events=[ev(1)])
+    c = b.conn(call("r"))
+    me = b.serve()["caller"]["session"] or "-"
+    c.end()
+    w = {"op": "wait", "since": 1, "instance": "life1"}
+
+    def line(name, on):
+        return {"waiting": {"reader": name, "on": on}}
+
+    def off(*names):
+        """These stop, in any order, and nobody else."""
+        got = [b.told("waiting") for _ in names]
+        return sorted(map(str, got)) == sorted(
+            str(line(n, False)) for n in names) and not b.has("waiting")
+
+    b.ask({"op": "wait"})
+    b.say({"closed_for_reads": {"code": "busy", "message": "m"}})
+    b.sync()
+    b.ask(w)
+    b.say({"closed_for_reads": None})
+    b.ask(dict(w, since=9))
+    b.sync()
+    check("answered at once, by an event, as closed or as wrong: nothing said",
+          not b.has("waiting"), b.lines)
+    c = b.conn(w)
+    check("a wait begins to wait: on", b.told("waiting") == line(me, True))
+    c2 = b.conn(w)
+    r = code(c.end())
+    b.say({"event": ev(2)})
+    c2.end()
+    c = b.conn(dict(w, since=2))
+    c.quiet(0.1)
+    time.sleep(2.3)
+    check("replaced, answered and there again within 2 s: nothing said",
+          r == "superseded" and c.quiet(0.02) and not b.has("waiting"),
+          b.lines)
+    t = time.time()
+    b.say({"event": ev(3)})
+    c.end()
+    check("answered, and nobody comes again: off, after 2 s", off(me) and
+          1.9 < time.time() - t < 4, (time.time() - t, b.lines))
+    b.sync()
+    u = spent(b.p.pid)
+    time.sleep(1)
+    check("...and then not one wakeup", spent(b.p.pid) == u,
+          (u, spent(b.p.pid)))
+    w["since"] = 3
+    c = b.conn(w)
+    check("...it waits again: on again", b.told("waiting") == line(me, True))
+    c.close()
+    check("its caller left: off", off(me), b.lines)
+    b.ask(dict(w, timeout_ms=20))
+    check("timed out: on and off", b.told("waiting") == line(me, True) and
+          off(me), b.lines)
+
+    def lk(n, **kw):
+        return dict(w, remote=True, link="a" * 32 + ".%d" % n, **kw)
+    r = [code(b.ask(lk(n, timeout_ms=900))) for n in (1, 2, 3)]
+    b.say({"closed_for_reads": {"code": "busy", "message": "m"}})
+    r += [code(b.ask(lk(n, timeout_ms=900))) for n in (4, 5)]
+    b.say({"closed_for_reads": None})
+    b.sync()
+    check("the links of a chain: on once, also while closed for reads",
+          r == ["timeout"] * 5 and b.told("waiting") == line("remote:-", True)
+          and not b.has("waiting"), (r, b.lines))
+    check("...and off when no next one comes", off("remote:-"), b.lines)
+    nine = []
+    for i in range(9):
+        nine.append(b.conn(dict(w, **{"as": "n%d" % i})))
+        b.get(lambda m: m == line("%s/n%d" % (me, i), True))
+    check("a ninth wait ends the oldest: off for that one alone",
+          code(nine[0].end()) == "superseded" and off(me + "/n0"), b.lines)
+    t = time.time()
+    b.say({"event": ev(4)})
+    [c.end() for c in nine[1:]]
+    check("eight that end together", off(*[me + "/n%d" % i
+                                           for i in range(1, 9)]), b.lines)
+    # 1024 readers are kept; these are answered at once
+    stays = b.conn(dict(w, since=4, **{"as": "stays"}))
+    b.get("waiting")
+    left = b.conn(dict(w, since=4, **{"as": "left"}))
+    b.get("waiting")
+    left.close()
+    b.sync()
+    with b.cv:
+        b.lines.clear()
+    t = time.time()
+    for i in range(0, 1040, 40):
+        cs = [b.conn(dict(w, since=0, **{"as": "f%d" % k}))
+              for k in range(i, i + 40)]
+        [c.end() for c in cs]
+    t = time.time() - t
+    check("who left and is forgotten: off all the same (%.1f s)" % t,
+          off(me + "/left"), b.has("waiting"))
+    b.say({"event": ev(5)})
+    r = stays.end()
+    c = b.conn({"op": "wait", "as": "stays"})
+    check("who waits is not forgotten, nor what it read",
+          ns(r) == [5] and ns(c.end()) == [5], r)
+    off(me + "/stays")
+    c = b.conn(dict(w, since=5))
+    b.get("waiting")
+    b.stop()
+    until(lambda: b.end)
+    check("the helper ends: the wait is gone, the end of its lines says it",
+          code(c.end()) == "gone" and b.end and not b.has("waiting"), b.lines)
+
+
 def links():
     print("-- the links of a wait over a host")
     b = Block(methods=M, events=[ev(1)])
@@ -1470,7 +1580,8 @@ def ends():
 def main():
     os.chdir(T)
     try:
-        for f in (offers, describes, calls, waits, together, links, ends):
+        for f in (offers, describes, calls, waits, together, who_waits, links,
+                  ends):
             if f.__name__ in (ONLY or f.__name__):
                 f()
         if "agents" in (ONLY or "agents"):
