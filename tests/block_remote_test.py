@@ -296,6 +296,17 @@ def main():
                   json.loads(r[1]) == {"result": want[1] if want[1:] else ""}
                   and not r[2] and sent(n) == want and
                   ran()[-1]["in"] == data, (r, ran()[n:] and ran()[n]["argv"]))
+        cf = os.path.join(tmp, "blcfg")
+        with open(cf, "w") as f:
+            f.write("remote_hosts = q=127.0.0.1:%d\n" % port)
+        for a in (["--block", "describe", "q:b"],
+                  ["--host", "q", "--block", "describe", "b"]):
+            n = len(ran())
+            r = subprocess.run([DCH] + a, env=dict(
+                cenv, DCH_CONFIG=cf, DCH_NO_REMOTE="0"),
+                               capture_output=True, timeout=60)
+            check("a host of the config, %s" % " ".join(a), r.returncode == 0
+                  and sent(n) == ["describe", "b"], (r, ran()[n:]))
         ids = {x["argv"][-1] for x in ran() if hid.fullmatch(x["argv"][-1])}
         check("each request id made here is another", len(ids) == 3, ids)
 
