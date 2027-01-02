@@ -316,6 +316,26 @@ def broken():
     both("more than the limit", b'{"result":"' + b"z" * (4 * 1024 * 1024 + 5000))
     big = '{"t":"%s"}' % ("x" * 200000)
     both("hung up before the request was whole", b"", False, True, (big,))
+    f = Fake("b", b"z" * (4 * 1024 * 1024 + 5000), False)
+    r = dch("describe", "b")
+    check("more than the limit is told from a helper that ended",
+          "cannot be used" in r.error.get("message", ""), r)
+    f.end()
+    started, ps = threading.Event(), []
+
+    def refuse(c, _):       # answered and closed before the caller goes on
+        started.wait(20)
+        ps[0].send_signal(signal.SIGSTOP)
+        c.sendall(json.dumps(err("busy")).encode() + b"\n")
+        c.close()
+        ps[0].send_signal(signal.SIGCONT)
+    f = Fake("b", refuse, False)
+    ps.append(subprocess.Popen([DCH, "--block", "call", "b", "m", big],
+                               env=ENV, stdout=subprocess.PIPE))
+    started.set()
+    out = ps[0].communicate(timeout=30)[0]
+    check("a busy that came with the hang-up is heard", b"busy" in out, out)
+    f.end()
     f = Fake("b", err("busy"), False)
     r = dch("call", "b", "m", big)
     check("a busy said without reading the request is heard",
@@ -343,9 +363,14 @@ def gone():
                          stdout=subprocess.PIPE)
     time.sleep(0.3)         # not proof: it only has to be before the listen
     s.listen(4)
-    c, _ = s.accept()
-    c.recv(4096)
-    c.sendall(b'{"result":1}\n')
+    s.settimeout(20)
+    try:
+        c, _ = s.accept()
+        c.settimeout(20)
+        c.recv(4096)
+        c.sendall(b'{"result":1}\n')
+    except OSError:
+        pass
     out = p.communicate(timeout=20)[0]
     check("a block that is just starting is waited for",
           out == b'{"result":1}\n', out)
@@ -356,7 +381,7 @@ def gone():
 def clocks():
     """Silent helpers, all at once: the slow part."""
     f = Fake("s", silent)
-    n = Fake("n", silent, False)        # does not even read
+    n = Fake("n", lambda c, q: time.sleep(20), False)   # does not even read
 
     def late(c, q):
         time.sleep(q["timeout_ms"] / 1000 + 0.7)
@@ -396,7 +421,6 @@ def lists():
     os.chmod(DIR, 0o700)
     check("a folder others can enter: refused",
           all(x.rc == 1 and x.code == "refused" for x in r), r)
-    os.symlink(DIR, T + "/l.blocks")
     r = dch("list", env={"DCH_SOCKET_DIR": T + "/l"})
     check("a link as the folder: refused", r.code == "refused", r)
 
@@ -462,7 +486,7 @@ def lists():
         q = dch("list")
     check("list: a dead socket stays while a helper holds the lock",
           q.rc == 0 and os.path.exists(DIR + "/locked") and
-          "locked" not in {b["id"] for b in q.result["blocks"]}, q)
+          "locked" not in {b["id"] for b in (q.result or {}).get("blocks", [])}, q)
     dch("list")
     check("... and goes with the next list", not os.path.exists(DIR + "/locked"))
     check("list: silent ones are timeout, all together in 500 ms",
@@ -577,7 +601,7 @@ def news():
     for n in ("ok", "shown", "hidden", "private", "deaf", "mute"):
         prog(n, body)
     prog("fails", "#!/bin/sh\ni=0; while [ $i -lt 99 ]; do echo \u017c${i}\u017c; "
-         "i=$((i+1)); done; echo last >&2; exit 3\n")
+         "i=$((i+1)); done; echo end >&2; exit 3\n")
     prog("killed", "#!/bin/sh\nkill -9 $$\n")
     prog("leaves", "#!/bin/sh\nsleep 50 & echo $! > %s/left\n" % T)
     prog("noexec", "\x01\x02 nothing that runs\n")
@@ -661,11 +685,10 @@ def news():
     os.symlink(T + "/precious", DIR + "/shown-1.log")
     now = int(time.time())
     with open(DIR + "/.ids", "a") as f:     # as a helper writes it
-        f.write("%d hidden-1\n%d hidden-2\n%d hidden-22\n" % (
+        f.write("%d hidden-1\n%d hidden-2\n%d hidden-33\n" % (
             now - 3700, now - 3500, now))
     with open(DIR + "/hidden-1.log", "w") as f:     # its id is free again
         f.write("old")
-
     r, q = dch("new", "shown"), dch("new", "hidden")
     check("new: shown true and false as the block says",
           (r.result or {}).get("shown") is True and
@@ -700,7 +723,7 @@ def news():
     tail = r.error.get("log", "")
     check("new: a program that ends: not_delivered at once, with its end",
           r.rc == 1 and r.code == "not_delivered" and r.secs < 8 and
-          "3" in r.error["message"] and tail.endswith("98\u017c\nlast\n") and
+          "3" in r.error["message"] and tail.endswith("98\u017c\nend\n") and
           380 < len(tail.encode()) <= 400 and "\ufffd" not in tail, r)
     r = dch("new", "killed")
     check("new: ... by a signal", r.code == "not_delivered" and
@@ -750,6 +773,7 @@ def texts():
 def main():
     os.mkdir(DIR, 0o700)
     os.mkdir(CONF)
+    os.symlink(DIR, T + "/l.blocks")
     try:
         for part in (usage, wire, broken, gone, lists):
             part()
