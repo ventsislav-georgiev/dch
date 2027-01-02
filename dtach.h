@@ -537,6 +537,16 @@ const char *dch_block_json(const struct dch_block *b);
 
 /* The dch session pid runs in, by its parents: 0, or -1 for none. */
 int dch_session_of(long pid, char *out, size_t cap);
+int dch_caller_of(long pid, char *out, size_t cap, long *mpid,
+                  long long *mstart, int *shared);
+/* When pid began, us since 1970, 0 unknown; two reads of one process differ
+** by no more than DCH_START_SLOP. */
+long long dch_start_us(long pid);
+#ifdef __APPLE__
+#define DCH_START_SLOP 0
+#else
+#define DCH_START_SLOP 1000000
+#endif
 
 /* The session socket dir, once main() has computed it. */
 const char *dch_sock_dir(void);

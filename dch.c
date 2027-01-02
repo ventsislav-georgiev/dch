@@ -2309,38 +2309,100 @@ codex_detached(long pid, void *arg)
 	return 1;
 }
 
-/* The dch session pid runs in, by its parents and never by DCH_SESSION, which
-** a shared Codex daemon carries over from another session: 0 and its name in
-** out, -1 for none. */
-int
-dch_session_of(long pid, char *out, size_t cap)
+/* When process pid began, in us since 1970, as the kernel has it (an exec
+** keeps it); 0 unknown. Linux: from clock ticks and btime, which may read a
+** second off from one time to the next (DCH_START_SLOP). */
+long long
+dch_start_us(long pid)
 {
-	int d;
+#ifdef __APPLE__
+	struct kinfo_proc kp;
+	size_t len = sizeof kp;
+	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
 
-	for (d = 0; d < 64 && pid > 1; d++, pid = proc_ppid(pid))
+	if (pid <= 0 || sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len == 0)
+		return 0;
+	return (long long)kp.kp_proc.p_starttime.tv_sec * 1000000 +
+	       kp.kp_proc.p_starttime.tv_usec;
+#else
+	long long up = pid > 0 ? proc_clock(pid) : 0, boot = 0;
+	char b[256];
+	FILE *f;
+
+	if (up <= 0 || !(f = fopen("/proc/stat", "r")))
+		return 0;
+	while (fgets(b, sizeof b, f) && sscanf(b, "btime %lld", &boot) != 1)
+		boot = 0;
+	fclose(f);
+	return boot > 0 ? boot * 1000000 + up : 0;
+#endif
+}
+
+/* The session of process pid, by its parents and never by DCH_SESSION, which
+** a shared Codex daemon carries over from another session: 0, its name in
+** out and its master in *mpid and *mstart; -1 for none. *shared: a Codex
+** app-server is between pid and a master, which may be any session's. A
+** parent younger than its child, or a pid that is another process by now, is
+** no session. */
+int
+dch_caller_of(long pid, char *out, size_t cap, long *mpid, long long *mstart,
+              int *shared)
+{
+	long long first = dch_start_us(pid), st = first, up;
+	long p = pid;
+	int d, k, codex = 0;
+
+	*mpid = 0;
+	*mstart = 0;
+	*shared = 0;
+	for (d = 0; d < 64 && p > 1 && st; d++)
 	{
-		char **a = proc_argv(pid);
-		int ok = 0;
+		char **a = proc_argv(p);
 
 		if (a && a[0] && a[1] && a[2] && !strcmp(a[1], "--master-of"))
 		{
 			const char *b = strrchr(a[2], '/');
 			size_t n;
+			int ok = 0;
 
 			b = b ? b + 1 : a[2];
 			n = strlen(b);
-			if (n > 5 && !strcmp(b + n - 5, ".sock") && n - 5 < cap)
+			if (n > 5 && !strcmp(b + n - 5, ".sock") && n - 5 < cap &&
+			    dch_start_us(pid) == first)
 			{
 				memcpy(out, b, n - 5);
 				out[n - 5] = 0;
 				ok = 1;
 			}
 			free(a);
-			return ok ? 0 : -1;
+			*shared = ok && codex;
+			if (!ok || codex)
+				return -1;
+			*mpid = p;
+			*mstart = st;
+			return 0;
 		}
+		for (k = 1; a && a[0] && a[k] && !codex; k++)
+			codex = !strcmp(a[k], "app-server") && proc_is_codex(p);
 		free(a);
+		p = proc_ppid(p);
+		up = p > 1 ? dch_start_us(p) : 0;
+		if (up > st + DCH_START_SLOP)
+			return -1;
+		st = up;
 	}
 	return -1;
+}
+
+/* dch_caller_of's name alone. */
+int
+dch_session_of(long pid, char *out, size_t cap)
+{
+	long long s;
+	long m;
+	int sh;
+
+	return dch_caller_of(pid, out, cap, &m, &s, &sh);
 }
 
 /* 1 when a detached Codex (above) carries sess/marker: its snapshots would
