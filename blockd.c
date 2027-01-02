@@ -1509,9 +1509,15 @@ hello(const struct json_parser *jp, int o)
 		if (n > h.given)
 			h.given = n;
 	}
-	/* read to there, and no event of them kept: numbers go on after it */
+	/* read to there, and the events up to it are not all kept: numbers go on
+	 * after it, and who is behind hears gap */
 	if (h.given > h.last)
+	{
+		while (h.nev)
+			free(h.ev[--h.nev].js);
+		h.evbytes = 0;
 		h.last = h.trimmed = h.given;
+	}
 	return NULL;
 }
 

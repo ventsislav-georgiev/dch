@@ -19,6 +19,8 @@ T = tempfile.mkdtemp(prefix="b", dir=os.environ["XDG_RUNTIME_DIR"])
 DIR = os.path.join(os.environ["XDG_RUNTIME_DIR"],
                    "dch-%d.blocks" % os.getuid())
 failed = []
+# by hand, one part of the test that ends at its first failure: a planted mistake
+ONLY = os.environ.get("BLOCK_TEST_ONLY", "")
 
 # A caller in a session: each connection to its socket is one to a block's,
 # named in its first line, made by this process.
@@ -74,6 +76,8 @@ def check(name, ok, got=None):
                        "" if ok else "  got %.400r" % (got,)), flush=True)
     if not ok:
         failed.append(name)
+        if ONLY:
+            sys.exit(1)
 
 
 def until(fn, secs=15):
@@ -525,6 +529,9 @@ def calls():
     r = b.ask(call("w", "a1", params={"k": [1, "\u00e9"]}, if_rev=3))
     check("the same id again: the same reply, also with the old if_rev",
           r == {"result": {"ok": 1}, "rev": 4} and not b.has("call"), r)
+    r = b.ask(call("w", "a1", op="act", params={"k": [1, "\u00e9"]}))
+    check("the same id with the other verb: wrong_effect",
+          code(r) == "wrong_effect", r)
     for what, q in (("other params", call("w", "a1", params={})),
                     ("another method", call("r", "a1"))):
         r = b.ask(q)
@@ -690,6 +697,12 @@ def waits():
     check("...a number that does not rise is a bad line; without since goes "
           "on after the acknowledged", ns(r) == [4] and
           b.errs().count("skipped") == 2, (r, b.errs()))
+    b.ask(dict(w, since=1, instance="life1"))
+    b.ask(dict(w, since=4, instance="life1", timeout_ms=1))
+    b.ask(dict(w, since=1, instance="life1", timeout_ms=1))
+    check("an older since acknowledges nothing and takes nothing back",
+          [m["read"]["n"] for m in b.has("read")] == [4] and
+          code(b.ask(dict(w, timeout_ms=1))) == "timeout", b.has("read"))
     r = b.ask(dict(w, since=1, instance="old"))
     check("another life: instance", code(r) == "instance" and
           r["error"]["instance"] == "life1", r)
@@ -765,10 +778,12 @@ def waits():
     check("one over 1 MiB comes alone", ns(r) == [2009], ns(r))
     b.stop()
     b = Block(events=[ev(5), ev(6)], acks={me: 5, me + "/a": 9})
-    check("a restart: the saved acknowledgements count", ns(b.ask(w)) ==
-          "gap" or ns(b.ask(w)) == [6], b.ask(w))
+    r = b.ask(w)
+    check("a restart with an acknowledgement above the events kept: gap",
+          code(r) == "gap", r)
+    r = b.sync()["result"]
     check("...numbers go on after the highest of them",
-          b.sync()["result"]["last_event"] == 9)
+          (r["first_event"], r["last_event"]) == (0, 9), r)
     b.stop()
     b = Block(events=[ev(5), ev(6)], acks={me: 5})
     check("...this reader gets the one after its own", ns(b.ask(w)) == [6])
@@ -949,10 +964,10 @@ def agents():
           m["session"] == "" and m["master"] is None and
           m["start_us"] == 0, m)
     b.stop()
-    return s2, z["master"]
+    return z["master"]
 
 
-def closes(s2, two):
+def closes():
     print("-- close")
     b = Block(methods=M, ten=600)
     c = b.conn({"op": "close"})
@@ -1029,17 +1044,17 @@ def wakes(two):
     check("one not delivered in 10 s: told once, with the count",
           said() == ["--block nudge two %s 3" % b.id] and
           time.time() - t > 0.2, said())
-    b.say({"event": ev(4, wake=True)})
-    time.sleep(0.7)
-    check("...and no more until a wait came", len(said()) == 1, said())
     b.ask({"op": "wait"})
     t = time.time()
-    b.say({"event": ev(5, wake=True)})
+    b.say({"event": ev(4, wake=True)})
     until(lambda: len(said()) > 1)
     took = time.time() - t
-    check("...then again, not within a minute of the last",
-          said()[1:] == ["--block nudge two %s 1" % b.id] and took > 0.6,
+    check("...after a wait again, but not within a minute of the last",
+          said()[1:] == ["--block nudge two %s 1" % b.id] and took > 0.9,
           (said(), took))
+    b.say({"event": ev(5, wake=True)})
+    time.sleep(2.3)
+    check("...and no more until a wait came", len(said()) == 2, said())
     b.stop()
     os.unlink(log)
     b = Block(beside="two", ten=300, argv0=wrap)
@@ -1182,14 +1197,13 @@ def ends():
 def main():
     os.chdir(T)
     try:
-        offers()
-        describes()
-        calls()
-        waits()
-        s2, two = agents()
-        closes(s2, two)
-        wakes(two)
-        ends()
+        for f in (offers, describes, calls, waits, ends):
+            if f.__name__ in (ONLY or f.__name__):
+                f()
+        if "agents" in (ONLY or "agents"):
+            two = agents()
+            closes()
+            wakes(two)
         check("no socket and no .new is left", not [
             f for f in os.listdir(DIR) if f != ".ids"], os.listdir(DIR))
     except Exception:
