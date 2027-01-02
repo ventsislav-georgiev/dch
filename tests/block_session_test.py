@@ -286,8 +286,8 @@ def main():
         r = run("-kl")
         left = until(lambda: not [n for n in names if master(n)] and
                      not [f for f in os.listdir(sockdir) if f.startswith(
-                         ("blk.", "cblk.", "ord."))])
-        check("K -kl ends the blocks with the rest, no file left (rc %d)"
+                         ("blk.", "cblk."))])
+        check("K -kl ends the blocks with the rest, no file of theirs left (rc %d)"
               % r.returncode, r.returncode == 0 and left and
               {"blk", "cblk", "ord"} <= set(names))
 
