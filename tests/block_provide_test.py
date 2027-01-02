@@ -496,6 +496,13 @@ def describes():
     r = b.ask(None, raw=b'{"a":"' + b"x" * 2000000 + b'"}\n')
     check("a line over the most: too_big, heard by who still writes",
           code(r) == "too_big", r)
+    c = b.conn()
+    try:
+        c.s.sendall(b'{"a":"' + b"x" * 3000000 + b'"}\n')
+        r = code(c.end())
+    except OSError as x:
+        r = x
+    check("...who writes on gets no broken pipe", r == "too_big", r)
     check("none of it came to the provider", not b.has("call"), b.lines)
     b.stop()
 
