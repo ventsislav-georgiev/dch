@@ -633,7 +633,9 @@ def real(L, dch, err, wait):
         up = up and wait(lambda: seen("ctl --block wait") > n)
         time.sleep(0.5)     # into the helper; too short fails nothing
         a.send_signal(signal.SIGCONT)
-        o = a.communicate(timeout=20)[0]
+        if not wait(lambda: a.poll() is not None):
+            a.kill()
+        o = a.communicate()[0]
         check("e2e: an old wait that goes on after a new one came: "
               "superseded, exit 1", up and a.returncode == 1 and
               err((1, o)).get("code") == "superseded", (up, o))
@@ -642,7 +644,9 @@ def real(L, dch, err, wait):
               wait(lambda: seen("ctl --block wait") > n + 1) and
               c.poll() is None, L["text"](log)[-600:])
         tell({"event": {"n": 2, "kind": "k", "at": 1, "data": {}}})
-        o = c.communicate(timeout=20)[0]
+        if not wait(lambda: c.poll() is not None):
+            c.kill()
+        o = c.communicate()[0]
         check("e2e: ...and hears the next event", c.returncode == 0 and
               [e["n"] for e in json.loads(o)["result"]["events"]] == [2], o)
         r = dch(port, "--block", "describe", "q:nope")
