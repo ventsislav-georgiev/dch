@@ -33781,7 +33781,9 @@ main_run(int argc, char **argv)
 	if (argc >= 2 && strcmp(argv[1], "--path-use") == 0)
 		return path_use_main(argc - 2, argv + 2);
 	if (argc >= 2 && strcmp(argv[1], "--block") == 0)
-		return block_main(argc - 2, argv + 2);
+		return dch_remote_block_at(argc - 2, argv + 2)
+		       ? dch_remote_block(NULL, argc - 2, argv + 2)
+		       : block_main(argc - 2, argv + 2);
 
 	/* A remote control verb (#114) is sent as typed, less --host, --hosts
 	** and --cwd (cskip): argv as it was, since --say and its kin pack it. */
@@ -33916,6 +33918,12 @@ main_run(int argc, char **argv)
 			             ? sizeof spawn_block.title
 			             : sizeof spawn_block.beside;
 
+			/* a block's verb on another host (#1000) */
+			if (!a[7] && !opt_cwd && (i == 3 || i == 5) && cskip[i - 1] &&
+			    (remote_host || dch_remote_block_at(argc - i - 1,
+			                                        argv + i + 1)))
+				return dch_remote_block(remote_host, argc - i - 1,
+				                        argv + i + 1);
 			if (action != A_SPAWN)
 			{
 				fprintf(stderr, "dch: %s only works after --spawn "

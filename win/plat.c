@@ -7,12 +7,47 @@
 ** ponytail: a profile path outside that code page has no cache (and no
 ** config at %APPDATA%); DCH_CONFIG or a UTF-8 manifest if one ever matters.
 */
+#define _CRT_RAND_S	/* rand_s */
 #include "win/win.h"
 #include "picker.h"
 #include "rframe.h"
+#include "block.h"
 
 #include <ctype.h>
 #include <stdint.h>
+
+/* ---- blockc.c's and bridge.c's, not in this build (#1000) ------------ */
+
+int
+block_id_ok(const char *id)
+{
+	size_t n = strspn(id, "abcdefghijklmnopqrstuvwxyz0123456789_-");
+
+	return n && n <= BLOCK_ID_MAX && !id[n] && id[0] != '_' && id[0] != '-';
+}
+
+int
+block_name_ok(const char *s, int at)
+{
+	size_t n = strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	                  "0123456789._-@");
+
+	return n && n <= BLOCK_NAME_MAX && !s[n] && (at || !strchr(s, '@'));
+}
+
+int
+dch_random_bytes(unsigned char *out, size_t len)
+{
+	unsigned int v;
+
+	while (len--)
+	{
+		if (rand_s(&v))
+			return -1;
+		out[len] = (unsigned char)v;
+	}
+	return 0;
+}
 
 /* ---- config and state ------------------------------------------------ */
 

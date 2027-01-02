@@ -418,7 +418,7 @@ def main():
         # --- over ctl ------------------------------------------------------
         ts()
         p, port, log = serve(e=dict(benv, DCH_TEST_READ_STOP="1"))
-        check("the first log line lists ctl-files", "ops: ctl, ctl-cancel, "
+        check("the first log line lists ctl-files", "ops: ctl, ctl-block, ctl-block-act, ctl-cancel, "
               "ctl-files, ctl-interrupt, ctl-manage," in text(log), text(log))
 
         def wire(*a):

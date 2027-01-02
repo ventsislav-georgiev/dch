@@ -143,6 +143,9 @@ int rf_run(char *const argv[], char **out, size_t *outn, size_t cap,
 				** --allow-create (#987) */
 #define CTL_SAYIN 524288	/* needs "ctl-say-stdin" in ops (#997) */
 #define CTL_MODEL 1048576	/* needs "ctl-revive-model" in ops (#997) */
+#define CTL_BLOCK 2097152	/* needs "ctl-block" in ops (#1000) */
+#define CTL_BLOCK_ACT 4194304	/* ...and "ctl-block-act" in its place */
+#define BLOCK_LINK_S 45		/* one --block wait over a host, at most */
 #define CTL_ARGV_MAX 1024
 enum { CK_VERB = 1, CK_FLAG, CK_VALUE, CK_NAME, CK_TEXT };
 /* nin: the request's "stdin" N, CTL_IN_NONE without one, CTL_IN_LATER for a
@@ -152,6 +155,8 @@ enum { CK_VERB = 1, CK_FLAG, CK_VALUE, CK_NAME, CK_TEXT };
 int ctl_check(int argc, char *const argv[], long long nin,
               unsigned char *kind, char *why, size_t cap);
 int ctl_known(const char *verb);
+/* s is 1 to 18 digits and nothing else, lo to hi: 1 and *v, or 0. */
+int ctl_num(const char *s, long long lo, long long hi, long long *v);
 /* --say-stdin's text (#962), at most SAY_IN_MAX bytes of stdin;
 ** say_clean: any text dch types, cleaned in place (#970) */
 #define SAY_IN_MAX 262144

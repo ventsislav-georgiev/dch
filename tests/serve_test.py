@@ -976,7 +976,8 @@ def main():
               and re.fullmatch(r"[0-9a-f]{64}", info.get("device_id", "")))
         check("ops lists create, create_group (and ctl, ctl-cancel, xray) "
               "with --allow-create", info.get("ops")
-              == ["create", "create_group", "ctl", "ctl-cancel",
+              == ["create", "create_group", "ctl", "ctl-block",
+                  "ctl-block-act", "ctl-cancel",
                   "ctl-dirs", "ctl-files", "ctl-interrupt", "ctl-manage", "ctl-put",
                   "ctl-revive-model", "ctl-say-stdin", "ctl-stdin", "ctl-tail", "ctl-tell",
                   "watch", "xray", "xray-recent"])
@@ -1838,7 +1839,8 @@ def main():
         info = json.loads(frame(s)[1])
         check("no create, create_group in ops without --allow-create "
               "(ctl, xray are)",
-              info.get("ops") == ["ctl", "ctl-cancel", "ctl-files",
+              info.get("ops") == ["ctl", "ctl-block", "ctl-block-act",
+                                      "ctl-cancel", "ctl-files",
                                       "ctl-interrupt", "ctl-manage",
                                       "ctl-put", "ctl-revive-model",
                                       "ctl-say-stdin", "ctl-stdin",
