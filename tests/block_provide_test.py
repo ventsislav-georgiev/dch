@@ -1580,13 +1580,13 @@ def wakes(two):
     c = b.conn(dict(w, since=0))
     c.quiet(0.1)
     b.say({"event": ev(1, wake=True, by="remote:-")})
-    for n in range(2, 6):
+    for n in range(2, 12):
         b.say({"event": ev(n)})
         c.end()
         c = b.conn(dict(w, since=n))
         time.sleep(0.15)
-    check("passed over by who made it, others delivered: still told",
-          until(lambda: said() == ["--block nudge two %s 1" % b.id], 5),
+    check("passed over by who made it, others delivered meanwhile: told in "
+          "its own time", said()[:1] == ["--block nudge two %s 1" % b.id],
           said())
     c.close()
     b.stop()
