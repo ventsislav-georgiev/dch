@@ -489,7 +489,9 @@ def main():
             f = Fake(mode, ops=OPS)
             r = dch(f.port, *H, "act", "b", "m")
             check("a host that answers as %s: %s, exit %d" % (mode, code, rc),
-                  r[0] == rc and err(r).get("code") == code, r)
+                  r[0] == rc and err(r).get("code") == code and
+                  (mode != "ctlcut" or "stopped by the host (cap)" in r[2]),
+                  r)
             f.close()
         r = dch(f.port, *H, "act", "b", "m")
         check("a closed port: not_delivered, exit 7", r[0] == 7 and
