@@ -7,12 +7,29 @@
 ** ponytail: a profile path outside that code page has no cache (and no
 ** config at %APPDATA%); DCH_CONFIG or a UTF-8 manifest if one ever matters.
 */
+#define _CRT_RAND_S	/* rand_s */
 #include "win/win.h"
 #include "picker.h"
 #include "rframe.h"
 
 #include <ctype.h>
 #include <stdint.h>
+
+/* ---- bridge.c's, not in this build (#1000) ------------------------- */
+
+int
+dch_random_bytes(unsigned char *out, size_t len)
+{
+	unsigned int v;
+
+	while (len--)
+	{
+		if (rand_s(&v))
+			return -1;
+		out[len] = (unsigned char)v;
+	}
+	return 0;
+}
 
 /* ---- config and state ------------------------------------------------ */
 

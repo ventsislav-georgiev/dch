@@ -1,0 +1,9 @@
+0
+1{"v":1,"op":"wait"}
+1{"v":1,"op":"wait","as":"b"}
+{"event":{"n":5,"kind":"comment","at":3,"data":{"t":"x"},"wake":true}}
+1{"v":1,"op":"wait","since":5,"instance":"i","timeout_ms":9}
+{"closed_for_reads":{"code":"busy","message":"m"}}
+{"closed_for_reads":null}
+9
+8

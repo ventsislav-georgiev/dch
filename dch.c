@@ -17,6 +17,7 @@
 #include "xmem.h"
 #include "xcmd.h"
 #include "pathuse.h"
+#include "block.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -2308,6 +2309,103 @@ codex_detached(long pid, void *arg)
 	return 1;
 }
 
+/* When process pid began, in us since 1970, as the kernel has it (an exec
+** keeps it); 0 unknown. Linux: from clock ticks and btime, which may read a
+** second off from one time to the next (DCH_START_SLOP). */
+long long
+dch_start_us(long pid)
+{
+#ifdef __APPLE__
+	struct kinfo_proc kp;
+	size_t len = sizeof kp;
+	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+
+	if (pid <= 0 || sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len == 0)
+		return 0;
+	return (long long)kp.kp_proc.p_starttime.tv_sec * 1000000 +
+	       kp.kp_proc.p_starttime.tv_usec;
+#else
+	long long up = pid > 0 ? proc_clock(pid) : 0, boot = 0;
+	char b[256];
+	FILE *f;
+
+	if (up <= 0 || !(f = fopen("/proc/stat", "r")))
+		return 0;
+	while (fgets(b, sizeof b, f) && sscanf(b, "btime %lld", &boot) != 1)
+		boot = 0;
+	fclose(f);
+	return boot > 0 ? boot * 1000000 + up : 0;
+#endif
+}
+
+/* The session of process pid, by its parents and never by DCH_SESSION, which
+** a shared Codex daemon carries over from another session: 0, its name in
+** out and its master in *mpid and *mstart; -1 for none. *shared: a Codex
+** app-server is between pid and a master, which may be any session's. A
+** parent younger than its child, or a pid that is another process by now, is
+** no session. */
+int
+dch_caller_of(long pid, char *out, size_t cap, long *mpid, long long *mstart,
+              int *shared)
+{
+	long long first = dch_start_us(pid), st = first, up;
+	long p = pid;
+	int d, k, codex = 0;
+
+	*mpid = 0;
+	*mstart = 0;
+	*shared = 0;
+	for (d = 0; d < 64 && p > 1 && st; d++)
+	{
+		char **a = proc_argv(p);
+
+		if (a && a[0] && a[1] && a[2] && !strcmp(a[1], "--master-of"))
+		{
+			const char *b = strrchr(a[2], '/');
+			size_t n;
+			int ok = 0;
+
+			b = b ? b + 1 : a[2];
+			n = strlen(b);
+			up = dch_start_us(pid);
+			if (n > 5 && !strcmp(b + n - 5, ".sock") && n - 5 < cap && up &&
+			    up - first <= DCH_START_SLOP && first - up <= DCH_START_SLOP)
+			{
+				memcpy(out, b, n - 5);
+				out[n - 5] = 0;
+				ok = 1;
+			}
+			free(a);
+			*shared = ok && codex;
+			if (!ok || codex)
+				return -1;
+			*mpid = p;
+			*mstart = st;
+			return 0;
+		}
+		for (k = 1; a && a[0] && a[k] && !codex; k++)
+			codex = !strcmp(a[k], "app-server") && proc_is_codex(p);
+		free(a);
+		p = proc_ppid(p);
+		up = p > 1 ? dch_start_us(p) : 0;
+		if (up > st + DCH_START_SLOP)
+			return -1;
+		st = up;
+	}
+	return -1;
+}
+
+/* dch_caller_of's name alone. */
+int
+dch_session_of(long pid, char *out, size_t cap)
+{
+	long long s;
+	long m;
+	int sh;
+
+	return dch_caller_of(pid, out, cap, &m, &s, &sh);
+}
+
 /* 1 when a detached Codex (above) carries sess/marker: its snapshots would
 ** bind or name a thread this session's TUI may not be running, so callers
 ** refuse instead (#083). Sticky per marker, since the snapshots it wrote
@@ -3846,6 +3944,24 @@ usage(void)
 	    "                                             reader\n"
 	    "  dch --agent-list [--json]                 list native Claude peers\n"
 	    "  dch --agent-send <name> <message...>       message one native peer\n"
+	    "  dch --block list                           the blocks: live objects\n"
+	    "                                             you and agents share\n"
+	    "  dch --block describe <id>                  a block's state, methods\n"
+	    "  dch --block call|act <id> <method> [<json>|-] [--if-rev <n>]\n"
+	    "      [--instance <i>] [--request-id <r>] [--as <reader>]\n"
+	    "      [--timeout <s>]                        run a method (act: one\n"
+	    "                                             whose effect is outside)\n"
+	    "  dch --block wait <id> [--since <n> --instance <i>]\n"
+	    "      [--as <reader>] [--timeout <s>]        its next events\n"
+	    "  dch --block close <id> [--instance <i>]    end it\n"
+	    "  dch --block new <type> [<json>|-] [--beside <session>]\n"
+	    "      [--title <text>]                       start one\n"
+	    "  dch --block types                          what new can start\n"
+	    "  dch --block skill                          how an agent uses\n"
+	    "                                             blocks, as text\n"
+	    "  dch --block provide [<id>]                 a provider's helper\n"
+	    "  dch --host <h> --block list|new ...        the blocks of another\n"
+	    "                                             host; <h>:<id> is one\n"
 	    "  dch serve [--allow-create] [--allow-user <u>]...  serve sessions to\n"
 	    "                                             the Prosper iPhone app\n"
 	    "                                             over Tailscale (port\n"
@@ -15330,6 +15446,7 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 	{
 		struct cmd_info ci;
 		struct crec r;
+		struct dch_block b;
 		long cx = 0;
 		int ag;
 
@@ -15348,7 +15465,8 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 			/* any status: a busy Claude queues the message. A
 			** suspended one reads nothing: the shell in front would
 			** (#282) */
-			c = ci.pid <= 0 ? SAY_NOT_CLAUDE
+			c = ci.pid <= 0 || session_block(names[k], &b)
+			    ? SAY_NOT_CLAUDE	/* #1002: a block is an app */
 			    : (ag = agent_front(ci.pid, &r, &cx)) == 0 ? SAY_NOT_CLAUDE
 			    : proc_fg(ci.pid, ag < 0 ? cx : r.pid) == 0 ? SAY_NOT_FG
 			    : -1;
@@ -16987,6 +17105,7 @@ do_stop_verb(char **names, int nnames, int json)
 	{
 		struct cmd_info ci;
 		struct crec r;
+		struct dch_block b;
 		const char *why;
 		long mpid, cx = 0;
 		int c = -1, st = -1;
@@ -17004,6 +17123,15 @@ do_stop_verb(char **names, int nnames, int json)
 			c = SAY_OLD_MASTER;
 		else if (st != 0)
 			c = SAY_NO_SESSION;
+		else if (sl.v && session_block(names[k], &b))
+		{
+			/* #1002: --all is for agents; by name a block is ended */
+			stop_print(names[k], "skipped", "not_claude", "a block, no "
+			           "agent: --all leaves it, its name ends it", "", "",
+			           json);
+			cmd_info_free(&ci);
+			continue;
+		}
 		else if (stop_old_master(names[k]))
 		{
 			stop_print(names[k], "failed", "old_master", "its master "
@@ -29680,6 +29808,30 @@ tell_it(void *arg)
 	close(fd);
 }
 
+/* The live Claude in front in session name: 1, its pid and conversation id;
+** 0 for none (no session, a shell, Codex); -1 when the session is there and
+** does not answer. */
+int
+dch_session_claude(const char *name, long *pid, char *sid, size_t cap)
+{
+	struct cmd_info ci;
+	struct crec r;
+	char path[1100];
+	long cx = 0;
+	int ag;
+
+	session_sock_path(name, path, sizeof path);
+	if (cmd_query(path, &ci) != 0)
+		return name_live(name) ? -1 : 0;
+	ag = ci.pid > 0 ? agent_front(ci.pid, &r, &cx) : 0;
+	cmd_info_free(&ci);
+	if (ag <= 0)
+		return 0;
+	*pid = r.pid;
+	snprintf(sid, cap, "%s", r.sid);
+	return 1;
+}
+
 /* tell_command with the kind and the id as its last words, the text on its
 ** stdin, as answer_command is run; the told session's values, not ours. One
 ** that has not ended after TELL_STORE_MS does not hold the telling back.
@@ -31627,11 +31779,13 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		fputs(",\"viewing\":", stdout);
 		put_json_str(ls_viewing);
 	}
-	long qn = session_count(sl->v[k], ".questions");
+	/* #1002: none for a block, whose master counts neither; a count from
+	** before its upgrade would stay */
+	long qn = isbl ? -1 : session_count(sl->v[k], ".questions");
 
 	if (qn >= 0)	/* left out: no questions_command (#755) */
 		printf(",\"questions\":%ld", qn);
-	if ((qn = session_count(sl->v[k], ".schedules")) >= 0)
+	if (!isbl && (qn = session_count(sl->v[k], ".schedules")) >= 0)
 		printf(",\"schedules\":%ld", qn);	/* #766 */
 	ls_usage(sl->v[k]);	/* #965 */
 	const char *aa = session_allowed(sl->v[k], &mep);
@@ -33745,6 +33899,10 @@ main_run(int argc, char **argv)
 		return interrupt_main(NULL, argc - 1, argv + 1);
 	if (argc >= 2 && strcmp(argv[1], "--path-use") == 0)
 		return path_use_main(argc - 2, argv + 2);
+	if (argc >= 2 && strcmp(argv[1], "--block") == 0)
+		return dch_remote_block_at(argc - 2, argv + 2)
+		       ? dch_remote_block(NULL, argc - 2, argv + 2)
+		       : block_main(argc - 2, argv + 2);
 
 	/* A remote control verb (#114) is sent as typed, less --host, --hosts
 	** and --cwd (cskip): argv as it was, since --say and its kin pack it. */
@@ -33879,6 +34037,12 @@ main_run(int argc, char **argv)
 			             ? sizeof spawn_block.title
 			             : sizeof spawn_block.beside;
 
+			/* a block's verb on another host (#1000) */
+			if (!a[7] && !opt_cwd && (i == 3 || i == 5) && cskip[i - 1] &&
+			    (remote_host || dch_remote_block_at(argc - i - 1,
+			                                        argv + i + 1)))
+				return dch_remote_block(remote_host, argc - i - 1,
+				                        argv + i + 1);
 			if (action != A_SPAWN)
 			{
 				fprintf(stderr, "dch: %s only works after --spawn "

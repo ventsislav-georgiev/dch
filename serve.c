@@ -50,7 +50,9 @@
 ** within the verb's limit (ctl_check), has exactly N bytes after it in 0x38
 ** frames. They go to the verb's stdin, a pipe closed after the last one;
 ** what it has not taken is held here, so a 0x34 or a close is seen at once.
-** It has N in DCH_STDIN_LEN, so it can tell a cut text from a whole one. More
+** It has N in DCH_STDIN_LEN, so it can tell a cut text from a whole one
+** (not --block, #1000: a cut object is none, and its new starts a program
+** that would inherit it; --block has DCH_BLOCK_REMOTE=1 instead). More
 ** than N, a 0x38 for a verb that takes none, or an exit 0 before the verb took
 ** all N, is the why "input"; a client that sends nothing or a verb that takes
 ** nothing for CTL_IN_MS is "timeout". A 0x30 while bytes are still due is
@@ -923,12 +925,12 @@ build_hello(void)
 	sb_s(&g_hello, ",\"name\":");
 	sb_q(&g_hello, host);
 	sb_s(&g_hello, g_allow_create
-	     ? ",\"ops\":[\"create\",\"create_group\",\"ctl\",\"ctl-cancel\","
+	     ? ",\"ops\":[\"create\",\"create_group\",\"ctl\",\"ctl-block\",\"ctl-block-act\",\"ctl-cancel\","
 	       "\"ctl-dirs\","	/* #987: with --allow-create alone */
 	       "\"ctl-files\",\"ctl-interrupt\",\"ctl-manage\",\"ctl-put\",\"ctl-revive-model\","
 	       "\"ctl-say-stdin\",\"ctl-stdin\","
 	       "\"ctl-tail\",\"ctl-tell\",\"watch\",\"xray\",\"xray-recent\"]"
-	     : ",\"ops\":[\"ctl\",\"ctl-cancel\",\"ctl-files\",\"ctl-interrupt\",\"ctl-manage\","
+	     : ",\"ops\":[\"ctl\",\"ctl-block\",\"ctl-block-act\",\"ctl-cancel\",\"ctl-files\",\"ctl-interrupt\",\"ctl-manage\","
 	       "\"ctl-put\",\"ctl-revive-model\",\"ctl-say-stdin\",\"ctl-stdin\",\"ctl-tail\",\"ctl-tell\",\"watch\",\"xray\",\"xray-recent\"]");
 	sb_s(&g_hello, ",\"os\":");
 	sb_q(&g_hello, os);
@@ -1934,9 +1936,11 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 		out_err(c, why);
 		return;
 	}
-	if (fl & (CTL_MANAGE | CTL_DIRS) && fl & CTL_CREATE && !g_allow_create)
+	if (fl & (CTL_MANAGE | CTL_DIRS | CTL_BLOCK) && fl & CTL_CREATE &&
+	    !g_allow_create)
 		snprintf(why, sizeof why, "%s is off on this host (needs dch "
-		         "serve --allow-create)", av[0]);
+		         "serve --allow-create)", fl & CTL_BLOCK ? "--block new"
+		         : av[0]);
 	else if (fl & CTL_CREATE && !g_allow_create)
 		snprintf(why, sizeof why, "creating sessions is off on this "
 		         "host (dch serve --allow-create)");
@@ -2002,8 +2006,13 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 					_exit(127);
 			if (sx >= 0)	/* the child reads it: xray_main */
 				setenv("DCH_XRAY_STDIN", "1", 1);
-			if (len[0])	/* and this one first_read, put_file_main */
+			/* and this one first_read, put_file_main; not --block,
+			** whose new starts a program: a JSON object cut short
+			** is none */
+			if (len[0] && !(fl & CTL_BLOCK))
 				setenv("DCH_STDIN_LEN", len, 1);
+			if (fl & CTL_BLOCK)	/* #1000: the caller is remote */
+				setenv("DCH_BLOCK_REMOTE", "1", 1);
 			exec_prep();
 			execv(argv[0], argv);
 			_exit(127);
@@ -2070,7 +2079,12 @@ on_ctl(struct conn *c, const unsigned char *p, size_t n)
 	/* an --xray --ref's text: the host's define_command may run with it
 	** (#411). ctl_secret's index: a --ref flag token, not a --search
 	** value; whole, xr_ref_ok held it to 256 bytes (#417) */
-	if (sx >= 0 && !strcmp(av[sx - 1], "--ref"))
+	if (fl & CTL_BLOCK)	/* the verb, its id or type and its method */
+		slog("%s: ctl --block %s%s%s%s%s%s%s%s (pid %ld)", c->ipstr, av[1],
+		     ac > 2 ? " " : "", ac > 2 ? av[2] : "",
+		     fl & CTL_LONG ? " " : "", fl & CTL_LONG ? av[3] : "",
+		     len[0] ? " (stdin " : "", len, len[0] ? ")" : "", (long)pid);
+	else if (sx >= 0 && !strcmp(av[sx - 1], "--ref"))
 		slog("%s: ctl %s %s --ref %s (pid %ld)", c->ipstr, av[0], av[1],
 		     av[sx], (long)pid);
 	else
@@ -3496,6 +3510,7 @@ serve_main(int argc, char **argv)
 		g_ctl_in = atol(e);
 	unsetenv("DCH_CTL_STDIN_MS");
 	unsetenv("DCH_STDIN_LEN");	/* a ctl's own, never ours */
+	unsetenv("DCH_BLOCK_REMOTE");	/* the same */
 	unsetenv("DCH_CTL_TIMEOUT_MS");
 	unsetenv("DCH_CTL_CAP");
 	unsetenv("DCH_CTL_IDLE_MS");
@@ -3699,8 +3714,8 @@ serve_main(int argc, char **argv)
 	nonblock(np[1]);
 	g_notify = np[1];
 	slog("listening on %s:%ld (dch %s, proto 1.1, ops: %s)", ipstr, port,
-	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-cancel, ctl-dirs, ctl-files, ctl-interrupt, ctl-manage, ctl-put, ctl-revive-model, ctl-say-stdin, ctl-stdin, ctl-tail, ctl-tell, watch, xray, xray-recent"
-	                                 : "ctl, ctl-cancel, ctl-files, ctl-interrupt, ctl-manage, ctl-put, ctl-revive-model, ctl-say-stdin, ctl-stdin, ctl-tail, ctl-tell, watch, xray, xray-recent");
+	     DCH_VERSION, g_allow_create ? "create, create_group, ctl, ctl-block, ctl-block-act, ctl-cancel, ctl-dirs, ctl-files, ctl-interrupt, ctl-manage, ctl-put, ctl-revive-model, ctl-say-stdin, ctl-stdin, ctl-tail, ctl-tell, watch, xray, xray-recent"
+	                                 : "ctl, ctl-block, ctl-block-act, ctl-cancel, ctl-files, ctl-interrupt, ctl-manage, ctl-put, ctl-revive-model, ctl-say-stdin, ctl-stdin, ctl-tail, ctl-tell, watch, xray, xray-recent");
 	if (g_gate.self_uid >= 0)
 		slog("accepting nodes of user %lld%s", g_gate.self_uid,
 		     g_gate.nallow ? " and --allow-user" : "");

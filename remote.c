@@ -64,6 +64,7 @@
 #include "xray.h"	/* --requests checks a --ref as dch --xray does */
 #endif
 #include "rframe.h"
+#include "block.h"
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -3715,6 +3716,15 @@ ctl_quiet(void)
 	return (e && atol(e) > 0 ? atol(e) : CTL_MS) + RM_ATTACH_MS;
 }
 
+/* For ctl_run: the host's stdout kept, not written, and how it ended in
+** place of the line on stderr (#1000). out.lim: set by the caller. */
+struct ctl_keep
+{
+	struct sb out;
+	enum { KE_EXIT, KE_LOST, KE_REFUSED, KE_CUT } end;
+	char msg[400];	/* why, but for KE_EXIT */
+};
+
 /* The ctl's request out on fd, then its frames until 0x33 or 0x13: the
 ** exit status (remote.h), what went wrong said on stderr. Cancelled (a
 ** signal, or our stdout gone): a 0x34 when the host takes one (cancel_ok),
@@ -3723,11 +3733,11 @@ ctl_quiet(void)
 ** this long (ms, 0 never) is a lost link. body (empty: none): the
 ** 0x38s that follow the request (#962), sent while the host is read, as a
 ** refusal or a cut comes back mid-way; a cancel ends them after the frame
-** under way. */
+** under way. kp: NULL, or what it fills (struct ctl_keep). */
 static int
 ctl_run(int fd, const char *sh, const char *verb, struct sb *rq,
         struct sb *body, struct sb tin, struct rf_state rs, int cancel_ok,
-        int esc, long long quiet)
+        int esc, long long quiet, struct ctl_keep *kp)
 {
 	static const unsigned char c34[] = { 0x34, 0, 0, 0, 0 };
 	struct sb out = {0}, err = {0};
@@ -3771,6 +3781,16 @@ ctl_run(int fd, const char *sh, const char *verb, struct sb *rq,
 
 		r = ctl_in(&rs, &tin, &out, &err, &xit, why, sizeof why, msg,
 		           sizeof msg, &code, 0);
+		if (kp && out.n)
+		{
+			sb_add(&kp->out, out.p, out.n);
+			out.n = 0;
+			if (kp->out.bad)
+			{
+				snprintf(msg, sizeof msg, "its answer is too long");
+				r = -1;
+			}
+		}
 		if (tin.bad || out.bad || err.bad)
 		{
 			/* out, err hold at most one partial line: past
@@ -3898,6 +3918,20 @@ ctl_run(int fd, const char *sh, const char *verb, struct sb *rq,
 	free(err.p);
 	if (cx)
 		return cx < 0 ? 0 : 128 + cx;
+	if (kp)
+	{
+		kp->end = r < 0 ? KE_LOST : msg[0] ? KE_REFUSED
+		          : why[0] || xit >= 128 ? KE_CUT : KE_EXIT;
+		if (kp->end != KE_CUT)
+			snprintf(kp->msg, sizeof kp->msg, "%s", msg);
+		else if (why[0])
+			snprintf(kp->msg, sizeof kp->msg, "stopped by the host (%s)",
+			         why);
+		else
+			snprintf(kp->msg, sizeof kp->msg, "ended by signal %d on "
+			         "the host", xit - 128);
+		return xit;
+	}
 	if (r < 0)
 	{
 		fprintf(stderr, "%sdch: %s: unreachable: %s\n",
@@ -4197,7 +4231,7 @@ dch_remote_ctl(const char *host, int argc, char **argv, const char *cwd)
 		signal(SIGTERM, ctl_sig);
 		rc = ctl_run(p->fd, sh, argv[0], &rq, &body, p->in, p->rs,
 		             hello_op(p->hello_js, "ctl-cancel"), xray,
-		             xray && !(fl & CTL_FOREVER) ? ctl_quiet() : 0);
+		             xray && !(fl & CTL_FOREVER) ? ctl_quiet() : 0, NULL);
 		memset(&p->in, 0, sizeof p->in);
 	}
 out:
@@ -4206,6 +4240,419 @@ out:
 	free(rq.p);
 	free(body.p);
 	free(av);
+#ifndef _WIN32
+	if (g_ctl_sig && rc == 128 + g_ctl_sig)
+		raise(g_ctl_sig);	/* the shell sees the signal (now SIG_DFL) */
+#endif
+	return rc;
+}
+
+/* ---- dch --block on another host (#1000, block.h) ---------------------- */
+
+/* One --block over a host: what blk_once sends and says. */
+struct blk
+{
+	const char *verb;
+	char sh[300];		/* the host, escaped */
+	char rid[BLOCK_NAME_MAX + 1];	/* "": a verb that changes nothing */
+	int fl;
+	char **av;		/* the ctl's argv, av[0] "--block" */
+	int ac;
+	char *in;		/* the params' bytes, NULL none */
+	size_t nin;
+	long long ms;		/* the verb's own time there */
+};
+
+/* An error as the one JSON line on stdout and as a line on stderr: rc. */
+static int
+blk_no(int rc, const char *code, const char *rid, const char *sh,
+       const char *msg)
+{
+	struct sb o = {0};
+
+	fprintf(stderr, "%sdch: %s%s%s\n", g_ctl_errmid ? "\n" : "", sh,
+	        *sh ? ": " : "", msg);
+	g_ctl_errmid = 0;
+	sb_s(&o, "{\"error\":{\"code\":");
+	sb_q(&o, code);
+	sb_s(&o, ",\"message\":");
+	sb_q(&o, msg);
+	if (rid && *rid)
+	{
+		sb_s(&o, ",\"request_id\":");
+		sb_q(&o, rid);
+	}
+	sb_s(&o, "}}\n");
+	if (!o.bad)
+		(void)fwrite(o.p, 1, o.n, stdout);
+	(void)fflush(stdout);
+	free(o.p);
+	return rc;
+}
+
+/* The request went out and no answer came: of a verb that changes something
+** `unknown`, as it may have; of another `not_delivered`, free to ask again. */
+static int
+blk_lost(const struct blk *b, int rc, const char *msg)
+{
+	return blk_no(rc, b->rid[0] ? "unknown" : "not_delivered", b->rid,
+	              b->sh, msg);
+}
+
+/* The host's answer: one line, a JSON object. */
+static int
+blk_line_ok(const struct sb *o)
+{
+	struct json_parser jp;
+	int ok;
+
+	if (o->n < 3 || o->p[o->n - 1] != '\n' || memchr(o->p, 0, o->n) ||
+	    memchr(o->p, '\n', o->n) != o->p + o->n - 1)
+		return 0;
+	ok = dch_json_parse(&jp, o->p) == 0 && jp.ntok > 0 &&
+	     jp.tok[0].kind == JSON_OBJECT;
+	dch_json_free(&jp);
+	return ok;
+}
+
+/* One connection to h, b's request on it, its answer's line or the error's
+** on stdout: the exit status, 128 + a signal that came, or -1 for a wait to
+** ask again, nothing said: a link timed out before end (0: none). */
+static int
+blk_once(const struct rhost *h, const struct blk *b, long long end)
+{
+	const char *op = b->fl & CTL_BLOCK_ACT ? "ctl-block-act" : "ctl-block";
+	struct sb rq = {0}, body = {0}, e = {0};
+	struct ctl_keep kp = { .out = { .lim = BLOCK_REPLY_MAX } };
+	struct probe *p = calloc(1, sizeof *p);
+	char msg[500];
+	size_t k, m;
+	int rc;
+
+	for (k = 0; k < b->nin; k += m)
+	{
+		m = b->nin - k < RF_CTRL_MAX ? b->nin - k : RF_CTRL_MAX;
+		put_frame(&body, RF_STDIN, b->in + k, m);
+	}
+	ctl_payload(&rq, b->ac, b->av, NULL, b->nin);
+	if (!p || rq.bad || body.bad)
+	{
+		rc = blk_no(1, "not_delivered", NULL, b->sh, "out of memory");
+		goto out;
+	}
+	p->h = *h;
+	p->keep = p->hello_only = 1;
+	probe_all(p, 1, RM_ATTACH_MS);
+	if (g_ctl_sig)
+		rc = 128 + g_ctl_sig;
+	else if (p->st == PR_REFUSED)
+	{
+		snprintf(msg, sizeof msg, "refused: %s", p->why);
+		rc = blk_no(DCH_EXIT_REFUSED, "refused", NULL, b->sh, msg);
+	}
+	else if (p->st == PR_NEWER)
+		rc = blk_no(DCH_EXIT_UNSUPPORTED, "unsupported", NULL, b->sh,
+		            p->why);
+	else if (p->st != PR_OK)
+	{
+		snprintf(msg, sizeof msg, "unreachable: %s", p->why);
+		rc = blk_no(DCH_EXIT_UNREACHABLE, "not_delivered", NULL, b->sh,
+		            msg);
+	}
+	else if (!hello_op(p->hello_js, "ctl") || !hello_op(p->hello_js, op) ||
+	         (b->nin && !hello_op(p->hello_js, "ctl-stdin")))
+	{
+		snprintf(msg, sizeof msg, "does not support --block %s (needs "
+		         "dch serve 1.321.0+)", b->verb);
+		rc = blk_no(DCH_EXIT_UNSUPPORTED, "unsupported", NULL, b->sh,
+		            msg);
+	}
+	else if (b->fl & CTL_CREATE && !hello_op(p->hello_js, "create"))
+		rc = blk_no(DCH_EXIT_UNSUPPORTED, "unsupported", NULL, b->sh,
+		            "--block new is off there (needs dch serve "
+		            "--allow-create)");
+	else
+	{
+		keepalive(p->fd);
+		rc = ctl_run(p->fd, b->sh, "--block", &rq, &body, p->in, p->rs,
+		             hello_op(p->hello_js, "ctl-cancel"), 1,
+		             b->ms + ctl_quiet(), &kp);
+		memset(&p->in, 0, sizeof p->in);
+		if (g_ctl_sig)
+			rc = 128 + g_ctl_sig;
+		else if (kp.end == KE_LOST)
+		{
+			snprintf(msg, sizeof msg, "link lost: %s", kp.msg);
+			rc = blk_lost(b, DCH_EXIT_UNREACHABLE, msg);
+		}
+		else if (kp.end == KE_REFUSED)
+		{
+			snprintf(msg, sizeof msg, "refused: %s", kp.msg);
+			rc = blk_no(DCH_EXIT_REFUSED, "refused", NULL, b->sh, msg);
+		}
+		else if (kp.end == KE_CUT)
+			rc = blk_lost(b, 1, kp.msg);
+		else if (!blk_line_ok(&kp.out))
+			rc = blk_lost(b, 1, "its answer is not one line of JSON");
+		else
+		{
+			/* 4, 6 and 7 are ours to say, 3 is wait's */
+			if (rc > 3 || (rc == 3 && strcmp(b->verb, "wait")))
+				rc = 1;
+			if (rc == 3 && (!end || now_ms() < end))
+			{
+				rc = -1;
+				goto out;
+			}
+			/* a byte takes at most 6 as \u.... */
+			e.lim = (size_t)BLOCK_REPLY_MAX * 6;
+			ctl_esc(&e, kp.out.p, kp.out.n);
+			if (e.bad)
+				rc = blk_lost(b, 1, "out of memory");
+			else
+			{
+				(void)fwrite(e.p, 1, e.n, stdout);
+				(void)fflush(stdout);
+			}
+		}
+	}
+out:
+	if (p)
+		probes_free(p, 1);
+	free(rq.p);
+	free(body.p);
+	free(kp.out.p);
+	free(e.p);
+	return rc;
+}
+
+/* The params' word, or stdin to its end for "-", into b: 0, or the exit
+** with its error said. */
+static int
+blk_params(struct blk *b, const char *w)
+{
+	struct json_parser jp;
+	ssize_t n;
+	int ok;
+
+	if (!(b->in = malloc(BLOCK_PARAMS_MAX + 2)))
+		return blk_no(1, "not_delivered", NULL, "", "out of memory");
+	if (!strcmp(w, "-"))
+		n = put_stdin((unsigned char *)b->in, BLOCK_PARAMS_MAX + 1);
+	else
+	{
+		n = (ssize_t)strlen(w);
+		if (n > BLOCK_PARAMS_MAX)
+			n = BLOCK_PARAMS_MAX + 1;
+		memcpy(b->in, w, (size_t)n);
+	}
+	if (n < 0)
+		return blk_no(2, "bad_request", NULL, "", "stdin could not be "
+		              "read");
+	if (n > BLOCK_PARAMS_MAX)
+		return blk_no(2, "too_big", NULL, "", "the params are over 256 "
+		              "KiB");
+	b->in[n] = '\0';
+	b->nin = (size_t)n;
+	ok = strlen(b->in) == b->nin && dch_json_parse(&jp, b->in) == 0;
+	if (ok)
+		ok = jp.ntok > 0 && jp.tok[0].kind == JSON_OBJECT;
+	if (strlen(b->in) == b->nin)
+		dch_json_free(&jp);
+	return ok ? 0 : blk_no(2, "bad_request", NULL, "", "the params are not "
+	                       "one JSON object");
+}
+
+int
+dch_remote_block_at(int argc, char **argv)
+{
+	static const char *const v[] = { "describe", "call", "act", "wait",
+	                                 "close" };
+	size_t k;
+
+	for (k = 0; argc > 1 && k < sizeof v / sizeof *v; k++)
+		if (!strcmp(argv[0], v[k]))
+			return strchr(argv[1], ':') != NULL;
+	return 0;
+}
+
+/* 32 hex digits nobody else has: 0, or the exit with its error said. */
+static int
+blk_hex(char out[33])
+{
+	unsigned char r[16];
+	int i;
+
+	if (dch_random_bytes(r, sizeof r) < 0)
+		return blk_no(1, "not_delivered", NULL, "", "no random bytes for "
+		              "an id");
+	for (i = 0; i < 16; i++)
+		snprintf(out + 2 * i, 3, "%02x", r[i]);
+	return 0;
+}
+
+int
+dch_remote_block(const char *host, int argc, char **argv)
+{
+	unsigned char kind[24];
+	char *av[24], hb[DCH_RHOST_MAX], tmo[24], why[300], *par = NULL;
+	char chain[33], lnk[56];
+	const char *as = getenv("DCH_SESSION"), *e;
+	struct blk b = { .verb = argc > 0 ? argv[0] : "", .av = av };
+	struct rhost h;
+	int i, n = 1, words, call, wait, rid = 0, has_as = 0, rc;
+	long long left = 0, secs = 0, link = BLOCK_LINK_S, nth = 0, end, t;
+
+	call = !strcmp(b.verb, "call") || !strcmp(b.verb, "act");
+	wait = !strcmp(b.verb, "wait");
+	if (!strcmp(b.verb, "types") || !strcmp(b.verb, "skill") ||
+	    !strcmp(b.verb, "provide"))
+	{
+		snprintf(why, sizeof why, "--block %s is local only: run it on "
+		         "that host", b.verb);
+		return blk_no(2, "bad_request", NULL, "", why);
+	}
+	words = call ? 2 : strcmp(b.verb, "list") != 0;
+	/* 5 options of 2 words are the most a verb takes; 6 words are ours */
+	if (argc < 1 + words || argc > 16)
+		return blk_no(2, "bad_request", NULL, "", argc > 16
+		              ? "too many words" : "--block on another host wants a "
+		              "verb, a block's id (a type for new) and a method for "
+		              "call and act");
+	av[0] = "--block";
+	for (i = 0; i <= words; i++)
+		av[n++] = argv[i];
+	if (!host && dch_remote_block_at(argc, argv))
+	{
+		e = strchr(argv[1], ':');
+		if (e == argv[1] || (size_t)(e - argv[1]) >= sizeof hb)
+			return blk_no(2, "bad_request", NULL, "", "the block is "
+			              "not <host>:<id>");
+		snprintf(hb, sizeof hb, "%.*s", (int)(e - argv[1]), argv[1]);
+		host = hb;
+		av[2] = argv[1] + (e - argv[1]) + 1;
+	}
+	if (!host)
+		return blk_no(2, "bad_request", NULL, "", "--block needs --host "
+		              "<h> before it, or <h>:<id>");
+	/* the one word that is no option's: the params */
+	for (; i < argc; i++)
+		if (strncmp(argv[i], "--", 2))
+		{
+			if (par || !(call || !strcmp(b.verb, "new")))
+				return blk_no(2, "bad_request", NULL, "", "a word "
+				              "too many");
+			par = argv[i];
+		}
+		else if (i + 1 < argc)
+			i++;
+	if (par)
+		av[n++] = "-";
+	for (i = 1 + words; i < argc; i++)
+	{
+		if (argv[i] == par)
+			continue;
+		if (wait && !strcmp(argv[i], "--timeout") && !left &&
+		    i + 1 < argc)
+		{
+			if (!ctl_num(argv[++i], 1, 86400, &left))
+				return blk_no(2, "bad_request", NULL, "",
+				              "--timeout wants 1 to 86400 seconds");
+			continue;
+		}
+		if (i + 1 >= argc)
+			return blk_no(2, "bad_request", NULL, "", "the last "
+			              "option is unknown or lacks its value");
+		av[n++] = argv[i];
+		if (!strcmp(argv[i], "--request-id"))
+		{
+			rid = 1;
+			snprintf(b.rid, sizeof b.rid, "%s", argv[i + 1]);
+		}
+		else if (!strcmp(argv[i], "--as"))
+			has_as = 1;
+		else if (call && !strcmp(argv[i], "--timeout"))
+			(void)ctl_num(argv[i + 1], 1, 600, &secs);
+		av[n++] = argv[++i];
+	}
+	/* two agents of one machine are two readers there */
+	if ((call || wait) && !has_as && as && block_name_ok(as, 1))
+	{
+		av[n++] = "--as";
+		av[n++] = (char *)(uintptr_t)as;
+	}
+	/* close's and new's is for the error line alone */
+	if (!rid && (call || !strcmp(b.verb, "close") || !strcmp(b.verb, "new")))
+	{
+		if ((rc = blk_hex(b.rid)))
+			return rc;
+		if (call)
+		{
+			av[n++] = "--request-id";
+			av[n++] = b.rid;
+		}
+	}
+	if (wait)
+	{
+		if ((e = getenv("DCH_BLOCK_LINK_S")))	/* tests only */
+			(void)ctl_num(e, 1, BLOCK_LINK_S, &link);
+		if ((rc = blk_hex(chain)))
+			return rc;
+		snprintf(lnk, sizeof lnk, "%s.1", chain);
+		av[n++] = "--link";
+		av[n++] = lnk;
+		snprintf(tmo, sizeof tmo, "%lld", link);
+		av[n++] = "--timeout";
+		av[n++] = tmo;
+	}
+	av[n] = NULL;
+	b.ac = n;
+	/* the host checks the same words with the same function */
+	if ((b.fl = ctl_check(n, av, CTL_IN_LATER, kind, why, sizeof why)) < 0)
+		return blk_no(2, "bad_request", NULL, "", why);
+	if (par && (rc = blk_params(&b, par)))
+	{
+		free(b.in);
+		return rc;
+	}
+#ifndef _WIN32
+	signal(SIGPIPE, SIG_IGN);
+#endif
+	logsafe(b.sh, sizeof b.sh, host);
+	if (host_pick(host, &h) < 0)
+	{
+		free(b.in);
+		return blk_no(1, "not_found", NULL, b.sh, "not a host dch "
+		              "connects to");
+	}
+	signal(SIGINT, ctl_sig);
+	signal(SIGTERM, ctl_sig);
+	b.ms = (call && !secs ? 30 : secs) * 1000;
+	/* wait: links of at most 45 s, until something came or the person's own
+	** time is over. Without --since each starts after the last number this
+	** reader acknowledged and with it at the same one, so what comes between
+	** two links, or is lost with one, is in the next. --link has the chain
+	** and the link's number: an old chain's next link ends no newer wait. */
+	end = left ? now_ms() + left * 1000 : 0;
+	for (;;)
+	{
+		t = now_ms();
+		if (wait)
+		{
+			secs = link;
+			if (end && (end - t + 999) / 1000 < link)
+				secs = end - t > 0 ? (end - t + 999) / 1000 : 1;
+			snprintf(tmo, sizeof tmo, "%lld", secs);
+			snprintf(lnk, sizeof lnk, "%s.%lld", chain, ++nth);
+			b.ms = secs * 1000;
+		}
+		if ((rc = blk_once(&h, &b, end)) >= 0)
+			break;
+		/* a host that says "timeout" at once is not asked in a loop */
+		while (now_ms() - t < 1000 && !g_ctl_sig)
+			(void)poll(NULL, 0, 50);
+	}
+	free(b.in);
 #ifndef _WIN32
 	if (g_ctl_sig && rc == 128 + g_ctl_sig)
 		raise(g_ctl_sig);	/* the shell sees the signal (now SIG_DFL) */

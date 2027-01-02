@@ -4,7 +4,7 @@
 #
 #   scripts/fuzz.sh [SECONDS] [TARGET...] [-- CONFIGURE-ARGS]
 #   TARGET: json meta history config detect frames keys serve remote ring
-#           xray xref xchapter xsearch xmem modes xcmd shells xcut pathuse
+#           xray xref xchapter xsearch xmem modes xcmd shells xcut pathuse block
 #           (default: all)
 #
 # Needs a clang with the libFuzzer runtime: CC=clang on Linux; on macOS
@@ -22,7 +22,7 @@ secs=${1:-60}
 targets=
 while [ $# -gt 0 ] && [ "$1" != -- ]; do targets="$targets $1"; shift; done
 [ $# -gt 0 ] && shift
-targets=${targets:-json meta history config detect frames keys serve remote ring xray xref xchapter xsearch xmem modes xcmd shells xcut pathuse}
+targets=${targets:-json meta history config detect frames keys serve remote ring xray xref xchapter xsearch xmem modes xcmd shells xcut pathuse block}
 CC=${CC:-clang}
 art=${FUZZ_ARTIFACTS:-$PWD/fuzz-artifacts}
 
@@ -44,7 +44,7 @@ CF="-g -O1 -fno-omit-frame-pointer $SAN -fsanitize=fuzzer-no-link"
 vt_objs=$(sed -n 's/^VT_OBJS = //p' Makefile)
 vt_libs=$(sed -n 's/^VT_LIBS = //p' Makefile)
 CF="$CF -I. -Ivendor/libghostty-vt/include"
-make attach.o master.o serve.o rframe.o remote.o bridge.o json.o picker.o xview.o ring.o xray.o xcmd.o xmem.o cargv.o pathuse.o zstddeclib.o $vt_objs >/dev/null
+make attach.o master.o serve.o rframe.o remote.o bridge.o json.o picker.o xview.o ring.o xray.o xcmd.o xmem.o cargv.o pathuse.o blockc.o blockd.o blockn.o zstddeclib.o $vt_objs >/dev/null
 # dch.c has main(); the targets bring libFuzzer's.
 $CC $CF -Dmain=dch_main -c dch.c -o dch.o
 
@@ -78,7 +78,7 @@ ringld=
 rc=0
 for t in $targets; do
 	ld=
-	com="rframe.o bridge.o json.o picker.o xview.o ring.o xray.o xcmd.o xmem.o cargv.o pathuse.o zstddeclib.o"
+	com="rframe.o bridge.o json.o picker.o xview.o ring.o xray.o xcmd.o xmem.o cargv.o pathuse.o blockc.o blockd.o blockn.o zstddeclib.o"
 	case $t in
 	json)  objs="attach.o master.o dch.o serve.o remote.o" ;;  # the API
 	frames|modes) objs="attach.o dch.o serve.o remote.o" ;;  # includes master.c
@@ -89,7 +89,9 @@ for t in $targets; do
 	       ld=$ringld ;;
 	xray|xref|xchapter|xsearch|xcmd|xmem|pathuse) objs="attach.o master.o dch.o serve.o remote.o" ;;  # the API
 	xcut)  objs="attach.o master.o dch.o serve.o remote.o"  # includes picker.c, xray.c, xview.c
-	       com="rframe.o bridge.o json.o ring.o xcmd.o xmem.o cargv.o pathuse.o zstddeclib.o" ;;
+	       com="rframe.o bridge.o json.o ring.o xcmd.o xmem.o cargv.o pathuse.o blockc.o blockd.o blockn.o zstddeclib.o" ;;
+	block) objs="attach.o master.o dch.o serve.o remote.o"  # includes blockd.c
+	       com="rframe.o bridge.o json.o picker.o xview.o ring.o xray.o xcmd.o xmem.o cargv.o pathuse.o blockc.o blockn.o zstddeclib.o" ;;
 	*)     objs="attach.o master.o serve.o remote.o" ;; # includes dch.c
 	esac
 	$CC $CF -Dmain=dch_main -fsanitize=fuzzer -o "fuzz_$t" \

@@ -496,6 +496,7 @@ pyrun "--ls-json usage: the same pass's tokens of the last 24 h, by model (#965)
 pyrun "--interrupt: one Escape to a working Claude, never to a prompt, serve (#981)" interrupt_test.py
 pyrun "--answer: answer_command, the result line, bounds, self-guard, serve (#692)" xray_answer_test.py
 pyrun "--tell: tell_command, the inbox frame, once per id, a slow store, serve (#979)" tell_test.py
+pyrun "--block nudge: one message into the inbox of the Claude beside it, or exit 3 (#1001)" block_nudge_test.py
 pyrun "--questions warm: a kept answer with no process walk (#858)" xray_questions_warm_test.py
 # 45-55 s each, last in the queue before: the pool's tail waited on them (#393)
 pyrun "dch serve: remote frames goldens, peer gate, startup refusals" serve_test.py
@@ -554,6 +555,9 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
     pyrun "state from the program's own report (OSC 7501): order, stale records, attach and detach (#939)" program_state_test.py
     pyrun "a stopped master with a full backlog hangs no verb (#265)" stuck_master_test.py
     pyrun "a block: its state is the last --report, its marker outlives restart, respawn, revive (#927)" block_state_test.py
+    pyrun "a block session: no X-ray ring, no questions count; what each --all verb does to it (#1002)" block_session_test.py
+    pyrun "--block provide: the helper behind a block, its bounds, its readers, its end (#998)" block_provide_test.py
+    pyrun "the callers of --block: one JSON line always, lost answers, list, new (#999)" block_cli_test.py
     pyrun "master self-heals a deleted socket" socket_heal_test.py
     pyrun "native agent bridge public CLI and wire protocol" agent_bridge_test.py
     pyrun "native agent bridge: the hung queue dropped at its deadline" agent_bridge_more_test.py
@@ -640,6 +644,7 @@ if [ -x "$DCH" ] && command -v python3 >/dev/null 2>&1; then
     pyrun "--list-dirs: the folders in one folder, here and on another host (#987)" list_dirs_test.py
     pyrun "--tail: the end of a shell's output or a subagent's transcript (#969)" tail_test.py
     pyrun "--put-file: a file into a private folder, here and on another host (#967)" put_file_test.py
+    pyrun "--block over another host: the list of words, params as bytes, wait as a chain (#1000)" block_remote_test.py
     pyrun "--say types into Codex: Enter idle, Tab busy, never a dialog (#658)" say_codex_test.py
     pyrun "--stop / --include-agents pause, /quit and resume a Codex (#659)" stop_codex_test.py
     pyrun "--say/--stop/--include-agents: the agent nearest the program (#680)" agent_front_test.py
