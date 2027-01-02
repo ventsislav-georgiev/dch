@@ -1,0 +1,7 @@
+2
+1{"v":1,"op":"wait"}
+3{"v":1,"op":"describe"}
+0{"v":1,"op":"act","method":"o","remote":true}
+1{"v":1,"op":"act","method":"o"}
+{"sessions":[]}
+1{"v":1,"op":"close"}

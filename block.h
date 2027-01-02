@@ -23,6 +23,10 @@ int block_nudge_main(int argc, char **argv);
 /* The blocks' folder into out; create: made 0700 when it is not there. 0, or
 ** -1 when it does not fit or is not a folder of this user alone. */
 int block_dir(char *out, size_t cap, int create);
+/* The lock of folder dir (blockd.c), held until its fd is closed; waits at
+** most ms, then -1. Whoever removes a socket there holds it: without it a new
+** helper's socket can take the place of the dead one just looked at. */
+int block_lock(const char *dir, int ms);
 /* [a-z0-9][a-z0-9_-]{0,47} */
 int block_id_ok(const char *id);
 /* 1 to BLOCK_NAME_MAX of A-Z a-z 0-9 . _ - and, when at, @. */
