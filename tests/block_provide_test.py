@@ -867,6 +867,11 @@ def links():
     check("...then another chain's later link is superseded",
           code(r) == "superseded" and c.quiet(), r)
     c.close()
+    for i in range(1025):   # past the 1024 readers that are kept
+        b.ask(lk("a", 1, since=0, **{"as": "r%d" % i}))
+    r = b.ask(lk("b", 2, since=0, **{"as": "late"}))
+    check("a reader in a forgotten one's place has no chain of it",
+          ns(r) == [1], r)
     b.stop()
 
 
