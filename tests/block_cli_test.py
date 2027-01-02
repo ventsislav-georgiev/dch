@@ -147,7 +147,6 @@ def usage():
     for name, args, stdin in (
             ("no verb", [], b""), ("an unknown verb", ["look", "u"], b""),
             ("no id", ["describe"], b""),
-            ("an id of another host", ["describe", "mac:u"], b""),
             ("a path as an id", ["call", "../u", "m"], b""),
             ("an id of 49", ["describe", "a" * 49], b""),
             ("no method", ["call", "u"], b""),
@@ -186,6 +185,10 @@ def usage():
              ["call", "u", "m", "--timeout", "601"], b""),
             ("wait --timeout 86401",
              ["wait", "u", "--timeout", "86401"], b""),
+            ("--link without its number",
+             ["wait", "u", "--link", "a" * 32], b""),
+            ("--link on call",
+             ["call", "u", "m", "--link", "a" * 32 + ".1"], b""),
             ("list with a word", ["list", "u"], b""),
             ("skill with a word", ["skill", "u"], b""),
             ("new without a type", ["new"], b""),
@@ -201,6 +204,11 @@ def usage():
         r = dch("call", "u", "m", *args, stdin=stdin)
         check("usage: params over 256 KiB in %s: too_big" % name,
               r.rc == 2 and r.code == "too_big", r)
+    r = dch("describe", "mac:u", env={"DCH_NO_REMOTE": "1"})
+    check("an id of another host goes to that host, never to the block of "
+          "this name here: no such host, not_found",
+          r.rc == 1 and r.code == "not_found" and "host" in
+          r.error["message"], r)
     check("none of them connected", not hit.seen and not hit.raw, hit.seen)
     hit.end()
 
@@ -237,6 +245,9 @@ def wire():
           f.seen[-1] == {"v": 1, "op": "wait", "since": 7, "instance": "i1",
                          "as": "x", "remote": True, "timeout_ms": 20000},
           f.seen[-1])
+    dch("wait", "w", "--link", "0a" * 16 + ".2")
+    check("wait --link, of a wait over a host, is passed on",
+          f.seen[-1].get("link") == "0a" * 16 + ".2", f.seen[-1])
     dch("wait", "w")
     check("wait: no timeout of its own",
           f.seen[-1] == {"v": 1, "op": "wait", "remote": False}, f.seen[-1])
