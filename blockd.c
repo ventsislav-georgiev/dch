@@ -1094,6 +1094,8 @@ reader_ok(const char *s)
 	return (name_ok(a) || !strcmp(a, "-")) && (!as || block_name_ok(as, 1));
 }
 
+static const char ev_big[] = "an event over 4 MiB";
+
 /* Object t as the event *e after number last; nothing of the block changes. */
 static const char *
 ev_make(const struct json_parser *jp, int t, long long last, struct event *e)
@@ -1125,7 +1127,7 @@ ev_make(const struct json_parser *jp, int t, long long last, struct event *e)
 	if (b.bad)
 	{
 		free(b.p);
-		return "an event over 4 MiB";
+		return ev_big;
 	}
 	memset(e, 0, sizeof *e);
 	if (r && !(e->by = strdup(by)))
@@ -1642,11 +1644,17 @@ hello(const struct json_parser *jp, int o)
 	{
 		struct event e;
 
-		if ((why = ev_make(jp, i, h.last, &e)))
+		if ((why = ev_make(jp, i, h.last, &e)) == ev_big)
+		{
+			/* refused when it was new, and saved by the provider */
+			fprintf(stderr, "dch: block: %s is left out\n", ev_big);
+			continue;
+		}
+		if (why)
 			return why;
 		ev_put(&e);
 		/* the provider keeps from n on: what was before is trimmed */
-		if (i == t + 1 && !h.trimmed)
+		if (h.nev == 1 && !h.trimmed)
 			h.trimmed = h.last - 1;
 	}
 	t = dch_json_field(jp, o, "acks");

@@ -1652,6 +1652,15 @@ def escapes():
           [e["data"] for e in r["result"]["events"]] == ["a"] and
           "an event over 4 MiB" in b.errs(), (str(r)[:200], b.errs()[:200]))
     b.stop()
+    b = Block(raw=json.dumps({"v": 1, "hello": {
+        "type": "review", "instance": "life1", "events": [
+            ev(4), ev(5, data="\x7f" * 800000), ev(6)]}},
+        ensure_ascii=False).encode() + b"\n")
+    r = b.ask({"op": "wait", "since": 4, "instance": "life1"})
+    check("saved in the hello: left out, the others are there",
+          [e["n"] for e in r["result"]["events"]] == [6] and
+          "left out" in b.errs(), (str(r)[:200], b.errs()[:200]))
+    b.stop()
 
 
 def ends():
