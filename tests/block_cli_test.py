@@ -331,7 +331,7 @@ def broken():
     both("a NUL in it", b'{"result":1}\0\n')
     both("bytes that are not UTF-8", b'{"result":"\xff"}\n')
     both("more than the limit", b'{"result":"' + b"z" * (4 * 1024 * 1024 + 5000))
-    big = '{"t":"%s"}' % ("x" * 200000)
+    big = '{"t":"%s"}' % ("x" * 262000)   # more than a socket holds
     both("hung up before the request was whole", b"", False, True, (big,))
     f = Fake("b", b"z" * (4 * 1024 * 1024 + 5000), False)
     r = dch("describe", "b")
@@ -407,7 +407,7 @@ def clocks():
         time.sleep(q["timeout_ms"] / 1000 + 0.7)
         return err("unknown", request_id="from-helper")
     h = Fake("h", late)
-    big = '{"t":"%s"}' % ("x" * 200000)
+    big = '{"t":"%s"}' % ("x" * 262000)   # more than a socket holds
     with concurrent.futures.ThreadPoolExecutor(8) as ex:
         j = [ex.submit(dch, *a) for a in (
             ("call", "s", "m", "--timeout", "1", "--request-id", "r9"),
