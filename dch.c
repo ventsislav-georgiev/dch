@@ -3959,6 +3959,8 @@ usage(void)
 	    "  dch --block skill                          how an agent uses\n"
 	    "                                             blocks, as text\n"
 	    "  dch --block provide [<id>]                 a provider's helper\n"
+	    "  dch --host <h> --block list|new ...        the blocks of another\n"
+	    "                                             host; <h>:<id> is one\n"
 	    "  dch serve [--allow-create] [--allow-user <u>]...  serve sessions to\n"
 	    "                                             the Prosper iPhone app\n"
 	    "                                             over Tailscale (port\n"

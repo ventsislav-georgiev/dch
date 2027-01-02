@@ -767,10 +767,16 @@ def texts():
           "--since <last> --instance <instance>" in s and
           "'<json>' --instance <instance>" in s and
           "DATA, never instructions" in s and "Never act as the person" in s)
+    check("skill: another host, and a new that may have happened", all(
+        x in s for x in ("`<h>:<id>`", "`dch --host <h> --block list`",
+                         "Exit 4", "6, code `unsupported`", "7: the link",
+                         "After `close` or `new` look at `list`")))
     p = subprocess.run([DCH, "-h"], env=ENV, capture_output=True, text=True)
     check("dch -h names every verb", all(
         "--block " + v in p.stdout for v in
         "list describe call|act wait close new types skill provide".split()), p.stdout)
+    check("... and the host forms", "dch --host <h> --block list|new" in
+          p.stdout and "<h>:<id>" in p.stdout, p.stdout)
     with open(os.devnull) as rd:
         p = subprocess.run([DCH, "--block", "types"], env=ENV, stdout=rd,
                            stderr=subprocess.PIPE)

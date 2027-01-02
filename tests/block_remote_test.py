@@ -454,6 +454,12 @@ def main():
             check("usage, %s: exit 2, one line, the host not dialled"
                   % " ".join(a)[:60], r[0] == 2 and
                   err(r).get("code") == "bad_request" and not f.conns, r)
+        for a in (["types"], ["skill"], ["provide"], ["provide", "b"]):
+            r = dch(f.port, *H, *a)
+            check("--host and %s: local only, exit 2, the host not dialled"
+                  % " ".join(a), r[0] == 2 and not f.conns and
+                  err(r).get("code") == "bad_request" and "--block %s is "
+                  "local only" % a[0] in err(r).get("message", ""), r)
         f.close()
         r = dch(port, "--host", "nix", "--block", "list")
         check("an unknown host: not_found, exit 1", r[0] == 1 and

@@ -4505,6 +4505,13 @@ dch_remote_block(const char *host, int argc, char **argv)
 
 	call = !strcmp(b.verb, "call") || !strcmp(b.verb, "act");
 	wait = !strcmp(b.verb, "wait");
+	if (!strcmp(b.verb, "types") || !strcmp(b.verb, "skill") ||
+	    !strcmp(b.verb, "provide"))
+	{
+		snprintf(why, sizeof why, "--block %s is local only: run it on "
+		         "that host", b.verb);
+		return blk_no(2, "bad_request", NULL, "", why);
+	}
 	words = call ? 2 : strcmp(b.verb, "list") != 0;
 	/* 5 options of 2 words are the most a verb takes; 6 words are ours */
 	if (argc < 1 + words || argc > 16)
