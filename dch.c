@@ -15365,6 +15365,7 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 	{
 		struct cmd_info ci;
 		struct crec r;
+		struct dch_block b;
 		long cx = 0;
 		int ag;
 
@@ -15383,7 +15384,8 @@ do_say_verb(char **names, int nnames, char **words, int nwords, int json)
 			/* any status: a busy Claude queues the message. A
 			** suspended one reads nothing: the shell in front would
 			** (#282) */
-			c = ci.pid <= 0 ? SAY_NOT_CLAUDE
+			c = ci.pid <= 0 || session_block(names[k], &b)
+			    ? SAY_NOT_CLAUDE	/* #1002: a block is an app */
 			    : (ag = agent_front(ci.pid, &r, &cx)) == 0 ? SAY_NOT_CLAUDE
 			    : proc_fg(ci.pid, ag < 0 ? cx : r.pid) == 0 ? SAY_NOT_FG
 			    : -1;
@@ -17022,6 +17024,7 @@ do_stop_verb(char **names, int nnames, int json)
 	{
 		struct cmd_info ci;
 		struct crec r;
+		struct dch_block b;
 		const char *why;
 		long mpid, cx = 0;
 		int c = -1, st = -1;
@@ -17039,6 +17042,15 @@ do_stop_verb(char **names, int nnames, int json)
 			c = SAY_OLD_MASTER;
 		else if (st != 0)
 			c = SAY_NO_SESSION;
+		else if (sl.v && session_block(names[k], &b))
+		{
+			/* #1002: --all is for agents; by name a block is ended */
+			stop_print(names[k], "skipped", "not_claude", "a block, no "
+			           "agent: --all leaves it, its name ends it", "", "",
+			           json);
+			cmd_info_free(&ci);
+			continue;
+		}
 		else if (stop_old_master(names[k]))
 		{
 			stop_print(names[k], "failed", "old_master", "its master "
@@ -31662,11 +31674,13 @@ ls_row(const struct slist *sl, int k, const struct crec_rows *cr,
 		fputs(",\"viewing\":", stdout);
 		put_json_str(ls_viewing);
 	}
-	long qn = session_count(sl->v[k], ".questions");
+	/* #1002: none for a block, whose master counts neither; a count from
+	** before its upgrade would stay */
+	long qn = isbl ? -1 : session_count(sl->v[k], ".questions");
 
 	if (qn >= 0)	/* left out: no questions_command (#755) */
 		printf(",\"questions\":%ld", qn);
-	if ((qn = session_count(sl->v[k], ".schedules")) >= 0)
+	if (!isbl && (qn = session_count(sl->v[k], ".schedules")) >= 0)
 		printf(",\"schedules\":%ld", qn);	/* #766 */
 	ls_usage(sl->v[k]);	/* #965 */
 	const char *aa = session_allowed(sl->v[k], &mep);
