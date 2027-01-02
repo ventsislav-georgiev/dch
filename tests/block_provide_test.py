@@ -907,6 +907,73 @@ def waits():
     b.stop()
 
 
+def together():
+    print("-- events that belong together")
+    b = Block(methods=M, events=[ev(1)])
+    w = {"op": "wait", "instance": "life1"}
+    c = b.conn(dict(w, since=1))
+    x = b.conn(dict(w, since=1, **{"as": "x"}))
+    c.quiet(0.1), x.quiet(0.1)
+    b.say({"events": [ev(2), ev(3), ev(7)]})
+    r = [c.end(), x.end()]
+    check("three in one line: each waiter wakes once and has all three",
+          [ns(y) for y in r] == [[2, 3, 7]] * 2 and
+          r[0]["result"]["last"] == 7 and not r[0]["result"]["more"], r)
+    c = b.conn(dict(w, since=7))
+    c.quiet(0.1)
+    bad = [[], {}, 1, None, [ev(8), ev(8)], [ev(9), ev(8)], [ev(7), ev(8)],
+           [ev(8), {"n": 9}], [ev(8), 9], [ev(8), ev(9, kind="a b")],
+           [ev(n) for n in range(8, 109)]]
+    for v in bad:
+        b.say({"events": v})
+    b.say({"events": [ev(8)], "event": ev(8)})
+    r = b.sync()["result"]
+    check("one bad event, none, 101, not a list, two things: a bad line, and "
+          "nothing of it is there", c.quiet() and r["last_event"] == 7 and
+          b.errs().count("skipped") == len(bad) + 1, (r, b.errs()))
+    b.say({"events": [ev(n) for n in range(8, 108)]})
+    r = c.end()
+    check("...100 are one answer", ns(r) == list(range(8, 108)) and
+          not r["result"]["more"], r)
+    for i in range(10):
+        b.say({"events": [ev(n + 200 + i * 100) for n in range(100)]})
+    r = b.sync()["result"]
+    check("1000 are kept over lines of many", (
+        r["first_event"], r["last_event"]) == (200, 1199), r)
+    c = b.conn(dict(w, since=1199))
+    c.quiet(0.1)
+    b.say({"events": [ev(2000 + n, data="x" * 300000) for n in range(13)]})
+    r = c.end()
+    check("more than 1 MiB in one line: as much as one answer has, and more",
+          ns(r) == [2000, 2001, 2002] and r["result"]["more"] and
+          r["result"]["last"] == 2002, ns(r))
+    # 80 events without at and data, short on the wire: 4 MiB only when kept
+    pad = (4 * 1048576 + 3900 - 80 * 34) // 80
+    c = b.conn(dict(w, since=2012))
+    c.quiet(0.1)
+    line = json.dumps({"events": [
+        {"n": 3000 + n, "kind": "k", "data": "y" * pad}
+        for n in range(80)]}, separators=(",", ":"))
+    b.write(line.encode() + b"\n") if len(line) <= 4 * 1048576 + 4096 else 0
+    r, d = c.end(), b.sync()["result"]
+    check("a line whose end pushes out its own first event: gap, never a hole",
+          code(r) == "gap" and 3000 < d["first_event"] < 3010 and
+          d["last_event"] == 3079 and
+          r["error"]["first_event"] == d["first_event"], (len(line), r, d))
+    b.stop()
+    b = Block()
+    c = b.conn({"op": "wait"})
+    c.quiet(0.1)
+    b.say({"closed_for_reads": {"code": "busy", "message": "m"}},
+          {"events": [ev(1), ev(2)]})
+    b.sync()
+    q = c.quiet()
+    b.say({"closed_for_reads": None})
+    check("closed for reads: they wait, and come together",
+          q and ns(c.end()) == [1, 2])
+    b.stop()
+
+
 def links():
     print("-- the links of a wait over a host")
     b = Block(methods=M, events=[ev(1)])
@@ -1403,7 +1470,7 @@ def ends():
 def main():
     os.chdir(T)
     try:
-        for f in (offers, describes, calls, waits, links, ends):
+        for f in (offers, describes, calls, waits, together, links, ends):
             if f.__name__ in (ONLY or f.__name__):
                 f()
         if "agents" in (ONLY or "agents"):

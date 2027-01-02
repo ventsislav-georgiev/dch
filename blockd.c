@@ -17,6 +17,7 @@
 #define KEPT_BYTES (4u << 20)
 #define EVENTS 1000
 #define EVENT_BYTES (4u << 20)
+#define BATCH 100		/* events of one line of the provider */
 #define WAIT_EVENTS 100		/* of one answer */
 #define WAIT_BYTES (1u << 20)
 #define METHODS 128
@@ -973,16 +974,16 @@ ev_trim(void)
 		memmove(h.ev, h.ev + k, (size_t)h.nev * sizeof *h.ev);
 }
 
-/* One event, object t, onto the end. */
+/* Object t as the event *e after number last; nothing of the block changes. */
 static const char *
-ev_add(const struct json_parser *jp, int t)
+ev_make(const struct json_parser *jp, int t, long long last, struct event *e)
 {
 	long long n, at = (long long)time(NULL);
 	char kind[RID_CAP];
 	struct sb b = { 0 };
 
 	if (jp->tok[t].kind != JSON_OBJECT || jint(jp, t, "n", &n) != 1 ||
-	    n <= h.last || n > (1LL << 53))
+	    n <= last || n > (1LL << 53))
 		return "an event needs an n above the last one";
 	if (jstr(jp, t, "kind", kind, sizeof kind) != 1 || !block_name_ok(kind, 0))
 		return "an event needs a kind: 1 to 64 of A-Z a-z 0-9 . _ -";
@@ -1003,13 +1004,22 @@ ev_add(const struct json_parser *jp, int t)
 		free(b.p);
 		return "an event over 4 MiB";
 	}
-	h.ev[h.nev].n = h.last = n;
-	h.ev[h.nev].js = b.p;
-	h.ev[h.nev].len = b.n;
-	h.ev[h.nev++].wake = jbool(jp, t, "wake") == 1;
-	h.evbytes += b.n;
-	ev_trim();
+	memset(e, 0, sizeof *e);
+	e->n = n;
+	e->js = b.p;
+	e->len = b.n;
+	e->wake = jbool(jp, t, "wake") == 1;
 	return NULL;
+}
+
+/* e onto the end: it is the block's now. */
+static void
+ev_put(const struct event *e)
+{
+	h.ev[h.nev++] = *e;
+	h.last = e->n;
+	h.evbytes += e->len;
+	ev_trim();
 }
 
 /* ---- one line of a caller --------------------------------------------- */
@@ -1494,8 +1504,11 @@ hello(const struct json_parser *jp, int o)
 		return "events is a list";
 	for (i = t + 1; t >= 0 && i < jp->tok[t].next; i = jp->tok[i].next)
 	{
-		if ((why = ev_add(jp, i)))
+		struct event e;
+
+		if ((why = ev_make(jp, i, h.last, &e)))
 			return why;
+		ev_put(&e);
 		/* the provider keeps from n on: what was before is trimmed */
 		if (i == t + 1 && !h.trimmed)
 			h.trimmed = h.last - 1;
@@ -1532,8 +1545,36 @@ hello(const struct json_parser *jp, int o)
 static const char *
 event_line(const struct json_parser *jp)
 {
-	const char *why = ev_add(jp, dch_json_field(jp, 0, "event"));
+	struct event e;
+	const char *why = ev_make(jp, dch_json_field(jp, 0, "event"), h.last, &e);
 
+	if (why)
+		return why;
+	ev_put(&e);
+	serve_waits();
+	return NULL;
+}
+
+/* {"events":[..]}: all of them before any wait is answered, or none. */
+static const char *
+events_line(const struct json_parser *jp)
+{
+	static struct event e[BATCH];
+	int t = dch_json_field(jp, 0, "events"), i, k, n = 0;
+	const char *why = NULL;
+
+	if (jp->tok[t].kind != JSON_ARRAY || jp->tok[t].next == t + 1)
+		return "events is a list of 1 to 100 events";
+	for (i = t + 1; i < jp->tok[t].next && !why; i = jp->tok[i].next)
+		if (n == BATCH)
+			why = "more than 100 events in one line";
+		else if (!(why = ev_make(jp, i, n ? e[n - 1].n : h.last, &e[n])))
+			n++;
+	for (k = 0; k < n; k++)
+		if (why)
+			free(e[k].js);
+		else
+			ev_put(&e[k]);
 	if (!why)
 		serve_waits();
 	return why;
@@ -1544,7 +1585,7 @@ static const char *
 provider_line(const char *s, size_t n)
 {
 	static const char *const keys[] = { "reply", "event", "state", "title",
-		"shown", "methods", "sessions", "closed_for_reads" };
+		"shown", "methods", "sessions", "closed_for_reads", "events" };
 	const char *why = "not one of the lines a provider sends";
 	struct json_parser jp;
 	int k, key = -1, many = 0;
@@ -1556,7 +1597,7 @@ provider_line(const char *s, size_t n)
 		dch_json_free(&jp);
 		return "not a JSON object";
 	}
-	for (k = 0; k < 8; k++)
+	for (k = 0; k < 9; k++)
 		if (dch_json_field(&jp, 0, keys[k]) != -1)
 		{
 			many += key >= 0 || dch_json_field(&jp, 0, keys[k]) < 0;
@@ -1594,6 +1635,8 @@ provider_line(const char *s, size_t n)
 	}
 	else if (key == 7)
 		why = set_closed(&jp);
+	else if (key == 8)
+		why = events_line(&jp);
 	dch_json_free(&jp);
 	return why;
 }
