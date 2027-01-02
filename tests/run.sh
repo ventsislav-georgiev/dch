@@ -496,6 +496,7 @@ pyrun "--ls-json usage: the same pass's tokens of the last 24 h, by model (#965)
 pyrun "--interrupt: one Escape to a working Claude, never to a prompt, serve (#981)" interrupt_test.py
 pyrun "--answer: answer_command, the result line, bounds, self-guard, serve (#692)" xray_answer_test.py
 pyrun "--tell: tell_command, the inbox frame, once per id, a slow store, serve (#979)" tell_test.py
+pyrun "--block nudge: one message into the inbox of the Claude beside it, or exit 3 (#1001)" block_nudge_test.py
 pyrun "--questions warm: a kept answer with no process walk (#858)" xray_questions_warm_test.py
 # 45-55 s each, last in the queue before: the pool's tail waited on them (#393)
 pyrun "dch serve: remote frames goldens, peer gate, startup refusals" serve_test.py

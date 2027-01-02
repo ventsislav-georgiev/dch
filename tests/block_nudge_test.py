@@ -19,6 +19,27 @@ import serve_lib as lib
 from serve_lib import DCH, HERE
 
 USAGE = "dch: usage: dch --block nudge <session> <id> <n>\n"
+# loaded into dch: each write comes 0.3 s late
+SLOW = r'''#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <unistd.h>
+#ifdef __APPLE__
+static ssize_t slow(int fd, const void *b, size_t n) {
+  usleep(300000);
+  return write(fd, b, n);
+}
+__attribute__((used, section("__DATA,__interpose"))) static struct {
+  const void *a, *b;
+} ip = { (const void *)slow, (const void *)write };
+#else
+ssize_t write(int fd, const void *b, size_t n) {
+  ssize_t (*real)(int, const void *, size_t) =
+      (ssize_t (*)(int, const void *, size_t))dlsym(RTLD_NEXT, "write");
+  usleep(300000);
+  return real(fd, b, n);
+}
+#endif
+'''
 
 
 class Inbox:
@@ -54,7 +75,8 @@ class Inbox:
                         data += k
                 except OSError:
                     pass
-            self.got.append(data)
+            if not self.slam:
+                self.got.append(data)
 
     def close(self):
         """nobody listens; the socket file stays"""
@@ -128,8 +150,12 @@ def main():
 
     def nudge(*a, **kw):
         t0 = time.time()
-        r = subprocess.run([DCH, "--block", "nudge", *a], env=dict(env, **kw),
-                           capture_output=True, text=True, timeout=30)
+        try:
+            r = subprocess.run([DCH, "--block", "nudge", *a],
+                               env=dict(env, **kw), capture_output=True,
+                               text=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            return None, "", "still running", time.time() - t0
         return r.returncode, r.stdout, r.stderr, time.time() - t0
 
     def count():
@@ -157,6 +183,8 @@ def main():
         check(what, got[0] == rc and got[1] == "" and got[3] < 5 and
               (got[2] == err if err else got[2].startswith("dch: nudge: ") and
                got[2].count("\n") == 1) and count() == 0, (got, count()))
+        for x in boxes:
+            x.got.clear()
 
     def line(i, n):
         return ("Block %s has %s for you. Read them with: dch --block wait %s"
@@ -213,6 +241,10 @@ def main():
         check("a fake Codex runs", r.returncode == 0 and
               wait(lambda: os.path.exists(log)), r.stderr)
         nothing(3, nudge("cx", "a", "1"), "Codex: exit 3")
+        env["FAKE_CODEX_TUI"] = os.path.join(HERE, "fake_claude.py")
+        claude("cx2", "codex")
+        nothing(3, nudge("cx2", "a", "1"),
+                "a Claude that a Codex runs is not the session's: exit 3")
 
         odd = "h:\u00e9 \"$x' \\ <b>\U0001f468\u200d\U0001f4bb"
         o = claude(odd)
@@ -243,15 +275,21 @@ def main():
         os.rename(nc.key + ".off", nc.key)
         o.close()
         nothing(1, nudge(odd, "a", "1"), "an inbox nobody listens on: exit 1")
-        slam = claude("slam", slam=True)
-        rcs = [nudge("slam", "a", "1")[0] for _ in range(40)]
-        check("an inbox that hangs up: exit 0 or 1, never a signal's",
-              set(rcs) <= {0, 1}, rcs)
+        # it hangs up while the frame is on its way: each write 0.3 s late
+        slam, so = claude("slam", slam=True), tmp + "/slow.so"
+        mac = sys.platform == "darwin"
+        r = subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-o", so,
+                            "-"] + ([] if mac else ["-ldl"]), input=SLOW,
+                           capture_output=True, text=True, timeout=60)
+        check("the slow write builds", r.returncode == 0, r.stderr)
+        nothing(1, nudge("slam", "a", "1", **{
+            "DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD": so}),
+            "an inbox that hangs up: exit 1, no signal's")
         slam.close()
-        boxes.remove(slam)
 
-        # masters that do not answer: silent, and a byte every 0.3 s
-        for n, drip in (("mute", b""), ("drip", b"\x00")):
+        # masters that do not answer: silent, and a byte every 0.3 s of a
+        # MSG_READ_DATA (8) of 0x808 bytes, which no idle limit ends
+        for n, drip in (("mute", b""), ("drip", b"\x08")):
             s = socket.socket(socket.AF_UNIX)
             s.bind("%s/%s.sock" % (socks, n))
             s.listen(8)
@@ -276,7 +314,8 @@ def main():
                                      daemon=True).start()
             threading.Thread(target=master, args=(s, drip, held),
                              daemon=True).start()
-            nothing(1, nudge(n, "a", "1"), "a %s master: exit 1 within 5 s" % n)
+            nothing(1, nudge(n, "a", "1"), "a %s master: exit 1 within 5 s" % n,
+                    drip and "dch: nudge: no answer in time\n")
             os.unlink("%s/%s.sock" % (socks, n))
 
         ts()

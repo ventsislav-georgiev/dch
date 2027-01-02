@@ -28,9 +28,9 @@ nudge_count(const char *s)
 	size_t n = strspn(s, "0123456789");
 	long v;
 
-	if (!n || s[n] || n > 7 || s[0] == '0')
+	if (!n || s[n] || s[0] == '0')
 		return 0;
-	v = atol(s);
+	v = strtol(s, NULL, 10);	/* LONG_MAX when too long */
 	return v <= NUDGE_MAX ? v : 0;
 }
 
