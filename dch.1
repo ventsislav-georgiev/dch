@@ -3917,6 +3917,9 @@ session, or
 .B \-\-as
 in it. A newer wait of the same reader ends the older with
 .BR superseded .
+What a reader did itself can be missing in its events; the answer's
+.B last
+counts it.
 .TP
 .BI close " id " "\fR[\fP" "\-\-instance " i "\fR]\fP"
 Ask the program to end the block.
@@ -3929,10 +3932,15 @@ its block. The program and the folder must be yours or root's, and not
 writable by others. It gets the params on stdin and
 .BR DCH_BLOCK_ID ,
 .BR DCH_BLOCK_TYPE ,
-.B DCH_BLOCK_TITLE
+.BR DCH_BLOCK_TITLE ,
+.B DCH_BLOCK_BESIDE
 and
-.BR DCH_BLOCK_BESIDE .
-It must stay in the foreground, and its block must answer within 10 s, else it
+.B DCH_BLOCK_DCH
+(the path of this dch, 1.322.0+). Without
+.B \-\-beside
+the block stands beside the session that new runs in, found by its parents;
+.B \-\-beside \-
+means none, and over a host there is none (1.322.0+). The program must stay in the foreground, and its block must answer within 10 s, else it
 is ended and the error is
 .BR not_delivered ,
 with the end of its output in
@@ -3941,7 +3949,8 @@ Its output is in
 .IR id.log
 in the folder of the blocks: the socket folder's path with
 .I .blocks
-after it.
+after it. new removes the logs of blocks that are gone once they did not
+change for a day.
 .TP
 .B types
 What
@@ -3957,6 +3966,9 @@ first within 10 s. The README has a whole example. The id is the argument,
 else
 .BR DCH_BLOCK_ID ,
 else the type and a number. The block lives as long as stdin stays open.
+From 1.322.0 it also takes several events in one line, says which reader waits,
+and an event can name the reader that made it. A dch without blocks ends above
+0 with no JSON on stdout.
 .RE
 .IP
 Options of call and act:
@@ -6083,9 +6095,10 @@ gets none.
 .B "\-\-block new"
 sets it for the program it starts, with
 .BR DCH_BLOCK_TYPE ,
-.B DCH_BLOCK_TITLE
+.BR DCH_BLOCK_TITLE ,
+.B DCH_BLOCK_BESIDE
 and
-.BR DCH_BLOCK_BESIDE .
+.BR DCH_BLOCK_DCH .
 .TP
 .B DCH_DEBUG
 Trace to a file (path, or 1 for
