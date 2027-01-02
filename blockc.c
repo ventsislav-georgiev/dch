@@ -980,7 +980,6 @@ static int
 reap(const struct peer *p, const char *dir)
 {
 	struct stat st;
-
 	int lock = ids_lock(dir, 200);
 
 	if (lock < 0)
