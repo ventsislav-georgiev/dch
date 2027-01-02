@@ -188,7 +188,9 @@ def main():
 
     def line(i, n):
         return ("Block %s has %s for you. Read them with: dch --block wait %s"
-                % (i, "1 new entry" if n == 1 else "%d new entries" % n, i))
+                ". What the block is and how to answer in it: dch --block "
+                "describe %s. How an agent uses blocks: dch --block skill."
+                % (i, "1 new entry" if n == 1 else "%d new entries" % n, i, i))
 
     try:
         nc = claude("nc")

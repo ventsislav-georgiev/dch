@@ -41,7 +41,7 @@ nudge_count(const char *s)
 int
 block_nudge_main(int argc, char **argv)
 {
-	char text[200], from[BLOCK_ID_MAX + 8], sid[64];
+	char text[400], from[BLOCK_ID_MAX + 8], sid[64];
 	struct sigaction sa;
 	long n, pid;
 	int k;
@@ -64,8 +64,10 @@ block_nudge_main(int argc, char **argv)
 	{
 		snprintf(from, sizeof from, "block %s", argv[2]);
 		snprintf(text, sizeof text, "Block %s has %ld new %s for you. "
-		         "Read them with: dch --block wait %s", argv[2], n,
-		         n == 1 ? "entry" : "entries", argv[2]);
+		         "Read them with: dch --block wait %s. What the block is "
+		         "and how to answer in it: dch --block describe %s. How an "
+		         "agent uses blocks: dch --block skill.", argv[2], n,
+		         n == 1 ? "entry" : "entries", argv[2], argv[2]);
 		k = dch_bridge_notify(pid, sid, from, text, 1);
 		alarm(0);
 		if (k == 0)

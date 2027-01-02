@@ -1030,7 +1030,7 @@ A provider can keep its block off other hosts (`"remote":false`; with
 (`--beside`, or `beside` in the hello). When an event with `"wake":true` is
 taken by no `wait` within 10 s, dch sends one message to the Claude in that
 session: `Block notes-1 has 2 new entries for you. Read them with: dch --block
-wait notes-1`. It goes to Claude's own inbox and is never typed on the screen.
+wait notes-1.`, and then that `describe` and `skill` say how to answer. It goes to Claude's own inbox and is never typed on the screen.
 It holds nothing of the block's content. The next one comes only after a
 `wait`, and at most once a minute. The provider must run with the same
 `CLAUDE_CONFIG_DIR` as the session, else the message does not arrive. A Codex
