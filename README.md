@@ -925,7 +925,8 @@ of JSON, `{"result":...}` or `{"error":{"code":"...","message":"..."}}`:
   one, whose effect leaves the block: a message is sent, a deploy starts. So a
   permission rule can allow `dch --block call` and ask before `dch --block
   act`. The wrong word is the error `wrong_effect`, and nothing happens. The
-  params are one JSON object, at most 256 KiB. `--timeout` is 1 to 600
+  params are one JSON object, at most 256 KiB; long ones on stdin, with `-` (Linux
+  takes no argument over 128 KiB). `--timeout` is 1 to 600
   seconds, default 30.
 - **`--if-rev <n>`.** `rev` counts the changes of the state. With `--if-rev`
   the method runs only when the block still has that `rev`, else the error is

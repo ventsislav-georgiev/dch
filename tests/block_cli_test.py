@@ -201,6 +201,8 @@ def usage():
               r.error.get("message") and not r.err, r)
     for name, args, stdin in (("an argument", [big], b""),
                               ("stdin", ["-"], big.encode())):
+        if args == [big] and sys.platform == "linux":
+            continue    # the kernel takes no argument over 128 KiB
         r = dch("call", "u", "m", *args, stdin=stdin)
         check("usage: params over 256 KiB in %s: too_big" % name,
               r.rc == 2 and r.code == "too_big", r)
