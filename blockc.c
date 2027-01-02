@@ -238,10 +238,13 @@ usage_bad(const char *msg)
 
 /* ---- arguments ------------------------------------------------------- */
 
-enum { O_RID, O_REV, O_AS, O_TIMEOUT, O_SINCE, O_INST, O_BESIDE, O_TITLE, O_N };
+enum { O_RID, O_REV, O_AS, O_TIMEOUT, O_SINCE, O_INST, O_BESIDE, O_TITLE,
+       O_LINK,		/* not for a person: one link of a wait over a host */
+       O_N };
 #define BIT(o) (1 << (o))
 static const char *const opt_name[O_N] = { "--request-id", "--if-rev", "--as",
-	"--timeout", "--since", "--instance", "--beside", "--title" };
+	"--timeout", "--since", "--instance", "--beside", "--title",
+	"--link" };
 
 struct opts
 {
@@ -308,6 +311,10 @@ options(struct opts *o, int argc, char **argv, int may, long long maxsecs)
 		return "--since takes a whole number";
 	if (o->v[O_SINCE] && !o->v[O_INST])
 		return "--since needs --instance, from the same answer";
+	if (o->v[O_LINK] && !block_link(o->v[O_LINK]))
+		return "--link is not <32 hex>.<n>";
+	if (o->v[O_LINK] && !block_link(o->v[O_LINK]))
+		return "--link is not <32 hex>.<n>";
 	if ((v = o->v[O_TIMEOUT]) &&
 	    ((o->secs = number(v)) < 1 || o->secs > maxsecs))
 	{
@@ -680,6 +687,11 @@ request(struct sb *b, const char *op, const char *method, const char *par,
 		sb_s(b, ",\"as\":");
 		sb_q(b, o->v[O_AS]);
 	}
+	if (o && o->v[O_LINK])
+	{
+		sb_s(b, ",\"link\":");
+		sb_q(b, o->v[O_LINK]);
+	}
 	/* over a host it would be the session of that host's own serve */
 	if (!is_remote() && c && *c && strlen(c) < 256)
 	{
@@ -806,7 +818,7 @@ ask_main(int argc, char **argv)
 	              calls ? BIT(O_RID) | BIT(O_REV) | BIT(O_INST) | BIT(O_AS) |
 	                      BIT(O_TIMEOUT)
 	              : waits ? BIT(O_SINCE) | BIT(O_INST) | BIT(O_AS) |
-	                        BIT(O_TIMEOUT)
+	                        BIT(O_TIMEOUT) | BIT(O_LINK)
 	              : closes ? BIT(O_INST) : 0, calls ? 600 : 86400);
 	if (bad)
 		return usage_bad(bad);

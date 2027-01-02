@@ -147,7 +147,9 @@ def main():
                 ["call", "b", "a" * 64], ["call", "b", "m.n_o-1"] + o,
                 ["act", "b", "m"] + o, ["wait", "b", "--timeout", "45"],
                 ["wait", "b", "--since", "7", "--instance", "i", "--as", "r",
-                 "--timeout", "1"], ["close", "b"],
+                 "--timeout", "1"],
+                ["wait", "b", "--link", "0af" * 10 + "12.3", "--timeout",
+                 "45"], ["close", "b"],
                 ["close", "b", "--instance", "i"], ["new", "review"],
                 ["new", "review", "--beside", "api", "--title",
                  "a: title\u00e9"]]
@@ -214,6 +216,12 @@ def main():
                ["wait", "b", "--since", "1", "--timeout", "1"],
                ["wait", "b", "--since", "x", "--instance", "i", "--timeout",
                 "1"], ["wait", "b", "--if-rev", "1", "--timeout", "1"],
+               ["wait", "b", "--timeout", "1", "--link", "a" * 32],
+               ["wait", "b", "--timeout", "1", "--link", "a" * 32 + ".0"],
+               ["wait", "b", "--timeout", "1", "--link", "A" * 32 + ".1"],
+               ["wait", "b", "--timeout", "1", "--link", "a" * 31 + ".1"],
+               ["call", "b", "m", "--link", "a" * 32 + ".1"],
+               ["describe", "b", "--link", "a" * 32 + ".1"],
                ["close", "b", "--as", "x"], ["close", "b", "--timeout", "1"],
                ["new"], ["new", "Review"], ["new", "a_b"],
                ["new", "x" * 33], ["new", "-x"],
@@ -282,14 +290,14 @@ def main():
                   "api", "--title", "T"],
                  ["new", "review", "-", "--beside", "api", "--title", "T"],
                  '{"in":2}\n'),
-                (["--block", "wait", "q:b"], ["wait", "b", "--timeout", "45"],
-                 ""),
+                (["--block", "wait", "q:b"], ["wait", "b", "--link", "RID.1",
+                                              "--timeout", "45"], ""),
                 (["--block", "wait", "q:b", "--timeout", "7"],
-                 ["wait", "b", "--timeout", "7"], ""),
+                 ["wait", "b", "--link", "RID.1", "--timeout", "7"], ""),
                 (["--block", "wait", "q:b", "--since", "4", "--instance", "i",
                   "--timeout", "86400"],
                  ["wait", "b", "--since", "4", "--instance", "i",
-                  "--timeout", "45"], "")):
+                  "--link", "RID.1", "--timeout", "45"], "")):
             n = len(ran())
             r = dch(port, *a, data=b'{"in":2}\n')
             check("client: %s" % " ".join(a), r[0] == 0 and
@@ -391,12 +399,14 @@ def main():
         r = dch(port, "--block", "wait", "q:w-third", "--since", "3",
                 "--instance", "i", DCH_BLOCK_LINK_S="1")
         c = [x["argv"] for x in links("w-third")]
+        ids = {x[-3][:32] for x in c}
         check("wait goes on after a link that timed out, the same request "
-              "each time", r[0] == 0 and not r[2] and json.loads(r[1]) ==
-              {"result": {"events": [{"n": 2}]}} and len(c) == 3 and
-              c[0] == c[1] == c[2] == ["--block", "wait", "w-third",
-                                       "--since", "3", "--instance", "i",
-                                       "--timeout", "1"], (r, c))
+              "each time but for the link's number", r[0] == 0 and not r[2] and json.loads(r[1]) ==
+              {"result": {"events": [{"n": 2}]}} and len(ids) == 1 and
+              hid.fullmatch(min(ids)) and
+              c == [["--block", "wait", "w-third", "--since", "3",
+                     "--instance", "i", "--link", "%s.%d" % (min(ids), k),
+                     "--timeout", "1"] for k in (1, 2, 3)], (r, c))
         t = time.time()
         r = dch(port, "--block", "wait", "q:w-never", "--timeout", "3",
                 DCH_BLOCK_LINK_S="2")
@@ -434,6 +444,7 @@ def main():
                   H + ["wait", "b", "--timeout", "0"],
                   H + ["wait", "b", "--timeout", "86401"],
                   H + ["wait", "b", "--timeout", "1", "--timeout", "1"],
+                  H + ["wait", "b", "--link", "a" * 32 + ".1"],
                   H + ["wait", "b", "{}"], H + ["call", "b", "M"],
                   H + ["act", "b", "m", "--request-id", "x" * 65],
                   ["--block", "describe", ":b"],
@@ -535,7 +546,7 @@ def real(L, dch, err, wait):
         print("  skipped: the end-to-end rows (dch --block types does not "
               "work yet)")
         return
-    p, port, _ = serve(e=benv)
+    p, port, log = serve(e=benv)
     h = subprocess.Popen([DCH, "--block", "provide", "rv"], env=env,
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL)
@@ -591,6 +602,43 @@ def real(L, dch, err, wait):
                 "--instance", "i1", "--timeout", "1")
         check("e2e: nothing more: exit 3", r[0] == 3 and
               err(r).get("code") == "timeout", r)
+
+
+        def chain():
+            """A wait over the host, in links of 2 s."""
+            return subprocess.Popen(
+                [DCH, "--hosts", "q=127.0.0.1:%d" % port, "--block", "wait",
+                 "q:rv", "--since", "1", "--instance", "i1"],
+                env=dict(env, DCH_NO_REMOTE="1", DCH_BLOCK_LINK_S="2"),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def seen(what):
+            return L["text"](log).count(what)
+
+        # the old one is stopped between two links when the new one comes:
+        # then only its next link can tell them apart
+        n, done = seen("ctl --block wait"), seen("ctl done")
+        a = chain()
+        up = wait(lambda: seen("ctl --block wait") > n)
+        a.send_signal(signal.SIGSTOP)
+        up = up and wait(lambda: seen("ctl done") > done)
+        n = seen("ctl --block wait")
+        c = chain()
+        up = up and wait(lambda: seen("ctl --block wait") > n)
+        time.sleep(0.5)     # into the helper; too short fails nothing
+        a.send_signal(signal.SIGCONT)
+        o = a.communicate(timeout=20)[0]
+        check("e2e: an old wait that goes on after a new one came: "
+              "superseded, exit 1", up and a.returncode == 1 and
+              err((1, o)).get("code") == "superseded", (up, o))
+        n = seen("ctl --block wait")
+        check("e2e: ...and the new one goes on over its links",
+              wait(lambda: seen("ctl --block wait") > n + 1) and
+              c.poll() is None, L["text"](log)[-600:])
+        tell({"event": {"n": 2, "kind": "k", "at": 1, "data": {}}})
+        o = c.communicate(timeout=20)[0]
+        check("e2e: ...and hears the next event", c.returncode == 0 and
+              [e["n"] for e in json.loads(o)["result"]["events"]] == [2], o)
         r = dch(port, "--block", "describe", "q:nope")
         check("e2e: no such block", r[0] == 1 and
               err(r).get("code") == "not_found", r)

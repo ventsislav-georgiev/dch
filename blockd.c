@@ -86,6 +86,7 @@ struct reader
 {
 	char name[READER_CAP];
 	long long ack, given, used;	/* ack -1: none yet */
+	char chain[33];		/* its newest wait's, "-" of none, "" no wait yet */
 };
 
 static struct
@@ -330,6 +331,7 @@ reader_of(const char *name)
 	copy_str(old->name, sizeof old->name, name);
 	old->ack = -1;
 	old->given = 0;
+	old->chain[0] = 0;
 	old->used = ++h.tick;
 	return old;
 }
@@ -887,7 +889,8 @@ do_wait(struct conn *c, const struct json_parser *jp, long long ms)
 {
 	struct reader *r;
 	struct conn *old = NULL;
-	long long since = 0;
+	long long since = 0, nth = 0;
+	char link[64] = "-";
 	int i, s, n = 0;
 
 	if ((s = jint(jp, 0, "since", &since)) < 0 || (s && since < 0))
@@ -905,7 +908,20 @@ do_wait(struct conn *c, const struct json_parser *jp, long long ms)
 		fail(c, "bad_request", "since is after the last event");
 		return;
 	}
+	if ((i = jstr(jp, 0, "link", link, sizeof link)) != 0 &&
+	    (i < 0 || !(nth = block_link(link))))
+	{
+		fail(c, "bad_request", "link is not <32 hex>.<n>");
+		return;
+	}
+	link[32] = 0;		/* the chain alone */
 	r = reader_of(c->reader);
+	if (nth > 1 && r->chain[0] && strcmp(r->chain, link) != 0)
+	{
+		fail(c, "superseded", "a newer wait of this reader took over: "
+		     "do not start another");
+		return;
+	}
 	if (s && since > r->ack)
 	{
 		r->ack = since;
@@ -927,6 +943,7 @@ do_wait(struct conn *c, const struct json_parser *jp, long long ms)
 		answer_sb(c, &b);
 		return;
 	}
+	memcpy(r->chain, link, sizeof r->chain);
 	for (i = 0; i < CONNS; i++)
 		if (h.c[i].st == C_WAIT && !strcmp(h.c[i].reader, c->reader))
 			fail(&h.c[i], "superseded", "a newer wait of this reader took "

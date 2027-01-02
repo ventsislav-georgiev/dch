@@ -31,5 +31,7 @@ int block_lock(const char *dir, int ms);
 int block_id_ok(const char *id);
 /* 1 to BLOCK_NAME_MAX of A-Z a-z 0-9 . _ - and, when at, @. */
 int block_name_ok(const char *s, int at);
+/* The link of a wait over a host, <32 hex of its chain>.<n>: n from 1, or 0. */
+long long block_link(const char *s);
 
 #endif
